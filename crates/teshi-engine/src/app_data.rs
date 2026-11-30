@@ -71,8 +71,11 @@ pub struct AppSettings {
     pub requirements_views: HashMap<String, RequirementsViewPrefs>,
     /// Whether the TUI appends its extra prompt context to AI chats:
     /// the project-context system message, authoring pipeline and generation
-    /// status sections, exploration guidance, and ACP tool guidance.
+    /// status sections, exploration guidance, ACP task instructions, and the
+    /// `teshi-authoring` MCP bridge for ACP sessions.
     ///
+    /// When disabled, Native chats send only the agent profile prompt and ACP
+    /// sessions receive raw user messages with no `teshi-authoring` MCP server.
     /// Missing keys and the bundled default keep the context on, so an
     /// upgrade never silently changes what the agent receives.
     #[serde(default = "default_inject_prompt_sections")]

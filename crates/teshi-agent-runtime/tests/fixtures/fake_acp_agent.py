@@ -201,6 +201,7 @@ if mode == "pooled_reuse":
 
 
 authenticated = mode not in ("auth_required", "auth_required_exit")
+session_mcp_servers = []
 
 for line in sys.stdin:
     message = json.loads(line)
@@ -261,6 +262,10 @@ for line in sys.stdin:
                 time.sleep(0.1)
                 sys.exit(0)
             continue
+        session_mcp_servers = [
+            server.get("name", "")
+            for server in message.get("params", {}).get("mcpServers", [])
+        ]
         if mode.startswith("mcp_"):
             mcp_server = message["params"]["mcpServers"][0]
             assert mcp_server["name"] == "teshi-authoring"
@@ -572,6 +577,19 @@ for line in sys.stdin:
                     "content": {"type": "text", "text": "authed-ok"},
                 })
                 send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+        elif mode == "inspect_prompt_and_mcp":
+            prompt = message["params"]["prompt"][0]["text"]
+            send_update("fake-session", {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": json.dumps({
+                        "mcpServers": session_mcp_servers,
+                        "prompt": prompt,
+                    }),
+                },
+            })
+            send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
         else:
             if mode == "activity":
                 for update in [

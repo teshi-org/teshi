@@ -467,20 +467,24 @@ Markdown source.
 
 ## Test Points
 
-Test Points opens a 2D left-to-right MindMap canvas (`72%`) paired with a Linked
-Inspector (`28%`). Every node displays its live coverage/execution status:
-`○` Uncovered, `◐` Linked, `⠋` Running, `✔` Passed, `✖` Failed.
+Test Points opens an FE Requirement sidebar on the left (`b` toggles it, hidden
+below 90 columns except when focused below 70 columns), a 2D left-to-right
+MindMap canvas in the center, and a Linked Inspector on the right. Every node
+displays its live coverage/execution status: `○` Uncovered, `◐` Linked, `⠋`
+Running, `✔` Passed, `✖` Failed.
 
 ### Normal
 
 | Key | Action |
 |-----|--------|
-| `h/j/k/l`, Left/Down/Up/Right | Navigate spatially across canvas nodes (parent, child, siblings); in Inspector Details move field selection/cursor |
-| Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between Canvas, Inspector Fields, and Requirement Links |
+| `h/j/k/l`, Left/Down/Up/Right | Navigate spatially across canvas nodes (parent, child, siblings); in FE sidebar move FE filter selection; in Inspector Details move field selection/cursor |
+| Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between FE Sidebar, Canvas, Inspector Fields, and Requirement Links |
+| `/` | Filter FE requirements by title or ID (when FE sidebar is focused; Enter keeps query, Esc clears) |
+| `b` | Show or hide the FE Requirement sidebar (persisted per project) |
 | `Space` | Collapse or expand the selected branch |
 | `a` | Add child test point under the selected branch/node and edit inline (use `Sub / Title` with `/` to create nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |
-| `i` / `e` / Enter | Edit selected node title or branch name inline (or edit active field in Inspector; follow link in Requirement Links) |
+| `i` / `e` / Enter | Edit selected node title or branch name inline (or edit active field in Inspector; follow link in Requirement Links; jump from FE sidebar to Canvas on Enter) |
 | `d` / Delete | Delete the selected test point or branch subtree |
 | `u` / Ctrl+R | Undo / redo Test Points edits |
 | `g` | Scaffold and link a `@teshi-tp:<id>` Scenario in a matching `.feature` file |
@@ -546,7 +550,9 @@ Agent mode settings and Teshi approval modes remain separate controls.
 F10, Ctrl+Shift+P, or `/preferences` opens Teshi app settings (F10 matches
 icode's Settings binding). The first row controls whether AI chats receive
 Teshi's extra prompt context (project context, authoring pipeline, generation
-status, exploration, and ACP tool guidance); it is on by default. The second
+status, exploration, ACP task instructions, and the `teshi-authoring` MCP
+bridge); it is on by default, and turning it off isolates ACP sessions so they
+receive raw user prompts with no Teshi MCP server attached. The second
 row cycles the UI language (System → English → 简体中文). Both are persisted in
 the user settings file and save as you change them. A UI language change also
 retargets `features/<locale>/` in the open session unless the project was opened

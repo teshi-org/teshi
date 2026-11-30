@@ -73,7 +73,7 @@ fn setup(acp: bool) -> (tempfile::TempDir, Terminal) {
     .unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
     terminal.key("3").unwrap();
-    terminal.expect_text("ctx unknown", true, 10000).unwrap();
+    terminal.expect_text("Send ↵", true, 10000).unwrap();
     (root, terminal)
 }
 
@@ -93,7 +93,7 @@ fn input_title(terminal: &Terminal) -> String {
         .screen()
         .unwrap()
         .lines()
-        .find(|line| line.contains("ctx unknown"))
+        .find(|line| line.contains("Send ↵") || line.contains("Queue ↵"))
         .unwrap()
         .to_owned()
 }
@@ -145,7 +145,7 @@ fn idle_visuals_restored(
 
 #[test]
 #[ignore = "requires a built Teshi CLI; set TESHI_SELF_TEST_BIN"]
-fn repeated_focus_keeps_input_title_and_context_statistics() {
+fn repeated_focus_keeps_input_title() {
     let (root, terminal) = setup(false);
     let before = input_title(&terminal);
     let before_screen = terminal.screen().unwrap();
@@ -251,19 +251,4 @@ fn message_is_sent_once_with_exact_body() {
         1
     );
     capture(&terminal, "newline-sent");
-}
-
-#[test]
-#[ignore = "requires a built Teshi CLI and Python; set TESHI_SELF_TEST_BIN"]
-fn acp_without_reported_usage_shows_unknown_after_response() {
-    let (_root, terminal) = setup(true);
-    terminal.key("Enter").unwrap();
-    terminal.write("Inspect context usage").unwrap();
-    terminal.key("Enter").unwrap();
-    terminal
-        .expect_text("Focus Agent response", true, 15000)
-        .unwrap();
-    let line = input_title(&terminal);
-    assert!(line.contains("ctx unknown"), "{line}");
-    capture(&terminal, "unknown-usage-after-response");
 }

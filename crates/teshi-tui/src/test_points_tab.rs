@@ -8,13 +8,14 @@ use anyhow::Result;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use teshi_core::authoring::{
-    AuthoringArtifacts, HierarchyPath, ResolutionState, ReviewState, TestPoint, TextRange,
-    parse_teshi_tp_tags, slice_by_char_range, strip_markdown_frontmatter,
+    AuthoringArtifacts, HierarchyPath, RequirementDocumentContent, ResolutionState, ReviewState,
+    TestPoint, TextRange, parse_teshi_tp_tags, slice_by_char_range, strip_markdown_frontmatter,
 };
 use teshi_core::gherkin::BddProject;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::RunStatus;
+use crate::authoring_tab::{CursorMotion, LineInput};
 use crate::mindmap::HighlightCategory;
 use crate::theme;
 
@@ -35,6 +36,8 @@ const DIR_DOWN: u8 = 8;
 /// Pane focus on the Test Points tab.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum TestPointsFocus {
+    /// Leftmost FE requirement navigation sidebar.
+    FeList,
     /// 2D MindMap Canvas (primary left workspace).
     #[default]
     Tree,
@@ -47,6 +50,7 @@ pub enum TestPointsFocus {
 impl TestPointsFocus {
     pub fn next(self) -> Self {
         match self {
+            Self::FeList => Self::Tree,
             Self::Tree => Self::Details,
             Self::Details => Self::Excerpts,
             Self::Excerpts => Self::Excerpts,
@@ -55,7 +59,8 @@ impl TestPointsFocus {
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Tree => Self::Tree,
+            Self::FeList => Self::FeList,
+            Self::Tree => Self::FeList,
             Self::Details => Self::Tree,
             Self::Excerpts => Self::Details,
         }
@@ -166,6 +171,40 @@ impl StatusFilter {
             Self::Failed => Self::All,
         }
     }
+}
+
+/// Per-FE tally of test points, split by live execution status.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FeStatusCounts {
+    pub total: usize,
+    pub uncovered: usize,
+    pub linked: usize,
+    pub running: usize,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+impl FeStatusCounts {
+    fn add(&mut self, status: TestPointExecStatus) {
+        self.total += 1;
+        match status {
+            TestPointExecStatus::Uncovered => self.uncovered += 1,
+            TestPointExecStatus::Linked => self.linked += 1,
+            TestPointExecStatus::Running => self.running += 1,
+            TestPointExecStatus::Passed => self.passed += 1,
+            TestPointExecStatus::Failed => self.failed += 1,
+        }
+    }
+}
+
+/// One row of the FE requirement sidebar.
+///
+/// `document_id == None` is the leading "All" row that clears the FE filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeRow {
+    pub document_id: Option<String>,
+    pub title: String,
+    pub counts: FeStatusCounts,
 }
 
 /// Directional movement in 2D spatial canvas navigation.
@@ -658,6 +697,17 @@ pub struct TestPointsUiState {
     pub field_dirty: bool,
     pub inline_edit: Option<InlineNodeEdit>,
     pub review_filter: ReviewFilter,
+    /// Selected FE requirement document (`None` = all test points).
+    pub fe_filter: Option<String>,
+    /// FE sidebar rows derived from test-point requirement links; first row is "All".
+    pub fe_rows: Vec<FeRow>,
+    pub fe_search: LineInput,
+    pub fe_search_active: bool,
+    pub fe_collapsed: bool,
+    /// Whether the renderer currently shows the FE sidebar; drives the focus ring.
+    pub fe_visible: bool,
+    /// FE cursor index from the previous frame; scroll only follows selection when this changes.
+    pub rendered_fe_cursor: Option<usize>,
     pub selected_excerpt_index: usize,
     pub selected_scenario_ref_index: usize,
     pub scroll_offsets: [usize; 3],
@@ -696,6 +746,13 @@ impl TestPointsUiState {
             field_dirty: false,
             inline_edit: None,
             review_filter: StatusFilter::All,
+            fe_filter: None,
+            fe_rows: Vec::new(),
+            fe_search: LineInput::default(),
+            fe_search_active: false,
+            fe_collapsed: false,
+            fe_visible: true,
+            rendered_fe_cursor: None,
             selected_excerpt_index: 0,
             selected_scenario_ref_index: 0,
             scroll_offsets: [0; 3],
@@ -784,14 +841,7 @@ impl TestPointsUiState {
     }
 
     pub fn exec_status_for(&self, tp: &TestPoint) -> TestPointExecStatus {
-        if let Some(&status) = self.exec_statuses.get(&tp.id) {
-            return status;
-        }
-        if tp.scenario_refs.is_empty() {
-            TestPointExecStatus::Uncovered
-        } else {
-            TestPointExecStatus::Linked
-        }
+        exec_status_of(&self.exec_statuses, tp)
     }
 
     pub fn cycle_filter(&mut self, artifacts: Option<&AuthoringArtifacts>) {
@@ -812,7 +862,22 @@ impl TestPointsUiState {
         let all_points = artifacts
             .map(|a| a.test_points.test_points.as_slice())
             .unwrap_or(&[]);
-        let points = filtered_test_points(all_points, &self.exec_statuses, self.review_filter);
+        let documents = artifacts.map(|a| a.documents.as_slice()).unwrap_or(&[]);
+        self.fe_rows = build_fe_rows(all_points, &self.exec_statuses, documents);
+        if let Some(selected) = self.fe_filter.as_deref()
+            && !self
+                .fe_rows
+                .iter()
+                .any(|row| row.document_id.as_deref() == Some(selected))
+        {
+            self.fe_filter = None;
+        }
+        let points = filtered_test_points(
+            all_points,
+            &self.exec_statuses,
+            self.review_filter,
+            self.fe_filter.as_deref(),
+        );
 
         let mut tree: HashMap<String, LayoutDraft> = HashMap::new();
         let root_id = "root".to_string();
@@ -1002,7 +1067,6 @@ impl TestPointsUiState {
             self.selected_excerpt_index = 0;
             self.selected_scenario_ref_index = 0;
             self.scroll_offsets[1] = 0;
-            self.scroll_offsets[2] = 0;
         }
     }
 
@@ -1400,6 +1464,9 @@ impl TestPointsUiState {
         hierarchy_path: HierarchyPath,
     ) -> bool {
         self.push_undo(artifacts);
+        // A new node has no requirement links yet, so an active FE filter would
+        // hide it (and the inline edit) immediately.
+        self.fe_filter = None;
         // Expand any ancestor dirs covering hierarchy_path.
         self.collapsed_dirs.remove("root");
         let segs = hierarchy_path.as_slice();
@@ -1833,11 +1900,140 @@ impl TestPointsUiState {
     }
 
     pub fn focus_next_column(&mut self) {
-        self.focus = self.focus.next();
+        self.focus = self.visible_focus(self.focus.next());
     }
 
     pub fn focus_prev_column(&mut self) {
-        self.focus = self.focus.prev();
+        self.focus = self.visible_focus(self.focus.prev());
+    }
+
+    /// Hidden side panes are skipped so the focus ring matches what is on screen.
+    fn visible_focus(&self, target: TestPointsFocus) -> TestPointsFocus {
+        if target == TestPointsFocus::FeList && !self.fe_visible {
+            TestPointsFocus::Tree
+        } else {
+            target
+        }
+    }
+
+    /// Rows of [`Self::fe_rows`] surviving the search query; the "All" row is always shown.
+    pub fn visible_fe_rows(&self) -> Vec<usize> {
+        let query = self.fe_search.text().trim().to_lowercase();
+        self.fe_rows
+            .iter()
+            .enumerate()
+            .filter(|(index, row)| {
+                *index == 0
+                    || query.is_empty()
+                    || row.title.to_lowercase().contains(&query)
+                    || row
+                        .document_id
+                        .as_deref()
+                        .is_some_and(|id| id.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Cursor position of the active FE filter inside `visible`.
+    pub fn fe_cursor(&self, visible: &[usize]) -> usize {
+        visible
+            .iter()
+            .position(|&index| {
+                self.fe_rows
+                    .get(index)
+                    .and_then(|row| row.document_id.as_deref())
+                    == self.fe_filter.as_deref()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Move the FE cursor by `delta` rows, clamped to the visible list.
+    pub fn move_fe_selection(&mut self, delta: isize) -> bool {
+        let visible = self.visible_fe_rows();
+        if visible.is_empty() {
+            return false;
+        }
+        let cursor = self.fe_cursor(&visible);
+        let next = (cursor as isize + delta).clamp(0, visible.len() as isize - 1) as usize;
+        let id = self.fe_rows[visible[next]].document_id.clone();
+        self.set_fe_filter(id)
+    }
+
+    /// Jump to the first or last visible FE row.
+    pub fn move_fe_to_boundary(&mut self, end: bool) {
+        let visible = self.visible_fe_rows();
+        let target = if end {
+            visible.last().copied()
+        } else {
+            visible.first().copied()
+        };
+        if let Some(row) = target {
+            let id = self.fe_rows[row].document_id.clone();
+            self.set_fe_filter(id);
+        }
+    }
+
+    /// Select a row of [`Self::fe_rows`] by index; returns whether the filter changed.
+    pub fn select_fe_row(&mut self, row: usize) -> bool {
+        let Some(entry) = self.fe_rows.get(row) else {
+            return false;
+        };
+        let id = entry.document_id.clone();
+        self.set_fe_filter(id)
+    }
+
+    /// Apply an FE filter, resetting canvas selection, pan, and inline edits that
+    /// belonged to the previous subset.
+    pub fn set_fe_filter(&mut self, filter: Option<String>) -> bool {
+        if self.fe_filter == filter {
+            return false;
+        }
+        self.fe_filter = filter;
+        self.selected_node_id = None;
+        self.hovered_node_id = None;
+        self.selected_test_point_id = None;
+        self.canvas_scroll_x = 0;
+        self.canvas_scroll_y = 0;
+        self.canvas_drag = None;
+        self.inline_edit = None;
+        self.editing = false;
+        self.field_dirty = false;
+        true
+    }
+
+    /// Title of the active FE filter, when one is selected.
+    pub fn fe_filter_title(&self) -> Option<&str> {
+        let id = self.fe_filter.as_deref()?;
+        self.fe_rows
+            .iter()
+            .find(|row| row.document_id.as_deref() == Some(id))
+            .map(|row| row.title.as_str())
+    }
+
+    pub fn begin_fe_search(&mut self) {
+        self.focus = TestPointsFocus::FeList;
+        self.fe_search_active = true;
+        self.fe_search.move_cursor(CursorMotion::End);
+    }
+
+    pub fn confirm_fe_search(&mut self) {
+        self.fe_search_active = false;
+    }
+
+    pub fn clear_fe_search(&mut self) {
+        self.fe_search = LineInput::default();
+        self.fe_search_active = false;
+    }
+
+    pub fn toggle_fe_sidebar(&mut self) {
+        self.fe_collapsed = !self.fe_collapsed;
+        if self.fe_collapsed {
+            self.fe_search_active = false;
+            if self.focus == TestPointsFocus::FeList {
+                self.focus = TestPointsFocus::Tree;
+            }
+        }
     }
 
     pub fn page_canvas(&mut self, down: bool) {
@@ -1915,10 +2111,84 @@ pub fn excerpts_for_test_point(
         .collect()
 }
 
+/// Resolve the live status of `tp`, falling back to coverage derived from its scenario refs.
+fn exec_status_of(
+    exec_statuses: &HashMap<String, TestPointExecStatus>,
+    tp: &TestPoint,
+) -> TestPointExecStatus {
+    if let Some(&status) = exec_statuses.get(&tp.id) {
+        return status;
+    }
+    if tp.scenario_refs.is_empty() {
+        TestPointExecStatus::Uncovered
+    } else {
+        TestPointExecStatus::Linked
+    }
+}
+
+/// Group non-rejected test points by the requirement documents they link to.
+///
+/// The first row is always the "All" entry; remaining rows are sorted by title.
+/// A test point linked to several documents is counted in each of them.
+pub fn build_fe_rows(
+    test_points: &[TestPoint],
+    exec_statuses: &HashMap<String, TestPointExecStatus>,
+    documents: &[RequirementDocumentContent],
+) -> Vec<FeRow> {
+    let mut all = FeStatusCounts::default();
+    let mut groups: HashMap<&str, FeStatusCounts> = HashMap::new();
+    for tp in test_points {
+        if tp.review_state == ReviewState::Rejected {
+            continue;
+        }
+        let status = exec_status_of(exec_statuses, tp);
+        all.add(status);
+        for link in &tp.requirement_links {
+            groups
+                .entry(link.document_id.as_str())
+                .or_default()
+                .add(status);
+        }
+    }
+
+    let mut rows: Vec<FeRow> = groups
+        .into_iter()
+        .map(|(document_id, counts)| {
+            let title = documents
+                .iter()
+                .find(|d| d.meta.id == document_id)
+                .map(|d| d.meta.title.clone())
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| document_id.to_string());
+            FeRow {
+                document_id: Some(document_id.to_string()),
+                title,
+                counts,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.document_id.cmp(&b.document_id))
+    });
+
+    let mut out = Vec::with_capacity(rows.len() + 1);
+    out.push(FeRow {
+        document_id: None,
+        title: crate::i18n::t("tp.fe.all").to_string(),
+        counts: all,
+    });
+    out.extend(rows);
+    out
+}
+
 fn filtered_test_points<'a>(
     test_points: &'a [TestPoint],
     exec_statuses: &HashMap<String, TestPointExecStatus>,
     filter: StatusFilter,
+    fe: Option<&str>,
 ) -> Vec<&'a TestPoint> {
     test_points
         .iter()
@@ -1926,14 +2196,15 @@ fn filtered_test_points<'a>(
             if tp.review_state == ReviewState::Rejected {
                 return false;
             }
-            let st = exec_statuses
-                .get(&tp.id)
-                .copied()
-                .unwrap_or(if tp.scenario_refs.is_empty() {
-                    TestPointExecStatus::Uncovered
-                } else {
-                    TestPointExecStatus::Linked
-                });
+            if let Some(document_id) = fe
+                && !tp
+                    .requirement_links
+                    .iter()
+                    .any(|link| link.document_id == document_id)
+            {
+                return false;
+            }
+            let st = exec_status_of(exec_statuses, tp);
             match filter {
                 StatusFilter::All => true,
                 StatusFilter::Uncovered => st == TestPointExecStatus::Uncovered,
@@ -2238,7 +2509,9 @@ fn char_to_byte(text: &str, char_idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teshi_core::authoring::{QuoteSelector, RequirementLink, TextRange};
+    use teshi_core::authoring::{
+        DocumentRevision, QuoteSelector, RequirementDocumentMeta, RequirementLink, TextRange,
+    };
 
     fn sample_tp(id: &str, title: &str, path: &[&str], scenarios: usize) -> TestPoint {
         let scenario_refs = (0..scenarios)
@@ -2459,5 +2732,190 @@ mod tests {
             ui.exec_statuses.get("tp-5").copied(),
             Some(TestPointExecStatus::Running)
         );
+    }
+
+    fn link(document_id: &str) -> RequirementLink {
+        RequirementLink {
+            store_id: None,
+            document_id: document_id.into(),
+            document_revision: "rev-1".into(),
+            position: TextRange::new(0, 0),
+            quote: QuoteSelector::default(),
+            resolution: ResolutionState::Resolved,
+        }
+    }
+
+    fn document(id: &str, title: &str) -> RequirementDocumentContent {
+        RequirementDocumentContent {
+            meta: RequirementDocumentMeta {
+                id: id.into(),
+                path: format!("{id}.md"),
+                title: title.into(),
+                revision: DocumentRevision::new("rev-1"),
+                iteration: None,
+                priority: None,
+                tags: Default::default(),
+                projects: Default::default(),
+            },
+            body: String::new(),
+        }
+    }
+
+    fn tp_with_links(mut tp: TestPoint, ids: &[&str]) -> TestPoint {
+        tp.requirement_links = ids.iter().map(|id| link(id)).collect();
+        tp
+    }
+
+    #[test]
+    fn fe_rows_group_by_document_and_skip_rejected_points() {
+        let mut rejected = tp_with_links(sample_tp("tp-3", "Rejected", &["Auth"], 0), &["doc-2"]);
+        rejected.review_state = ReviewState::Rejected;
+        let points = vec![
+            tp_with_links(sample_tp("tp-1", "Login", &["Auth"], 0), &["doc-1"]),
+            tp_with_links(
+                sample_tp("tp-2", "Checkout", &["Pay"], 0),
+                &["doc-1", "doc-2"],
+            ),
+            rejected,
+            tp_with_links(sample_tp("tp-4", "Unlinked", &["Misc"], 0), &[]),
+        ];
+        let docs = vec![document("doc-1", "Auth FE"), document("doc-2", "Pay FE")];
+        let rows = build_fe_rows(&points, &HashMap::new(), &docs);
+
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].document_id, None);
+        assert_eq!(rows[0].counts.total, 3);
+        assert_eq!(rows[1].document_id.as_deref(), Some("doc-1"));
+        assert_eq!(rows[1].title, "Auth FE");
+        assert_eq!(rows[1].counts.total, 2);
+        assert_eq!(rows[2].document_id.as_deref(), Some("doc-2"));
+        assert_eq!(rows[2].title, "Pay FE");
+        assert_eq!(rows[2].counts.total, 1, "rejected point is excluded");
+    }
+
+    #[test]
+    fn fe_rows_fall_back_to_document_id_and_count_each_status() {
+        let points = vec![
+            tp_with_links(sample_tp("tp-1", "A", &["Auth"], 0), &["doc-9"]),
+            tp_with_links(sample_tp("tp-2", "B", &["Auth"], 0), &["doc-9"]),
+            tp_with_links(sample_tp("tp-3", "C", &["Auth"], 1), &["doc-9"]),
+        ];
+        let mut statuses = HashMap::new();
+        statuses.insert("tp-1".to_string(), TestPointExecStatus::Passed);
+        statuses.insert("tp-2".to_string(), TestPointExecStatus::Failed);
+        let rows = build_fe_rows(&points, &statuses, &[]);
+
+        let row = rows
+            .iter()
+            .find(|row| row.document_id.as_deref() == Some("doc-9"))
+            .expect("doc row");
+        assert_eq!(row.title, "doc-9", "missing metadata keeps the id");
+        assert_eq!(row.counts.passed, 1);
+        assert_eq!(row.counts.failed, 1);
+        assert_eq!(row.counts.linked, 1, "scenario refs make it linked");
+        assert_eq!(row.counts.total, 3);
+    }
+
+    #[test]
+    fn fe_filter_narrows_canvas_leaves() {
+        let artifacts = artifacts_with(vec![
+            tp_with_links(sample_tp("tp-1", "Login", &["Auth"], 0), &["doc-1"]),
+            tp_with_links(sample_tp("tp-2", "Checkout", &["Pay"], 0), &["doc-2"]),
+            tp_with_links(sample_tp("tp-3", "Free", &["Misc"], 0), &[]),
+        ]);
+        let mut ui = TestPointsUiState::from_artifacts(Some(&artifacts));
+        ui.set_fe_filter(Some("doc-2".into()));
+        ui.rebuild_canvas_layout(Some(&artifacts), "root");
+
+        let leaves: Vec<&str> = ui
+            .placed_nodes
+            .iter()
+            .filter_map(|node| match &node.kind {
+                TpNodeKind::Leaf { tp_id } => Some(tp_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(leaves, vec!["tp-2"]);
+
+        ui.set_fe_filter(None);
+        ui.rebuild_canvas_layout(Some(&artifacts), "root");
+        assert_eq!(
+            ui.placed_nodes
+                .iter()
+                .filter(|node| matches!(node.kind, TpNodeKind::Leaf { .. }))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn set_fe_filter_resets_selection_and_canvas_pan() {
+        let artifacts = artifacts_with(vec![
+            tp_with_links(sample_tp("tp-1", "Login", &["Auth"], 0), &["doc-1"]),
+            tp_with_links(sample_tp("tp-2", "Checkout", &["Pay"], 0), &["doc-2"]),
+        ]);
+        let mut ui = TestPointsUiState::from_artifacts(Some(&artifacts));
+        ui.canvas_scroll_x = 7;
+        ui.canvas_scroll_y = 3;
+        ui.scroll_offsets[2] = 5;
+
+        assert!(ui.set_fe_filter(Some("doc-1".into())));
+        assert_eq!(ui.selected_node_id, None);
+        assert_eq!(ui.canvas_scroll_x, 0);
+        assert_eq!(ui.canvas_scroll_y, 0);
+        assert_eq!(
+            ui.scroll_offsets[2], 5,
+            "clicking or selecting an FE row keeps the sidebar's scroll offset"
+        );
+        assert!(
+            !ui.set_fe_filter(Some("doc-1".into())),
+            "re-applying the same FE is a no-op"
+        );
+    }
+
+    #[test]
+    fn fe_selection_moves_within_visible_rows_only() {
+        let artifacts = artifacts_with(vec![
+            tp_with_links(sample_tp("tp-1", "Login", &["Auth"], 0), &["doc-1"]),
+            tp_with_links(sample_tp("tp-2", "Checkout", &["Pay"], 0), &["doc-2"]),
+        ]);
+        let mut docs = artifacts;
+        docs.documents = vec![document("doc-1", "Auth FE"), document("doc-2", "Pay FE")];
+        let mut ui = TestPointsUiState::from_artifacts(Some(&docs));
+
+        ui.move_fe_selection(1);
+        assert_eq!(ui.fe_filter.as_deref(), Some("doc-1"));
+        ui.move_fe_selection(1);
+        assert_eq!(ui.fe_filter.as_deref(), Some("doc-2"));
+        ui.move_fe_selection(1);
+        assert_eq!(ui.fe_filter.as_deref(), Some("doc-2"), "clamped at the end");
+        ui.move_fe_to_boundary(false);
+        assert_eq!(ui.fe_filter, None);
+
+        ui.fe_search.insert('p');
+        let visible = ui.visible_fe_rows();
+        assert_eq!(visible, vec![0, 2], "Auth is filtered out, All stays");
+        ui.move_fe_selection(1);
+        assert_eq!(ui.fe_filter.as_deref(), Some("doc-2"));
+        ui.fe_search = LineInput::default();
+    }
+
+    #[test]
+    fn focus_ring_skips_hidden_fe_sidebar() {
+        let mut ui = TestPointsUiState::empty();
+        ui.fe_visible = false;
+        ui.focus = TestPointsFocus::Tree;
+        ui.focus_prev_column();
+        assert_eq!(ui.focus, TestPointsFocus::Tree);
+
+        ui.fe_visible = true;
+        ui.focus_prev_column();
+        assert_eq!(ui.focus, TestPointsFocus::FeList);
+        ui.focus_next_column();
+        assert_eq!(ui.focus, TestPointsFocus::Tree);
+        ui.focus_next_column();
+        assert_eq!(ui.focus, TestPointsFocus::Details);
+        ui.focus_next_column();
+        assert_eq!(ui.focus, TestPointsFocus::Excerpts);
     }
 }

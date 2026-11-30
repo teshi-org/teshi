@@ -5,7 +5,7 @@
 //! padded to the full row width.
 
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
@@ -13,7 +13,6 @@ use teshi_agent::pipeline::GenerationStage;
 use teshi_core::llm::ToolCall;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::token_usage_label;
 use crate::app::{
     AiChatMessage, AiRole, AiStatus, App, ChangeKind, ChatAnchor, ChatSelection, ClickableRegion,
 };
@@ -686,12 +685,11 @@ pub(super) fn render_chat_panel(
     let input_active = focused && app.ai_input_focused;
     let has_status = needs_chat_status(app) && inner.height >= 6;
     let has_context_bar = placement == ChatPlacement::Tab
-        && (!app.agent().attached_contexts.is_empty()
-            || app.pending_context_suggestion().is_some())
+        && !app.agent().attached_contexts.is_empty()
         && inner.height >= 7;
     // When both a status line and a context capsule are active, status sits on
-    // its own quiet row above the capsule+metrics strip; otherwise status shares
-    // the single meta strip directly above the composer.
+    // its own quiet row above the capsule strip; otherwise status shares the
+    // single meta strip directly above the composer.
     let status_above_height = u16::from(has_status && has_context_bar && inner.height >= 8);
     let queue_height = u16::from(!app.agent().chat.queue.is_empty() && inner.height >= 8);
     let meta_height = 1u16;
@@ -836,8 +834,7 @@ pub(super) fn render_chat_panel(
 }
 
 /// Renders the single airy strip directly above the composer border:
-/// context capsules (or status when no capsules are active) on the left,
-/// and quiet context/throughput metrics right-aligned.
+/// context capsules (or status when no capsules are active) on the left.
 fn render_composer_meta_strip(
     frame: &mut Frame<'_>,
     app: &mut App,
@@ -848,34 +845,10 @@ fn render_composer_meta_strip(
     if area.is_empty() {
         return;
     }
-    let min_left = if show_capsules || show_status {
-        if area.width >= 72 { 32 } else { 16 }
-    } else {
-        0
-    };
-    let metrics = chat_metrics(app, area.width.saturating_sub(min_left + 1) as usize);
-    let metrics_width = metrics.width() as u16;
-    let left_width = area
-        .width
-        .saturating_sub(metrics_width + u16::from(metrics_width > 0));
-    let left_area = Rect::new(area.x, area.y, left_width, 1);
-
     if show_capsules {
-        render_context_capsule_bar(frame, app, left_area);
+        render_context_capsule_bar(frame, app, area);
     } else if show_status {
-        render_chat_status(frame, app, left_area);
-    }
-
-    if metrics_width > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::styled(metrics, muted())).alignment(Alignment::Right),
-            Rect::new(
-                area.right().saturating_sub(metrics_width),
-                area.y,
-                metrics_width,
-                1,
-            ),
-        );
+        render_chat_status(frame, app, area);
     }
 }
 
@@ -903,9 +876,6 @@ fn render_context_capsule_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) 
         .iter()
         .map(|capsule| (capsule.source, capsule.label.clone()))
         .collect();
-    let pending: Option<(crate::ai_context::ContextSource, String)> = app
-        .pending_context_suggestion()
-        .map(|capsule| (capsule.source, capsule.label.clone()));
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = area.x;
@@ -958,78 +928,6 @@ fn render_context_capsule_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) 
         if x < right {
             spans.push(Span::raw(" "));
             x = x.saturating_add(1);
-        }
-    }
-
-    if let Some((source, label)) = pending {
-        let remaining = right.saturating_sub(x) as usize;
-        if remaining >= 10 {
-            let lead = "↳ ";
-            let prefix = crate::i18n::t("chat.context.attach_prefix");
-            let tag = format!("[{}]", source.tag());
-            let suffix = " [Tab]";
-            let fixed = lead.width() + prefix.width() + tag.width() + 1 + suffix.width();
-            let short_label = if remaining > fixed {
-                super::truncate_str(&label, remaining - fixed)
-            } else {
-                String::new()
-            };
-            let used_width = if short_label.is_empty() {
-                let compact = format!("{lead}{prefix}{tag}{suffix}");
-                super::truncate_str(&compact, remaining).width()
-            } else {
-                fixed + short_label.width()
-            };
-            let width = (used_width as u16).min(right.saturating_sub(x));
-            let rect = Rect::new(x, area.y, width, 1);
-            let hovered = app
-                .mouse_position
-                .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
-            let src_color = context_source_color(source);
-            let apply_hover = |style: Style| {
-                if hovered {
-                    style.bg(theme::HOVER_BG)
-                } else {
-                    style
-                }
-            };
-            app.clickable_regions.push(ClickableRegion::ActionButton {
-                rect,
-                action: crate::keymap::Action::AiAttachSuggestedContext,
-                modal: false,
-            });
-            if short_label.is_empty() {
-                let compact = format!("{lead}{prefix}{tag}{suffix}");
-                spans.push(Span::styled(
-                    super::truncate_str(&compact, remaining),
-                    apply_hover(Style::default().fg(theme::MUTED)),
-                ));
-            } else {
-                spans.push(Span::styled(
-                    lead,
-                    apply_hover(Style::default().fg(theme::PRIMARY_MUTED)),
-                ));
-                spans.push(Span::styled(
-                    prefix,
-                    apply_hover(Style::default().fg(theme::MUTED)),
-                ));
-                spans.push(Span::styled(
-                    tag,
-                    apply_hover(Style::default().fg(src_color)),
-                ));
-                spans.push(Span::styled(
-                    format!(" {short_label}"),
-                    apply_hover(Style::default().fg(if hovered {
-                        theme::FG
-                    } else {
-                        theme::MUTED
-                    })),
-                ));
-                spans.push(Span::styled(
-                    suffix,
-                    apply_hover(Style::default().fg(theme::MUTED)),
-                ));
-            }
         }
     }
 
@@ -1129,51 +1027,6 @@ fn needs_chat_status(app: &App) -> bool {
         AiStatus::AwaitingApproval | AiStatus::Error
     ) || app.agent().task_interrupted()
         || (app.agent().status == AiStatus::Idle && !app.agent().backend.is_connected())
-}
-
-/// Pick complete metric fields rather than clipping context counts or a warning marker.
-fn chat_metrics(app: &App, width: usize) -> String {
-    let agent = app.agent();
-    let limit = app.active_context_window();
-    let (context, compact) = match agent.last_input_tokens {
-        Some(tokens) => {
-            let warning = if u64::from(tokens) * 10 >= u64::from(limit) * 7 {
-                " !"
-            } else {
-                ""
-            };
-            (
-                format!("ctx {tokens}/{limit}{warning}"),
-                format!(
-                    "ctx {}%{warning}",
-                    u64::from(tokens) * 100 / u64::from(limit.max(1))
-                ),
-            )
-        }
-        None => ("ctx unknown".into(), "ctx ?".into()),
-    };
-    let speed = (agent.status == AiStatus::Waiting)
-        .then(|| agent.chat.rate.per_second(std::time::Instant::now()))
-        .flatten()
-        .map(|rate| format!("~{rate:.0} tok/s"));
-    let prefix = speed
-        .as_ref()
-        .map(|s| format!("{s} · "))
-        .unwrap_or_default();
-    let usage = token_usage_label(agent.total_input_tokens, agent.total_output_tokens);
-    let mut candidates = Vec::new();
-    if agent.total_input_tokens > 0 || agent.total_output_tokens > 0 {
-        candidates.push(format!("{prefix}{context} · {usage}"));
-    }
-    candidates.extend([format!("{prefix}{context}"), format!("{prefix}{compact}")]);
-    if !prefix.is_empty() {
-        candidates.push(context);
-    }
-    candidates.push(compact);
-    candidates
-        .into_iter()
-        .find(|text| text.width() <= width)
-        .unwrap_or_default()
 }
 
 /// Quiet agent/model/mode controls bar rendered cleanly beneath the composer.
@@ -3962,7 +3815,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_row_keeps_elapsed_and_context_outside_the_input_border() {
+    fn composer_omits_context_metrics_and_elapsed_runtime() {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
         app.agents[0].task_elapsed = std::time::Duration::from_secs(125);
@@ -3984,9 +3837,12 @@ mod tests {
                 .collect();
             assert!(
                 !screen.contains("2m05s"),
-                "metrics strip must omit duplicate elapsed runtime: {screen}"
+                "composer must omit duplicate elapsed runtime: {screen}"
             );
-            assert!(screen.contains("ctx unknown"), "{screen}");
+            assert!(
+                !screen.contains("ctx"),
+                "composer must omit context metrics: {screen}"
+            );
             assert!(!screen.contains("Enter send"), "{screen}");
         }
     }
@@ -4683,64 +4539,6 @@ mod tests {
     }
 
     #[test]
-    fn metrics_keep_warning_fields_whole_and_remain_above_the_composer() {
-        use ratatui::{Terminal, backend::TestBackend};
-        let (mut app, _project, _store) = activity_test_app();
-        app.agents[0].last_input_tokens = Some(app.active_context_window());
-        app.agents[0].status = AiStatus::Waiting;
-        app.agents[0]
-            .chat
-            .rate
-            .record("live output", std::time::Instant::now());
-        for width in [12, 18, 24, 40, 80] {
-            let label = chat_metrics(&app, width);
-            assert!(label.width() <= width);
-            assert!(
-                label.ends_with('!'),
-                "context warning survives compact layouts: {label}"
-            );
-            assert!(
-                !label.contains("0m"),
-                "metrics strip omits duplicate elapsed runtime: {label}"
-            );
-            assert!(
-                !label.contains('…'),
-                "metric fields never get clipped mid-number"
-            );
-        }
-        // Unknown context stays concise and never falls back to an elapsed timer.
-        app.agents[0].last_input_tokens = None;
-        app.agents[0].status = AiStatus::Idle;
-        app.agents[0].task_elapsed = std::time::Duration::from_secs(65);
-        assert_eq!(chat_metrics(&app, 40), "ctx unknown");
-        assert_eq!(chat_metrics(&app, 8), "ctx ?");
-        assert_eq!(chat_metrics(&app, 4), "");
-        app.agents[0].last_input_tokens = Some(app.active_context_window());
-        app.agents[0].status = AiStatus::Waiting;
-        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab)
-            })
-            .unwrap();
-        let input = app
-            .clickable_regions
-            .iter()
-            .find_map(|region| match region {
-                ClickableRegion::ChatInput { rect } => Some(*rect),
-                _ => None,
-            })
-            .unwrap();
-        let line = |y| {
-            (0..100)
-                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                .collect::<String>()
-        };
-        assert!(line(input.y - 1).contains("ctx"));
-        assert!(!line(input.y).contains("ctx"));
-    }
-
-    #[test]
     fn test_focused_composer_paints_block_cursor_at_caret() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -4825,34 +4623,6 @@ mod tests {
             selected >= 4,
             "the composer selection is visible: {selected} cells"
         );
-    }
-
-    #[test]
-    fn context_warning_uses_last_input_and_seventy_percent_boundary() {
-        use ratatui::{Terminal, backend::TestBackend};
-        let (mut app, _project, _store) = activity_test_app();
-        let limit = app.active_context_window();
-        let threshold = (u64::from(limit) * 7).div_ceil(10) as u32;
-        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
-        for (tokens, warning) in [(threshold - 1, false), (threshold, true)] {
-            app.agents[0].last_input_tokens = Some(tokens);
-            app.agents[0].total_input_tokens = 0;
-            terminal
-                .draw(|frame| {
-                    render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab)
-                })
-                .unwrap();
-            let screen: String = terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            let label = format!("ctx {tokens}/{limit}");
-            assert!(screen.contains(&label), "{screen}");
-            assert_eq!(screen.contains(&format!("{label} !")), warning, "{screen}");
-        }
     }
 
     #[test]

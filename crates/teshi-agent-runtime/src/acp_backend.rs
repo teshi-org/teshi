@@ -42,11 +42,13 @@ pub struct AcpBackendConfig {
     pub option_preferences_path: Option<PathBuf>,
     /// Optional live-host MCP transport supplied by an interactive frontend.
     pub tool_bridge: Option<crate::tool_bridge::ToolBridgeConfig>,
-    /// Whether turns also carry Teshi's authoring-tool guidance paragraph.
+    /// Whether ACP sessions receive Teshi prompt context and the authoring MCP bridge.
     ///
-    /// The paragraph tells external agents how to use the bridged authoring
-    /// tools; a frontend that disabled prompt injection sends the conversation
-    /// without it. Missing configuration defaults to on.
+    /// When enabled, turns include Teshi task instructions, the authoring-tool
+    /// guidance paragraph, and the `teshi-authoring` MCP server. When disabled,
+    /// ACP sessions connect without the `teshi-authoring` MCP bridge and receive
+    /// raw user prompts without Teshi instructions. Missing configuration
+    /// defaults to on.
     pub inject_prompt_sections: bool,
     /// Automatic retries for turns that a transient network failure ended.
     pub turn_retry: TurnRetryPolicy,
@@ -358,14 +360,55 @@ impl AcpAgentBackend {
         self.state = AgentBackendStatus::Idle;
     }
 
+    fn wants_tool_bridge(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|config| config.inject_prompt_sections && config.tool_bridge.is_some())
+    }
+
+    fn tool_bridge_attachment_stale(&self) -> bool {
+        self.is_connected() && (self.tool_bridge.is_some() != self.wants_tool_bridge())
+    }
+
+    /// Tear down the live session so the next `connect()` negotiates a fresh
+    /// ACP session with the updated `mcpServers` list.
+    fn reset_session_for_tool_bridge_change(&mut self) {
+        if let Some(config) = self.config.as_mut() {
+            config.restore_session_id = None;
+        }
+        self.stop();
+        if let Ok(mut state) = self.controls.lock() {
+            state.session_id = None;
+        }
+        // A fresh remote session needs the saved transcript on its first turn.
+        self.submitted_prompt = false;
+        self.state = AgentBackendStatus::Idle;
+    }
+
     /// Applies the frontend's prompt-injection preference to later turns.
-    pub fn set_inject_prompt_sections(&mut self, enabled: bool) {
+    ///
+    /// When an idle ACP session's `teshi-authoring` MCP attachment no longer
+    /// matches the preference, reconnects immediately with a fresh remote
+    /// session and returns `true`. Active turns finish first and reconnect on
+    /// the next `start()`.
+    pub fn set_inject_prompt_sections(&mut self, enabled: bool) -> bool {
         if let Some(config) = self.config.as_mut() {
             config.inject_prompt_sections = enabled;
         }
+        if self.tool_bridge_attachment_stale()
+            && !matches!(
+                self.state,
+                AgentBackendStatus::Running | AgentBackendStatus::WaitingForPermission
+            )
+        {
+            self.reset_session_for_tool_bridge_change();
+            let _ = self.connect();
+            return true;
+        }
+        false
     }
 
-    /// Whether turns carry Teshi's authoring-tool guidance paragraph.
+    /// Whether turns carry Teshi prompt instructions and the authoring MCP bridge.
     ///
     /// A backend that was never configured behaves like the bundled default.
     fn inject_prompt_sections(&self) -> bool {
@@ -451,11 +494,15 @@ impl AcpAgentBackend {
             // succeeds inside the worker, so allow the next turn to carry a
             // fallback transcript preamble for the worker to decide on.
             self.submitted_prompt = false;
-            self.tool_bridge = config
-                .tool_bridge
-                .as_ref()
-                .map(crate::tool_bridge::ToolBridge::start)
-                .transpose()?;
+            self.tool_bridge = if config.inject_prompt_sections {
+                config
+                    .tool_bridge
+                    .as_ref()
+                    .map(crate::tool_bridge::ToolBridge::start)
+                    .transpose()?
+            } else {
+                None
+            };
             let servers = self
                 .tool_bridge
                 .as_ref()
@@ -536,6 +583,9 @@ impl AcpAgentBackend {
             && let Some(error) = controls.error
         {
             anyhow::bail!("ACP connection unavailable: {error}; reselect the Agent to reconnect");
+        }
+        if self.tool_bridge_attachment_stale() {
+            self.reset_session_for_tool_bridge_change();
         }
         self.connect()?;
         self.partial_response.clear();
@@ -663,10 +713,9 @@ impl AcpAgentBackend {
                 anyhow::bail!("This agent does not accept images; remove them and send again");
             }
         }
-        let mut prompt = prompt_text(system.as_deref(), messages);
-        if let Some(guidance) =
-            tool_bridge_guidance(self.tool_bridge.is_some(), self.inject_prompt_sections())
-        {
+        let inject = self.inject_prompt_sections();
+        let mut prompt = prompt_text(system.as_deref(), messages, inject);
+        if let Some(guidance) = tool_bridge_guidance(self.tool_bridge.is_some(), inject) {
             prompt.push_str(guidance);
         }
         // A fresh ACP process may still be executing `session/resume` or
@@ -997,14 +1046,7 @@ impl AcpAgentBackend {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("ACP backend is not configured"))?;
         config.tool_bridge = Some(tools);
-        config.restore_session_id = None;
-        self.stop();
-        if let Ok(mut state) = self.controls.lock() {
-            state.session_id = None;
-        }
-        // A fresh remote session needs the saved transcript on its first turn.
-        self.submitted_prompt = false;
-        self.state = AgentBackendStatus::Idle;
+        self.reset_session_for_tool_bridge_change();
         self.connect()
     }
 
@@ -1037,9 +1079,13 @@ fn tool_bridge_guidance(has_bridge: bool, inject_prompt_sections: bool) -> Optio
     (has_bridge && inject_prompt_sections).then_some(TOOL_BRIDGE_GUIDANCE)
 }
 
-fn prompt_text(system: Option<&str>, messages: &[ChatMessage]) -> String {
+fn prompt_text(
+    system: Option<&str>,
+    messages: &[ChatMessage],
+    inject_prompt_sections: bool,
+) -> String {
     let mut parts = Vec::new();
-    if let Some(system) = system.filter(|s| !s.is_empty()) {
+    if inject_prompt_sections && let Some(system) = system.filter(|s| !s.is_empty()) {
         parts.push(format!("Teshi task instructions:\n{system}"));
     }
     for message in messages.iter().rev().take(1) {
@@ -1054,7 +1100,11 @@ fn prompt_text(system: Option<&str>, messages: &[ChatMessage]) -> String {
                 .collect::<Vec<_>>()
                 .join("\n"),
         };
-        parts.push(format!("{}: {content}", message.role));
+        if !inject_prompt_sections && message.role == "user" {
+            parts.push(content);
+        } else {
+            parts.push(format!("{}: {content}", message.role));
+        }
     }
     parts.join("\n\n")
 }
@@ -2909,5 +2959,188 @@ mod tests {
             "current generation failure must surface: {event:?}"
         );
         assert_eq!(backend.status(), AgentBackendStatus::Failed);
+    }
+
+    #[test]
+    fn prompt_text_strips_teshi_instructions_and_user_prefix_when_injection_disabled() {
+        let messages = vec![ChatMessage::text("user", "hello raw prompt")];
+        let enabled = prompt_text(Some("You are a helpful assistant."), &messages, true);
+        assert_eq!(
+            enabled,
+            "Teshi task instructions:\nYou are a helpful assistant.\n\nuser: hello raw prompt"
+        );
+
+        let disabled = prompt_text(Some("You are a helpful assistant."), &messages, false);
+        assert_eq!(disabled, "hello raw prompt");
+
+        let blocks = vec![ChatMessage {
+            role: "user".into(),
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: "inspect screenshot".into(),
+                },
+                ContentBlock::Image {
+                    source: ImageSource::Data {
+                        media_type: "image/png".into(),
+                        data: vec![1, 2, 3].into(),
+                    },
+                },
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }];
+        assert_eq!(
+            prompt_text(Some("Custom prompt"), &blocks, false),
+            "inspect screenshot"
+        );
+
+        let system_role = vec![ChatMessage::text("assistant", "note")];
+        assert_eq!(
+            prompt_text(Some("Custom prompt"), &system_role, false),
+            "assistant: note"
+        );
+    }
+
+    fn run_fake_inspect_turn(
+        backend: &mut AcpAgentBackend,
+        system: Option<&str>,
+        user_text: &str,
+    ) -> serde_json::Value {
+        backend.start().unwrap();
+        backend
+            .submit_turn(
+                system.map(str::to_string),
+                &[ChatMessage::text("user", user_text)],
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut reply = String::new();
+        loop {
+            match backend.try_next_event() {
+                Ok(Some(AgentBackendEvent::MessageChunk { content })) => reply.push_str(&content),
+                Ok(Some(AgentBackendEvent::Completed { .. })) => break,
+                Ok(Some(AgentBackendEvent::Failed(err))) => panic!("unexpected ACP failure: {err}"),
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("ACP backend closed before turn completed"),
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for fake ACP inspect turn; partial={reply:?}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("ACP event channel disconnected before turn completed");
+                }
+            }
+        }
+        serde_json::from_str(&reply).unwrap_or_else(|e| panic!("invalid JSON reply {reply:?}: {e}"))
+    }
+
+    fn wait_acp_ready(backend: &AcpAgentBackend) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !backend.controls().ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for ACP controls ready: {:?}",
+                backend.controls()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn inspect_backend_config(inject_prompt_sections: bool) -> AcpBackendConfig {
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_acp_agent.py");
+        let mut config = AcpBackendConfig::new(AcpAgentCommand {
+            program: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+            args: vec![
+                script.display().to_string(),
+                "inspect_prompt_and_mcp".into(),
+            ],
+            cwd: std::env::current_dir().unwrap(),
+            env: HashMap::new(),
+        });
+        config.inject_prompt_sections = inject_prompt_sections;
+        config.tool_bridge = Some(crate::tool_bridge::ToolBridgeConfig {
+            executable: std::env::current_exe().unwrap(),
+            tools: teshi_agent::get_tools(Some(&["submit_requirements".into()])),
+        });
+        config
+    }
+
+    #[test]
+    fn acp_disabling_prompt_injection_omits_instructions_and_mcp_server() {
+        let mut backend = AcpAgentBackend::default();
+        backend.configure(inspect_backend_config(false));
+        backend.connect().unwrap();
+        wait_acp_ready(&backend);
+        assert!(
+            backend.tool_bridge.is_none(),
+            "tool bridge must not start when prompt injection is off"
+        );
+
+        let observed = run_fake_inspect_turn(
+            &mut backend,
+            Some("You are a helpful assistant."),
+            "raw ping",
+        );
+        assert_eq!(observed["mcpServers"], serde_json::json!([]));
+        assert_eq!(observed["prompt"], serde_json::json!("raw ping"));
+    }
+
+    #[test]
+    fn acp_toggling_prompt_injection_reconnects_to_add_and_remove_mcp_server() {
+        let mut backend = AcpAgentBackend::default();
+        backend.configure(inspect_backend_config(true));
+        backend.connect().unwrap();
+        wait_acp_ready(&backend);
+        assert!(backend.tool_bridge.is_some());
+
+        let with_injection = run_fake_inspect_turn(
+            &mut backend,
+            Some("You are a helpful assistant."),
+            "first turn",
+        );
+        assert_eq!(
+            with_injection["mcpServers"],
+            serde_json::json!(["teshi-authoring"])
+        );
+        let first_prompt = with_injection["prompt"].as_str().unwrap();
+        assert!(first_prompt.contains("Teshi task instructions:\nYou are a helpful assistant."));
+        assert!(first_prompt.contains("user: first turn"));
+        assert!(first_prompt.contains("teshi-authoring MCP server"));
+
+        // Turning off while idle reconnects with a fresh session and zero MCP servers.
+        assert!(backend.set_inject_prompt_sections(false));
+        wait_acp_ready(&backend);
+        assert!(backend.tool_bridge.is_none());
+
+        let isolated = run_fake_inspect_turn(
+            &mut backend,
+            Some("You are a helpful assistant."),
+            "second turn",
+        );
+        assert_eq!(isolated["mcpServers"], serde_json::json!([]));
+        assert_eq!(isolated["prompt"], serde_json::json!("second turn"));
+
+        // Turning back on reconnects and restores teshi-authoring MCP and instructions.
+        assert!(backend.set_inject_prompt_sections(true));
+        wait_acp_ready(&backend);
+        assert!(backend.tool_bridge.is_some());
+
+        let restored = run_fake_inspect_turn(
+            &mut backend,
+            Some("You are a helpful assistant."),
+            "third turn",
+        );
+        assert_eq!(
+            restored["mcpServers"],
+            serde_json::json!(["teshi-authoring"])
+        );
+        let third_prompt = restored["prompt"].as_str().unwrap();
+        assert!(third_prompt.contains("Teshi task instructions:\nYou are a helpful assistant."));
+        assert!(third_prompt.contains("user: third turn"));
     }
 }

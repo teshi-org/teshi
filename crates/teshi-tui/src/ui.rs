@@ -142,31 +142,6 @@ fn register_tab_regions(app: &mut App, area: Rect) {
     }
 }
 
-/// Format token counts with thousands separators for display.
-fn fmt_count(n: u64) -> String {
-    let s = n.to_string();
-    let mut result = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if (s.len() - i).is_multiple_of(3) && i > 0 {
-            result.push(',');
-        }
-        result.push(ch);
-    }
-    result
-}
-
-/// Returns a short token-usage label for the input area, or empty if no tokens used yet.
-fn token_usage_label(in_tokens: u64, out_tokens: u64) -> String {
-    if in_tokens == 0 && out_tokens == 0 {
-        return String::new();
-    }
-    format!(
-        "in: {} · out: {}",
-        fmt_count(in_tokens),
-        fmt_count(out_tokens)
-    )
-}
-
 /// Applies `patch` on UTF-8 character indices `[range.start, range.end)` within each span.
 fn apply_patch_to_char_range(
     line: Line<'static>,
@@ -698,6 +673,7 @@ fn active_pane_breadcrumb(app: &App) -> &'static str {
             }
         },
         MainTab::TestPoints => match app.test_points_ui.focus {
+            crate::test_points_tab::TestPointsFocus::FeList => crate::i18n::t("pane.crumb.tp.fe"),
             crate::test_points_tab::TestPointsFocus::Tree => crate::i18n::t("pane.crumb.tp.tree"),
             crate::test_points_tab::TestPointsFocus::Details => {
                 crate::i18n::t("pane.crumb.tp.details")
@@ -9649,6 +9625,10 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     if app.test_points_ui.fullscreen_canvas {
+        app.test_points_ui.fe_visible = false;
+        if app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::FeList {
+            app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+        }
         app.clickable_regions.push(ClickableRegion::TestPointsPane {
             pane: 0,
             rect: area,
@@ -9659,24 +9639,67 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     if area.width < 70 {
-        if app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::Tree {
-            app.clickable_regions.push(ClickableRegion::TestPointsPane {
-                pane: 0,
-                rect: area,
-            });
-            render_test_points_canvas(frame, app, area, true);
-        } else {
-            app.clickable_regions.push(ClickableRegion::TestPointsPane {
-                pane: 1,
-                rect: area,
-            });
-            render_test_points_inspector(frame, app, area, true);
+        let show_fe = !app.test_points_ui.fe_collapsed;
+        app.test_points_ui.fe_visible = show_fe;
+        if !show_fe && app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::FeList {
+            app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+        }
+        let focus = app.test_points_ui.focus;
+        match focus {
+            crate::test_points_tab::TestPointsFocus::FeList => {
+                app.clickable_regions.push(ClickableRegion::TestPointsPane {
+                    pane: 2,
+                    rect: area,
+                });
+                render_test_points_fe_sidebar(frame, app, area, true);
+            }
+            crate::test_points_tab::TestPointsFocus::Tree => {
+                app.clickable_regions.push(ClickableRegion::TestPointsPane {
+                    pane: 0,
+                    rect: area,
+                });
+                render_test_points_canvas(frame, app, area, true);
+            }
+            crate::test_points_tab::TestPointsFocus::Details
+            | crate::test_points_tab::TestPointsFocus::Excerpts => {
+                app.clickable_regions.push(ClickableRegion::TestPointsPane {
+                    pane: 1,
+                    rect: area,
+                });
+                render_test_points_inspector(frame, app, area, true);
+            }
         }
         return;
     }
 
-    let [canvas_rect, inspector_rect] =
-        Layout::horizontal([Constraint::Percentage(72), Constraint::Percentage(28)]).areas(area);
+    let show_fe = !app.test_points_ui.fe_collapsed && area.width >= 90;
+    app.test_points_ui.fe_visible = show_fe;
+    if !show_fe && app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::FeList {
+        app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+    }
+    let focus = app.test_points_ui.focus;
+
+    let (fe_rect, canvas_rect, inspector_rect) = if show_fe {
+        let fe_width = (area.width / 5).clamp(20, 28);
+        let inspector_width = (area.width * 28 / 100).max(24);
+        let [fe, canvas, inspector] = Layout::horizontal([
+            Constraint::Length(fe_width),
+            Constraint::Min(28),
+            Constraint::Length(inspector_width),
+        ])
+        .areas(area);
+        (Some(fe), canvas, inspector)
+    } else {
+        let [canvas, inspector] =
+            Layout::horizontal([Constraint::Percentage(72), Constraint::Percentage(28)])
+                .areas(area);
+        (None, canvas, inspector)
+    };
+
+    if let Some(fe) = fe_rect {
+        app.clickable_regions
+            .push(ClickableRegion::TestPointsPane { pane: 2, rect: fe });
+    }
     app.clickable_regions.push(ClickableRegion::TestPointsPane {
         pane: 0,
         rect: canvas_rect,
@@ -9686,9 +9709,226 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         rect: inspector_rect,
     });
 
-    let canvas_focused = app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::Tree;
+    let canvas_focused = focus == crate::test_points_tab::TestPointsFocus::Tree;
+    let inspector_focused = matches!(
+        focus,
+        crate::test_points_tab::TestPointsFocus::Details
+            | crate::test_points_tab::TestPointsFocus::Excerpts
+    );
+    if let Some(fe) = fe_rect {
+        render_test_points_fe_sidebar(
+            frame,
+            app,
+            fe,
+            focus == crate::test_points_tab::TestPointsFocus::FeList,
+        );
+    }
     render_test_points_canvas(frame, app, canvas_rect, canvas_focused);
-    render_test_points_inspector(frame, app, inspector_rect, !canvas_focused);
+    render_test_points_inspector(frame, app, inspector_rect, inspector_focused);
+}
+
+/// Render the FE requirement navigation sidebar: one entry per linked requirement
+/// document plus an "All" row that clears the filter.
+fn render_test_points_fe_sidebar(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
+    let block = {
+        let ui = &app.test_points_ui;
+        let title = if ui.fe_search_active || !ui.fe_search.text().is_empty() {
+            let mut spans = search_query_spans(&ui.fe_search, ui.fe_search_active);
+            spans.push(Span::raw(format!(
+                " · {}",
+                ui.fe_rows.len().saturating_sub(1)
+            )));
+            Line::from(spans)
+        } else {
+            Line::from(Span::raw(crate::i18n::t("tp.fe.title")))
+        };
+        theme::panel_block(title, focused)
+    };
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let chip_area = area.y;
+    let searching = app.test_points_ui.fe_search_active;
+    let has_query = !app.test_points_ui.fe_search.text().is_empty();
+    let mut right_limit = area.right().saturating_sub(1);
+    if (searching || has_query) && right_limit > area.x + 4 {
+        let clear_rect = Rect::new(right_limit.saturating_sub(3), chip_area, 3, 1);
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: clear_rect,
+            action: Action::TpFeSearchClear,
+            modal: false,
+        });
+        let (_, style) = theme::action_chip_styles(theme::ActionTone::Warning);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(" ✗ ", style))),
+            clear_rect,
+        );
+        right_limit = clear_rect.x.saturating_sub(1);
+    }
+    if searching && right_limit > area.x + 4 {
+        let confirm_rect = Rect::new(right_limit.saturating_sub(3), chip_area, 3, 1);
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: confirm_rect,
+            action: Action::TpFeSearchConfirm,
+            modal: false,
+        });
+        let (_, style) = theme::action_chip_styles(theme::ActionTone::Success);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(" ✓ ", style))),
+            confirm_rect,
+        );
+        right_limit = confirm_rect.x.saturating_sub(1);
+    }
+    let trigger_width = right_limit.saturating_sub(area.x + 1);
+    if trigger_width > 0 {
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: Rect::new(area.x + 1, chip_area, trigger_width, 1),
+            action: Action::TpFeSearchStart,
+            modal: false,
+        });
+    }
+
+    let ui = &mut app.test_points_ui;
+    let visible = ui.visible_fe_rows();
+    let rows = visible.len();
+    let search_active = ui.fe_search_active || has_query;
+    if ui.fe_rows.len() <= 1 || (rows <= 1 && search_active) {
+        let message = if rows <= 1 && search_active {
+            crate::i18n::t("tp.fe.no_match")
+        } else {
+            crate::i18n::t("tp.fe.empty")
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(theme::MUTED))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            inner,
+        );
+        return;
+    }
+
+    // One row per entry keeps scroll math and hit targets simple.
+    let row_height: u16 = 1;
+    let max_rows = (inner.height / row_height).max(1) as usize;
+    let cursor = ui.fe_cursor(&visible);
+    let max_start = rows.saturating_sub(max_rows);
+    let mut start = ui.scroll_offsets[2].min(max_start);
+    if ui.rendered_fe_cursor != Some(cursor) {
+        if cursor < start {
+            start = cursor;
+        } else if cursor >= start + max_rows {
+            start = cursor + 1 - max_rows;
+        }
+    }
+    ui.rendered_fe_cursor = Some(cursor);
+    ui.scroll_offsets[2] = start;
+
+    let show_bar = rows > max_rows && inner.width >= 4;
+    let body_width = if show_bar {
+        inner.width - 1
+    } else {
+        inner.width
+    };
+    let body = Rect::new(inner.x, inner.y, body_width, inner.height);
+
+    for (slot, &row_index) in visible.iter().enumerate().skip(start).take(max_rows) {
+        let y = body.y + ((slot - start) as u16) * row_height;
+        if y >= body.bottom() {
+            break;
+        }
+        let height = row_height.min(body.bottom() - y);
+        let rect = Rect::new(body.x, y, body.width, height);
+        let row = &ui.fe_rows[row_index];
+        let selected = row.document_id.as_deref() == ui.fe_filter.as_deref();
+        if selected {
+            frame.render_widget(Block::default().style(theme::selected_row(focused)), rect);
+        }
+        let base = if selected {
+            Style::default().fg(theme::CURSOR_FG)
+        } else {
+            Style::default()
+        };
+        let marker = if selected { "▸ " } else { "  " };
+        let counts = row.counts;
+        let mut summary = Vec::new();
+        if body.width >= 22 {
+            // Keep the raw test-point count visible on wide sidebars.
+            summary.push(Span::styled(
+                format!("{} ", counts.total),
+                Style::default().fg(theme::MUTED),
+            ));
+        }
+        summary.extend(fe_counts_spans(&counts));
+        let summary_width = summary
+            .iter()
+            .map(|span| span.content.width())
+            .sum::<usize>();
+        let title_budget = (body.width as usize).saturating_sub(marker.width() + summary_width + 1);
+        let title = crate::test_points_tab::truncate_display(&row.title, title_budget);
+        let pad =
+            (body.width as usize).saturating_sub(marker.width() + title.width() + summary_width);
+        let mut spans = vec![
+            Span::styled(marker.to_string(), base),
+            Span::styled(title, base),
+        ];
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.extend(summary);
+        frame.render_widget(Paragraph::new(Line::from(spans)).style(base), rect);
+
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect,
+            action: Action::TpSelectFe(row_index),
+            modal: false,
+        });
+    }
+
+    if show_bar {
+        let bar = Rect::new(
+            inner.right().saturating_sub(1),
+            inner.y,
+            1,
+            (max_rows as u16).min(inner.height),
+        );
+        render_vertical_scrollbar_into(
+            frame,
+            &mut app.vertical_scrollbars,
+            app.mouse_position,
+            app.vertical_scrollbar_grab,
+            crate::app::VerticalScrollTarget::TestPointsPane(2),
+            bar,
+            rows,
+            start,
+        );
+    }
+}
+
+/// Compact per-status glyph strip for one FE row, only non-zero buckets.
+fn fe_counts_spans(counts: &crate::test_points_tab::FeStatusCounts) -> Vec<Span<'static>> {
+    use crate::test_points_tab::TestPointExecStatus as S;
+    let buckets = [
+        (S::Uncovered, counts.uncovered),
+        (S::Linked, counts.linked),
+        (S::Running, counts.running),
+        (S::Passed, counts.passed),
+        (S::Failed, counts.failed),
+    ];
+    let mut spans = Vec::new();
+    for (status, count) in buckets {
+        if count == 0 {
+            continue;
+        }
+        spans.push(Span::styled(
+            format!("{}{} ", status.glyph(), count),
+            status.style(),
+        ));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled("0 ", Style::default().fg(theme::MUTED)));
+    }
+    spans
 }
 
 /// Split a pane interior into a content region and an optional bottom action row.
@@ -9926,6 +10166,10 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
     if app.test_points_ui.inline_edit.is_some() {
         title.push_str(" [EDIT]");
     }
+    if let Some(fe_title) = app.test_points_ui.fe_filter_title() {
+        title.push_str(" · ");
+        title.push_str(fe_title);
+    }
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -10005,10 +10249,45 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
                 Action::TpToggleFullscreen,
                 theme::ActionTone::Neutral,
             ),
+            ActionItem::new(
+                crate::i18n::t("tp.fe.btn.toggle.key"),
+                crate::i18n::t("tp.fe.btn.toggle"),
+                Action::TpToggleFeSidebar,
+                theme::ActionTone::Neutral,
+            ),
         ]
     };
 
-    if content_inner.width > 0 && content_inner.height > 0 {
+    let has_leaf = app
+        .test_points_ui
+        .placed_nodes
+        .iter()
+        .any(|node| matches!(node.kind, crate::test_points_tab::TpNodeKind::Leaf { .. }));
+
+    if !has_leaf {
+        let filtered = app.test_points_ui.fe_filter.is_some()
+            || app.test_points_ui.review_filter != crate::test_points_tab::StatusFilter::All;
+        let message = if filtered {
+            crate::i18n::t("tp.canvas.empty_filter")
+        } else {
+            crate::i18n::t("tp.canvas.empty")
+        };
+        let lines: Vec<Line<'_>> = message
+            .lines()
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::MUTED),
+                ))
+            })
+            .collect();
+        frame.render_widget(
+            Paragraph::new(lines)
+                .alignment(ratatui::layout::Alignment::Center)
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            content_inner,
+        );
+    } else if content_inner.width > 0 && content_inner.height > 0 {
         let ui = &mut app.test_points_ui;
         let has_vbar = ui.canvas_height > content_inner.height && content_inner.width >= 4;
         let canvas_area = if has_vbar {
@@ -14224,5 +14503,148 @@ mod gui_chrome_tests {
         // Half-page actions execute cleanly without panicking.
         app.handle_action(Action::HalfPageDown).unwrap();
         app.handle_action(Action::HalfPageUp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod test_points_fe_sidebar_tests {
+    use super::render;
+    use crate::app::{App, ClickableRegion, MainTab};
+    use crate::keymap::Action;
+    use crate::test_points_tab::TestPointsFocus;
+    use ratatui::{Terminal, backend::TestBackend};
+    use teshi_core::authoring::{
+        AuthoringArtifacts, HierarchyPath, RequirementLink, ResolutionState, ReviewState,
+        TestPoint, TextRange,
+    };
+
+    fn linked_point(id: &str, document_id: &str) -> TestPoint {
+        TestPoint {
+            id: id.into(),
+            title: format!("Point {id}"),
+            objective: String::new(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: HierarchyPath::new(vec!["Auth".into()]),
+            review_state: ReviewState::Approved,
+            requirement_links: vec![RequirementLink {
+                store_id: None,
+                document_id: document_id.into(),
+                document_revision: "rev-1".into(),
+                position: TextRange::new(0, 0),
+                quote: Default::default(),
+                resolution: ResolutionState::Resolved,
+            }],
+            scenario_refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wide_layout_registers_fe_pane_and_rows() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::TestPoints;
+        let mut artifacts = AuthoringArtifacts::default();
+        artifacts.test_points.test_points = vec![linked_point("tp-1", "doc-1")];
+        app.authoring_ui.artifacts = Some(artifacts);
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        assert!(app.test_points_ui.fe_visible);
+        assert!(
+            app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 2, .. }))
+        );
+        assert!(
+            app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: Action::TpSelectFe(_),
+                    ..
+                }
+            )),
+            "FE rows are clickable"
+        );
+    }
+
+    #[test]
+    fn narrow_layout_with_fe_focus_paints_only_the_sidebar() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.focus = TestPointsFocus::FeList;
+        let mut artifacts = AuthoringArtifacts::default();
+        artifacts.test_points.test_points = vec![linked_point("tp-1", "doc-1")];
+        app.authoring_ui.artifacts = Some(artifacts);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        assert!(
+            app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 2, .. }))
+        );
+        assert!(
+            !app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 0, .. }))
+        );
+    }
+
+    #[test]
+    fn narrow_layout_respects_fe_collapsed() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.fe_collapsed = true;
+        app.test_points_ui.focus = TestPointsFocus::FeList;
+        let mut artifacts = AuthoringArtifacts::default();
+        artifacts.test_points.test_points = vec![linked_point("tp-1", "doc-1")];
+        app.authoring_ui.artifacts = Some(artifacts);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        assert!(!app.test_points_ui.fe_visible);
+        assert_eq!(app.test_points_ui.focus, TestPointsFocus::Tree);
+        assert!(
+            !app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 2, .. }))
+        );
+        assert!(
+            app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 0, .. }))
+        );
+    }
+
+    #[test]
+    fn fe_sidebar_keeps_manual_scroll_when_selection_is_unchanged() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::TestPoints;
+        let mut artifacts = AuthoringArtifacts::default();
+        artifacts.test_points.test_points = (1..=20)
+            .map(|i| linked_point(&format!("tp-{i}"), &format!("doc-{i:02}")))
+            .collect();
+        app.authoring_ui.artifacts = Some(artifacts);
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 14)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert_eq!(app.test_points_ui.scroll_offsets[2], 0);
+
+        // Scrolling down with the wheel or scrollbar must survive the next draw.
+        app.test_points_ui.scroll_pane(2, 6);
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert_eq!(app.test_points_ui.scroll_offsets[2], 6);
+
+        // Clicking an already-visible row keeps that scroll offset.
+        assert!(app.test_points_ui.select_fe_row(8));
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert_eq!(app.test_points_ui.scroll_offsets[2], 6);
     }
 }

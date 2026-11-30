@@ -217,11 +217,13 @@ impl AgentBackendRuntime {
 
     /// Applies the frontend's prompt-injection preference to future ACP turns.
     ///
-    /// Native turns only receive Teshi's extra sections through the system
-    /// prompt, so they need no backend-level update here.
-    pub fn set_inject_prompt_sections(&mut self, enabled: bool) {
-        if let Self::Acp(backend) = self {
-            backend.set_inject_prompt_sections(enabled);
+    /// Returns `true` when an idle ACP session reconnected to add or remove the
+    /// `teshi-authoring` MCP bridge. Native turns only receive Teshi's extra
+    /// sections through the system prompt, so they never reconnect here.
+    pub fn set_inject_prompt_sections(&mut self, enabled: bool) -> bool {
+        match self {
+            Self::Acp(backend) => backend.set_inject_prompt_sections(enabled),
+            Self::Native(_) => false,
         }
     }
 

@@ -66,8 +66,9 @@ fn en(key: &str) -> Option<&'static str> {
         "settings.inject_prompt" => "Inject Teshi prompt context",
         "settings.inject_prompt.hint" => {
             "Adds project context, the authoring pipeline, generation status, \
-             exploration, and ACP tool guidance to every AI conversation. Off sends \
-             the agent profile prompt only."
+             exploration, ACP task instructions, and the Teshi authoring MCP \
+             server. Off sends only the agent profile prompt to Native models \
+             and raw user messages without Teshi MCP to ACP agents."
         }
         "settings.ui_locale" => "UI Language",
         "settings.ui_locale.hint" => {
@@ -80,7 +81,9 @@ fn en(key: &str) -> Option<&'static str> {
         "settings.locale.zh_cn" => "简体中文",
         "settings.status.open" => "Settings: ↑↓ move · Enter/Space toggle or change · Esc close",
         "settings.status.inject_on" => "System-prompt sections: On",
-        "settings.status.inject_off" => "System-prompt sections: Off (agent profile prompt only)",
+        "settings.status.inject_off" => {
+            "System-prompt sections: Off (ACP raw prompts, no Teshi MCP)"
+        }
         "settings.status.locale" => "UI language: {value}",
         "settings.status.locale_dir_switched" => "Feature directory: {path}",
         "settings.status.locale_dir_missing" => "No Feature directory matches the UI language",
@@ -394,6 +397,14 @@ fn en(key: &str) -> Option<&'static str> {
         "tp.filter.rejected" => "rejected",
         "tp.filter.needs_review" => "needs review",
         "tp.tree.empty" => "No test points yet. Press [a] to add or [S] to sync.",
+        "tp.fe.title" => "FE Requirements [/] Search",
+        "tp.fe.all" => "All requirements",
+        "tp.fe.empty" => "No test point links a requirement yet.",
+        "tp.fe.no_match" => "No FE requirement matches the search.",
+        "tp.fe.btn.toggle" => " FE Sidebar",
+        "tp.fe.btn.toggle.key" => " FE [b]",
+        "tp.canvas.empty_filter" => "No test points match the current FE / status filter.",
+        "pane.crumb.tp.fe" => "Test Points › FE",
         "tp.status.uncovered" => "Uncovered",
         "tp.status.linked" => "Linked",
         "tp.status.running" => "Running",
@@ -540,7 +551,6 @@ fn en(key: &str) -> Option<&'static str> {
         "agent.apply_hint" => "Enter apply · Esc close",
         // ── Chat panel and composer ─────────────────────────
         "chat.panel.title" => " AI Chat ",
-        "chat.context.attach_prefix" => "+ Attach: ",
         "chat.context.default_prompt" => "Analyze the attached context.",
         "draft.pasted_text" => "Pasted text #{number}",
         "draft.pasted_text_lines" => "Pasted text #{number} +{lines} lines",
@@ -1099,6 +1109,9 @@ fn en(key: &str) -> Option<&'static str> {
         "status.copied_session_id" => "Copied session ID {id}",
         "status.copied_character_s" => "Copied {arg0} character(s)",
         "status.copied_line_s" => "Copied {line_count} line(s)",
+        "status.clipboard_terminal_passthrough" => "sent to terminal clipboard",
+        "status.clipboard_terminal_too_large" => "over 64 KiB; terminal passthrough skipped",
+        "status.clipboard_terminal_unavailable" => "terminal clipboard passthrough unavailable",
         "status.could_not_apply_acp_file_change" => "Could not apply ACP file change: {error}",
         "status.could_not_checkpoint_project_a" => "Could not checkpoint project A: {error}",
         "status.could_not_copy_to_clipboard" => "Could not copy to clipboard: {error}",
@@ -1263,7 +1276,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.section.language" => " 语言 ",
         "settings.inject_prompt" => "注入 Teshi 提示上下文",
         "settings.inject_prompt.hint" => {
-            "向每次 AI 对话附加项目上下文、编写流水线、生成状态、探索说明与 ACP 工具指引。关闭后仅发送 Agent 配置提示词。"
+            "向每次 AI 对话附加项目上下文、编写流水线、生成状态、探索说明、ACP 任务指令与 Teshi authoring MCP 服务。关闭后 Native 仅发送 Agent 配置提示词，ACP 仅发送原始用户消息且不挂载 Teshi MCP。"
         }
         "settings.ui_locale" => "界面语言",
         "settings.ui_locale.hint" => {
@@ -1274,7 +1287,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.locale.zh_cn" => "简体中文",
         "settings.status.open" => "设置：↑↓ 移动 · Enter/Space 切换或更改 · Esc 关闭",
         "settings.status.inject_on" => "系统提示附加段：开",
-        "settings.status.inject_off" => "系统提示附加段：关（仅 Agent 配置提示词）",
+        "settings.status.inject_off" => "系统提示附加段：关（ACP 仅发原始消息，不挂载 Teshi MCP）",
         "settings.status.locale" => "界面语言：{value}",
         "settings.status.locale_dir_switched" => "Feature 目录：{path}",
         "settings.status.locale_dir_missing" => "没有与界面语言匹配的 Feature 目录",
@@ -1583,6 +1596,14 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "tp.filter.rejected" => "已驳回",
         "tp.filter.needs_review" => "需复审",
         "tp.tree.empty" => "暂无测试点。按 [a] 新建节点或按 [S] 从场景提取。",
+        "tp.fe.title" => "FE 需求 [/] 搜索",
+        "tp.fe.all" => "全部需求",
+        "tp.fe.empty" => "暂无测试点关联需求。",
+        "tp.fe.no_match" => "没有匹配的 FE 需求。",
+        "tp.fe.btn.toggle" => " FE 侧栏",
+        "tp.fe.btn.toggle.key" => " FE [b]",
+        "tp.canvas.empty_filter" => "当前 FE / 状态筛选下没有测试点。",
+        "pane.crumb.tp.fe" => "Test Points › FE",
         "tp.status.uncovered" => "未生成场景",
         "tp.status.linked" => "已关联场景",
         "tp.status.running" => "运行中",
@@ -1722,7 +1743,6 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "agent.apply_hint" => "Enter 应用 · Esc 关闭",
         // ── Chat panel and composer ─────────────────────────
         "chat.panel.title" => " AI 对话 ",
-        "chat.context.attach_prefix" => "+ 附带: ",
         "chat.context.default_prompt" => "请分析附带的上下文。",
         "draft.pasted_text" => "粘贴文本 #{number}",
         "draft.pasted_text_lines" => "粘贴文本 #{number} +{lines} 行",
@@ -2215,6 +2235,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.copied_session_id" => "已复制会话 ID {id}",
         "status.copied_character_s" => "已复制 {arg0} 个字符",
         "status.copied_line_s" => "已复制 {line_count} 行",
+        "status.clipboard_terminal_passthrough" => "已透传至终端剪贴板",
+        "status.clipboard_terminal_too_large" => "超过 64 KiB，已跳过终端透传",
+        "status.clipboard_terminal_unavailable" => "终端剪贴板透传不可用",
         "status.could_not_apply_acp_file_change" => "无法应用 ACP 文件变更：{error}",
         "status.could_not_checkpoint_project_a" => "无法检查点项目 A：{error}",
         "status.could_not_copy_to_clipboard" => "无法复制到剪贴板：{error}",

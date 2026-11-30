@@ -685,18 +685,20 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
         (5, EffectiveUiLocale::ZhCn) => {
             r#"# 测试点思维导图 (Test Points)
 
-左侧 **72% 2D 思维导图画布** 呈现测试点层级、业务覆盖与实时运行状态（`○ 未覆盖` / `◐ 已关联` / `⠋ 运行中` / `✔ 通过` / `✖ 失败`）；右侧 **28% 联动详情栏** 实时展示关联的 Gherkin 场景、需求来源、运行结果与精简备注。
+左侧 **FE 需求侧栏**（按 `b` 显隐）按需求文档聚合测试点，中间 **2D 思维导图画布** 呈现测试点层级、业务覆盖与实时运行状态（`○ 未覆盖` / `◐ 已关联` / `⠋ 运行中` / `✔ 通过` / `✖ 失败`）；右侧 **联动详情栏** 实时展示关联的 Gherkin 场景、需求来源、运行结果与精简备注。
 
 ## 常用快捷键
 
 | 快捷键 | 作用 |
 |---|---|
-| `h/j/k/l` 或 `←↓↑→` | 画布内按空间位置在父/子/兄弟节点间导航；在右侧详情区移动字段/条目 |
-| `Tab` / `Shift+Tab` / `Ctrl+W h/l` | 在 2D 导图画布、右侧字段与需求来源链接区之间切换焦点 |
+| `h/j/k/l` 或 `←↓↑→` | 画布内按空间位置在父/子/兄弟节点间导航；在 FE 侧栏切换需求筛选；在右侧详情区移动字段/条目 |
+| `Tab` / `Shift+Tab` / `Ctrl+W h/l` | 在 FE 侧栏、2D 导图画布、右侧字段与需求来源链接区之间切换焦点 |
+| `/` | 在 FE 侧栏按标题或 ID 搜索需求（`Enter` 保留条件，`Esc` 清除） |
+| `b` | 显示 / 隐藏 FE 需求侧栏（按项目持久化） |
 | `Space` | 折叠 / 展开当前分支子树 |
 | `a` | 新增子测试点并原地编辑（输入含 `/` 时自动拆分为多级分支） |
 | `n` / `O` | 新增同级测试点并原地编辑 |
-| `i` / `e` / `Enter` | 原地编辑当前节点标题、分类分支名或右侧激活字段；在需求链接区跳转到需求 |
+| `i` / `e` / `Enter` | 原地编辑当前节点标题、分类分支名或右侧激活字段；在需求链接区跳转到需求；在 FE 侧栏按 `Enter` 跳入画布 |
 | `d` / `Delete` | 删除选中的测试点或整棵分类子树 |
 | `u` / `Ctrl+R` | 撤销 / 重做（最多 50 步历史） |
 | `g` | 为当前测试点生成/绑定带 `@teshi-tp:<id>` 的 Gherkin 场景并打开编辑器 |
@@ -712,18 +714,20 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
         (5, EffectiveUiLocale::En) => {
             r#"# Test Points MindMap
 
-Left **72% 2D MindMap canvas** displays test-point hierarchy alongside live coverage & execution status (`○ Uncovered` / `◐ Linked` / `⠋ Running` / `✔ Passed` / `✖ Failed`); right **28% Linked Inspector** syncs associated Gherkin scenarios, requirement sources, run results, and concise notes.
+Left **FE Requirement sidebar** (`b` to toggle) groups test points by requirement, center **2D MindMap canvas** displays test-point hierarchy alongside live coverage & execution status (`○ Uncovered` / `◐ Linked` / `⠋ Running` / `✔ Passed` / `✖ Failed`), and right **Linked Inspector** syncs associated Gherkin scenarios, requirement sources, run results, and concise notes.
 
 ## Shortcuts
 
 | Key | Action |
 |---|---|
-| `h/j/k/l` or Arrows | Navigate spatially across canvas nodes (parent, child, siblings) or Inspector items |
-| `Tab` / `Shift+Tab` / `Ctrl+W h/l` | Cycle focus between Canvas, Inspector Fields, and Requirement Links |
+| `h/j/k/l` or Arrows | Navigate spatially across canvas nodes (parent, child, siblings), move FE filter selection, or move Inspector items |
+| `Tab` / `Shift+Tab` / `Ctrl+W h/l` | Cycle focus between FE Sidebar, Canvas, Inspector Fields, and Requirement Links |
+| `/` | Filter FE requirements by title or ID when FE Sidebar is focused (`Enter` keeps query, `Esc` clears) |
+| `b` | Show or hide the FE Requirement sidebar (persisted per project) |
 | `Space` | Collapse or expand the selected branch |
 | `a` | Add child test point and edit inline (using `/` auto-splits nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |
-| `i` / `e` / `Enter` | Edit node title or branch inline (or active Inspector field; follow link in Requirements) |
+| `i` / `e` / `Enter` | Edit node title or branch inline (or active Inspector field; follow link in Requirements; jump from FE Sidebar to Canvas on `Enter`) |
 | `d` / `Delete` | Delete the selected test point or branch subtree |
 | `u` / `Ctrl+R` | Undo / redo Test Points edits (up to 50 steps) |
 | `g` | Scaffold and link a `@teshi-tp:<id>` Scenario in a matching `.feature` file |

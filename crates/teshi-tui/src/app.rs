@@ -2320,6 +2320,37 @@ fn attach_prompt_images(
     message.content = MessageContent::Blocks(blocks);
 }
 
+/// Where a copy landed. Every route that accepted the text counts as a
+/// success; the variants only drive the extra status hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardWrite {
+    Native,
+    Terminal,
+    Both,
+    TerminalTooLarge,
+    TerminalUnavailable,
+    Failed,
+}
+
+impl ClipboardWrite {
+    fn ok(self) -> bool {
+        self != Self::Failed
+    }
+
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Terminal | Self::Both => {
+                Some(crate::i18n::t("status.clipboard_terminal_passthrough"))
+            }
+            Self::TerminalTooLarge => Some(crate::i18n::t("status.clipboard_terminal_too_large")),
+            Self::TerminalUnavailable => {
+                Some(crate::i18n::t("status.clipboard_terminal_unavailable"))
+            }
+            Self::Native | Self::Failed => None,
+        }
+    }
+}
+
 fn set_system_clipboard(text: &str) -> Result<arboard::Clipboard> {
     let mut clipboard = arboard::Clipboard::new()
         .map_err(|error| anyhow::anyhow!("failed to open clipboard: {error}"))?;
@@ -2622,8 +2653,8 @@ pub enum ClickableRegion {
     /// Preview panel area — reserved for click-to-focus.
     #[allow(dead_code)]
     PreviewPanel,
-    /// A rendered Test Points pane. The pane index is 0=tree, 1=details,
-    /// 2=linked excerpts; narrow layouts omit the third pane.
+    /// A rendered Test Points pane. The pane index is 0=canvas, 1=inspector,
+    /// 2=FE requirement sidebar; narrow layouts omit the sidebar pane.
     TestPointsPane {
         pane: usize,
         rect: ratatui::layout::Rect,
@@ -5532,6 +5563,95 @@ impl App {
         }
     }
 
+    /// Route keys into the Test Points FE sidebar search box before the tab keymap.
+    ///
+    /// Mirrors the Requirements tree search: `Esc` clears the query and leaves input,
+    /// `Enter` keeps it, and Up/Down fall through so the list stays navigable.
+    pub(crate) fn handle_test_points_fe_search_key(&mut self, event: KeyEvent) -> bool {
+        if self.active_tab != MainTab::TestPoints
+            || self.test_points_ui.focus != crate::test_points_tab::TestPointsFocus::FeList
+            || self.test_points_ui.editing
+            || self.pending_delete.is_some()
+            || self.quit_pending_confirm
+            || self.ai_interrupt_confirm
+            || self.command_line.is_some()
+            || self.auth_panel_active
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.help_guide.active
+            || self.agent_profile_panel_active
+            || self.change_summary_visible
+            || self.scenario_dropdown_open
+            || self.step_keyword_picker.is_some()
+            || self.step_input_active
+            || self.generation_scope_prompt.is_some()
+            || self.has_external_change_prompt()
+            || self.has_agent_change_prompt()
+            || self.has_acp_permission_prompt()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+        {
+            return false;
+        }
+
+        if self.test_points_ui.fe_search_active {
+            // Control/Alt chords are commands, not query text.
+            if event
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                self.test_points_ui.fe_search_active = false;
+                return false;
+            }
+            let shift = event.modifiers.contains(KeyModifiers::SHIFT);
+            match event.code {
+                KeyCode::Esc => self.test_points_ui.clear_fe_search(),
+                KeyCode::Enter => self.test_points_ui.confirm_fe_search(),
+                KeyCode::Backspace => self.test_points_ui.fe_search.backspace(),
+                KeyCode::Delete => self.test_points_ui.fe_search.delete(),
+                KeyCode::Left => self
+                    .test_points_ui
+                    .fe_search
+                    .move_cursor_select(crate::authoring_tab::CursorMotion::Left, shift),
+                KeyCode::Right => self
+                    .test_points_ui
+                    .fe_search
+                    .move_cursor_select(crate::authoring_tab::CursorMotion::Right, shift),
+                KeyCode::Home => self
+                    .test_points_ui
+                    .fe_search
+                    .move_cursor_select(crate::authoring_tab::CursorMotion::Home, shift),
+                KeyCode::End => self
+                    .test_points_ui
+                    .fe_search
+                    .move_cursor_select(crate::authoring_tab::CursorMotion::End, shift),
+                // Keep the list navigable without leaving the search field.
+                KeyCode::Up | KeyCode::Down => return false,
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    self.test_points_ui.fe_search.insert(ch);
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        match event.code {
+            KeyCode::Char('/') if event.modifiers.is_empty() => {
+                self.test_points_ui.begin_fe_search();
+                true
+            }
+            KeyCode::Esc if !self.test_points_ui.fe_search.text().is_empty() => {
+                self.test_points_ui.clear_fe_search();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Handle inline typing and navigation while the AI sidebar global search bar is active.
     pub(crate) fn handle_ai_sidebar_search_key(&mut self, event: KeyEvent) -> bool {
         if self.active_tab != MainTab::Ai
@@ -5680,6 +5800,7 @@ impl App {
             sidebar_collapsed: self.ai_sidebar_collapsed,
             settled_expanded: self.ai_sidebar_settled_expanded,
             explore_details_collapsed: self.explore_details_collapsed,
+            test_points_fe_collapsed: self.test_points_ui.fe_collapsed,
         }
     }
 
@@ -5716,6 +5837,7 @@ impl App {
         self.ai_sidebar_collapsed = state.sidebar_collapsed;
         self.ai_sidebar_settled_expanded = false;
         self.explore_details_collapsed = state.explore_details_collapsed;
+        self.test_points_ui.fe_collapsed = state.test_points_fe_collapsed;
 
         let active_identity = teshi_engine::ProjectIdentity::new(&self.project.root_dir).ok();
         let selection_root = self
@@ -11057,9 +11179,9 @@ impl App {
             self.status = "Nothing to copy here".into();
             return;
         };
-        if self.try_copy_to_clipboard(&target) {
-            self.status = format!("Copied {target}");
-            self.set_status_message(self.status.clone());
+        let write = self.try_copy_to_clipboard(&target);
+        if write.ok() {
+            self.set_copy_status(write, format!("Copied {target}"));
         }
     }
 
@@ -11972,7 +12094,12 @@ impl App {
 
     fn finish_web_review(&mut self, launch: crate::web_review::ReviewLaunch) {
         // A long URL outlives the three-second status message in the clipboard.
-        let copied = self.try_copy_to_clipboard(&launch.url);
+        let write = self.try_copy_to_clipboard(&launch.url);
+        let copied = write.ok();
+        let copied_note = write
+            .note()
+            .map(|note| format!(" ({note})"))
+            .unwrap_or_default();
         let opened = crate::web_review::open_in_browser(&launch.url);
         let started = if launch.started_daemon {
             "Started daemon; "
@@ -11980,10 +12107,10 @@ impl App {
             ""
         };
         let outcome = match (opened, copied) {
-            (Ok(()), true) => format!("{started}URL copied; opened Web review: "),
+            (Ok(()), true) => format!("{started}URL copied{copied_note}; opened Web review: "),
             (Ok(()), false) => format!("{started}Opened Web review: "),
             (Err(error), true) => {
-                format!("{started}Could not open a browser ({error:#}); URL copied: ")
+                format!("{started}Could not open a browser ({error:#}); URL copied{copied_note}: ")
             }
             (Err(error), false) => {
                 format!("{started}Could not open a browser ({error:#}); copy this URL: ")
@@ -13643,6 +13770,11 @@ impl App {
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
                     match self.test_points_ui.focus {
+                        crate::test_points_tab::TestPointsFocus::FeList => {
+                            if self.test_points_ui.move_fe_selection(-1) {
+                                self.reload_test_point_field_buffer();
+                            }
+                        }
                         crate::test_points_tab::TestPointsFocus::Tree => {
                             self.test_points_ui.navigate_spatial(
                                 crate::test_points_tab::SpatialDir::Up,
@@ -13695,6 +13827,11 @@ impl App {
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
                     match self.test_points_ui.focus {
+                        crate::test_points_tab::TestPointsFocus::FeList => {
+                            if self.test_points_ui.move_fe_selection(1) {
+                                self.reload_test_point_field_buffer();
+                            }
+                        }
                         crate::test_points_tab::TestPointsFocus::Tree => {
                             self.test_points_ui.navigate_spatial(
                                 crate::test_points_tab::SpatialDir::Down,
@@ -14422,6 +14559,49 @@ impl App {
                     self.quit_pending_confirm = false;
                 }
             }
+            Action::TpSelectFe(row) => {
+                if self.active_tab == MainTab::TestPoints {
+                    self.commit_test_point_field_edit()?;
+                    if self.test_points_ui.inline_edit.is_some()
+                        && let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                        && self.test_points_ui.commit_inline_edit(artifacts, false)
+                    {
+                        crate::test_points_tab::TestPointsUiState::save_test_points(
+                            &self.project.root_dir,
+                            artifacts,
+                        )?;
+                    }
+                    self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::FeList;
+                    self.test_points_ui.select_fe_row(row);
+                    self.reload_test_point_field_buffer();
+                    self.quit_pending_confirm = false;
+                }
+            }
+            Action::TpFeSearchStart => {
+                if self.active_tab == MainTab::TestPoints {
+                    self.test_points_ui.begin_fe_search();
+                    self.quit_pending_confirm = false;
+                }
+            }
+            Action::TpFeSearchConfirm => {
+                if self.active_tab == MainTab::TestPoints {
+                    self.test_points_ui.confirm_fe_search();
+                    self.quit_pending_confirm = false;
+                }
+            }
+            Action::TpFeSearchClear => {
+                if self.active_tab == MainTab::TestPoints {
+                    self.test_points_ui.clear_fe_search();
+                    self.quit_pending_confirm = false;
+                }
+            }
+            Action::TpToggleFeSidebar => {
+                if self.active_tab == MainTab::TestPoints {
+                    self.test_points_ui.toggle_fe_sidebar();
+                    self.save_sidebar_workspace(true);
+                    self.quit_pending_confirm = false;
+                }
+            }
             Action::DeleteConfirm | Action::DeleteCancel => {}
             Action::TpApprove | Action::TpReject | Action::TpBatchApprove => {}
             Action::TpReviewFilter => {
@@ -14579,11 +14759,11 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AiCopySessionId => {
-                if let Some(id) = self.agent().session_id().map(str::to_owned)
-                    && self.try_copy_to_clipboard(&id)
-                {
-                    self.status = crate::i18n::fill(crate::i18n::t("status.copied_session_id"), &[("id", &crate::i18n::arg(&id))]);
-                    self.set_status_message(self.status.clone());
+                if let Some(id) = self.agent().session_id().map(str::to_owned) {
+                    let write = self.try_copy_to_clipboard(&id);
+                    if write.ok() {
+                        self.set_copy_status(write, crate::i18n::fill(crate::i18n::t("status.copied_session_id"), &[("id", &crate::i18n::arg(&id))]));
+                    }
                 }
                 self.quit_pending_confirm = false;
             }
@@ -14886,16 +15066,16 @@ impl App {
                     let input = self.active_composer_mut();
                     input.selection().zip(input.selected_text())
                 };
-                if let Some((range, text)) = selected
-                    && self.try_copy_to_clipboard(&text)
-                {
-                    self.active_composer_mut().remove_chars(range);
-                    if self.composer_editor.is_none() {
-                        self.sync_composer_atoms();
-                        self.after_composer_edit();
+                if let Some((range, text)) = selected {
+                    let write = self.try_copy_to_clipboard(&text);
+                    if write.ok() {
+                        self.active_composer_mut().remove_chars(range);
+                        if self.composer_editor.is_none() {
+                            self.sync_composer_atoms();
+                            self.after_composer_edit();
+                        }
+                        self.set_copy_status(write, crate::i18n::fill(crate::i18n::t("status.cut_character_s"), &[("arg0", &crate::i18n::arg(&text.chars().count()))]));
                     }
-                    self.status = crate::i18n::fill(crate::i18n::t("status.cut_character_s"), &[("arg0", &crate::i18n::arg(&text.chars().count()))]);
-                    self.set_status_message(self.status.clone());
                 }
                 self.quit_pending_confirm = false;
             }
@@ -15020,10 +15200,10 @@ impl App {
                     });
                 match source {
                     Some(source) => {
-                        if self.try_copy_to_clipboard(&source) {
+                        let write = self.try_copy_to_clipboard(&source);
+                        if write.ok() {
                             let lines = source.lines().count().max(1);
-                            self.status = crate::i18n::fill(crate::i18n::t("status.copied_code_block_line_s"), &[("lines", &crate::i18n::arg(&lines))]);
-                            self.set_status_message(self.status.clone());
+                            self.set_copy_status(write, crate::i18n::fill(crate::i18n::t("status.copied_code_block_line_s"), &[("lines", &crate::i18n::arg(&lines))]));
                         }
                     }
                     None => {
@@ -17050,6 +17230,9 @@ impl App {
         } else if self.active_tab == MainTab::TestPoints {
             self.commit_test_point_field_edit()?;
             match self.test_points_ui.focus {
+                crate::test_points_tab::TestPointsFocus::FeList => {
+                    self.test_points_ui.move_fe_to_boundary(end)
+                }
                 crate::test_points_tab::TestPointsFocus::Tree => {
                     self.test_points_ui.move_canvas_boundary(end)
                 }
@@ -17869,21 +18052,69 @@ impl App {
         self.selection_anchor.is_some() && self.selection_end.is_some()
     }
 
-    fn try_copy_to_clipboard(&mut self, text: &str) -> bool {
-        match set_system_clipboard(text) {
-            Ok(clipboard) => {
-                // Acquire the new owner before dropping the previous handle.
-                // A failed write must preserve the existing owner and selection.
-                self.system_clipboard = Some(clipboard);
-                true
+    /// Publish a copy status, adding a hint when the terminal clipboard was
+    /// the route that actually reached the user's machine.
+    fn set_copy_status(&mut self, write: ClipboardWrite, base: String) {
+        self.status = match write.note() {
+            Some(note) => format!("{base} ({note})"),
+            None => base,
+        };
+        self.set_status_message(self.status.clone());
+    }
+
+    fn copy_failed_status(&mut self, error: &str) {
+        self.status = crate::i18n::fill(
+            crate::i18n::t("status.could_not_copy_to_clipboard"),
+            &[("error", &crate::i18n::arg(&error))],
+        );
+        self.set_status_message(self.status.clone());
+    }
+
+    fn try_copy_to_clipboard(&mut self, text: &str) -> ClipboardWrite {
+        use crate::osc52::Osc52Outcome;
+
+        let terminal = crate::osc52::copy_to_terminal(text);
+        // A remote Windows session's Win32 clipboard belongs to the server,
+        // not the client, and touching it can block the UI. Let OSC 52 be the
+        // only route there.
+        let native_allowed = !(cfg!(windows) && crate::osc52::in_ssh_session());
+        let native = if native_allowed {
+            match set_system_clipboard(text) {
+                Ok(clipboard) => {
+                    // Acquire the new owner before dropping the previous
+                    // handle; a failed write keeps the existing owner.
+                    self.system_clipboard = Some(clipboard);
+                    true
+                }
+                Err(error) => {
+                    if terminal == Osc52Outcome::Sent {
+                        return ClipboardWrite::Terminal;
+                    }
+                    self.copy_failed_status(&error.to_string());
+                    return ClipboardWrite::Failed;
+                }
             }
-            Err(error) => {
-                self.status = crate::i18n::fill(
-                    crate::i18n::t("status.could_not_copy_to_clipboard"),
-                    &[("error", &crate::i18n::arg(&error))],
-                );
-                self.set_status_message(self.status.clone());
-                false
+        } else {
+            false
+        };
+
+        match terminal {
+            Osc52Outcome::Sent if native => ClipboardWrite::Both,
+            Osc52Outcome::Sent => ClipboardWrite::Terminal,
+            Osc52Outcome::Disabled if native => ClipboardWrite::Native,
+            Osc52Outcome::TooLarge if native => ClipboardWrite::TerminalTooLarge,
+            Osc52Outcome::Unavailable if native => ClipboardWrite::TerminalUnavailable,
+            Osc52Outcome::TooLarge => {
+                self.copy_failed_status("terminal clipboard payload exceeds 64 KiB");
+                ClipboardWrite::Failed
+            }
+            Osc52Outcome::Disabled => {
+                self.copy_failed_status("system clipboard unavailable");
+                ClipboardWrite::Failed
+            }
+            Osc52Outcome::Unavailable => {
+                self.copy_failed_status("terminal clipboard passthrough unavailable");
+                ClipboardWrite::Failed
             }
         }
     }
@@ -17896,12 +18127,15 @@ impl App {
             && self.agent().input.has_selection()
             && let Some(text) = self.agent().input.selected_text()
         {
-            if self.try_copy_to_clipboard(&text) {
-                self.status = crate::i18n::fill(
-                    crate::i18n::t("status.copied_character_s"),
-                    &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+            let write = self.try_copy_to_clipboard(&text);
+            if write.ok() {
+                self.set_copy_status(
+                    write,
+                    crate::i18n::fill(
+                        crate::i18n::t("status.copied_character_s"),
+                        &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+                    ),
                 );
-                self.set_status_message(self.status.clone());
             }
             return Ok(());
         }
@@ -17922,14 +18156,17 @@ impl App {
                 self.set_status_message(self.status.clone());
                 return Ok(());
             }
-            if !self.try_copy_to_clipboard(&text) {
+            let write = self.try_copy_to_clipboard(&text);
+            if !write.ok() {
                 return Ok(());
             }
-            self.status = crate::i18n::fill(
-                crate::i18n::t("status.copied_character_s"),
-                &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+            self.set_copy_status(
+                write,
+                crate::i18n::fill(
+                    crate::i18n::t("status.copied_character_s"),
+                    &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+                ),
             );
-            self.set_status_message(self.status.clone());
             self.clear_chat_selection();
             return Ok(());
         }
@@ -17939,15 +18176,18 @@ impl App {
             self.set_status_message(self.status.clone());
             return Ok(());
         }
-        if !self.try_copy_to_clipboard(&text) {
+        let write = self.try_copy_to_clipboard(&text);
+        if !write.ok() {
             return Ok(());
         }
         let line_count = text.lines().count();
-        self.status = crate::i18n::fill(
-            crate::i18n::t("status.copied_line_s"),
-            &[("line_count", &crate::i18n::arg(&line_count))],
+        self.set_copy_status(
+            write,
+            crate::i18n::fill(
+                crate::i18n::t("status.copied_line_s"),
+                &[("line_count", &crate::i18n::arg(&line_count))],
+            ),
         );
-        self.set_status_message(self.status.clone());
         self.selection_anchor = None;
         self.selection_end = None;
         self.clipboard = Some(text);
@@ -18555,12 +18795,13 @@ impl App {
                     _ => {}
                 }
             } else {
+                let target = if pane == 2 { 2 } else { 1 };
                 match kind {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => {
-                        self.test_points_ui.scroll_pane(1, -3);
+                        self.test_points_ui.scroll_pane(target, -3);
                     }
                     MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
-                        self.test_points_ui.scroll_pane(1, 3);
+                        self.test_points_ui.scroll_pane(target, 3);
                     }
                     _ => {}
                 }
@@ -19627,6 +19868,7 @@ impl App {
                 self.commit_test_point_field_edit()?;
                 let focus = match pane {
                     0 => crate::test_points_tab::TestPointsFocus::Tree,
+                    2 => crate::test_points_tab::TestPointsFocus::FeList,
                     _ => crate::test_points_tab::TestPointsFocus::Details,
                 };
                 if self.test_points_ui.focus != focus {
@@ -20274,12 +20516,18 @@ impl App {
     ///
     /// Persistence is separate so unit tests never touch the user's settings
     /// file; the interactive loop is the only caller of the persisted toggle.
-    /// Connected ACP backends read the value on their next turn without a
-    /// reconnect.
+    /// Idle connected ACP backends reconnect with a fresh session when their
+    /// `teshi-authoring` MCP bridge attachment changes.
     pub fn set_inject_prompt_sections(&mut self, enabled: bool) {
         self.inject_prompt_sections = enabled;
         for agent in &mut self.agents {
-            agent.backend.set_inject_prompt_sections(enabled);
+            if agent.backend.set_inject_prompt_sections(enabled) {
+                agent.pending_acp_session_id = None;
+                if let Some(session) = agent.saved_session.as_mut() {
+                    session.acp_session_id = None;
+                }
+                agent.acp_controls_ui.begin_connection();
+            }
         }
     }
 
@@ -21352,14 +21600,17 @@ impl App {
         }
         let combined = texts.join("\n\n---\n\n");
         let count = texts.len();
-        if !self.try_copy_to_clipboard(&combined) {
+        let write = self.try_copy_to_clipboard(&combined);
+        if !write.ok() {
             return Ok(());
         }
-        self.status = crate::i18n::fill(
-            crate::i18n::t("status.copied_last_assistant_response_s_to_clipboard"),
-            &[("arg0", &crate::i18n::arg(&count))],
+        self.set_copy_status(
+            write,
+            crate::i18n::fill(
+                crate::i18n::t("status.copied_last_assistant_response_s_to_clipboard"),
+                &[("arg0", &crate::i18n::arg(&count))],
+            ),
         );
-        self.set_status_message(self.status.clone());
         Ok(())
     }
 
@@ -21405,18 +21656,21 @@ impl App {
             self.set_status_message(self.status.clone());
             return Ok(());
         };
-        if !self.try_copy_to_clipboard(&source) {
+        let write = self.try_copy_to_clipboard(&source);
+        if !write.ok() {
             return Ok(());
         }
         let lines = source.lines().count().max(1);
-        self.status = crate::i18n::fill(
-            crate::i18n::t("status.copied_code_block_line_s_2"),
-            &[
-                ("arg0", &crate::i18n::arg(&(index + 1))),
-                ("lines", &crate::i18n::arg(&lines)),
-            ],
+        self.set_copy_status(
+            write,
+            crate::i18n::fill(
+                crate::i18n::t("status.copied_code_block_line_s_2"),
+                &[
+                    ("arg0", &crate::i18n::arg(&(index + 1))),
+                    ("lines", &crate::i18n::arg(&lines)),
+                ],
+            ),
         );
-        self.set_status_message(self.status.clone());
         Ok(())
     }
 
@@ -21871,6 +22125,98 @@ mod tests {
             "off sends no extra system message"
         );
         assert_eq!(disabled.len(), 1);
+    }
+
+    #[test]
+    fn acp_chat_isolated_from_prompt_and_mcp_when_injection_disabled() {
+        use teshi_agent_runtime::{backend::AcpBackendConfig, tool_bridge::ToolBridgeConfig};
+
+        let (mut app, project, _store) = slash_test_app();
+        app.set_inject_prompt_sections(false);
+
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+        let command = teshi_acp::AcpAgentCommand {
+            program: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+            args: vec![
+                script.display().to_string(),
+                "inspect_prompt_and_mcp".into(),
+            ],
+            cwd: project.path().to_path_buf(),
+            env: HashMap::new(),
+        };
+        let mut config = AcpBackendConfig::new(command);
+        config.inject_prompt_sections = app.inject_prompt_sections;
+        config.tool_bridge = Some(ToolBridgeConfig {
+            executable: std::env::current_exe().unwrap(),
+            tools: app.agent_tools(0),
+        });
+        app.agents[0].backend = teshi_agent_runtime::backend::AgentBackendRuntime::new(
+            teshi_agent::backend::AgentBackendKind::Acp,
+            1,
+        );
+        app.agents[0].backend.configure_acp(config).unwrap();
+        app.agents[0].backend.connect_acp().unwrap();
+
+        let wait_ready = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !app.agents[0]
+                .backend
+                .acp_controls()
+                .is_some_and(|controls| controls.ready)
+            {
+                assert!(std::time::Instant::now() < deadline);
+                app.poll_llm_events();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        wait_ready(&mut app);
+        app.dispatch_user_message("hello from tui".into()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.agents[0].status != AiStatus::Idle {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_llm_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let reply = app.agents[0]
+            .messages()
+            .iter()
+            .rev()
+            .find(|message| message.role == AiRole::Assistant)
+            .map(|message| message.content.as_str())
+            .expect("assistant reply");
+        let observed: serde_json::Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(observed["mcpServers"], serde_json::json!([]));
+        assert_eq!(observed["prompt"], serde_json::json!("hello from tui"));
+
+        // Enabling the switch reconnects the idle ACP session with teshi-authoring MCP.
+        app.set_inject_prompt_sections(true);
+        wait_ready(&mut app);
+        app.dispatch_user_message("second turn".into()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.agents[0].status != AiStatus::Idle {
+            assert!(std::time::Instant::now() < deadline);
+            app.poll_llm_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let reply = app.agents[0]
+            .messages()
+            .iter()
+            .rev()
+            .find(|message| message.role == AiRole::Assistant)
+            .map(|message| message.content.as_str())
+            .expect("assistant reply");
+        let observed: serde_json::Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(
+            observed["mcpServers"],
+            serde_json::json!(["teshi-authoring"])
+        );
+        let prompt = observed["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Teshi task instructions:"));
+        assert!(prompt.contains("user: second turn"));
+        assert!(prompt.contains("teshi-authoring MCP server"));
     }
 
     #[test]
@@ -32141,7 +32487,7 @@ Feature: B
     }
 
     #[test]
-    fn ai_tab_shows_pending_explore_capsule_mounts_on_tab_or_click_and_assembles_prompt() {
+    fn ai_tab_hides_pending_capsule_mounts_on_action_and_assembles_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
         let feature_path = dir.path().join("export.feature");
@@ -32194,7 +32540,8 @@ Feature: B
             Some("[Explore] 导出超时".to_string())
         );
 
-        // Render AI tab and verify the gray pending capsule appears above the composer.
+        // Render AI tab: the pending suggestion pill is hidden from the composer
+        // meta strip, though the underlying suggestion still exists.
         let mut terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
@@ -32214,30 +32561,13 @@ Feature: B
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            screen.contains("+ 附带: [Explore] 导出超时 [Tab]"),
-            "pending capsule should be rendered:\n{screen}"
+            !screen.contains("+ 附带:"),
+            "pending suggestion must be hidden from the composer:\n{screen}"
         );
+        assert!(app.pending_context_suggestion().is_some());
 
-        // Click the pending capsule region -> mounts capsule & focuses composer.
-        let pending_rect = app
-            .clickable_regions
-            .iter()
-            .find_map(|region| match *region {
-                ClickableRegion::ActionButton {
-                    rect,
-                    action: Action::AiAttachSuggestedContext,
-                    ..
-                } => Some(rect),
-                _ => None,
-            })
-            .expect("pending capsule should be clickable");
-        app.handle_mouse_event(
-            MouseEventKind::Down(MouseButton::Left),
-            pending_rect.x + 1,
-            pending_rect.y,
-            KeyModifiers::NONE,
-        )
-        .unwrap();
+        // Attaching via the action still mounts the capsule & focuses composer.
+        app.handle_action(Action::AiAttachSuggestedContext).unwrap();
         assert_eq!(app.agent().attached_contexts.len(), 1);
         assert!(app.ai_input_focused);
         assert!(app.pending_context_suggestion().is_none());

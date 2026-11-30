@@ -320,7 +320,7 @@ fn cancelling_a_turn_keeps_its_followup_available_for_editing() {
 
 #[test]
 #[ignore = "requires a built Teshi CLI and Python; set TESHI_SELF_TEST_BIN"]
-fn refined_dock_keeps_model_controls_metrics_and_narrow_composers_accessible() {
+fn refined_dock_keeps_model_controls_and_narrow_composers_accessible() {
     let root = tempfile::tempdir().unwrap();
     let terminal = launch(root.path());
     terminal.expect_text("Model Quality", true, 10000).unwrap();
@@ -330,10 +330,6 @@ fn refined_dock_keeps_model_controls_metrics_and_narrow_composers_accessible() {
     terminal.expect_text("Model Fast", true, 10000).unwrap();
     let screen = terminal.screen().unwrap();
     let lines: Vec<_> = screen.lines().collect();
-    let metadata = lines
-        .iter()
-        .position(|line| line.contains("ctx unknown"))
-        .unwrap();
     let toolbar = lines
         .iter()
         .position(|line| line.contains("Model Fast"))
@@ -343,21 +339,19 @@ fn refined_dock_keeps_model_controls_metrics_and_narrow_composers_accessible() {
         .position(|line| line.contains("Send ↵"))
         .unwrap();
     assert_eq!(
-        metadata + 2,
-        send,
-        "metrics sit above the border, not on it: {screen}"
-    );
-    assert_eq!(
         send + 2,
         toolbar,
         "model controls sit cleanly below the composer: {screen}"
     );
-    assert!(!lines[send - 1].contains("ctx"), "{screen}");
+    assert!(
+        !screen.contains("ctx"),
+        "composer must omit context metrics: {screen}"
+    );
     capture(&terminal, "refined-config-and-input");
     for width in [150, 88, 48, 32, 110] {
         terminal.resize(width, 32).unwrap();
         terminal.expect_text("Chats", width >= 90, 10000).unwrap();
-        terminal.expect_text("ctx", true, 10000).unwrap();
+        terminal.expect_text("ctx", false, 10000).unwrap();
         terminal.expect_text("Send ↵", true, 10000).unwrap();
         capture(&terminal, &format!("refined-width-{width}"));
     }

@@ -241,6 +241,9 @@ pub struct SidebarWorkspaceState {
     pub settled_expanded: bool,
     #[serde(default)]
     pub explore_details_collapsed: bool,
+    /// Test Points FE requirement sidebar collapsed for this project.
+    #[serde(default)]
+    pub test_points_fe_collapsed: bool,
 }
 
 impl SidebarWorkspaceState {
@@ -318,6 +321,7 @@ mod tests {
                 sidebar_collapsed: false,
                 settled_expanded: true,
                 explore_details_collapsed: true,
+                test_points_fe_collapsed: true,
             };
             super::SidebarWorkspaceState::save_for_project(proj_a.path(), &state_a).unwrap();
 

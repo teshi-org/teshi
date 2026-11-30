@@ -268,6 +268,16 @@ pub enum Action {
     TpRunTestPoint,
     /// Toggle fullscreen 2D MindMap canvas vs 72/28 Inspector split (`z`).
     TpToggleFullscreen,
+    /// Select an FE requirement sidebar row by index.
+    TpSelectFe(usize),
+    /// Start typing into the FE requirement search box (`/`).
+    TpFeSearchStart,
+    /// Keep the FE search query and leave input mode (`Enter` / `✓`).
+    TpFeSearchConfirm,
+    /// Clear the FE search query (`Esc` / `✗`).
+    TpFeSearchClear,
+    /// Show or hide the FE requirement sidebar (`b`).
+    TpToggleFeSidebar,
     /// Confirm a pending model/session deletion.
     DeleteConfirm,
     /// Cancel a pending model/session deletion.
@@ -1824,6 +1834,46 @@ impl Action {
                     _ => None,
                 };
             }
+            if context.test_points_focus == TestPointsFocus::FeList {
+                return match (event.code, event.modifiers) {
+                    (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
+                    (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
+                    (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => {
+                        Some(Self::FocusPrevColumn)
+                    }
+                    (KeyCode::Right, _)
+                    | (KeyCode::Char('l'), KeyModifiers::NONE)
+                    | (KeyCode::Enter, _) => Some(Self::FocusNextColumn),
+                    (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                        Some(Self::MoveUp)
+                    }
+                    (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                        Some(Self::MoveDown)
+                    }
+                    (KeyCode::Char('/'), KeyModifiers::NONE) => Some(Self::TpFeSearchStart),
+                    (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::TpToggleFeSidebar),
+                    (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::TpReviewFilter),
+                    (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::TpToggleFullscreen),
+                    (KeyCode::Char('1'), KeyModifiers::NONE) => {
+                        Some(Self::SelectTab(MainTab::Explore))
+                    }
+                    (KeyCode::Char('2'), KeyModifiers::NONE) => {
+                        Some(Self::SelectTab(MainTab::MindMap))
+                    }
+                    (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                    (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                        Some(Self::SelectTab(MainTab::Requirements))
+                    }
+                    (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                        Some(Self::SelectTab(MainTab::TestPoints))
+                    }
+                    (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
+                    (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
+                    (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
+                    (KeyCode::Esc, _) => Some(Self::ClearInputState),
+                    _ => None,
+                };
+            }
             return match (event.code, event.modifiers) {
                 (KeyCode::Home, _) if context.test_points_focus == TestPointsFocus::Details => {
                     Some(Self::MoveHome)
@@ -1833,6 +1883,7 @@ impl Action {
                 }
                 (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
                 (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
+                (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::TpToggleFeSidebar),
                 (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE)
                     if context.test_points_focus == TestPointsFocus::Excerpts =>
                 {
@@ -4723,5 +4774,79 @@ mod tests {
                 Some(Action::PageDown)
             );
         }
+    }
+
+    #[test]
+    fn test_points_fe_sidebar_bindings_stay_scoped_to_the_focused_list() {
+        let fe_list = KeyContext {
+            active_tab: MainTab::TestPoints,
+            test_points_focus: TestPointsFocus::FeList,
+            ..requirements_tree_context()
+        };
+        let key = |code: KeyCode, modifiers: KeyModifiers| {
+            Action::from_key_event(KeyEvent::new(code, modifiers), fe_list)
+        };
+        assert_eq!(
+            key(KeyCode::Char('/'), KeyModifiers::NONE),
+            Some(Action::TpFeSearchStart)
+        );
+        assert_eq!(
+            key(KeyCode::Char('b'), KeyModifiers::NONE),
+            Some(Action::TpToggleFeSidebar)
+        );
+        assert_eq!(
+            key(KeyCode::Left, KeyModifiers::NONE),
+            Some(Action::FocusPrevColumn)
+        );
+        assert_eq!(
+            key(KeyCode::Char('l'), KeyModifiers::NONE),
+            Some(Action::FocusNextColumn)
+        );
+        assert_eq!(
+            key(KeyCode::Enter, KeyModifiers::NONE),
+            Some(Action::FocusNextColumn)
+        );
+        assert_eq!(
+            key(KeyCode::Char('j'), KeyModifiers::NONE),
+            Some(Action::MoveDown)
+        );
+        assert_eq!(
+            key(KeyCode::Home, KeyModifiers::NONE),
+            Some(Action::NavigateFirst)
+        );
+        assert_eq!(
+            key(KeyCode::End, KeyModifiers::NONE),
+            Some(Action::NavigateLast)
+        );
+        assert_eq!(key(KeyCode::Char('d'), KeyModifiers::NONE), None);
+        assert_eq!(key(KeyCode::Delete, KeyModifiers::NONE), None);
+        assert_eq!(key(KeyCode::Char('i'), KeyModifiers::NONE), None);
+        assert_eq!(key(KeyCode::Char('e'), KeyModifiers::NONE), None);
+        assert_eq!(key(KeyCode::Char('a'), KeyModifiers::NONE), None);
+
+        let tree = KeyContext {
+            test_points_focus: TestPointsFocus::Tree,
+            ..fe_list
+        };
+        let tree_key = |code: KeyCode, modifiers: KeyModifiers| {
+            Action::from_key_event(KeyEvent::new(code, modifiers), tree)
+        };
+        assert_eq!(
+            tree_key(KeyCode::Char('d'), KeyModifiers::NONE),
+            Some(Action::TpDeleteNode)
+        );
+        assert_eq!(
+            tree_key(KeyCode::Enter, KeyModifiers::NONE),
+            Some(Action::TpInlineEdit)
+        );
+        assert_ne!(
+            tree_key(KeyCode::Char('/'), KeyModifiers::NONE),
+            Some(Action::TpFeSearchStart)
+        );
+        assert_eq!(
+            tree_key(KeyCode::Char('b'), KeyModifiers::NONE),
+            Some(Action::TpToggleFeSidebar),
+            "the sidebar toggle works from any Test Points pane"
+        );
     }
 }

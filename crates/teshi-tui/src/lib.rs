@@ -31,6 +31,7 @@ mod lazy_features;
 mod llm;
 pub mod markdown;
 mod mindmap;
+mod osc52;
 mod profiles;
 mod project_context;
 mod prompt_history;
@@ -519,6 +520,9 @@ pub fn run() -> Result<()> {
                     if app.handle_requirement_search_key(key_event) {
                         continue;
                     }
+                    if app.handle_test_points_fe_search_key(key_event) {
+                        continue;
+                    }
                     if app.handle_ai_sidebar_search_key(key_event) {
                         continue;
                     }
@@ -649,6 +653,14 @@ pub fn run() -> Result<()> {
                                 _ => {}
                             }
                         }
+                    }
+                }
+                Event::Paste(text)
+                    if app.active_tab == crate::app::MainTab::TestPoints
+                        && app.test_points_ui.fe_search_active =>
+                {
+                    for ch in text.chars().filter(|ch| !ch.is_control()) {
+                        app.test_points_ui.fe_search.insert(ch);
                     }
                 }
                 Event::Paste(text)

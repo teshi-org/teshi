@@ -97,17 +97,6 @@ impl OutputRate {
         }
     }
 
-    /// Recent approximate tokens per second, hidden after two seconds without text.
-    pub fn per_second(&self, now: Instant) -> Option<f64> {
-        let last = self.samples.back()?.0;
-        if now.saturating_duration_since(last) > Duration::from_secs(2) {
-            return None;
-        }
-        let first = self.samples.front()?.0;
-        let seconds = now.saturating_duration_since(first).as_secs_f64().max(0.5);
-        Some(self.samples.iter().map(|(_, n)| n).sum::<f64>() / seconds)
-    }
-
     /// A new turn or tool execution starts a fresh measurement window.
     pub fn clear(&mut self) {
         self.samples.clear();
@@ -419,17 +408,15 @@ mod tests {
     }
 
     #[test]
-    fn rate_is_bounded_unicode_aware_and_expires() {
+    fn rate_is_bounded_and_unicode_aware() {
         let mut rate = OutputRate::default();
         let start = Instant::now();
         rate.record("abcd中文", start);
-        assert_eq!(rate.per_second(start + Duration::from_secs(1)), Some(3.0));
-        assert_eq!(rate.per_second(start + Duration::from_secs(3)), None);
         for n in 0..1000 {
             rate.record("a", start + Duration::from_millis(n * 10));
         }
         assert!(rate.samples.len() <= 31);
         rate.clear();
-        assert_eq!(rate.per_second(start), None);
+        assert!(rate.samples.is_empty());
     }
 }

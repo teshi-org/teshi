@@ -17,19 +17,9 @@ fn capture(terminal: &Terminal, name: &str) {
     }
 }
 
-fn timer_line(terminal: &Terminal) -> String {
-    terminal
-        .screen()
-        .unwrap()
-        .lines()
-        .find(|line| line.contains("ctx unknown"))
-        .unwrap()
-        .to_owned()
-}
-
 #[test]
 #[ignore = "requires a built Teshi CLI and Python; set TESHI_SELF_TEST_BIN"]
-fn elapsed_time_advances_through_acp_tool_activity_and_remains_after_completion() {
+fn acp_tool_activity_advances_and_completion_is_indicated() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     fs::create_dir(&project).unwrap();
@@ -96,7 +86,7 @@ fn elapsed_time_advances_through_acp_tool_activity_and_remains_after_completion(
     .unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
     terminal.key("3").unwrap();
-    terminal.expect_text("ctx unknown", true, 10000).unwrap();
+    terminal.expect_text("Send ↵", true, 10000).unwrap();
     terminal.key("Enter").unwrap();
     terminal.write("Inspect the project").unwrap();
     terminal.key("Enter").unwrap();
@@ -104,10 +94,6 @@ fn elapsed_time_advances_through_acp_tool_activity_and_remains_after_completion(
         .expect_text("I will inspect the project", true, 15000)
         .unwrap();
     let screen = terminal.screen().unwrap();
-    let metrics = screen
-        .lines()
-        .find(|line| line.contains("ctx unknown"))
-        .unwrap_or_else(|| panic!("metrics must appear in the composer meta strip: {screen}"));
     let controls = screen
         .lines()
         .find(|line| line.contains("ACP") && line.contains("Settings"))
@@ -115,14 +101,10 @@ fn elapsed_time_advances_through_acp_tool_activity_and_remains_after_completion(
             panic!("configuration controls must appear in the composer toolbar: {screen}")
         });
     assert!(
-        !metrics.contains("thinking") && !controls.contains("thinking"),
+        !controls.contains("thinking"),
         "progress already has its transcript row: {screen}"
     );
-    let initial = timer_line(&terminal);
     capture(&terminal, "elapsed-initial");
-    std::thread::sleep(Duration::from_millis(2200));
-    let running = timer_line(&terminal);
-    assert_ne!(initial, running, "elapsed display did not advance");
     fs::write(gate.with_extension("tools"), "continue").unwrap();
     terminal.expect_text("Read project", true, 15000).unwrap();
     terminal
@@ -154,19 +136,12 @@ fn elapsed_time_advances_through_acp_tool_activity_and_remains_after_completion(
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    let completed = timer_line(&terminal);
     capture(&terminal, "elapsed-completed");
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        timer_line(&terminal),
-        completed,
-        "elapsed display changed after completion"
-    );
 }
 
 #[test]
 #[ignore = "requires a built Teshi CLI; set TESHI_SELF_TEST_BIN"]
-fn reported_context_usage_above_threshold_is_visible() {
+fn native_context_usage_stays_hidden_after_response() {
     use std::io::{Read, Write};
     use std::sync::{
         Arc,
@@ -307,7 +282,7 @@ fn reported_context_usage_above_threshold_is_visible() {
     terminal
         .expect_text("Usage fixture reply", true, 15000)
         .unwrap();
-    terminal.expect_text("ctx 701/1000 !", true, 15000).unwrap();
+    terminal.expect_text("ctx", false, 15000).unwrap();
     capture(&terminal, "reported-context-warning");
     server.join().unwrap();
     assert_eq!(requests.load(Ordering::SeqCst), 1);
