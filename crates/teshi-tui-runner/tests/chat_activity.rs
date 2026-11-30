@@ -117,7 +117,7 @@ fn live_thinking_speed_inline_wait_and_independent_process_folding() {
     capture(&terminal, "waiting");
     gate(root.path(), "thinking");
     terminal.expect_text("Thinking:", true, 10000).unwrap();
-    terminal.expect_text("tok/s", true, 10000).unwrap();
+    terminal.expect_text("tok/s", false, 10000).unwrap();
     let screen = terminal.screen().unwrap();
     assert_eq!(
         screen
@@ -403,7 +403,8 @@ fn native_streaming_keeps_the_composer_active_and_sends_the_next_turn_once() {
     terminal
         .expect_text("NATIVE_REASONING", true, 10000)
         .unwrap();
-    terminal.expect_text("tok/s", true, 10000).unwrap();
+    terminal.expect_text("Queue ↵", true, 10000).unwrap();
+    terminal.expect_text("tok/s", false, 10000).unwrap();
     terminal.write("NATIVE_QUEUED_PROMPT").unwrap();
     terminal.click_text("Queue ↵", 10000).unwrap();
     terminal.expect_text("Queued 1:", true, 10000).unwrap();

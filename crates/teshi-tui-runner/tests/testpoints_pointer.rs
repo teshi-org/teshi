@@ -252,24 +252,24 @@ fn pane(screen: &str, start: usize, end: usize) -> String {
         .join("\n")
 }
 
-/// Column where the right-hand stack starts, measured from the rendered pane
-/// borders so the assertions follow the layout instead of a fixed geometry.
-fn right_column(screen: &str) -> usize {
+/// Column offsets where each top-level bordered pane starts.
+fn pane_columns(screen: &str) -> Vec<usize> {
     let Some(line) = screen
         .lines()
         .find(|line| line.chars().filter(|&character| character == '╭').count() > 1)
     else {
-        return 0;
+        return Vec::new();
     };
-    let mut boxes = line
-        .char_indices()
+    line.char_indices()
         .filter(|(_, character)| *character == '╭')
-        .map(|(byte, _)| byte);
-    boxes.next();
-    boxes
-        .next()
-        .map(|byte| line[..byte].chars().count())
-        .unwrap_or(0)
+        .map(|(byte, _)| line[..byte].chars().count())
+        .collect()
+}
+
+/// Column where the right-hand Inspector stack starts, measured from the rendered
+/// pane borders so assertions follow 2-pane and 3-pane (with FE sidebar) layouts.
+fn right_column(screen: &str) -> usize {
+    pane_columns(screen).last().copied().unwrap_or(0)
 }
 
 fn region(screen: &str, x0: usize, x1: usize, y0: usize, y1: usize) -> String {
@@ -315,7 +315,10 @@ fn testpoint_tree_pointer_and_three_pane_wheels_keep_independent_context() {
     let fixture = Fixture::new("tree-wheel", 150, 30);
     let terminal = fixture.launch();
     let before = terminal.screen().unwrap();
-    let right = right_column(&before);
+    let cols = pane_columns(&before);
+    assert!(cols.len() >= 2, "{before}");
+    let canvas_col = if cols.len() >= 3 { cols[1] } else { cols[0] };
+    let inspector_col = *cols.last().unwrap();
     let width = before.lines().next().map_or(0, |line| line.chars().count());
     let body = (3, before.lines().count().saturating_sub(1));
     let wheel = |column: usize, row: usize| {
@@ -323,37 +326,51 @@ fn testpoint_tree_pointer_and_three_pane_wheels_keep_independent_context() {
             .scroll_at(column as u16, row as u16, false, false)
             .unwrap()
     };
-    // Wheel on the right Inspector pane leaves the 2D MindMap canvas untouched.
-    wheel(right + 5, 8);
+    // Wheel on the right Inspector pane leaves the FE sidebar and 2D MindMap canvas untouched.
+    wheel(inspector_col + 5, 8);
     fixture.capture(&terminal, "inspector-wheel");
     let inspector = terminal.screen().unwrap();
     assert_eq!(
-        region(&before, 0, right, body.0, body.1),
-        region(&inspector, 0, right, body.0, body.1)
+        region(&before, 0, inspector_col, body.0, body.1),
+        region(&inspector, 0, inspector_col, body.0, body.1)
     );
     assert_ne!(
-        region(&before, right, width, body.0, body.1),
-        region(&inspector, right, width, body.0, body.1)
+        region(&before, inspector_col, width, body.0, body.1),
+        region(&inspector, inspector_col, width, body.0, body.1)
     );
-    // Wheel on the 2D MindMap canvas scrolls it while leaving the Inspector untouched.
+    // Wheel on the 2D MindMap canvas scrolls it while leaving the FE sidebar and Inspector untouched.
     for _ in 0..8 {
-        wheel(10, 8);
+        wheel(canvas_col + 5, 8);
     }
     fixture.capture(&terminal, "canvas-wheel");
     let canvas = terminal.screen().unwrap();
+    if cols.len() >= 3 {
+        assert_eq!(
+            region(&inspector, 0, canvas_col, body.0, body.1),
+            region(&canvas, 0, canvas_col, body.0, body.1)
+        );
+    }
     assert_eq!(
-        region(&inspector, right, width, body.0, body.1),
-        region(&canvas, right, width, body.0, body.1)
+        region(&inspector, inspector_col, width, body.0, body.1),
+        region(&canvas, inspector_col, width, body.0, body.1)
     );
     assert_ne!(
-        region(&inspector, 0, right, body.0, body.1),
-        region(&canvas, 0, right, body.0, body.1)
+        region(&inspector, canvas_col, inspector_col, body.0, body.1),
+        region(&canvas, canvas_col, inspector_col, body.0, body.1)
     );
     for _ in 0..20 {
-        if terminal.screen().unwrap().contains("POINT_08") {
+        if region(
+            &terminal.screen().unwrap(),
+            canvas_col,
+            inspector_col,
+            body.0,
+            body.1,
+        )
+        .contains("POINT_08")
+        {
             break;
         }
-        wheel(10, 8);
+        wheel(canvas_col + 5, 8);
     }
     terminal.click_text("POINT_08", 1000).unwrap();
     fixture.wait(&terminal, "tree-row-selected", || {
@@ -502,18 +519,35 @@ fn testpoint_excerpt_and_realized_scenario_rows_select_before_navigation() {
     let fixture = Fixture::new("excerpt-scenario", 150, 30);
     let terminal = fixture.launch();
     terminal.resize(95, 24).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    let resized = terminal.screen().unwrap();
-    let inspector_x = (right_column(&resized) + 5) as u16;
+    let resized = terminal
+        .expect_screen("resized 3-pane layout", 2000, |screen| {
+            screen
+                .lines()
+                .next()
+                .is_some_and(|line| line.chars().count() == 95)
+                && pane_columns(screen).len() >= 2
+        })
+        .unwrap();
+    let inspector_col = right_column(&resized);
+    let inspector_x = (inspector_col + 5) as u16;
     for _ in 0..30 {
-        if terminal.screen().unwrap().contains("SOURCE_05") {
+        if region(&terminal.screen().unwrap(), inspector_col, 95, 0, 24).contains("SOURCE_05") {
             break;
         }
         terminal.scroll_at(inspector_x, 10, false, false).unwrap();
         std::thread::sleep(Duration::from_millis(50));
     }
     fixture.capture(&terminal, "three-pane-resized-and-excerpts-scrolled");
-    terminal.click_text("SOURCE_05", 1000).unwrap();
+    terminal
+        .click_where("Inspector SOURCE_05", 1000, |screen| {
+            screen.lines().enumerate().find_map(|(row, line)| {
+                let rest: String = line.chars().skip(inspector_col).collect();
+                let offset = rest.find("SOURCE_05")?;
+                let col = inspector_col + rest[..offset].chars().count();
+                Some((row + 1, col + 1))
+            })
+        })
+        .unwrap();
     fixture.capture(&terminal, "excerpt-selected");
     terminal.key("Enter").unwrap();
     fixture.wait(&terminal, "excerpt-opened", || {
