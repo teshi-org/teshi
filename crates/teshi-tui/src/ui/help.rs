@@ -584,9 +584,20 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Ctrl+O` | 打开全屏草稿编辑器 |
 | `Esc` | 返回浏览模式 |
 
+## ACP 权限提示
+
+当 ACP Agent 请求权限时：
+
+| 快捷键 | 作用 |
+|---|---|
+| `Enter` | 提交当前高亮选项（仅本次） |
+| `w` | 记住允许（当前工作区或文件夹） |
+| `Esc` | 拒绝 |
+| `j/k` / 方向键 | 移动高亮 |
+
 ## 常用斜杠命令
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
         (3, EffectiveUiLocale::En) => {
@@ -621,9 +632,20 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `Ctrl+O` | Open fullscreen draft editor |
 | `Esc` | Return to Normal mode |
 
+## ACP Permission Prompt
+
+When an ACP agent asks for permission:
+
+| Key | Action |
+|---|---|
+| `Enter` | Submit the highlighted option (this time only) |
+| `w` | Remember allow for this workspace or folder |
+| `Esc` | Reject |
+| `j/k` / arrows | Move the highlight |
+
 ## Popular Slash Commands
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
         (4, EffectiveUiLocale::ZhCn) => {

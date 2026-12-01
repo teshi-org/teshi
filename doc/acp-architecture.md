@@ -48,6 +48,8 @@ ACP `session/request_permission` is mapped to Teshi approval policy:
 - Auto: chooses the least-permissive supplied allow option, preferring allow-once.
 - Bypass: chooses the broad supplied allow option, preferring allow-always.
 
+In Manual mode the TUI offers Allow once, Remember (`w`), and Reject. Remembered grants live in `<app_data>/approvals.json`, scoped to a workspace or standalone folder, and later prompts in that scope are auto-answered with the least-permissive allowing option. `teshi approval list|clear` inspects or forgets those grants. Grants do not change the in-process Manual/Auto/Bypass policy.
+
 Teshi never fabricates an option. If no safe allowing option exists, it rejects with a protocol error. These ACP permissions are independent from Teshi's human test-point review gate.
 
 ## Turn cancellation

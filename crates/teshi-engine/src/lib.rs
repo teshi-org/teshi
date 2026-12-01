@@ -2,6 +2,7 @@
 
 mod api_dispatch;
 mod app_data;
+pub mod approvals;
 mod authoring;
 pub use authoring::organization;
 mod browser_agent;

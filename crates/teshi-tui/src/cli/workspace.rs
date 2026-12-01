@@ -206,6 +206,80 @@ fn execute_workspace_command(action: &WorkspaceCommand, root: &Path) -> Result<S
             }
             Ok(render_show(workspace))
         }
+        WorkspaceCommand::Rename {
+            workspace: reference,
+            new_name,
+            json,
+        } => {
+            let workspace = workspace::rename_workspace(root, reference, new_name, None)?;
+            if *json {
+                return Ok(workspace_envelope(&workspace));
+            }
+            Ok(format!(
+                "Renamed workspace {} ({})",
+                workspace.name, workspace.id
+            ))
+        }
+        WorkspaceCommand::Delete {
+            workspace: reference,
+            json,
+        } => {
+            let workspace = workspace::delete_workspace(root, reference, None)?;
+            if *json {
+                return Ok(workspace_envelope(&workspace));
+            }
+            Ok(format!(
+                "Deleted workspace {} ({}); member directories were kept",
+                workspace.name, workspace.id
+            ))
+        }
+        WorkspaceCommand::AddRef {
+            path,
+            workspace: reference,
+            label,
+            json,
+        } => {
+            let workspace = workspace::add_reference_dir(
+                root,
+                reference.as_deref(),
+                path,
+                label.as_deref(),
+                None,
+            )?;
+            if *json {
+                return Ok(workspace_envelope(&workspace));
+            }
+            let added = workspace
+                .reference_dirs
+                .last()
+                .map(|reference| {
+                    format!(
+                        "{} ({})",
+                        reference.display_label(),
+                        reference.path.display()
+                    )
+                })
+                .unwrap_or_else(|| path.display().to_string());
+            Ok(format!(
+                "Added reference {added} to workspace {} ({})",
+                workspace.name, workspace.id
+            ))
+        }
+        WorkspaceCommand::RemoveRef {
+            path_or_label,
+            workspace: reference,
+            json,
+        } => {
+            let workspace =
+                workspace::remove_reference_dir(root, reference.as_deref(), path_or_label, None)?;
+            if *json {
+                return Ok(workspace_envelope(&workspace));
+            }
+            Ok(format!(
+                "Removed reference '{path_or_label}' from workspace {} ({})",
+                workspace.name, workspace.id
+            ))
+        }
     }
 }
 
@@ -288,10 +362,13 @@ fn with_rollback<T>(
 
 fn ensure_name_available(registry: &WorkspaceRegistry, name: &str) -> Result<()> {
     let name = name.trim();
+    if workspace::is_reserved_workspace_name(name) {
+        bail!("'{name}' is a reserved workspace name");
+    }
     if registry
         .workspaces
         .iter()
-        .any(|workspace| workspace.name == name)
+        .any(|workspace| workspace.name.eq_ignore_ascii_case(name))
     {
         bail!("workspace '{name}' already exists");
     }
@@ -313,8 +390,7 @@ fn ensure_unclaimed(registry: &WorkspaceRegistry, dir: &Path) -> Result<()> {
 fn ensure_attach_target(registry: &WorkspaceRegistry, reference: Option<&str>) -> Result<()> {
     match reference.map(str::trim).filter(|value| !value.is_empty()) {
         Some(reference) => {
-            workspace::find_workspace(registry, reference)
-                .with_context(|| format!("unknown workspace '{reference}'"))?;
+            workspace::resolve_workspace_ref(registry, reference)?;
         }
         None if registry.workspaces.len() == 1 => {}
         None if registry.workspaces.is_empty() => bail!(
@@ -358,8 +434,8 @@ fn select_workspace<'a>(
     reference: Option<&str>,
 ) -> Result<&'a Workspace> {
     match reference.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(reference) => workspace::find_workspace(registry, reference)
-            .with_context(|| format!("unknown workspace '{reference}'")),
+        Some(reference) => workspace::resolve_workspace_ref(registry, reference)
+            .map_err(|error| anyhow::anyhow!("{error}")),
         None => {
             let cwd = std::env::current_dir().context("resolve current directory")?;
             if let Some(workspace) = workspace::workspace_for_path(registry, &cwd) {
@@ -377,7 +453,22 @@ fn select_workspace<'a>(
 }
 
 fn workspace_envelope(workspace: &Workspace) -> String {
-    serde_json::json!({"ok": true, "workspace": workspace}).to_string()
+    let resolved = workspace::resolve_workspace_paths(workspace);
+    serde_json::json!({
+        "ok": true,
+        "workspace": workspace,
+        "missing_members": resolved
+            .missing_members
+            .iter()
+            .map(|member| member.path.display().to_string())
+            .collect::<Vec<_>>(),
+        "missing_refs": resolved
+            .missing_refs
+            .iter()
+            .map(|reference| reference.path.display().to_string())
+            .collect::<Vec<_>>(),
+    })
+    .to_string()
 }
 
 fn reports_json(reports: &[(String, InitReport)]) -> serde_json::Value {
@@ -422,36 +513,92 @@ fn render_list(registry: &WorkspaceRegistry, root: &Path) -> String {
         .workspaces
         .iter()
         .map(|workspace| {
+            let resolved = workspace::resolve_workspace_paths(workspace);
             let members: Vec<String> = workspace
                 .members
                 .iter()
-                .map(|member| format!("{}={}", member.name, member.path.display()))
+                .map(|member| {
+                    let missing = resolved
+                        .missing_members
+                        .iter()
+                        .any(|missing| missing.path == member.path);
+                    format!(
+                        "{}={}{}",
+                        member.name,
+                        member.path.display(),
+                        if missing { " [MISSING]" } else { "" }
+                    )
+                })
                 .collect();
-            format!(
+            let refs: Vec<String> = workspace
+                .reference_dirs
+                .iter()
+                .map(|reference| {
+                    let missing = resolved
+                        .missing_refs
+                        .iter()
+                        .any(|missing| missing.path == reference.path);
+                    format!(
+                        "{}={}{}",
+                        reference.display_label(),
+                        reference.path.display(),
+                        if missing { " [MISSING]" } else { "" }
+                    )
+                })
+                .collect();
+            let mut line = format!(
                 "{}\t{}\t{} member(s): {}",
                 workspace.id,
                 workspace.name,
                 workspace.members.len(),
                 members.join(", ")
-            )
+            );
+            if !refs.is_empty() {
+                line.push_str(&format!("\t{} ref(s): {}", refs.len(), refs.join(", ")));
+            }
+            line
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
 fn render_show(workspace: &Workspace) -> String {
+    let resolved = workspace::resolve_workspace_paths(workspace);
     let mut lines = vec![
         format!("{} ({})", workspace.name, workspace.id),
         format!("  port base {}", workspace.port_base),
+        format!("  revision {}", workspace.revision),
     ];
     for member in &workspace.members {
+        let missing = resolved
+            .missing_members
+            .iter()
+            .any(|missing| missing.path == member.path);
         lines.push(format!(
-            "  slot {}\t{}\t{}\t{}",
+            "  slot {}\t{}\t{}\t{}{}",
             member.slot,
             member.name,
             member.branch.as_deref().unwrap_or("-"),
-            member.path.display()
+            member.path.display(),
+            if missing { "\tMISSING" } else { "" }
         ));
+    }
+    if workspace.reference_dirs.is_empty() {
+        lines.push("  no reference directories".to_owned());
+    } else {
+        lines.push("  reference directories:".to_owned());
+        for reference in &workspace.reference_dirs {
+            let missing = resolved
+                .missing_refs
+                .iter()
+                .any(|missing| missing.path == reference.path);
+            lines.push(format!(
+                "  ref\t{}\t{}{}",
+                reference.display_label(),
+                reference.path.display(),
+                if missing { "\tMISSING" } else { "" }
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -860,5 +1007,98 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("unknown workspace"), "{error}");
+    }
+
+    #[test]
+    fn renames_and_deletes_a_workspace_without_removing_members() {
+        let root = tempfile::tempdir().unwrap();
+        let first = dir(root.path(), "alpha");
+        run(root.path(), new_command("demo", vec![first.clone()])).unwrap();
+
+        let renamed = run(
+            root.path(),
+            WorkspaceCommand::Rename {
+                workspace: "demo".to_owned(),
+                new_name: "renamed".to_owned(),
+                json: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(json(&renamed)["workspace"]["name"], "renamed");
+
+        let deleted = run(
+            root.path(),
+            WorkspaceCommand::Delete {
+                workspace: "renamed".to_owned(),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            deleted.contains("member directories were kept"),
+            "{deleted}"
+        );
+        assert!(first.is_dir());
+        let listed = json(&run(root.path(), WorkspaceCommand::List { json: true }).unwrap());
+        assert!(listed["workspaces"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn add_ref_and_remove_ref_round_trip_with_missing_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dir(root.path(), "alpha");
+        let docs = dir(root.path(), "docs");
+        run(root.path(), new_command("demo", vec![member])).unwrap();
+
+        let added = run(
+            root.path(),
+            WorkspaceCommand::AddRef {
+                path: docs.clone(),
+                workspace: Some("demo".to_owned()),
+                label: Some("specs".to_owned()),
+                json: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            json(&added)["workspace"]["reference_dirs"][0]["label"],
+            "specs"
+        );
+
+        std::fs::remove_dir_all(&docs).unwrap();
+        let shown = run(
+            root.path(),
+            WorkspaceCommand::Show {
+                workspace: Some("demo".to_owned()),
+                json: false,
+            },
+        )
+        .unwrap();
+        assert!(shown.contains("MISSING"), "{shown}");
+        assert!(shown.contains("specs"), "{shown}");
+
+        let removed = run(
+            root.path(),
+            WorkspaceCommand::RemoveRef {
+                path_or_label: "specs".to_owned(),
+                workspace: None,
+                json: true,
+            },
+        )
+        .unwrap();
+        let removed = json(&removed);
+        let refs = removed["workspace"].get("reference_dirs");
+        assert!(
+            refs.is_none() || refs.and_then(Value::as_array).is_some_and(Vec::is_empty),
+            "{removed}"
+        );
+    }
+
+    #[test]
+    fn reserved_workspace_name_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let first = dir(root.path(), "alpha");
+        let error = run(root.path(), new_command("Unspecified", vec![first])).unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error}");
     }
 }

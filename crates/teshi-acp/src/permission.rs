@@ -49,6 +49,7 @@ impl PermissionPolicy {
 
 fn choose_allow(options: &[PermissionOption], broad: bool) -> AcpResult<PermissionDecision> {
     let mut once = None;
+    let mut generic_allow = None;
     let mut always = None;
     for o in options {
         let text = format!(
@@ -61,17 +62,18 @@ fn choose_allow(options: &[PermissionOption], broad: bool) -> AcpResult<Permissi
         if text.contains("reject") || text.contains("deny") {
             continue;
         }
-        if text.contains("always") {
-            always = Some(o.id.clone());
-        }
-        if text.contains("once") || text.contains("allow") {
+        if text.contains("once") {
             once.get_or_insert_with(|| o.id.clone());
+        } else if text.contains("always") {
+            always = Some(o.id.clone());
+        } else if text.contains("allow") {
+            generic_allow.get_or_insert_with(|| o.id.clone());
         }
     }
     let selected = if broad {
-        always.or(once)
+        always.or(generic_allow).or(once)
     } else {
-        once.or(always)
+        once.or(generic_allow).or(always)
     };
     selected
         .map(|option_id| PermissionDecision::Selected { option_id })
@@ -116,6 +118,13 @@ mod tests {
             PermissionPolicy::Bypass.choose(&opts()).unwrap(),
             PermissionDecision::Selected {
                 option_id: "allow_always".into()
+            }
+        );
+        let reversed: Vec<_> = opts().into_iter().rev().collect();
+        assert_eq!(
+            PermissionPolicy::Auto.choose(&reversed).unwrap(),
+            PermissionDecision::Selected {
+                option_id: "allow_once".into()
             }
         );
     }

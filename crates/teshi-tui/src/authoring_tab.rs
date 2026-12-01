@@ -3110,6 +3110,7 @@ impl App {
                 self.project_switch.overlay,
                 crate::project_context::SwitchOverlay::None
             )
+            || self.workspace_panel.is_active()
         {
             return false;
         }

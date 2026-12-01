@@ -79,6 +79,8 @@ Read the family's help when the task needs it:
 | `record`, `generate`, `trace` | Recording, artifact generation, and trace inspection; discover supported subcommands and output paths. |
 | `mcp` | Expose local integrations when the user requests MCP setup. Existing CLI tasks need no transport migration. |
 | `auth` | Credential management; avoid printing credential values into task reports. |
+| `workspace` | Register and inspect grouped project directories; `list`/`show` and `add-ref`/`remove-ref` are the usual inspection and context-directory operations. |
+| `approval` | List or clear remembered ACP permission grants (`list`, `clear --workspace|--workdir|--all`). |
 
 In a source checkout, `doc/cli-usage.md` provides extended examples and `teshi.toml` configuration. Prefer the running executable's help when its interface differs.
 

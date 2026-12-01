@@ -47,6 +47,7 @@ mod theme;
 mod ui;
 mod version;
 mod web_review;
+mod workspace_panel;
 
 pub use app::{RequirementsTabSnapshot, requirements_tab_without_project};
 pub use version::{VersionInfo, version_display, version_info};
@@ -278,6 +279,9 @@ pub fn run() -> Result<()> {
         }
         Some(cli::Command::Workspace { action }) => {
             return cli::workspace::handle_workspace_command(&action);
+        }
+        Some(cli::Command::Approval { action }) => {
+            return cli::approval::handle_approval_command(&action);
         }
         Some(cli::Command::Tui {
             path,
@@ -511,6 +515,55 @@ pub fn run() -> Result<()> {
                         }
                         continue;
                     }
+                    // Rename / add-ref fields must accept j/k as text; the
+                    // overlay keymap otherwise treats them as list movement.
+                    if app.workspace_panel.is_form() {
+                        match (key_event.code, key_event.modifiers) {
+                            (KeyCode::Char('q' | 'Q'), modifiers)
+                                if modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                app.handle_action(Action::Quit)?;
+                            }
+                            (KeyCode::Esc, _) => {
+                                app.handle_action(Action::OverlayCancel)?;
+                            }
+                            (KeyCode::Enter, _) => {
+                                app.handle_action(Action::OverlayConfirm)?;
+                            }
+                            (KeyCode::Backspace, _) => {
+                                app.handle_action(Action::OverlayBackspace)?;
+                            }
+                            (KeyCode::Delete, _) => app.workspace_panel.delete_char(),
+                            (KeyCode::Left, _) => {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Left);
+                            }
+                            (KeyCode::Right, _) => {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Right);
+                            }
+                            (KeyCode::Home, _) => {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Home);
+                            }
+                            (KeyCode::End, _) => {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::End);
+                            }
+                            (KeyCode::Tab | KeyCode::BackTab, _) => {
+                                app.workspace_panel.focus_next_field();
+                            }
+                            (KeyCode::Char(ch), modifiers)
+                                if !ch.is_control()
+                                    && (modifiers.is_empty()
+                                        || modifiers == KeyModifiers::SHIFT) =>
+                            {
+                                app.workspace_panel.insert_char(ch);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if app.handle_feature_tag_key(key_event) {
                         continue;
                     }
@@ -571,7 +624,7 @@ pub fn run() -> Result<()> {
                             project_switch_active: !matches!(
                                 app.project_switch.overlay,
                                 crate::project_context::SwitchOverlay::None
-                            ),
+                            ) || app.workspace_panel.is_active(),
                             command_line_active: app.command_line.is_some(),
                             // Selection was already handled above for Ctrl+C.
                             has_copyable_selection: false,
@@ -594,6 +647,12 @@ pub fn run() -> Result<()> {
                 // The full-screen image viewer has no text input, and a paste
                 // must not edit the draft or document beneath it.
                 Event::Paste(_) if app.screenshot.visible => {}
+                Event::Paste(text) if app.workspace_panel.is_form() => {
+                    for ch in text.chars().filter(|ch| !ch.is_control()) {
+                        app.workspace_panel.insert_char(ch);
+                    }
+                }
+                Event::Paste(_) if app.workspace_panel.is_active() => {}
                 Event::Paste(text)
                     if app.active_tab == crate::app::MainTab::Explore
                         && app.feature_browser.searching =>

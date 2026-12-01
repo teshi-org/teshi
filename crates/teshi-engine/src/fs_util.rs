@@ -42,6 +42,65 @@ pub(crate) fn with_exclusive_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>)
     result
 }
 
+/// Like [`with_exclusive_lock`], but returns `Ok(None)` when the lock is busy.
+///
+/// Used for best-effort updates (for example `last_used_at`) that must not
+/// block TUI exit or a project switch.
+///
+/// # Errors
+///
+/// Returns an error when the lock file cannot be created or `f` fails after
+/// the lock is acquired. Contention is not an error.
+pub(crate) fn try_with_exclusive_lock<T>(
+    path: &Path,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    let lock_path = lock_file_path(path);
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .context("open lock file")?;
+    let mut lock = RwLock::new(lock_file);
+    let guard = match lock.try_write() {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error).context("acquire exclusive lock"),
+    };
+    let result = f();
+    drop(guard);
+    result.map(Some)
+}
+
+/// Runs `f` while holding a shared advisory lock for `path`.
+///
+/// # Errors
+///
+/// Returns an error when the lock file cannot be opened or locked, or when `f` fails.
+pub(crate) fn with_shared_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    let lock_path = lock_file_path(path);
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .context("open lock file")?;
+    let lock = RwLock::new(lock_file);
+    let _guard = lock.read().context("acquire shared lock")?;
+    let result = f();
+    drop(_guard);
+    result
+}
+
 /// Writes serializable JSON to `path` via temp file + rename without taking a lock.
 ///
 /// Callers that already hold [`with_exclusive_lock`] on `path` must use this

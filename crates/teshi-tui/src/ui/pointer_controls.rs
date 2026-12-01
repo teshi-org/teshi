@@ -39,6 +39,7 @@ impl ShelfKind {
 #[derive(Clone)]
 enum SidebarRow {
     Spacer,
+    GroupHeader(String),
     CardTop {
         target: CardTarget,
         selected: bool,
@@ -130,7 +131,7 @@ impl SidebarRow {
     fn card_target(&self) -> Option<&CardTarget> {
         match self {
             Self::CardTop { target, .. } | Self::CardBottom { target, .. } => Some(target),
-            Self::Spacer | Self::EmptyNotice(_) => None,
+            Self::Spacer | Self::GroupHeader(_) | Self::EmptyNotice(_) => None,
         }
     }
 }
@@ -159,33 +160,84 @@ fn parse_millis_timestamp(raw: &str) -> SystemTime {
         .unwrap_or_else(SystemTime::now)
 }
 
-fn build_section_card_rows(
+fn grouped_section_rows(
+    app: &App,
     indices: &[usize],
+    settled: bool,
+    workspace: Option<&teshi_engine::workspace::Workspace>,
+) -> (Vec<SidebarRow>, Option<usize>) {
+    let project_root = app.project.root_dir.clone();
+    let unspecified = crate::i18n::t("workspace.sidebar.unspecified");
+    let groups = crate::workspace_panel::group_sidebar_agents(
+        indices,
+        |idx| {
+            app.agents
+                .get(idx)
+                .and_then(|agent| agent.member_dir.clone())
+        },
+        &project_root,
+        workspace,
+        unspecified,
+    );
+    build_grouped_section_card_rows(&groups, app.selected_agent, settled)
+}
+
+fn max_grouped_rows_height(rows: &[SidebarRow], max_cards: usize) -> u16 {
+    if rows.is_empty() || max_cards == 0 {
+        return 0;
+    }
+    let mut cards = 0usize;
+    let mut height = 0usize;
+    for row in rows {
+        height += 1;
+        if matches!(row, SidebarRow::CardBottom { .. }) {
+            cards += 1;
+            if cards >= max_cards {
+                break;
+            }
+        }
+    }
+    height as u16
+}
+
+fn build_grouped_section_card_rows(
+    groups: &[crate::workspace_panel::SidebarGroup],
     selected_agent: usize,
     settled: bool,
 ) -> (Vec<SidebarRow>, Option<usize>) {
     let mut rows = Vec::new();
     let mut selected_start = None;
-    for (pos, &agent_idx) in indices.iter().enumerate() {
-        if pos > 0 {
-            rows.push(SidebarRow::Spacer);
+    let mut first_card = true;
+    for group in groups {
+        if !group.label.is_empty() {
+            if !rows.is_empty() {
+                rows.push(SidebarRow::Spacer);
+            }
+            rows.push(SidebarRow::GroupHeader(group.label.clone()));
+            first_card = true;
         }
-        let card_start = rows.len();
-        let selected = agent_idx == selected_agent;
-        if selected {
-            selected_start = Some(card_start);
+        for &agent_idx in &group.indices {
+            if !first_card {
+                rows.push(SidebarRow::Spacer);
+            }
+            first_card = false;
+            let card_start = rows.len();
+            let selected = agent_idx == selected_agent;
+            if selected {
+                selected_start = Some(card_start);
+            }
+            let target = CardTarget::OpenAgent(agent_idx);
+            rows.push(SidebarRow::CardTop {
+                target: target.clone(),
+                selected,
+                settled,
+            });
+            rows.push(SidebarRow::CardBottom {
+                target,
+                selected,
+                settled,
+            });
         }
-        let target = CardTarget::OpenAgent(agent_idx);
-        rows.push(SidebarRow::CardTop {
-            target: target.clone(),
-            selected,
-            settled,
-        });
-        rows.push(SidebarRow::CardBottom {
-            target,
-            selected,
-            settled,
-        });
     }
     (rows, selected_start)
 }
@@ -773,6 +825,12 @@ fn render_card_list_region(
         );
         let line = match row {
             SidebarRow::Spacer => Line::raw(""),
+            SidebarRow::GroupHeader(label) => Line::styled(
+                format!(" {label}"),
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::BOLD),
+            ),
             SidebarRow::CardTop {
                 target,
                 selected,
@@ -794,15 +852,6 @@ fn render_card_list_region(
     }
 
     scroll
-}
-
-fn max_cards_height(card_count: usize, max_cards: usize) -> u16 {
-    let shown = card_count.min(max_cards);
-    if shown == 0 {
-        0
-    } else {
-        (shown * 2 + shown - 1) as u16
-    }
 }
 
 /// Draw top search bar, upper Active history, bottom-docked Working (max 4) + Settled drawer, and bottom controls.
@@ -870,6 +919,7 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                 );
             } else {
                 let sections = app.agent_sidebar_sections();
+                let sidebar_workspace = app.sidebar_workspace();
                 let total_h = body_area.height;
                 let min_active_h = if sections.active.is_empty() {
                     0u16
@@ -878,12 +928,20 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                 };
 
                 // 1. Settled drawer is always anchored at the very bottom of body_area.
-                let settled_cards_desired =
+                let settled_grouped =
                     if app.ai_sidebar_settled_expanded && !sections.settled.is_empty() {
-                        max_cards_height(sections.settled.len(), MAX_SETTLED_VISIBLE_CARDS)
+                        Some(grouped_section_rows(
+                            app,
+                            &sections.settled,
+                            true,
+                            sidebar_workspace.as_ref(),
+                        ))
                     } else {
-                        0
+                        None
                     };
+                let settled_cards_desired = settled_grouped.as_ref().map_or(0, |(rows, _)| {
+                    max_grouped_rows_height(rows, MAX_SETTLED_VISIBLE_CARDS)
+                });
                 let settled_header_h = 1u16;
                 let max_for_dock = total_h.saturating_sub(min_active_h);
                 let settled_cards_h =
@@ -901,11 +959,19 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                 } else {
                     0u16
                 };
-                let working_cards_desired = if has_working && app.ai_sidebar_working_expanded {
-                    max_cards_height(sections.working.len(), MAX_WORKING_VISIBLE_CARDS)
+                let working_grouped = if has_working && app.ai_sidebar_working_expanded {
+                    Some(grouped_section_rows(
+                        app,
+                        &sections.working,
+                        false,
+                        sidebar_workspace.as_ref(),
+                    ))
                 } else {
-                    0
+                    None
                 };
+                let working_cards_desired = working_grouped.as_ref().map_or(0, |(rows, _)| {
+                    max_grouped_rows_height(rows, MAX_WORKING_VISIBLE_CARDS)
+                });
                 let working_cards_h =
                     working_cards_desired.min(avail_for_working.saturating_sub(working_header_h));
                 let working_total_h = working_header_h + working_cards_h;
@@ -920,8 +986,12 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                     let active_area =
                         Rect::new(body_area.x, body_area.y, body_area.width, active_h);
                     app.ai_sidebar_rect = Some(active_area);
-                    let (active_rows, active_selected) =
-                        build_section_card_rows(&sections.active, app.selected_agent, false);
+                    let (active_rows, active_selected) = grouped_section_rows(
+                        app,
+                        &sections.active,
+                        false,
+                        sidebar_workspace.as_ref(),
+                    );
                     app.ai_sidebar_scroll = render_card_list_region(
                         frame,
                         app,
@@ -959,12 +1029,12 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                         ShelfKind::Working,
                     );
                     cursor_y += 1;
-                    if working_cards_h > 0 {
+                    if working_cards_h > 0
+                        && let Some((working_rows, working_selected)) = working_grouped
+                    {
                         let working_cards_rect =
                             Rect::new(body_area.x, cursor_y, body_area.width, working_cards_h);
                         app.ai_sidebar_working_rect = Some(working_cards_rect);
-                        let (working_rows, working_selected) =
-                            build_section_card_rows(&sections.working, app.selected_agent, false);
                         app.ai_sidebar_working_scroll = render_card_list_region(
                             frame,
                             app,
@@ -993,12 +1063,12 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                         ShelfKind::Settled,
                     );
                     cursor_y += 1;
-                    if settled_cards_h > 0 {
+                    if settled_cards_h > 0
+                        && let Some((settled_rows, settled_selected)) = settled_grouped
+                    {
                         let settled_cards_rect =
                             Rect::new(body_area.x, cursor_y, body_area.width, settled_cards_h);
                         app.ai_sidebar_settled_rect = Some(settled_cards_rect);
-                        let (settled_rows, settled_selected) =
-                            build_section_card_rows(&sections.settled, app.selected_agent, true);
                         app.ai_sidebar_settled_scroll = render_card_list_region(
                             frame,
                             app,
@@ -1343,6 +1413,7 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
             app.project_switch.overlay,
             crate::project_context::SwitchOverlay::None
         )
+        || app.workspace_panel.is_active()
     {
         return;
     }
@@ -1416,7 +1487,12 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
             .max()
             .unwrap_or(0);
         let title_w = crate::i18n::t("chat.permission.title").width() as u16;
-        let width = spec.width.resolve(area.width, label_w.max(title_w) + 2);
+        let bar_w = (crate::i18n::t("chat.permission.allow").width()
+            + crate::i18n::t("chat.permission.remember").width()
+            + crate::i18n::t("chat.permission.reject").width()) as u16;
+        let width = spec
+            .width
+            .resolve(area.width, label_w.max(title_w).max(bar_w) + 2);
         let rows = prompt.options.len() as u16 + 3;
         (width, spec.height.resolve(area.height, rows))
     };
@@ -1521,21 +1597,46 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
             });
         }
         frame.render_widget(Paragraph::new(Text::from(lines)), body);
-        super::render_action_bar(
-            frame,
-            &mut app.clickable_regions,
-            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-            "",
-            &[
+        let full_bar_w = (crate::i18n::t("chat.permission.allow").width()
+            + crate::i18n::t("chat.permission.remember").width()
+            + crate::i18n::t("chat.permission.reject").width()) as u16;
+        let buttons = if inner.width >= full_bar_w {
+            [
                 (
                     crate::i18n::t("chat.permission.allow"),
                     Action::AcpPermissionConfirm,
                 ),
                 (
+                    crate::i18n::t("chat.permission.remember"),
+                    Action::AcpPermissionRemember,
+                ),
+                (
                     crate::i18n::t("chat.permission.reject"),
                     Action::AcpPermissionReject,
                 ),
-            ],
+            ]
+        } else {
+            [
+                (
+                    crate::i18n::t("chat.permission.allow_compact"),
+                    Action::AcpPermissionConfirm,
+                ),
+                (
+                    crate::i18n::t("chat.permission.remember_compact"),
+                    Action::AcpPermissionRemember,
+                ),
+                (
+                    crate::i18n::t("chat.permission.reject_compact"),
+                    Action::AcpPermissionReject,
+                ),
+            ]
+        };
+        super::render_action_bar(
+            frame,
+            &mut app.clickable_regions,
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            "",
+            &buttons,
             true,
         );
     }

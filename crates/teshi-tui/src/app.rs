@@ -52,6 +52,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
         "worktree",
         "Create a git worktree and work in it from this chat",
     ),
+    ("workspace", "Inspect and switch workspaces"),
     (
         "approval",
         "Agent approval settings (/approval local for Teshi policy)",
@@ -257,6 +258,7 @@ pub(crate) enum ClickTarget {
     ChangeSummaryRow(usize),
     StepKeywordRow(usize),
     SessionRow(usize),
+    WorkspacePanelRow(usize),
     MindMapLocation(usize),
     PreviewPanel,
 }
@@ -695,11 +697,22 @@ impl AgentThread {
     }
 
     /// Checkpoint visible history, including an unfinished streamed reply.
+    #[cfg(test)]
     fn save_session_to(
         &mut self,
         root: &Path,
         project: &Path,
         model: Option<String>,
+    ) -> Result<()> {
+        self.save_session_to_with_workspace(root, project, model, None)
+    }
+
+    fn save_session_to_with_workspace(
+        &mut self,
+        root: &Path,
+        project: &Path,
+        model: Option<String>,
+        active_workspace: Option<Option<&teshi_engine::workspace::Workspace>>,
     ) -> Result<()> {
         // Live ACP session identity must participate in the snapshot: a process
         // can become ready without changing the transcript, and resume depends
@@ -709,14 +722,26 @@ impl AgentThread {
         if self.messages().is_empty() && !persist_empty_remote {
             return Ok(());
         }
-        if let Some(owner) = self
-            .saved_session
-            .as_ref()
-            .and_then(|s| s.project_root.as_ref())
+        let resolved_workspace = match active_workspace {
+            Some(ws) => ws.cloned(),
+            None => teshi_engine::workspace::workspaces_dir(None)
+                .ok()
+                .and_then(|ws_root| teshi_engine::workspace::load_registry(&ws_root).ok())
+                .and_then(|registry| {
+                    teshi_engine::workspace::workspace_for_path(&registry, project).cloned()
+                }),
+        };
+        if let Some(saved) = self.saved_session.as_ref()
+            && let Some(owner) = saved.project_root.as_ref()
         {
+            let same_project = teshi_engine::ProjectIdentity::new(owner)?
+                == teshi_engine::ProjectIdentity::new(project)?;
+            let same_workspace = resolved_workspace.as_ref().is_some_and(|workspace| {
+                saved.workspace_id.as_deref() == Some(workspace.id.as_str())
+                    || workspace.member_for_path(owner).is_some()
+            });
             anyhow::ensure!(
-                teshi_engine::ProjectIdentity::new(owner)?
-                    == teshi_engine::ProjectIdentity::new(project)?,
+                same_project || same_workspace,
                 "Cannot checkpoint a session owned by another project"
             );
         }
@@ -733,6 +758,24 @@ impl AgentThread {
                 activity: None,
             });
         }
+        let workspace_id = self
+            .saved_session
+            .as_ref()
+            .and_then(|session| session.workspace_id.clone())
+            .or_else(|| {
+                if let Some(member_dir) = self.member_dir.as_deref() {
+                    if let Some(workspace) = resolved_workspace.as_ref()
+                        && workspace.member_for_path(member_dir).is_some()
+                    {
+                        return Some(workspace.id.clone());
+                    }
+                    teshi_engine::workspace::context(member_dir).map(|ctx| ctx.workspace_id)
+                } else {
+                    resolved_workspace
+                        .as_ref()
+                        .map(|workspace| workspace.id.clone())
+                }
+            });
         let snapshot = serde_json::to_string(&(
             &messages,
             &self.chat.queue,
@@ -742,6 +785,7 @@ impl AgentThread {
             &model,
             project,
             &self.member_dir,
+            &workspace_id,
             // A turn can finish without touching the transcript: the final
             // answer is already streamed in, only its mark is new.
             &self.completed_answers,
@@ -772,6 +816,7 @@ impl AgentThread {
         session.acp_agent_id = self.selected_acp_id.clone();
         session.acp_session_id = acp_session_id;
         session.member_dir = self.member_dir.clone();
+        session.workspace_id = workspace_id;
         session.completed_answers = self.completed_answers.iter().copied().collect();
         session.generated_title = self.generated_title.clone();
         session.agent_title = self.agent_title.clone();
@@ -1569,6 +1614,7 @@ pub fn requirements_tab_without_project(
         command: None,
         recursive: false,
         paths: Vec::new(),
+        workspace: None,
         requirements_root: Some(requirements_root.to_path_buf()),
     };
     let app = App::from_cli(&cli)?;
@@ -1773,6 +1819,17 @@ pub struct App {
         WorkspaceContextKey,
         Option<teshi_engine::workspace::WorkspaceContext>,
     )>,
+    /// Active workspace record for `project.root_dir`, cached per directory and
+    /// registry mtime so rendering and navigation do not re-read `index.json`.
+    sidebar_workspace_cache: std::cell::RefCell<
+        Option<(
+            WorkspaceContextKey,
+            Option<teshi_engine::workspace::Workspace>,
+        )>,
+    >,
+    /// Last missing-reference warning shown for a workspace, so the same set
+    /// is not repeated after every ACP reconnect.
+    missing_ref_warning: Option<(String, Vec<String>)>,
     /// Short-lived cache of checked-out git branch names keyed by directory.
     git_branch_cache: HashMap<PathBuf, (Instant, Option<String>)>,
     /// Optional Git status/diff projection aligned with `project.features`.
@@ -2166,6 +2223,8 @@ pub struct App {
     /// Project identity and switch lifecycle state. Project-scoped async
     /// results must carry the stamp returned by `project_stamp`.
     pub project_switch: crate::project_context::ProjectSwitchState,
+    /// Overlay opened by `/workspace`.
+    pub workspace_panel: crate::workspace_panel::WorkspacePanelState,
 }
 
 struct PreparedProjectContext {
@@ -2659,6 +2718,11 @@ pub enum ClickableRegion {
         pane: usize,
         rect: ratatui::layout::Rect,
     },
+    /// A row in the `/workspace` overlay.
+    WorkspacePanelRow {
+        index: usize,
+        rect: ratatui::layout::Rect,
+    },
     /// A row in the recent-project picker.
     ProjectRecent {
         index: usize,
@@ -2984,6 +3048,13 @@ impl App {
         self.history_search = None;
         self.composer_editor = None;
         self.reload_prompt_history();
+        if let Ok(root) = teshi_engine::workspace::workspaces_dir(None)
+            && let Ok(registry) = teshi_engine::workspace::load_registry(&root)
+            && let Some(workspace) =
+                teshi_engine::workspace::workspace_for_path(&registry, target.root())
+        {
+            let _ = teshi_engine::workspace::touch_last_used(&root, &workspace.id);
+        }
         if let Err(error) = teshi_engine::add_recent_project(target.root()) {
             self.status = crate::i18n::fill(
                 crate::i18n::t("status.switched_project_but_recent_history_was_not_saved"),
@@ -3142,13 +3213,7 @@ impl App {
                     self.project_switch.move_picker(1)
                 }
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
-                    if let Some(target) = self.project_switch.picker_target() {
-                        self.request_project_switch(target.root())?;
-                    } else {
-                        self.status =
-                            crate::i18n::t("status.no_recent_project_is_available").to_string();
-                        self.project_switch.cancel();
-                    }
+                    self.confirm_picker_selection()?;
                 }
                 Action::ClearInputState | Action::OverlayCancel => {
                     self.project_switch.cancel();
@@ -3248,6 +3313,353 @@ impl App {
         // switch failures through the visible status message as well.
         self.set_status_message(self.status.clone());
         Ok(())
+    }
+
+    fn workspace_panel_action(&mut self, action: Action) -> Result<()> {
+        use crate::workspace_panel::WorkspacePanelView;
+        match self.workspace_panel.view {
+            WorkspacePanelView::Closed => {}
+            WorkspacePanelView::Browse => match action {
+                Action::MoveUp | Action::OverlayMoveUp | Action::AiScrollUp => {
+                    self.workspace_panel.move_selection(-1);
+                }
+                Action::MoveDown | Action::OverlayMoveDown | Action::AiScrollDown => {
+                    self.workspace_panel.move_selection(1);
+                }
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.confirm_workspace_browse()?;
+                }
+                Action::OverlayInsert('i' | 'I') => self.workspace_panel.inspect_selected(),
+                Action::OverlayInsert('r' | 'R') => self.workspace_panel.begin_rename(),
+                Action::OverlayInsert('d' | 'D') => self.workspace_panel.begin_delete(),
+                Action::ClearInputState | Action::OverlayCancel => {
+                    self.workspace_panel.close();
+                    self.status = crate::i18n::t("status.workspace_panel_closed").to_string();
+                }
+                _ => {}
+            },
+            WorkspacePanelView::Detail => match action {
+                Action::MoveUp | Action::OverlayMoveUp | Action::AiScrollUp => {
+                    self.workspace_panel.move_selection(-1);
+                }
+                Action::MoveDown | Action::OverlayMoveDown | Action::AiScrollDown => {
+                    self.workspace_panel.move_selection(1);
+                }
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.confirm_workspace_detail()?;
+                }
+                Action::OverlayInsert('a' | 'A') => self.workspace_panel.begin_add_ref(),
+                Action::OverlayInsert('x' | 'X') => self.workspace_panel.begin_remove_ref(),
+                Action::OverlayInsert('r' | 'R') => self.workspace_panel.begin_rename(),
+                Action::OverlayInsert('d' | 'D') => self.workspace_panel.begin_delete(),
+                Action::ClearInputState | Action::OverlayCancel => {
+                    self.workspace_panel.back_to_browse();
+                }
+                _ => {}
+            },
+            WorkspacePanelView::Rename => match action {
+                Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
+                Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.apply_workspace_rename()?;
+                }
+                Action::ClearInputState | Action::OverlayCancel => self.cancel_workspace_form(),
+                _ => {}
+            },
+            WorkspacePanelView::AddRef => match action {
+                Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
+                Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
+                Action::NextTab | Action::PrevTab => self.workspace_panel.focus_next_field(),
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.apply_workspace_add_ref()?;
+                }
+                Action::ClearInputState | Action::OverlayCancel => self.cancel_workspace_form(),
+                _ => {}
+            },
+            WorkspacePanelView::ConfirmDelete => match action {
+                Action::OverlayConfirm
+                | Action::Enter
+                | Action::AiSendMessage
+                | Action::OverlayInsert('y' | 'Y') => self.apply_workspace_delete()?,
+                Action::ClearInputState
+                | Action::OverlayCancel
+                | Action::OverlayInsert('n' | 'N') => {
+                    self.cancel_workspace_form();
+                }
+                _ => {}
+            },
+            WorkspacePanelView::ConfirmRemoveRef => match action {
+                Action::OverlayConfirm
+                | Action::Enter
+                | Action::AiSendMessage
+                | Action::OverlayInsert('y' | 'Y') => self.apply_workspace_remove_ref()?,
+                Action::ClearInputState
+                | Action::OverlayCancel
+                | Action::OverlayInsert('n' | 'N') => {
+                    self.cancel_workspace_form();
+                }
+                _ => {}
+            },
+        }
+        self.set_status_message(self.status.clone());
+        Ok(())
+    }
+
+    fn cancel_workspace_form(&mut self) {
+        use crate::workspace_panel::WorkspacePanelView;
+        if self.workspace_panel.detail_id.is_some() {
+            self.workspace_panel.view = WorkspacePanelView::Detail;
+        } else {
+            self.workspace_panel.view = WorkspacePanelView::Browse;
+        }
+        self.workspace_panel.clamp_selection();
+    }
+
+    fn invalidate_workspace_caches(&mut self) {
+        self.workspace_context = None;
+        self.sidebar_workspace_cache.borrow_mut().take();
+        self.missing_ref_warning = None;
+    }
+
+    fn workspace_root_or_status(&mut self) -> Option<PathBuf> {
+        match Self::workspace_root() {
+            Ok(root) => Some(root),
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_registry_unavailable"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                None
+            }
+        }
+    }
+
+    fn confirm_workspace_browse(&mut self) -> Result<()> {
+        let Some(workspace) = self.workspace_panel.selected_workspace().cloned() else {
+            self.status = crate::i18n::t("status.workspace_panel_empty").to_string();
+            return Ok(());
+        };
+        match teshi_engine::workspace::launch_dir(&workspace) {
+            Ok(path) => {
+                self.workspace_panel.close();
+                self.request_project_switch(path)
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_open_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn confirm_workspace_detail(&mut self) -> Result<()> {
+        use crate::workspace_panel::DetailRow;
+        let Some(workspace) = self.workspace_panel.detail_workspace().cloned() else {
+            self.workspace_panel.back_to_browse();
+            return Ok(());
+        };
+        match self.workspace_panel.selected_detail_row() {
+            Some(DetailRow::Member { index, missing }) => {
+                if missing {
+                    let member = &workspace.members[index];
+                    let key = if index == 0 {
+                        "status.workspace_primary_member_missing"
+                    } else {
+                        "status.workspace_member_missing"
+                    };
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t(key),
+                        &[
+                            ("name", workspace.name.as_str()),
+                            ("path", &member.path.display().to_string()),
+                        ],
+                    );
+                    return Ok(());
+                }
+                let path = workspace.members[index].path.clone();
+                self.workspace_panel.close();
+                self.request_project_switch(path)
+            }
+            Some(DetailRow::Reference { .. }) => {
+                self.status = crate::i18n::t("status.workspace_ref_is_context_only").to_string();
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn apply_workspace_rename(&mut self) -> Result<()> {
+        let Some(workspace) = self.workspace_panel.target_workspace().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let name = self.workspace_panel.rename.text().trim().to_string();
+        if name.is_empty() {
+            self.status = crate::i18n::t("status.workspace_name_cannot_be_empty").to_string();
+            return Ok(());
+        }
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+        match teshi_engine::workspace::rename_workspace(
+            &root,
+            &workspace.id,
+            &name,
+            Some(workspace.revision),
+        ) {
+            Ok(updated) => {
+                self.invalidate_workspace_caches();
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_renamed_to"),
+                    &[("name", updated.name.as_str())],
+                );
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_rename_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_add_ref(&mut self) -> Result<()> {
+        let Some(workspace) = self.workspace_panel.detail_workspace().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let path = self.workspace_panel.add_path.text().trim().to_string();
+        if path.is_empty() {
+            self.status = crate::i18n::t("status.workspace_ref_path_cannot_be_empty").to_string();
+            return Ok(());
+        }
+        let label = self.workspace_panel.add_label.text().trim().to_owned();
+        let label = (!label.is_empty()).then_some(label);
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+        match teshi_engine::workspace::add_reference_dir(
+            &root,
+            Some(&workspace.id),
+            Path::new(&path),
+            label.as_deref(),
+            Some(workspace.revision),
+        ) {
+            Ok(_) => {
+                self.invalidate_workspace_caches();
+                self.status = crate::i18n::t("status.workspace_ref_added").to_string();
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_ref_add_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_delete(&mut self) -> Result<()> {
+        let Some(workspace) = self.workspace_panel.target_workspace().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+        match teshi_engine::workspace::delete_workspace(
+            &root,
+            &workspace.id,
+            Some(workspace.revision),
+        ) {
+            Ok(deleted) => {
+                self.invalidate_workspace_caches();
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_deleted"),
+                    &[("name", deleted.name.as_str())],
+                );
+                self.workspace_panel.detail_id = None;
+                self.workspace_panel.view = crate::workspace_panel::WorkspacePanelView::Browse;
+                self.refresh_workspace_panel();
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_delete_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_remove_ref(&mut self) -> Result<()> {
+        use crate::workspace_panel::DetailRow;
+        let Some(workspace) = self.workspace_panel.detail_workspace().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let Some(DetailRow::Reference { index, .. }) = self.workspace_panel.selected_detail_row()
+        else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let reference = &workspace.reference_dirs[index];
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+        match teshi_engine::workspace::remove_reference_dir_by_path(
+            &root,
+            Some(&workspace.id),
+            &reference.path,
+            Some(workspace.revision),
+        ) {
+            Ok(_) => {
+                self.invalidate_workspace_caches();
+                self.status = crate::i18n::t("status.workspace_ref_removed").to_string();
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_ref_remove_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sidebar_workspace(&self) -> Option<teshi_engine::workspace::Workspace> {
+        let root = teshi_engine::workspace::workspaces_dir(None).ok()?;
+        let key = WorkspaceContextKey {
+            dir: self.project.root_dir.clone(),
+            registry_modified: teshi_engine::workspace::registry_modified(&root),
+        };
+        let mut cache = self.sidebar_workspace_cache.borrow_mut();
+        let stale = cache.as_ref().is_none_or(|(cached, _)| cached != &key);
+        if stale {
+            let workspace =
+                teshi_engine::workspace::load_registry(&root)
+                    .ok()
+                    .and_then(|registry| {
+                        teshi_engine::workspace::workspace_for_path(&registry, &key.dir).cloned()
+                    });
+            *cache = Some((key, workspace));
+        }
+        cache.as_ref().and_then(|(_, workspace)| workspace.clone())
     }
 
     fn cancel_project_tasks(&mut self) {
@@ -3419,6 +3831,9 @@ impl App {
 
     /// Builds the editor state from parsed CLI arguments.
     pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
+        if let Some(reference) = cli.workspace.as_deref() {
+            return Self::from_workspace_cli(cli, reference.trim());
+        }
         let config_root = cli
             .paths
             .first()
@@ -3459,6 +3874,20 @@ impl App {
             }
             None => Ok(Self::empty_with_requirements(config, requirements_root)),
         }
+    }
+
+    fn from_workspace_cli(cli: &crate::cli::Cli, reference: &str) -> Result<Self> {
+        let root = teshi_engine::workspace::workspaces_dir(None)?;
+        let registry = teshi_engine::workspace::load_registry(&root)?;
+        let workspace = teshi_engine::workspace::resolve_workspace_ref(&registry, reference)?;
+        let launch = teshi_engine::workspace::launch_dir(workspace)?;
+        let config = crate::config::load_config_for_project(&launch)?;
+        let requirements_root =
+            teshi_engine::requirements_data_dir(cli.requirements_root.as_deref())?;
+        let app =
+            Self::from_project_directory(&launch, config, cli.recursive, false, requirements_root)?;
+        let _ = teshi_engine::workspace::touch_last_used(&root, &workspace.id);
+        Ok(app)
     }
 
     fn from_project_directory(
@@ -3603,6 +4032,8 @@ impl App {
         };
         let mut app = Self {
             workspace_context: None,
+            sidebar_workspace_cache: std::cell::RefCell::new(None),
+            missing_ref_warning: None,
             git_branch_cache: HashMap::new(),
             project,
             git_status,
@@ -3830,6 +4261,7 @@ impl App {
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
+            workspace_panel: Default::default(),
         };
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
@@ -3879,6 +4311,8 @@ impl App {
             .context("resolve project identity")?;
         let mut app = Self {
             workspace_context: None,
+            sidebar_workspace_cache: std::cell::RefCell::new(None),
+            missing_ref_warning: None,
             git_branch_cache: HashMap::new(),
             project,
             git_status,
@@ -4108,6 +4542,7 @@ impl App {
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
+            workspace_panel: Default::default(),
         };
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
@@ -4142,6 +4577,8 @@ impl App {
         let tree_state = mindmap::init_tree_state(&mut mindmap_index);
         let mut app = Self {
             workspace_context: None,
+            sidebar_workspace_cache: std::cell::RefCell::new(None),
+            missing_ref_warning: None,
             git_branch_cache: HashMap::new(),
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
@@ -4363,6 +4800,7 @@ impl App {
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
+            workspace_panel: Default::default(),
         };
         app.authoring_ui
             .set_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
@@ -4887,9 +5325,13 @@ impl App {
     /// Answer the selected agent's pending ACP permission prompt. `None`
     /// rejects the request and lets the agent decide how to continue.
     pub fn respond_acp_permission(&mut self, option_id: Option<String>) {
+        let _ = self.respond_acp_permission_checked(option_id);
+    }
+
+    fn respond_acp_permission_checked(&mut self, option_id: Option<String>) -> bool {
         let agent_idx = self.selected_agent;
         let Some(prompt) = self.agents[agent_idx].pending_acp_permission.take() else {
-            return;
+            return false;
         };
         let resolved = self.agents[agent_idx]
             .backend
@@ -4905,6 +5347,114 @@ impl App {
         } else {
             crate::i18n::t("status.acp_permission_request_is_no_longer_pending").to_string()
         };
+        resolved
+    }
+
+    /// Answer the pending ACP permission prompt with the selected (or
+    /// least-permissive allow) option, then persist the grant for this agent's
+    /// workspace or folder when the response succeeded.
+    fn remember_and_respond_acp_permission(&mut self) {
+        let dir = self.agent_dir(self.selected_agent).to_path_buf();
+        let option_id = self
+            .agent()
+            .pending_acp_permission
+            .as_ref()
+            .and_then(|prompt| Self::acp_allow_option_id(&prompt.options, Some(prompt.selected)));
+        let Some(option_id) = option_id else {
+            self.status = crate::i18n::t("status.acp_permission_has_no_allow_option").to_string();
+            return;
+        };
+        if !self.respond_acp_permission_checked(Some(option_id)) {
+            return;
+        }
+        match teshi_engine::approvals::remember_acp_permission(&dir) {
+            Ok(grant) => {
+                let scope = match grant.scope {
+                    teshi_engine::approvals::ApprovalScope::Workspace { .. } => {
+                        crate::i18n::t("chat.permission.scope.workspace")
+                    }
+                    teshi_engine::approvals::ApprovalScope::Workdir { .. } => {
+                        crate::i18n::t("chat.permission.scope.folder")
+                    }
+                };
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.acp_permission_remembered"),
+                    &[("scope", scope)],
+                );
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.acp_permission_remember_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+            }
+        }
+    }
+
+    /// Warn once per workspace when reference directories are missing.
+    fn warn_missing_workspace_refs(&mut self, agent_idx: usize, missing: &[std::path::PathBuf]) {
+        if missing.is_empty() {
+            self.missing_ref_warning = None;
+            return;
+        }
+        let dir = self.agent_dir(agent_idx).to_path_buf();
+        let Some(workspace_id) = teshi_engine::workspace::workspaces_dir(None)
+            .ok()
+            .and_then(|root| teshi_engine::workspace::load_registry(&root).ok())
+            .and_then(|registry| {
+                teshi_engine::workspace::workspace_for_path(&registry, &dir)
+                    .map(|workspace| workspace.id.clone())
+            })
+        else {
+            return;
+        };
+        let mut labels: Vec<String> = missing
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        labels.sort();
+        let fingerprint = (workspace_id, labels.clone());
+        if self.missing_ref_warning.as_ref() == Some(&fingerprint) {
+            return;
+        }
+        self.missing_ref_warning = Some(fingerprint);
+        let paths = labels.join(", ");
+        self.status = crate::i18n::fill(
+            crate::i18n::t("status.workspace_refs_missing"),
+            &[("paths", &paths)],
+        );
+    }
+
+    /// Least-permissive allowing option, preferring `preferred` when it is
+    /// itself a valid allowing option according to `teshi_acp`.
+    fn acp_allow_option_id(
+        options: &[teshi_agent::backend::PermissionChoice],
+        preferred: Option<usize>,
+    ) -> Option<String> {
+        if let Some(option) = preferred.and_then(|idx| options.get(idx)) {
+            let single = [teshi_acp::PermissionOption {
+                id: option.id.clone(),
+                label: option.label.clone(),
+                kind: option.kind.clone(),
+            }];
+            if let Ok(teshi_acp::PermissionDecision::Selected { option_id }) =
+                teshi_acp::PermissionPolicy::Auto.choose(&single)
+            {
+                return Some(option_id);
+            }
+        }
+        let mapped: Vec<teshi_acp::PermissionOption> = options
+            .iter()
+            .map(|option| teshi_acp::PermissionOption {
+                id: option.id.clone(),
+                label: option.label.clone(),
+                kind: option.kind.clone(),
+            })
+            .collect();
+        match teshi_acp::PermissionPolicy::Auto.choose(&mapped) {
+            Ok(teshi_acp::PermissionDecision::Selected { option_id }) => Some(option_id),
+            _ => None,
+        }
     }
 
     pub(crate) fn ensure_agent_backend(&mut self, agent_idx: usize) -> bool {
@@ -4954,6 +5504,9 @@ impl App {
             // Workspace context travels with the agent process: it explains which
             // member directory the session works in and what siblings share it.
             let workspace_env = teshi_engine::workspace::agent_env(self.agent_dir(agent_idx));
+            let (additional_directories, missing_refs) =
+                teshi_engine::workspace::acp_additional_directories_for(self.agent_dir(agent_idx));
+            self.warn_missing_workspace_refs(agent_idx, &missing_refs);
             let command = command.map(|mut command| {
                 command.env.extend(workspace_env);
                 command
@@ -5018,6 +5571,7 @@ impl App {
                     config.permission_policy = teshi_acp::PermissionPolicy::Auto;
                 }
                 config.permission_host = Some(teshi_agent_runtime::ChannelPermissionHost::new());
+                config.additional_directories = additional_directories;
                 self.agents[agent_idx].backend.configure_acp(config)
             }) {
                 Ok(()) => {}
@@ -5391,26 +5945,49 @@ impl App {
         sections
     }
 
+    fn grouped_section_order(
+        &self,
+        indices: &[usize],
+        workspace: Option<&teshi_engine::workspace::Workspace>,
+    ) -> Vec<usize> {
+        crate::workspace_panel::group_sidebar_agents(
+            indices,
+            |idx| {
+                self.agents
+                    .get(idx)
+                    .and_then(|agent| agent.member_dir.clone())
+            },
+            &self.project.root_dir,
+            workspace,
+            "",
+        )
+        .into_iter()
+        .flat_map(|group| group.indices)
+        .collect()
+    }
+
     /// Visual display order of agent indices in the AI sidebar (`Active -> Working -> Settled`).
     pub(crate) fn agent_sidebar_visual_order(&self) -> Vec<usize> {
         let sections = self.agent_sidebar_sections();
+        let workspace = self.sidebar_workspace();
         let mut order = Vec::with_capacity(self.agents.len());
-        order.extend(sections.active);
-        order.extend(sections.working);
-        order.extend(sections.settled);
+        order.extend(self.grouped_section_order(&sections.active, workspace.as_ref()));
+        order.extend(self.grouped_section_order(&sections.working, workspace.as_ref()));
+        order.extend(self.grouped_section_order(&sections.settled, workspace.as_ref()));
         order
     }
 
     /// Currently expanded/visible card indices in display order (`Active -> Working? -> Settled?`).
     pub(crate) fn agent_sidebar_visible_order(&self) -> Vec<usize> {
         let sections = self.agent_sidebar_sections();
+        let workspace = self.sidebar_workspace();
         let mut order = Vec::with_capacity(self.agents.len());
-        order.extend(sections.active);
+        order.extend(self.grouped_section_order(&sections.active, workspace.as_ref()));
         if self.ai_sidebar_working_expanded {
-            order.extend(sections.working);
+            order.extend(self.grouped_section_order(&sections.working, workspace.as_ref()));
         }
         if self.ai_sidebar_settled_expanded {
-            order.extend(sections.settled);
+            order.extend(self.grouped_section_order(&sections.settled, workspace.as_ref()));
         }
         order
     }
@@ -5594,6 +6171,7 @@ impl App {
                 self.project_switch.overlay,
                 crate::project_context::SwitchOverlay::None
             )
+            || self.workspace_panel.is_active()
         {
             return false;
         }
@@ -5676,6 +6254,7 @@ impl App {
                 self.project_switch.overlay,
                 crate::project_context::SwitchOverlay::None
             )
+            || self.workspace_panel.is_active()
         {
             return false;
         }
@@ -5840,6 +6419,7 @@ impl App {
         self.test_points_ui.fe_collapsed = state.test_points_fe_collapsed;
 
         let active_identity = teshi_engine::ProjectIdentity::new(&self.project.root_dir).ok();
+        let active_workspace = self.sidebar_workspace();
         let selection_root = self
             .agents
             .first()
@@ -5855,13 +6435,12 @@ impl App {
             let Some(session) = crate::session::Session::load_by_id(session_id) else {
                 continue;
             };
-            let owned = match (&session.project_root, &active_identity) {
-                (Some(root), Some(active)) => teshi_engine::ProjectIdentity::new(root)
-                    .ok()
-                    .is_some_and(|ident| &ident == active),
-                (None, _) => true,
-                _ => false,
-            };
+            let owned = session.project_root.is_none()
+                || Self::session_belongs_to_scope(
+                    &session,
+                    active_identity.as_ref(),
+                    active_workspace.as_ref(),
+                );
             if !owned {
                 continue;
             }
@@ -6948,6 +7527,14 @@ impl App {
                             self.agents[i].backend.respond_permission(request_id, None);
                             continue;
                         }
+                        if teshi_engine::approvals::has_acp_grant_for(self.agent_dir(i))
+                            && let Some(option_id) = Self::acp_allow_option_id(&options, None)
+                        {
+                            self.agents[i]
+                                .backend
+                                .respond_permission(request_id, Some(option_id));
+                            continue;
+                        }
                         self.agents[i].pending_acp_permission = Some(AcpPermissionPrompt {
                             request_id,
                             options,
@@ -7144,6 +7731,7 @@ impl App {
         let root = crate::session::Session::storage_dir();
         let project = self.project.root_dir.clone();
         let model = self.active_model_label.clone();
+        let active_workspace = self.sidebar_workspace();
         for agent in &mut self.agents {
             if !force
                 && agent
@@ -7152,7 +7740,12 @@ impl App {
             {
                 continue;
             }
-            agent.save_session_to(&root, &project, model.clone())?;
+            agent.save_session_to_with_workspace(
+                &root,
+                &project,
+                model.clone(),
+                Some(active_workspace.as_ref()),
+            )?;
             agent.last_session_save = Some(std::time::Instant::now());
         }
         self.save_sidebar_workspace(force);
@@ -8166,6 +8759,13 @@ impl App {
                  - Each step should be completed with one or two tool calls.\n\
                  - Do NOT modify Gherkin files during exploration.",
             );
+        }
+
+        if let Some(summary) =
+            teshi_engine::workspace::agent_prompt_summary(self.agent_dir(agent_idx))
+        {
+            prompt.push_str("\n\n## Workspace\n");
+            prompt.push_str(&summary);
         }
 
         prompt
@@ -12505,6 +13105,9 @@ impl App {
         ) {
             return self.project_switch_action(action);
         }
+        if self.workspace_panel.is_active() && !matches!(action, Action::Quit) {
+            return self.workspace_panel_action(action);
+        }
         if let crate::authoring_tab::RequirementsOverlay::Unsaved { pending } =
             self.authoring_ui.overlay.clone()
         {
@@ -13557,6 +14160,7 @@ impl App {
                                     acp_agent_id: session.acp_agent_id.clone(),
                                     acp_session_id: Some(remote_id.clone()),
                                     member_dir: session.member_dir.clone(),
+                                    workspace_id: session.workspace_id.clone(),
                                     pending_messages: Default::default(),
                                     completed_answers: Vec::new(),
                                     generated_title: None,
@@ -15377,6 +15981,9 @@ impl App {
                     self.respond_acp_permission(Some(option_id));
                 }
             }
+            Action::AcpPermissionRemember => {
+                self.remember_and_respond_acp_permission();
+            }
             Action::AcpPermissionReject => {
                 self.respond_acp_permission(None);
             }
@@ -15446,10 +16053,12 @@ impl App {
                     // the others keep their periodic saves.
                     let root = crate::session::Session::storage_dir();
                     let model = self.active_model_label.clone();
-                    self.agents[self.selected_agent].save_session_to(
+                    let active_workspace = self.sidebar_workspace();
+                    self.agents[self.selected_agent].save_session_to_with_workspace(
                         &root,
                         &self.project.root_dir,
                         model,
+                        Some(active_workspace.as_ref()),
                     )?;
                     let closed = self.agents.remove(self.selected_agent);
                     let name = closed.title.clone();
@@ -18308,6 +18917,23 @@ impl App {
             }
             return Ok(());
         }
+        if self.workspace_panel.is_active() {
+            let pos = ratatui::layout::Position::new(col, row);
+            if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+                if let Some(region) = self.hit_test(&pos).cloned()
+                    && (matches!(
+                        region,
+                        ClickableRegion::ActionButton { modal: true, .. }
+                            | ClickableRegion::WorkspacePanelRow { .. }
+                    ))
+                {
+                    self.handle_region_click(&region, &pos)?;
+                } else if self.modal_card_rect.is_some_and(|card| !card.contains(pos)) {
+                    self.workspace_panel.close();
+                }
+            }
+            return Ok(());
+        }
         if self.pending_delete.is_some()
             || self.model_panel_active
             || self.session_panel_active
@@ -18375,6 +19001,7 @@ impl App {
             let has_blocking_panel = self.pending_delete.is_some()
                 || self.model_panel_active
                 || self.session_panel_active
+                || self.workspace_panel.is_active()
                 || self.auth_panel_active
                 || self.approval_panel_active
                 || self.settings_panel_active
@@ -18413,6 +19040,9 @@ impl App {
                             self.step_keyword_picker.is_some()
                         }
                         ClickableRegion::SessionRow { .. } => self.session_panel_active,
+                        ClickableRegion::WorkspacePanelRow { .. } => {
+                            self.workspace_panel.is_active()
+                        }
                         ClickableRegion::MindMapLocation { .. } => self.scenario_dropdown_open,
                         ClickableRegion::ApprovalOption { .. } => self.approval_panel_active,
                         ClickableRegion::QuitConfirmYes { .. }
@@ -18678,6 +19308,7 @@ impl App {
             || (self.active_tab == MainTab::MindMap && self.mindmap_ai_panel_visible))
             && !self.model_panel_active
             && !self.session_panel_active
+            && !self.workspace_panel.is_active()
             && !self.auth_panel_active
             && !self.approval_panel_active
             && !self.settings_panel_active
@@ -19206,6 +19837,7 @@ impl App {
                 | ClickableRegion::ChangeSummaryRow { rect, .. }
                 | ClickableRegion::StepKeywordRow { rect, .. }
                 | ClickableRegion::SessionRow { rect, .. }
+                | ClickableRegion::WorkspacePanelRow { rect, .. }
                 | ClickableRegion::MindMapLocation { rect, .. }
                 | ClickableRegion::ProjectRecent { rect, .. }
                 | ClickableRegion::ProjectOpenPath { rect } => rect.contains(*pos),
@@ -19285,6 +19917,7 @@ impl App {
                 | ClickableRegion::StepKeywordRow { .. }
                 | ClickableRegion::ModalList { .. }
                 | ClickableRegion::SessionRow { .. }
+                | ClickableRegion::WorkspacePanelRow { .. }
                 | ClickableRegion::MindMapLocation { .. }
                 | ClickableRegion::ChatInput { .. } => {}
                 ClickableRegion::Tab { rect, .. } => {
@@ -19440,6 +20073,8 @@ impl App {
             self.approval_panel_active = false;
         } else if self.session_panel_active {
             self.handle_action(Action::SessionPanelClose)?;
+        } else if self.workspace_panel.is_active() {
+            self.workspace_panel.close();
         } else if self.model_panel_active {
             if self.model_panel_mode == ModelPanelMode::List {
                 self.handle_action(Action::ModelPanelClose)?;
@@ -19670,6 +20305,13 @@ impl App {
                     self.handle_action(Action::SessionPanelActivate)?;
                 }
             }
+            ClickableRegion::WorkspacePanelRow { index, .. } => {
+                let is_double = self.register_click(ClickTarget::WorkspacePanelRow(*index));
+                self.workspace_panel.select(*index);
+                if is_double {
+                    self.handle_action(Action::OverlayConfirm)?;
+                }
+            }
             ClickableRegion::MindMapLocation { index, .. } => {
                 let is_double = self.register_click(ClickTarget::MindMapLocation(*index));
                 self.scenario_dropdown_selection = *index;
@@ -19890,11 +20532,9 @@ impl App {
                 if let crate::project_context::SwitchOverlay::Picker { selection } =
                     &mut self.project_switch.overlay
                 {
-                    *selection = (*index).min(self.project_switch.recent.len().saturating_sub(1));
-                    if let Some(target) = self.project_switch.picker_target() {
-                        self.request_project_switch(target.root())?;
-                    }
+                    *selection = (*index).min(self.project_switch.targets.len().saturating_sub(1));
                 }
+                self.confirm_picker_selection()?;
             }
             ClickableRegion::ProjectOpenPath { .. } => {
                 self.project_switch.begin_open_path();
@@ -20475,6 +21115,7 @@ impl App {
             || self.has_acp_permission_prompt()
             || self.screenshot.visible
             || self.project_switch.overlay != crate::project_context::SwitchOverlay::None
+            || self.workspace_panel.is_active()
     }
 
     /// Opens the app Settings overlay unless another prompt owns input.
@@ -21281,6 +21922,12 @@ impl App {
         if let Some(argument) = command.strip_prefix("project ") {
             return self.cmd_project(Some(argument));
         }
+        if command == "workspace" || command == "workspaces" {
+            return self.cmd_workspace(None);
+        }
+        if let Some(argument) = command.strip_prefix("workspace ") {
+            return self.cmd_workspace(Some(argument));
+        }
         if command == "worktree" || command == "worktrees" {
             return self.cmd_worktree("");
         }
@@ -21486,9 +22133,134 @@ impl App {
             return self.request_project_switch(PathBuf::from(argument));
         }
         let recent = teshi_engine::load_recent_project_entries().unwrap_or_default();
-        self.project_switch.begin_picker(recent);
+        let current = self.project.root_dir.clone();
+        match teshi_engine::workspace::workspaces_dir(None)
+            .and_then(|root| teshi_engine::workspace::load_registry(&root))
+        {
+            Ok(registry) => {
+                let targets =
+                    crate::project_context::collect_switch_targets(&registry, recent, &current);
+                self.project_switch.begin_targets(targets);
+            }
+            Err(_) => self.project_switch.begin_picker(recent),
+        }
         self.status =
             crate::i18n::t("status.project_picker_select_enter_open_esc_cancel").to_string();
+        Ok(())
+    }
+
+    /// Handle `/workspace` — inspect the current workspace, or switch by name/id.
+    fn cmd_workspace(&mut self, argument: Option<&str>) -> Result<()> {
+        if let Some(argument) = argument.map(str::trim).filter(|value| !value.is_empty()) {
+            return self.switch_to_workspace(argument);
+        }
+        match self.load_workspace_registry() {
+            Ok(registry) => {
+                self.workspace_panel
+                    .open(&registry, &self.project.root_dir, true);
+                let key = if self.workspace_panel.view
+                    == crate::workspace_panel::WorkspacePanelView::Detail
+                {
+                    "status.workspace_panel_detail_hint"
+                } else {
+                    "status.workspace_panel_select_enter_open_esc_close"
+                };
+                self.status = crate::i18n::t(key).to_string();
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_registry_unavailable"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn load_workspace_registry(&self) -> Result<teshi_engine::workspace::WorkspaceRegistry> {
+        let root = teshi_engine::workspace::workspaces_dir(None)?;
+        teshi_engine::workspace::load_registry(&root)
+    }
+
+    fn refresh_workspace_panel(&mut self) {
+        if !self.workspace_panel.is_active() {
+            return;
+        }
+        match self.load_workspace_registry() {
+            Ok(registry) => self
+                .workspace_panel
+                .replace_registry(&registry, &self.project.root_dir),
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_registry_unavailable"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.workspace_panel.close();
+            }
+        }
+    }
+
+    fn switch_to_workspace(&mut self, reference: &str) -> Result<()> {
+        let registry = match self.load_workspace_registry() {
+            Ok(registry) => registry,
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_registry_unavailable"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                return Ok(());
+            }
+        };
+        match teshi_engine::workspace::resolve_workspace_ref(&registry, reference) {
+            Ok(workspace) => match teshi_engine::workspace::launch_dir(workspace) {
+                Ok(path) => {
+                    self.workspace_panel.close();
+                    self.request_project_switch(path)
+                }
+                Err(error) => {
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("status.workspace_open_failed"),
+                        &[("error", &crate::i18n::arg(&error))],
+                    );
+                    Ok(())
+                }
+            },
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_unknown"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn workspace_root() -> Result<PathBuf> {
+        teshi_engine::workspace::workspaces_dir(None)
+    }
+
+    fn confirm_picker_selection(&mut self) -> Result<()> {
+        let missing = match self.project_switch.picker_selection() {
+            Some(crate::project_context::SwitchTarget::Workspace {
+                name,
+                member_path,
+                missing_primary: true,
+                ..
+            }) => Some((name.clone(), member_path.display().to_string())),
+            _ => None,
+        };
+        if let Some((name, path)) = missing {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.workspace_primary_member_missing"),
+                &[("name", name.as_str()), ("path", path.as_str())],
+            );
+            return Ok(());
+        }
+        if let Some(target) = self.project_switch.picker_target() {
+            return self.request_project_switch(target.root());
+        }
+        self.status = crate::i18n::t("status.no_recent_project_is_available").to_string();
+        self.project_switch.cancel();
         Ok(())
     }
 
@@ -21736,6 +22508,10 @@ impl App {
                         if let Ok(remote_sessions) =
                             _lease.client().list_sessions_for_cwd(Some(query_cwd)).await
                         {
+                            let remote_workspace_id = teshi_engine::workspace::context(
+                                member_dir.as_deref().unwrap_or(&project_root),
+                            )
+                            .map(|ctx| ctx.workspace_id);
                             let mapped: Vec<crate::session::Session> = remote_sessions
                                 .into_iter()
                                 .map(|remote| crate::session::Session {
@@ -21750,6 +22526,7 @@ impl App {
                                     acp_agent_id: selected_acp_id.clone(),
                                     acp_session_id: Some(remote.session_id),
                                     member_dir: member_dir.clone(),
+                                    workspace_id: remote_workspace_id.clone(),
                                     pending_messages: Default::default(),
                                     completed_answers: Vec::new(),
                                     generated_title: None,
@@ -21774,16 +22551,48 @@ impl App {
         Ok(())
     }
 
+    fn session_belongs_to_scope(
+        session: &crate::session::Session,
+        active_identity: Option<&teshi_engine::ProjectIdentity>,
+        active_workspace: Option<&teshi_engine::workspace::Workspace>,
+    ) -> bool {
+        if let (Some(root), Some(active)) = (session.project_root.as_ref(), active_identity)
+            && teshi_engine::ProjectIdentity::new(root)
+                .ok()
+                .is_some_and(|identity| &identity == active)
+        {
+            return true;
+        }
+        if let Some(workspace) = active_workspace {
+            if session.workspace_id.as_deref() == Some(workspace.id.as_str()) {
+                return true;
+            }
+            if session
+                .project_root
+                .as_deref()
+                .is_some_and(|root| workspace.member_for_path(root).is_some())
+            {
+                return true;
+            }
+            if session
+                .member_dir
+                .as_deref()
+                .is_some_and(|dir| workspace.member_for_path(dir).is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn project_sessions(&self) -> Vec<crate::session::Session> {
         let active = self.project_switch.active.identity.clone();
+        let active_workspace = self.sidebar_workspace();
         crate::session::Session::load_all()
             .into_iter()
             .filter(|s| {
-                s.project_root.as_ref().is_some_and(|root| {
-                    teshi_engine::ProjectIdentity::new(root)
-                        .ok()
-                        .is_some_and(|identity| identity == active)
-                })
+                s.project_root.is_some()
+                    && Self::session_belongs_to_scope(s, Some(&active), active_workspace.as_ref())
             })
             .collect()
     }
@@ -21814,18 +22623,24 @@ impl App {
             return false;
         }
         if let Some(root) = session.project_root.as_ref() {
-            let identity = match teshi_engine::ProjectIdentity::new(root) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    self.status = crate::i18n::fill(
-                        crate::i18n::t("status.cannot_resolve_session_project"),
-                        &[("error", &crate::i18n::arg(&error))],
-                    );
-                    self.set_status_message(self.status.clone());
-                    return false;
-                }
-            };
-            if identity != self.project_switch.active.identity {
+            let active_workspace = self.sidebar_workspace();
+            let same_workspace = Self::session_belongs_to_scope(
+                &session,
+                Some(&self.project_switch.active.identity),
+                active_workspace.as_ref(),
+            );
+            if !same_workspace {
+                let identity = match teshi_engine::ProjectIdentity::new(root) {
+                    Ok(identity) => identity,
+                    Err(error) => {
+                        self.status = crate::i18n::fill(
+                            crate::i18n::t("status.cannot_resolve_session_project"),
+                            &[("error", &crate::i18n::arg(&error))],
+                        );
+                        self.set_status_message(self.status.clone());
+                        return false;
+                    }
+                };
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.session_belongs_to_another_project"),
                     &[("arg0", &crate::i18n::arg(&identity.root().display()))],
@@ -22087,9 +22902,32 @@ mod tests {
             "## Generation Pipeline Status",
             "Additional Guidance",
             "## Exploration Mode",
+            "## Workspace",
         ] {
             assert!(!disabled.contains(marker), "{marker}");
         }
+    }
+
+    #[test]
+    fn system_prompt_includes_workspace_summary_when_injection_is_on() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                std::slice::from_ref(&project.path().to_path_buf()),
+            )
+            .unwrap();
+            let prompt = app.ai_system_prompt(Some("Why is the sidebar empty?"), 0);
+            assert!(
+                prompt.contains("## Workspace"),
+                "workspace summary is an injected section: {prompt}"
+            );
+            assert!(prompt.contains("demo"), "{prompt}");
+            app.set_inject_prompt_sections(false);
+            let disabled = app.ai_system_prompt(Some("Why is the sidebar empty?"), 0);
+            assert!(!disabled.contains("## Workspace"), "{disabled}");
+        });
     }
 
     #[test]
@@ -23090,6 +23928,9 @@ mod tests {
         assert_ne!(app.authoring_ui.buffer.as_string(), original);
     }
 
+    /// Serializes tests that read or write `TESHI_ACP_PROGRAM`.
+    static ACP_PROGRAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn slash_test_app() -> (App, tempfile::TempDir, tempfile::TempDir) {
         let project = tempdir().unwrap();
         let store = tempdir().unwrap();
@@ -23129,6 +23970,285 @@ mod tests {
         // SAFETY: serialized by ENV_LOCK; restored by `_restore`.
         unsafe { std::env::set_var(key, registry.path()) };
         f(registry.path());
+    }
+
+    #[test]
+    fn from_cli_workspace_opens_the_primary_member() {
+        with_workspaces_dir(|registry| {
+            let project = tempdir().unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                std::slice::from_ref(&project.path().to_path_buf()),
+            )
+            .unwrap();
+            let store = tempdir().unwrap();
+            let app = App::from_cli(&crate::cli::Cli {
+                command: None,
+                recursive: false,
+                paths: Vec::new(),
+                workspace: Some("demo".into()),
+                requirements_root: Some(store.path().to_path_buf()),
+            })
+            .unwrap();
+            assert_eq!(
+                app.project.root_dir,
+                teshi_engine::ProjectIdentity::new(project.path())
+                    .unwrap()
+                    .root()
+            );
+        });
+    }
+
+    #[test]
+    fn from_cli_workspace_rejects_a_missing_primary_member() {
+        with_workspaces_dir(|registry| {
+            let project = tempdir().unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                std::slice::from_ref(&project.path().to_path_buf()),
+            )
+            .unwrap();
+            std::fs::remove_dir_all(project.path()).unwrap();
+            let store = tempdir().unwrap();
+            let error = match App::from_cli(&crate::cli::Cli {
+                command: None,
+                recursive: false,
+                paths: Vec::new(),
+                workspace: Some("demo".into()),
+                requirements_root: Some(store.path().to_path_buf()),
+            }) {
+                Ok(_) => panic!("expected a missing-primary error"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("primary member is missing"),
+                "{error}"
+            );
+        });
+    }
+
+    #[test]
+    fn slash_workspace_opens_detail_for_the_current_workspace() {
+        with_workspaces_dir(|registry| {
+            let (mut app, _project, _store) = slash_test_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                std::slice::from_ref(&app.project.root_dir),
+            )
+            .unwrap();
+            app.execute_slash_command("workspace").unwrap();
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Detail
+            );
+            assert_eq!(
+                app.workspace_panel
+                    .detail_workspace()
+                    .map(|workspace| workspace.name.as_str()),
+                Some("demo")
+            );
+            render_test_app(&mut app, 120);
+            assert!(
+                app.clickable_regions
+                    .iter()
+                    .any(|region| matches!(region, ClickableRegion::WorkspacePanelRow { .. })),
+                "detail rows should be clickable"
+            );
+        });
+    }
+
+    #[test]
+    fn slash_workspace_name_switches_to_that_workspace() {
+        with_workspaces_dir(|registry| {
+            let (mut app, _project, _store) = slash_test_app();
+            let other = tempdir().unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "other",
+                std::slice::from_ref(&other.path().to_path_buf()),
+            )
+            .unwrap();
+            app.execute_slash_command("workspace other").unwrap();
+            assert_eq!(
+                app.project.root_dir,
+                teshi_engine::ProjectIdentity::new(other.path())
+                    .unwrap()
+                    .root()
+            );
+            assert!(!app.workspace_panel.is_active());
+        });
+    }
+
+    #[test]
+    fn workspace_panel_renames_the_inspected_workspace() {
+        with_workspaces_dir(|registry| {
+            let (mut app, _project, _store) = slash_test_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                std::slice::from_ref(&app.project.root_dir),
+            )
+            .unwrap();
+            app.execute_slash_command("workspace").unwrap();
+            app.workspace_panel.begin_rename();
+            app.workspace_panel.rename = crate::authoring_tab::LineInput::new("renamed");
+            app.handle_action(Action::OverlayConfirm).unwrap();
+            assert_eq!(
+                app.workspace_panel
+                    .detail_workspace()
+                    .map(|workspace| workspace.name.as_str()),
+                Some("renamed")
+            );
+            let registry = teshi_engine::workspace::load_registry(registry).unwrap();
+            assert_eq!(registry.workspaces[0].name, "renamed");
+        });
+    }
+
+    #[test]
+    fn acp_allow_option_id_respects_least_permissive_policy_and_rejects_cancel() {
+        let options = vec![
+            teshi_agent::backend::PermissionChoice {
+                id: "cancel".into(),
+                label: Some("Cancel".into()),
+                kind: Some("cancel".into()),
+            },
+            teshi_agent::backend::PermissionChoice {
+                id: "always".into(),
+                label: Some("Allow always".into()),
+                kind: Some("allow_always".into()),
+            },
+            teshi_agent::backend::PermissionChoice {
+                id: "once".into(),
+                label: Some("Allow once".into()),
+                kind: Some("allow_once".into()),
+            },
+        ];
+        // Auto-grant (preferred = None) picks least-permissive allow_once, not index 0.
+        assert_eq!(
+            App::acp_allow_option_id(&options, None).as_deref(),
+            Some("once")
+        );
+        // Highlighting cancel falls back to least-permissive allow_once instead of returning cancel.
+        assert_eq!(
+            App::acp_allow_option_id(&options, Some(0)).as_deref(),
+            Some("once")
+        );
+        // Explicitly highlighting an allow option honors it.
+        assert_eq!(
+            App::acp_allow_option_id(&options, Some(1)).as_deref(),
+            Some("always")
+        );
+    }
+
+    #[test]
+    fn shared_workspace_member_switch_preserves_and_checkpoints_sibling_sessions() {
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                let project_b = tempdir().unwrap();
+                fs::write(
+                    project_b.path().join("b.feature"),
+                    "Feature: Beta\n  Scenario: S\n    Given b\n",
+                )
+                .unwrap();
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "demo",
+                    &[
+                        project_a.path().to_path_buf(),
+                        project_b.path().to_path_buf(),
+                    ],
+                )
+                .unwrap();
+                app.persist_sidebar_state = true;
+                app.agents[0].messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "Hello from alpha".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                app.save_sessions(true).unwrap();
+                let saved_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                // Switch to sibling member beta: alpha's session stays in the shared sidebar
+                // and can still be checkpointed without an ownership error.
+                app.request_project_switch(project_b.path()).unwrap();
+                assert!(
+                    app.agents.iter().any(|agent| agent
+                        .saved_session
+                        .as_ref()
+                        .map(|s| s.id.as_str())
+                        == Some(saved_id.as_str())),
+                    "sibling member session should be restored across workspace switch"
+                );
+                app.save_sessions(true).unwrap();
+                let shared =
+                    crate::session::SidebarWorkspaceState::load_for_project(project_a.path())
+                        .expect("shared sidebar state");
+                assert!(shared.open_session_ids.contains(&saved_id));
+            });
+        });
+    }
+
+    #[test]
+    fn sidebar_visible_order_follows_member_grouping() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project_a, _store) = slash_test_app();
+            let project_b = tempdir().unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                &[
+                    project_a.path().to_path_buf(),
+                    project_b.path().to_path_buf(),
+                ],
+            )
+            .unwrap();
+            app.agents[0].member_dir = Some(project_b.path().to_path_buf());
+            let mut agent1 = AgentThread::new(1, "Agent 2");
+            agent1.member_dir = Some(project_a.path().to_path_buf());
+            let mut agent2 = AgentThread::new(2, "Agent 3");
+            agent2.member_dir = Some(project_b.path().to_path_buf());
+            app.agents.push(agent1);
+            app.agents.push(agent2);
+
+            let order = app.agent_sidebar_visible_order();
+            assert_eq!(order[0], 1, "alpha group should precede beta group");
+            assert_eq!(order.len(), 3);
+        });
+    }
+
+    #[test]
+    fn sidebar_state_is_shared_by_workspace_members() {
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let first = tempdir().unwrap();
+                let second = tempdir().unwrap();
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "demo",
+                    &[first.path().to_path_buf(), second.path().to_path_buf()],
+                )
+                .unwrap();
+                let state = crate::session::SidebarWorkspaceState {
+                    open_session_ids: vec!["shared".into()],
+                    active_session_id: Some("shared".into()),
+                    ..Default::default()
+                };
+                crate::session::SidebarWorkspaceState::save_for_project(first.path(), &state)
+                    .unwrap();
+                assert_eq!(
+                    crate::session::SidebarWorkspaceState::load_for_project(second.path()),
+                    Some(state)
+                );
+            });
+        });
     }
 
     /// Runs `f` with `TESHI_APP_DATA_DIR` pointing at a temporary directory,
@@ -25132,6 +26252,9 @@ mod tests {
 
     #[test]
     fn selected_acp_backend_does_not_fall_back_to_native() {
+        let _guard = ACP_PROGRAM_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0] = super::AgentThread::new_with_backend(
             0,
@@ -30837,6 +31960,8 @@ mod tests {
 
         let mut app = App {
             workspace_context: None,
+            sidebar_workspace_cache: std::cell::RefCell::new(None),
+            missing_ref_warning: None,
             git_branch_cache: HashMap::new(),
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
@@ -31055,6 +32180,7 @@ mod tests {
             project_switch: crate::project_context::ProjectSwitchState::new(
                 teshi_engine::ProjectIdentity::from_root("."),
             ),
+            workspace_panel: Default::default(),
         };
 
         app.handle_action(Action::EnterEdit)
@@ -31103,6 +32229,8 @@ Feature: B
 
         let mut app = App {
             workspace_context: None,
+            sidebar_workspace_cache: std::cell::RefCell::new(None),
+            missing_ref_warning: None,
             git_branch_cache: HashMap::new(),
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
@@ -31321,6 +32449,7 @@ Feature: B
             project_switch: crate::project_context::ProjectSwitchState::new(
                 teshi_engine::ProjectIdentity::from_root("."),
             ),
+            workspace_panel: Default::default(),
         };
 
         app.explore_selected_feature = 0;
@@ -33629,22 +34758,21 @@ Feature: B
         use teshi_agent::backend::AgentBackendKind;
         use teshi_agent_runtime::backend::AcpBackendConfig;
 
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct Restore(Option<std::ffi::OsString>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                // SAFETY: serialized by ENV_LOCK, which outlives this guard.
+                // SAFETY: serialized by ACP_PROGRAM_ENV_LOCK, which outlives this guard.
                 match self.0.take() {
                     Some(value) => unsafe { std::env::set_var("TESHI_ACP_PROGRAM", value) },
                     None => unsafe { std::env::remove_var("TESHI_ACP_PROGRAM") },
                 }
             }
         }
-        let _guard = ENV_LOCK
+        let _guard = ACP_PROGRAM_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _restore = Restore(std::env::var_os("TESHI_ACP_PROGRAM"));
-        // SAFETY: serialized by ENV_LOCK; restored by `_restore`.
+        // SAFETY: serialized by ACP_PROGRAM_ENV_LOCK; restored by `_restore`.
         unsafe { std::env::set_var("TESHI_ACP_PROGRAM", "/custom/bin/fake-acp") };
 
         let (mut app, _project, _store) = slash_test_app();
@@ -33792,6 +34920,7 @@ Feature: B
             acp_agent_id: Some("pooled-test".into()),
             acp_session_id: Some(sid.into()),
             member_dir: None,
+            workspace_id: None,
             pending_messages: Default::default(),
             completed_answers: Vec::new(),
             generated_title: None,

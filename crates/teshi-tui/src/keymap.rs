@@ -524,6 +524,8 @@ pub enum Action {
     AcpPermissionDown,
     /// Allow the highlighted ACP permission option.
     AcpPermissionConfirm,
+    /// Persist an allow for this workspace or folder, then send it.
+    AcpPermissionRemember,
     /// Reject the ACP permission request.
     AcpPermissionReject,
     /// Highlight a permission choice without approving the pending request.
@@ -989,8 +991,8 @@ impl Action {
         }
 
         // ACP permission prompt intercepts list navigation and the decision.
-        // Mirrors Zed's agent permission panel: move, Enter to allow the
-        // highlighted option, Esc to reject.
+        // Mirrors Zed's agent permission panel: move, Enter to allow once,
+        // w to remember for this workspace or folder, Esc to reject.
         if context.acp_permission_pending {
             return match (event.code, event.modifiers) {
                 (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
@@ -1000,6 +1002,8 @@ impl Action {
                     Some(Self::AcpPermissionDown)
                 }
                 (KeyCode::Enter, _) => Some(Self::AcpPermissionConfirm),
+                (KeyCode::Char('w'), KeyModifiers::NONE)
+                | (KeyCode::Char('W'), KeyModifiers::SHIFT) => Some(Self::AcpPermissionRemember),
                 (KeyCode::Esc, _) => Some(Self::AcpPermissionReject),
                 _ => None,
             };
@@ -3157,6 +3161,11 @@ mod tests {
                 KeyCode::Enter,
                 KeyModifiers::NONE,
                 Action::AcpPermissionConfirm,
+            ),
+            (
+                KeyCode::Char('w'),
+                KeyModifiers::NONE,
+                Action::AcpPermissionRemember,
             ),
             (
                 KeyCode::Esc,

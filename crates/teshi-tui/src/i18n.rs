@@ -327,6 +327,7 @@ fn en(key: &str) -> Option<&'static str> {
         "command.sessions" => "Browse saved sessions",
         "command.project" => "Open or switch the active project",
         "command.worktree" => "Create a git worktree and work in it from this chat",
+        "command.workspace" => "Inspect and switch workspaces",
         "command.approval" => "Agent approval settings (/approval local for Teshi policy)",
         "command.agent" => "Select session Agent (Native or installed ACP)",
         "command.acp" => "Manage installed ACP Agents",
@@ -477,6 +478,32 @@ fn en(key: &str) -> Option<&'static str> {
         "project.busy.body" => "A project-owned task is still running.",
         "project.busy.hint" => "[S] Stop tasks and switch   [Esc] Cancel",
         "project.busy.wait" => "Wait for owned tasks to exit before switching.",
+        // ── Workspace overlay ────────────────────────────────
+        "workspace.panel.browse" => " Workspaces ",
+        "workspace.panel.detail" => " {name} ",
+        "workspace.panel.empty" => "No workspaces yet",
+        "workspace.panel.browse.notes" => "[i] inspect   [r] rename   [d] delete",
+        "workspace.panel.detail.notes" => "[a] add ref   [x] remove ref   [r] rename   [d] delete",
+        "workspace.panel.open" => "Open [Enter]",
+        "workspace.panel.back" => "Back [Esc]",
+        "workspace.panel.counts" => "({members} members, {refs} refs)",
+        "workspace.panel.missing" => "missing",
+        "workspace.panel.ref" => "ref",
+        "workspace.panel.rename" => " Rename {name} ",
+        "workspace.panel.rename.field" => "Name",
+        "workspace.panel.rename.notes" => "Enter save · Esc cancel",
+        "workspace.panel.rename.confirm" => "Rename [Enter]",
+        "workspace.panel.add_ref" => " Add reference directory ",
+        "workspace.panel.add_ref.path" => "Path",
+        "workspace.panel.add_ref.label" => "Label",
+        "workspace.panel.add_ref.notes" => "Tab switches fields · Enter add · Esc cancel",
+        "workspace.panel.add_ref.confirm" => "Add [Enter]",
+        "workspace.panel.delete" => " Unregister workspace ",
+        "workspace.panel.delete.body" => "Unregister '{name}'? Member directories stay on disk.",
+        "workspace.panel.remove_ref" => " Remove reference ",
+        "workspace.panel.remove_ref.body" => "Remove reference '{label}'?",
+        "workspace.panel.remove_ref.confirm" => "Remove [Enter/y]",
+        "workspace.sidebar.unspecified" => "Unspecified",
         "project.switch.to" => "Switch to {path}",
         // ── Requirements tree and editor ────────────────────
         "req.scope.all" => "All projects",
@@ -630,8 +657,16 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.change.diff" => " Diff",
         "chat.change.summary" => " Summary",
         "chat.change.more_lines" => "… +{n} more lines",
+        "chat.permission.inline_title" => "  ◆ ACP agent requests permission",
         "chat.permission.allow" => " Allow [Enter]",
+        "chat.permission.allow_compact" => " [Enter]",
+        "chat.permission.remember" => " Remember [w]",
+        "chat.permission.remember_compact" => " [w]",
         "chat.permission.reject" => " Reject [Esc]",
+        "chat.permission.reject_compact" => " [Esc]",
+        "chat.permission.hint" => "    Enter: allow · w: remember · Esc: reject · j/k: move",
+        "chat.permission.scope.workspace" => "workspace",
+        "chat.permission.scope.folder" => "folder",
         // ── Requirement overlays ────────────────────────────
         "req.overlay.unsaved.title" => "Unsaved requirement",
         "req.overlay.unsaved.body" => "{title} has unsaved changes.",
@@ -724,12 +759,15 @@ fn en(key: &str) -> Option<&'static str> {
             "ACP Registry: ↑↓ move · Enter install · Esc close"
         }
         "status.acp_agent_requests_permission_enter_to_allow_esc_to_reject" => {
-            "ACP agent requests permission — Enter to allow, Esc to reject"
+            "ACP agent requests permission — Enter to allow, w to remember, Esc to reject"
         }
         "status.acp_install_failed_worker_stopped" => "ACP install failed: worker stopped",
         "status.acp_permission_request_is_no_longer_pending" => {
             "ACP permission request is no longer pending"
         }
+        "status.acp_permission_has_no_allow_option" => "ACP permission has no allowing option",
+        "status.acp_permission_remembered" => "Remembered ACP permission for this {scope}",
+        "status.acp_permission_remember_failed" => "Could not remember ACP permission: {error}",
         "status.ai_cleared_filter" => "AI cleared filter",
         "status.ai_cleared_highlights" => "AI cleared highlights",
         "status.ai_error_llm_handle_not_available" => "AI error: LLM handle not available",
@@ -874,6 +912,35 @@ fn en(key: &str) -> Option<&'static str> {
         "status.no_interrupted_acp_task_to_continue" => "No interrupted ACP task to continue",
         "status.no_queued_messages" => "No queued messages",
         "status.no_recent_project_is_available" => "No recent project is available",
+        "status.workspace_panel_closed" => "Workspace panel closed",
+        "status.workspace_panel_empty" => "No workspace is available",
+        "status.workspace_panel_select_enter_open_esc_close" => {
+            "Workspace: Enter open · i inspect · r rename · d delete · Esc close"
+        }
+        "status.workspace_panel_detail_hint" => {
+            "Workspace: Enter open · a add ref · x remove ref · r rename · d delete · Esc back"
+        }
+        "status.workspace_registry_unavailable" => "Workspace registry unavailable: {error}",
+        "status.workspace_open_failed" => "Cannot open workspace: {error}",
+        "status.workspace_unknown" => "Unknown workspace: {error}",
+        "status.workspace_name_cannot_be_empty" => "Workspace name cannot be empty",
+        "status.workspace_renamed_to" => "Renamed workspace to {name}",
+        "status.workspace_rename_failed" => "Cannot rename workspace: {error}",
+        "status.workspace_deleted" => "Unregistered workspace {name}",
+        "status.workspace_delete_failed" => "Cannot delete workspace: {error}",
+        "status.workspace_ref_added" => "Added reference directory",
+        "status.workspace_ref_add_failed" => "Cannot add reference directory: {error}",
+        "status.workspace_ref_removed" => "Removed reference directory",
+        "status.workspace_ref_remove_failed" => "Cannot remove reference directory: {error}",
+        "status.workspace_ref_path_cannot_be_empty" => "Reference directory path cannot be empty",
+        "status.workspace_ref_is_context_only" => {
+            "Reference directories are agent context only; open a member instead"
+        }
+        "status.workspace_refs_missing" => "Workspace reference directories are missing: {paths}",
+        "status.workspace_primary_member_missing" => {
+            "Workspace {name} primary directory is missing: {path}"
+        }
+        "status.workspace_member_missing" => "Workspace {name} member directory is missing: {path}",
         "status.explore_details_hidden" => "Run Details collapsed",
         "status.explore_details_shown" => "Run Details expanded",
         "status.no_run_details_for_selection" => "No run details for selection",
@@ -1023,7 +1090,7 @@ fn en(key: &str) -> Option<&'static str> {
             "Unassigned session: use /sessions legacy to load it explicitly"
         }
         "status.unknown_slash_command_try_new_exit_resume_retry_copy_copy_co" => {
-            "Unknown slash command. Try /new, /exit, /resume, /retry, /copy, /copy-code, /models, /sessions, /project, /approval, /agent, /preferences, /generate, /generate-direct, /review-strict, /continue"
+            "Unknown slash command. Try /new, /exit, /resume, /retry, /copy, /copy-code, /models, /sessions, /project, /workspace, /approval, /agent, /preferences, /generate, /generate-direct, /review-strict, /continue"
         }
         "status.unlinked_requirement_from_current_project" => {
             "Unlinked requirement from current project"
@@ -1531,6 +1598,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "command.sessions" => "浏览已保存的会话",
         "command.project" => "打开或切换当前项目",
         "command.worktree" => "创建 git worktree 并在其中对话",
+        "command.workspace" => "查看并切换工作区",
         "command.approval" => "Agent 审批设置（/approval local 使用 Teshi 策略）",
         "command.agent" => "选择会话 Agent（Native 或已安装的 ACP）",
         "command.acp" => "管理已安装的 ACP Agent",
@@ -1676,6 +1744,34 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "project.busy.body" => "仍有属于该项目的任务在运行。",
         "project.busy.hint" => "[S] 停止任务并切换   [Esc] 取消",
         "project.busy.wait" => "请等待所属任务退出后再切换。",
+        // ── Workspace overlay ────────────────────────────────
+        "workspace.panel.browse" => " 工作区 ",
+        "workspace.panel.detail" => " {name} ",
+        "workspace.panel.empty" => "还没有工作区",
+        "workspace.panel.browse.notes" => "[i] 查看   [r] 重命名   [d] 删除",
+        "workspace.panel.detail.notes" => {
+            "[a] 添加参考目录   [x] 移除参考目录   [r] 重命名   [d] 删除"
+        }
+        "workspace.panel.open" => "打开 [Enter]",
+        "workspace.panel.back" => "返回 [Esc]",
+        "workspace.panel.counts" => "({members} 个成员, {refs} 个参考)",
+        "workspace.panel.missing" => "缺失",
+        "workspace.panel.ref" => "参考",
+        "workspace.panel.rename" => " 重命名 {name} ",
+        "workspace.panel.rename.field" => "名称",
+        "workspace.panel.rename.notes" => "Enter 保存 · Esc 取消",
+        "workspace.panel.rename.confirm" => "重命名 [Enter]",
+        "workspace.panel.add_ref" => " 添加参考目录 ",
+        "workspace.panel.add_ref.path" => "路径",
+        "workspace.panel.add_ref.label" => "标签",
+        "workspace.panel.add_ref.notes" => "Tab 切换字段 · Enter 添加 · Esc 取消",
+        "workspace.panel.add_ref.confirm" => "添加 [Enter]",
+        "workspace.panel.delete" => " 注销工作区 ",
+        "workspace.panel.delete.body" => "注销“{name}”？成员目录仍保留在磁盘上。",
+        "workspace.panel.remove_ref" => " 移除参考目录 ",
+        "workspace.panel.remove_ref.body" => "移除参考目录“{label}”？",
+        "workspace.panel.remove_ref.confirm" => "移除 [Enter/y]",
+        "workspace.sidebar.unspecified" => "未指定",
         "project.switch.to" => "切换到 {path}",
         // ── Requirements tree and editor ────────────────────
         "req.scope.all" => "全部项目",
@@ -1814,8 +1910,16 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.change.diff" => " 差异",
         "chat.change.summary" => " 摘要",
         "chat.change.more_lines" => "… 还有 {n} 行",
+        "chat.permission.inline_title" => "  ◆ ACP Agent 请求权限",
         "chat.permission.allow" => " 允许 [Enter]",
-        "chat.permission.reject" => " 驳回 [Esc]",
+        "chat.permission.allow_compact" => " [Enter]",
+        "chat.permission.remember" => " 记住 [w]",
+        "chat.permission.remember_compact" => " [w]",
+        "chat.permission.reject" => " 拒绝 [Esc]",
+        "chat.permission.reject_compact" => " [Esc]",
+        "chat.permission.hint" => "    Enter: 允许 · w: 记住 · Esc: 拒绝 · j/k: 移动",
+        "chat.permission.scope.workspace" => "工作区",
+        "chat.permission.scope.folder" => "文件夹",
         // ── Requirement overlays ────────────────────────────
         "req.overlay.unsaved.title" => "需求未保存",
         "req.overlay.unsaved.body" => "{title} 有未保存的更改。",
@@ -1896,10 +2000,13 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "ACP Registry：↑↓ 移动 · Enter 安装 · Esc 关闭"
         }
         "status.acp_agent_requests_permission_enter_to_allow_esc_to_reject" => {
-            "ACP Agent 请求权限 — Enter 允许，Esc 拒绝"
+            "ACP Agent 请求权限 — Enter 允许，w 记住，Esc 拒绝"
         }
         "status.acp_install_failed_worker_stopped" => "ACP 安装失败：线程已停止",
         "status.acp_permission_request_is_no_longer_pending" => "ACP 权限请求已失效",
+        "status.acp_permission_has_no_allow_option" => "ACP 权限没有可允许的选项",
+        "status.acp_permission_remembered" => "已记住此{scope}的 ACP 权限",
+        "status.acp_permission_remember_failed" => "无法记住 ACP 权限：{error}",
         "status.ai_cleared_filter" => "AI 已清除筛选",
         "status.ai_cleared_highlights" => "AI 已清除高亮",
         "status.ai_error_llm_handle_not_available" => "AI 错误：LLM 句柄不可用",
@@ -2022,6 +2129,31 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.no_interrupted_acp_task_to_continue" => "没有可继续的中断 ACP 任务",
         "status.no_queued_messages" => "没有排队消息",
         "status.no_recent_project_is_available" => "没有可用的最近项目",
+        "status.workspace_panel_closed" => "已关闭工作区面板",
+        "status.workspace_panel_empty" => "没有可用的工作区",
+        "status.workspace_panel_select_enter_open_esc_close" => {
+            "工作区：Enter 打开 · i 查看 · r 重命名 · d 删除 · Esc 关闭"
+        }
+        "status.workspace_panel_detail_hint" => {
+            "工作区：Enter 打开 · a 添加参考目录 · x 移除参考目录 · r 重命名 · d 删除 · Esc 返回"
+        }
+        "status.workspace_registry_unavailable" => "无法读取工作区注册表：{error}",
+        "status.workspace_open_failed" => "无法打开工作区：{error}",
+        "status.workspace_unknown" => "未知工作区：{error}",
+        "status.workspace_name_cannot_be_empty" => "工作区名称不能为空",
+        "status.workspace_renamed_to" => "已将工作区重命名为 {name}",
+        "status.workspace_rename_failed" => "无法重命名工作区：{error}",
+        "status.workspace_deleted" => "已注销工作区 {name}",
+        "status.workspace_delete_failed" => "无法删除工作区：{error}",
+        "status.workspace_ref_added" => "已添加参考目录",
+        "status.workspace_ref_add_failed" => "无法添加参考目录：{error}",
+        "status.workspace_ref_removed" => "已移除参考目录",
+        "status.workspace_ref_remove_failed" => "无法移除参考目录：{error}",
+        "status.workspace_ref_path_cannot_be_empty" => "参考目录路径不能为空",
+        "status.workspace_ref_is_context_only" => "参考目录只给 Agent 当上下文，请打开一个成员",
+        "status.workspace_refs_missing" => "工作区参考目录缺失：{paths}",
+        "status.workspace_primary_member_missing" => "工作区 {name} 的主目录缺失：{path}",
+        "status.workspace_member_missing" => "工作区 {name} 的成员目录缺失：{path}",
         "status.explore_details_hidden" => "运行详情已收起",
         "status.explore_details_shown" => "运行详情已展开",
         "status.no_run_details_for_selection" => "当前选择没有运行详情",
@@ -2157,7 +2289,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "未分配会话：请用 /sessions legacy 显式加载"
         }
         "status.unknown_slash_command_try_new_exit_resume_retry_copy_copy_co" => {
-            "未知斜杠命令。可尝试 /new、/exit、/resume、/retry、/copy、/copy-code、/models、/sessions、/project、/approval、/agent、/preferences、/generate、/generate-direct、/review-strict、/continue"
+            "未知斜杠命令。可尝试 /new、/exit、/resume、/retry、/copy、/copy-code、/models、/sessions、/project、/workspace、/approval、/agent、/preferences、/generate、/generate-direct、/review-strict、/continue"
         }
         "status.unlinked_requirement_from_current_project" => "已取消需求与当前项目的关联",
         "status.usage_acp_add_id_program_arg" => "用法：/acp add <id> [\"program\",\"arg\",...]",
@@ -2424,6 +2556,7 @@ pub fn slash_description(name: &str) -> Option<&'static str> {
         "sessions" => "command.sessions",
         "project" => "command.project",
         "worktree" => "command.worktree",
+        "workspace" => "command.workspace",
         "approval" => "command.approval",
         "agent" => "command.agent",
         "acp" => "command.acp",

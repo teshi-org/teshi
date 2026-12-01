@@ -35,6 +35,11 @@ pub struct Session {
     /// in the project root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_dir: Option<PathBuf>,
+    /// Workspace that owned the conversation; absent in legacy sessions and
+    /// when the directory was not registered. A deleted workspace still leaves
+    /// this id on disk so the session can fall back to Unspecified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Unsent drafts survive restart, but are never automatically sent on restore.
     #[serde(default)]
     pub pending_messages: std::collections::VecDeque<String>,
@@ -153,6 +158,7 @@ impl Session {
             acp_agent_id: None,
             acp_session_id: None,
             member_dir: None,
+            workspace_id: None,
             pending_messages: Default::default(),
             completed_answers: Vec::new(),
             generated_title: None,
@@ -247,6 +253,12 @@ pub struct SidebarWorkspaceState {
 }
 
 impl SidebarWorkspaceState {
+    fn workspace_file(workspace_id: &str) -> PathBuf {
+        Session::storage_dir()
+            .join("workspaces")
+            .join(format!("ws-{workspace_id}.json"))
+    }
+
     fn project_file(project_root: &std::path::Path) -> PathBuf {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -259,16 +271,33 @@ impl SidebarWorkspaceState {
             .join(format!("{:016x}.json", hasher.finish()))
     }
 
+    fn preferred_file(project_root: &std::path::Path) -> PathBuf {
+        teshi_engine::workspace::context(project_root)
+            .map(|ctx| Self::workspace_file(&ctx.workspace_id))
+            .unwrap_or_else(|| Self::project_file(project_root))
+    }
+
     /// Load persisted sidebar workspace state for `project_root`, if present and readable.
+    ///
+    /// Members of one workspace share `ws-<id>.json`. Unregistered directories
+    /// keep the historical per-project hash file. A newly registered workspace
+    /// still reads that hash file until the first save writes the shared path.
     pub fn load_for_project(project_root: &std::path::Path) -> Option<Self> {
-        let json = std::fs::read_to_string(Self::project_file(project_root)).ok()?;
-        serde_json::from_str(&json).ok()
+        let preferred = Self::preferred_file(project_root);
+        if let Ok(json) = std::fs::read_to_string(&preferred) {
+            return serde_json::from_str(&json).ok();
+        }
+        let legacy = Self::project_file(project_root);
+        if legacy != preferred {
+            let json = std::fs::read_to_string(legacy).ok()?;
+            return serde_json::from_str(&json).ok();
+        }
+        None
     }
 
     /// Atomically persist sidebar workspace state for `project_root`.
     pub fn save_for_project(project_root: &std::path::Path, state: &Self) -> anyhow::Result<()> {
-        let path = Self::project_file(project_root);
-        teshi_engine::write_atomic(&path, state)
+        teshi_engine::write_atomic(&Self::preferred_file(project_root), state)
     }
 }
 
@@ -394,6 +423,7 @@ mod tests {
         assert!(session.backend_kind.is_none());
         assert!(session.acp_agent_id.is_none());
         assert!(session.acp_session_id.is_none());
+        assert!(session.workspace_id.is_none());
     }
 
     #[test]

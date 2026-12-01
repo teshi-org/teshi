@@ -512,13 +512,14 @@ cancels/closes. Text forms preserve printable `j/k`.
 | Dialog | Additional keys / behavior |
 |--------|----------------------------|
 | Project picker | Up/Down or j/k, Enter to open, `o/O` to type a path; Esc cancels |
+| Workspace overlay | Browse: Up/Down or j/k, Enter opens, `i` inspects, `r` renames, `d` deletes, Esc closes; Detail: Enter opens member, `a` adds ref, `x` removes ref, `r` renames, `d` deletes, Esc returns to Browse; Forms: Tab/Shift+Tab switches fields, Left/Right/Home/End/Delete edit, Enter saves, Esc cancels; Confirmations: Enter/y confirms, Esc/n cancels |
 | Project path | Printable text, including j/k; Backspace deletes; Enter switches; Esc cancels |
 | Dirty project switch | S save-and-switch, D discard-and-switch, Esc cancel |
 | Busy project switch | S stop-and-switch, Esc cancel; timeout leaves current project active |
 | External file changed | Enter/r reload; Esc/k/K keep local |
 | Agent change review | Y accept, N reject, D diff, S change summary; Esc blurs input first, otherwise rejects |
 | Change Summary | List navigation; Enter jumps to the MindMap node |
-| ACP permission | List navigation; Enter submits the highlighted option; Esc rejects |
+| ACP permission | List navigation; Enter submits the highlighted option (this time only); `w` remembers an allow for this workspace or folder; Esc rejects |
 | Quit confirmation | h/l or Left/Right select a button; Enter/q executes it; y/Y always exits; n/N/Esc cancels |
 | Interrupt confirmation | h/l or Left/Right select a button; Enter/y interrupts; n/N/Esc keeps the turn running; the prompt closes by itself when the turn ends |
 | Model/session deletion | Requested with dd, Delete, or the button; Enter/y confirms; Esc/n cancels; background input blocked |
@@ -573,6 +574,7 @@ with `-R` or Feature buffers are dirty.
 | `/models` | Native model profiles or ACP model settings |
 | `/sessions`, `/sessions legacy` | Project conversations / explicitly unassigned legacy history |
 | `/project`, `/project <directory>` | Project picker / direct project switch |
+| `/workspace`, `/workspace <name|id>` | Workspace overlay / switch to that workspace's primary member |
 | `/approval` | ACP agent approval settings; native backend approval modes |
 | `/approval local` | Teshi permission-response policy (Manual/Auto/Bypass) |
 | `/agent` | Session agent backend |

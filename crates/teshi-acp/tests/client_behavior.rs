@@ -139,6 +139,141 @@ async fn initialize_sends_required_fields_and_session_uses_cwd() {
 }
 
 #[tokio::test]
+async fn session_new_sends_additional_directories_only_when_advertised() {
+    let base = std::env::temp_dir();
+    let project = base.join("project");
+    let docs = base.join("docs");
+    let expected_project = project.clone();
+    let expected_docs = docs.clone();
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, mut sw) = tokio::io::split(server_io);
+    let (events_tx, _events_rx) = mpsc::channel(16);
+    let mut client = AcpClient::from_io(
+        cr,
+        cw,
+        test_config(),
+        events_tx,
+        PermissionPolicy::Auto,
+        None,
+    );
+
+    let server = tokio::spawn(async move {
+        let mut r = BufReader::new(sr);
+        let init = read_next(&mut r).await.unwrap().unwrap();
+        match init {
+            JsonRpcMessage::Request { id, method, .. } => {
+                assert_eq!(method, "initialize");
+                write_message(
+                    &mut sw,
+                    &response(
+                        id,
+                        json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "sessionCapabilities": {
+                                    "additionalDirectories": {},
+                                    "resume": {}
+                                }
+                            }
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+            _ => panic!("expected init request"),
+        }
+        for expected_method in ["session/new", "session/load", "session/resume"] {
+            let sess = read_next(&mut r).await.unwrap().unwrap();
+            match sess {
+                JsonRpcMessage::Request { id, method, params } => {
+                    assert_eq!(method, expected_method);
+                    assert_eq!(params["cwd"], json!(expected_project));
+                    assert_eq!(params["additionalDirectories"], json!([expected_docs]));
+                    write_message(&mut sw, &response(id, json!({"sessionId":"s1"})))
+                        .await
+                        .unwrap();
+                }
+                _ => panic!("expected {expected_method} request"),
+            }
+        }
+    });
+
+    let init = client.initialize().await.unwrap();
+    assert!(init.supports_additional_directories());
+    let dirs = vec![docs, project.clone(), PathBuf::from("relative/ignored")];
+    client
+        .new_session_with_mcp_dirs(project.clone(), Vec::new(), dirs.clone())
+        .await
+        .unwrap();
+    client
+        .load_session_with_mcp_dirs("s1", project.clone(), Vec::new(), dirs.clone())
+        .await
+        .unwrap();
+    client
+        .resume_session_with_mcp_dirs("s1", project, Vec::new(), dirs)
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn session_new_omits_additional_directories_without_capability() {
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, mut sw) = tokio::io::split(server_io);
+    let (events_tx, _events_rx) = mpsc::channel(16);
+    let mut client = AcpClient::from_io(
+        cr,
+        cw,
+        test_config(),
+        events_tx,
+        PermissionPolicy::Auto,
+        None,
+    );
+
+    let server = tokio::spawn(async move {
+        let mut r = BufReader::new(sr);
+        let init = read_next(&mut r).await.unwrap().unwrap();
+        match init {
+            JsonRpcMessage::Request { id, .. } => {
+                write_message(
+                    &mut sw,
+                    &response(id, json!({"protocolVersion":1,"capabilities":{}})),
+                )
+                .await
+                .unwrap();
+            }
+            _ => panic!("expected init request"),
+        }
+        let sess = read_next(&mut r).await.unwrap().unwrap();
+        match sess {
+            JsonRpcMessage::Request { id, method, params } => {
+                assert_eq!(method, "session/new");
+                assert!(params.get("additionalDirectories").is_none());
+                write_message(&mut sw, &response(id, json!({"sessionId":"s1"})))
+                    .await
+                    .unwrap();
+            }
+            _ => panic!("expected session request"),
+        }
+    });
+
+    client.initialize().await.unwrap();
+    client
+        .new_session_with_mcp_dirs(
+            PathBuf::from("/project"),
+            Vec::new(),
+            vec![PathBuf::from("/docs")],
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn streaming_updates_are_preserved_and_prompt_concurrency_rejected() {
     let (client_io, server_io) = tokio::io::duplex(8192);
     let (cr, cw) = tokio::io::split(client_io);

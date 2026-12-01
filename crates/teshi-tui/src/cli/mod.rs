@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod api;
+pub mod approval;
 pub mod auth;
 pub mod browser;
 pub mod browser_endpoint;
@@ -50,6 +51,10 @@ pub struct Cli {
     /// Feature file or project directory paths for TUI mode
     #[arg(value_name = "PATH")]
     pub paths: Vec<String>,
+
+    /// Open the TUI from a registered workspace (mutually exclusive with PATH)
+    #[arg(long, value_name = "NAME|ID", conflicts_with = "paths")]
+    pub workspace: Option<String>,
 
     /// Override the user-level requirement store root for this process
     #[arg(long, value_name = "PATH", global = true)]
@@ -145,6 +150,11 @@ pub enum Command {
     Workspace {
         #[command(subcommand)]
         action: WorkspaceCommand,
+    },
+    /// List or clear remembered ACP permission grants
+    Approval {
+        #[command(subcommand)]
+        action: ApprovalCommand,
     },
     /// Run BDD features headlessly (CI / scripts; streams NDJSON runner events)
     Run {
@@ -761,6 +771,86 @@ pub enum WorkspaceCommand {
         /// Workspace id or name
         #[arg(value_name = "WORKSPACE")]
         workspace: Option<String>,
+        /// Machine-readable JSON envelope
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a workspace
+    Rename {
+        /// Workspace id, unique prefix, or name
+        #[arg(value_name = "WORKSPACE")]
+        workspace: String,
+        /// New display name
+        #[arg(value_name = "NEW_NAME")]
+        new_name: String,
+        /// Machine-readable JSON envelope
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a workspace from the registry without deleting member directories
+    Delete {
+        /// Workspace id, unique prefix, or name
+        #[arg(value_name = "WORKSPACE")]
+        workspace: String,
+        /// Machine-readable JSON envelope
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a read-only reference directory (docs, specs, related source)
+    AddRef {
+        /// Directory to attach as agent context
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Workspace id or name; optional when exactly one workspace exists
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Optional alias shown in listings
+        #[arg(long)]
+        label: Option<String>,
+        /// Machine-readable JSON envelope
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a reference directory by path or label
+    RemoveRef {
+        /// Stored path or alias of the reference directory
+        #[arg(value_name = "PATH_OR_LABEL")]
+        path_or_label: String,
+        /// Workspace id or name; optional when exactly one workspace exists
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Machine-readable JSON envelope
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// Subcommands for `teshi approval`.
+#[derive(Debug, Subcommand)]
+pub enum ApprovalCommand {
+    /// List remembered ACP permission grants
+    List {
+        /// Restrict to this workspace id or name
+        #[arg(long, value_name = "NAME|ID")]
+        workspace: Option<String>,
+        /// Restrict to this unregistered directory
+        #[arg(long, value_name = "PATH", conflicts_with = "workspace")]
+        workdir: Option<PathBuf>,
+        /// Machine-readable JSON envelope
+        #[arg(long)]
+        json: bool,
+    },
+    /// Forget remembered ACP permission grants
+    Clear {
+        /// Forget grants for this workspace id or name
+        #[arg(long, value_name = "NAME|ID")]
+        workspace: Option<String>,
+        /// Forget grants for this unregistered directory
+        #[arg(long, value_name = "PATH", conflicts_with = "workspace")]
+        workdir: Option<PathBuf>,
+        /// Forget every stored grant
+        #[arg(long, conflicts_with_all = ["workspace", "workdir"])]
+        all: bool,
         /// Machine-readable JSON envelope
         #[arg(long)]
         json: bool,

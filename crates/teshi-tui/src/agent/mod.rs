@@ -256,49 +256,12 @@ fn execute_get_workspace_info(app: &crate::app::App, agent_idx: usize) -> Result
             dir.display()
         ));
     };
-    let current = workspace
-        .member_for_path(dir)
-        .map(|member| member.name.as_str())
-        .unwrap_or("(unknown)");
-    let mut lines = vec![
-        format!("Workspace: {} ({})", workspace.name, workspace.id),
-        format!("Current member: {current}"),
-        format!(
-            "Teshi feature tools act on: {}",
-            app.find_project_dir().display()
-        ),
-        format!("State directory: {}", root.join(&workspace.id).display()),
-        format!(
-            "Shared build directory: {}",
-            workspace
-                .target_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "(none)".into())
-        ),
-    ];
-    if let Some(member) = workspace.member_for_path(dir) {
-        lines.push(format!(
-            "Port: {}",
-            u32::from(workspace.port_base) + u32::from(member.slot)
-        ));
-    }
-    lines.push("Members:".to_owned());
-    for member in &workspace.members {
-        lines.push(format!(
-            "- {} @ {} (slot {}, {}){}",
-            member.name,
-            member.branch.as_deref().unwrap_or("detached"),
-            member.slot,
-            member.path.display(),
-            if member.name == current {
-                "  ← current"
-            } else {
-                ""
-            }
-        ));
-    }
-    Ok(lines.join("\n"))
+    Ok(teshi_engine::workspace::format_workspace_info(
+        workspace,
+        dir,
+        app.find_project_dir(),
+        &root,
+    ))
 }
 
 fn execute_get_project_info(app: &crate::app::App) -> Result<String> {

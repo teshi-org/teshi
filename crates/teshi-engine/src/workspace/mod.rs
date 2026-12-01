@@ -7,9 +7,14 @@
 //! `.teshi/project.json` being present in a member.
 
 pub mod config;
+pub mod paths;
 pub mod worktree;
 
 pub use config::{InitReport, WorkspaceConfig};
+pub use paths::{
+    expand_user_path, normalize_literal_path, path_matches, paths_overlap, require_existing_dir,
+    resolve_workspace_paths, ResolvedWorkspacePaths,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +23,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::app_data::app_data_dir;
-use crate::fs_util::{with_exclusive_lock, write_json_unlocked};
+use crate::fs_util::{try_with_exclusive_lock, with_exclusive_lock, write_json_unlocked};
 
 /// Environment override for the user-level workspaces directory.
 pub const WORKSPACES_DIR_ENV: &str = "TESHI_WORKSPACES_DIR";
@@ -37,7 +42,14 @@ pub const PORT_BLOCK_SIZE: u16 = 100;
 /// Registry schema version written to [`WorkspaceRegistry::version`].
 pub const REGISTRY_VERSION: u32 = 1;
 
+/// Display names reserved for the unnamed / unscoped workspace view.
+pub const RESERVED_WORKSPACE_NAMES: &[&str] = &["Unspecified", "未指定"];
+
 const REGISTRY_FILE: &str = "index.json";
+
+fn revision_is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 /// All workspaces known to this user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,16 +87,86 @@ pub struct Workspace {
     pub target_dir: Option<PathBuf>,
     /// RFC 3339 creation timestamp.
     pub created_at: String,
-    /// Member directories in registration order.
+    /// RFC 3339 timestamp of the last open or switch, used for picker sorting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    /// Optimistic-lock version; incremented on definition changes, not on
+    /// [`touch_last_used`].
+    #[serde(default, skip_serializing_if = "revision_is_zero")]
+    pub revision: u64,
+    /// Member directories in registration order. The first member is primary.
     pub members: Vec<WorkspaceMember>,
+    /// Read-only reference directories (docs, specs, related source).
+    ///
+    /// These are context for agents only: they are not members, do not receive
+    /// `workspace.toml` initialization, and are not scanned for `.feature` files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_dirs: Vec<ReferenceDir>,
+}
+
+/// A read-only directory attached to a workspace as extra agent context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceDir {
+    /// Normalized absolute path, retained even if the directory later goes missing.
+    pub path: PathBuf,
+    /// Optional alias; defaults to the directory name when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl ReferenceDir {
+    /// Label shown in CLI and TUI listings.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        self.label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                self.path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| self.path.display().to_string())
+            })
+    }
 }
 
 impl Workspace {
     /// Finds a member whose registered path is `path`.
+    ///
+    /// Missing member directories still match by normalized literal path so a
+    /// deleted checkout can be archived or the workspace deleted.
     #[must_use]
     pub fn member_for_path(&self, path: &Path) -> Option<&WorkspaceMember> {
-        let normalized = normalize_existing_dir(path).ok()?;
-        self.members.iter().find(|member| member.path == normalized)
+        self.members
+            .iter()
+            .find(|member| path_matches(path, &member.path))
+    }
+
+    /// Finds a reference directory by stored path, query path, or label.
+    #[must_use]
+    pub fn reference_dir_for(&self, path_or_label: &str) -> Option<&ReferenceDir> {
+        let trimmed = path_or_label.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let exact = self.reference_dirs.iter().find(|reference| {
+            reference
+                .label
+                .as_deref()
+                .is_some_and(|label| label == trimmed)
+                || path_matches(Path::new(trimmed), &reference.path)
+        });
+        if exact.is_some() {
+            return exact;
+        }
+        let mut by_display = self
+            .reference_dirs
+            .iter()
+            .filter(|reference| reference.display_label() == trimmed);
+        let first = by_display.next()?;
+        by_display.next().is_none().then_some(first)
     }
 
     /// Lowest free slot, so archived members' ports are reused before the
@@ -140,12 +222,12 @@ pub struct WorkspaceMember {
 /// Returns an error when the app data directory cannot be resolved.
 pub fn workspaces_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = override_dir.filter(|dir| !dir.as_os_str().is_empty()) {
-        return absolute(dir);
+        return paths::absolute(dir);
     }
     if let Some(raw) = std::env::var_os(WORKSPACES_DIR_ENV) {
         let trimmed = raw.to_string_lossy().trim().to_owned();
         if !trimmed.is_empty() {
-            return absolute(Path::new(&trimmed));
+            return paths::absolute(Path::new(&trimmed));
         }
     }
     Ok(app_data_dir()?.join("workspaces"))
@@ -204,6 +286,7 @@ pub fn create_workspace_with_target(
     if name.is_empty() {
         bail!("workspace name must not be empty");
     }
+    ensure_name_allowed(name)?;
     if dirs.is_empty() {
         bail!("workspace needs at least one --dir");
     }
@@ -211,9 +294,16 @@ pub fn create_workspace_with_target(
         .iter()
         .map(|dir| normalize_existing_dir(dir))
         .collect::<Result<_>>()?;
+    for (index, left) in normalized.iter().enumerate() {
+        for right in &normalized[index + 1..] {
+            if path_matches(left, right) {
+                bail!("duplicate workspace member directory: {}", right.display());
+            }
+        }
+    }
     // Agents run from other directories, so a relative build path would point
     // somewhere different for each of them.
-    let target_dir = target_dir.as_deref().map(absolute).transpose()?;
+    let target_dir = target_dir.as_deref().map(paths::absolute).transpose()?;
 
     let project_id = normalized
         .iter()
@@ -221,24 +311,22 @@ pub fn create_workspace_with_target(
         .or_else(|| Some(uuid::Uuid::new_v4().to_string()));
 
     let workspace = update_registry(workspaces_root, |registry| {
-        if registry
-            .workspaces
-            .iter()
-            .any(|workspace| workspace.name == name)
-        {
-            bail!("workspace '{name}' already exists");
-        }
+        ensure_name_available(registry, name)?;
         for dir in &normalized {
             ensure_unclaimed(registry, dir)?;
         }
+        let created_at = chrono::Utc::now().to_rfc3339();
         let mut workspace = Workspace {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.to_owned(),
             project_id: project_id.clone(),
             port_base: next_port_base(registry)?,
             target_dir: target_dir.or_else(|| default_target_dir(&normalized)),
-            created_at: chrono::Utc::now().to_rfc3339(),
+            created_at: created_at.clone(),
+            last_used_at: Some(created_at),
+            revision: 0,
             members: Vec::new(),
+            reference_dirs: Vec::new(),
         };
         for dir in &normalized {
             workspace.push_member(dir.clone())?;
@@ -268,30 +356,11 @@ pub fn attach_member(
 
     update_registry(workspaces_root, |registry| {
         ensure_unclaimed(registry, &normalized)?;
-        let index = match reference.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(reference) => registry
-                .workspaces
-                .iter()
-                .position(|workspace| workspace.id == reference || workspace.name == reference)
-                .with_context(|| format!("unknown workspace '{reference}'"))?,
-            None if registry.workspaces.len() == 1 => 0,
-            None if registry.workspaces.is_empty() => bail!(
-                "no workspace yet; create one with `teshi workspace new --name <name> --dir <path>`"
-            ),
-            None => {
-                let names: Vec<&str> = registry
-                    .workspaces
-                    .iter()
-                    .map(|workspace| workspace.name.as_str())
-                    .collect();
-                bail!(
-                    "several workspaces exist ({}); pass --workspace",
-                    names.join(", ")
-                )
-            }
-        };
+        let index = selected_workspace_index(registry, reference)?;
         let workspace = &mut registry.workspaces[index];
+        ensure_member_not_overlapping_refs(workspace, &normalized)?;
         workspace.push_member(normalized.clone())?;
+        bump_revision(workspace);
         Ok(workspace.clone())
     })
 }
@@ -379,10 +448,17 @@ fn create_workspace_around(
     let base = dir
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && !is_reserved_workspace_name(name))
         .unwrap_or_else(|| "workspace".to_owned());
     let mut name = base.clone();
     let mut suffix = 2;
-    while find_workspace(&registry, &name).is_some() {
+    while is_reserved_workspace_name(&name)
+        || registry
+            .workspaces
+            .iter()
+            .any(|workspace| names_equal(&workspace.name, &name))
+    {
         name = format!("{base}-{suffix}");
         suffix += 1;
     }
@@ -394,16 +470,18 @@ fn create_workspace_around(
 }
 
 /// Finds a workspace containing `path`.
+///
+/// A missing member directory still matches when `path` normalizes to the
+/// stored member path, so a deleted checkout does not hide the workspace.
 #[must_use]
 pub fn workspace_for_path<'a>(
     registry: &'a WorkspaceRegistry,
     path: &Path,
 ) -> Option<&'a Workspace> {
-    let normalized = normalize_existing_dir(path).ok()?;
     registry
         .workspaces
         .iter()
-        .find(|workspace| workspace.member_for_path(&normalized).is_some())
+        .find(|workspace| workspace.member_for_path(path).is_some())
 }
 
 /// Outcome of [`archive_member`].
@@ -443,18 +521,7 @@ pub fn archive_member(
     // The whole check-remove-unregister sequence holds the registry lock so a
     // concurrent attach or archive cannot observe a half-archived member.
     update_registry(workspaces_root, |registry| {
-        let index = match workspace_ref
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(reference) => registry
-                .workspaces
-                .iter()
-                .position(|workspace| workspace.id == reference || workspace.name == reference)
-                .with_context(|| format!("unknown workspace '{reference}'"))?,
-            None if registry.workspaces.len() == 1 => 0,
-            None => bail!("several workspaces exist; pass a workspace reference"),
-        };
+        let index = selected_workspace_index(registry, workspace_ref)?;
         let workspace = &mut registry.workspaces[index];
         let member = find_member(workspace, member_ref)
             .with_context(|| format!("unknown member '{member_ref}'"))?
@@ -498,6 +565,7 @@ pub fn archive_member(
         }
 
         workspace.members.retain(|other| other.path != member.path);
+        bump_revision(workspace);
         Ok(ArchiveReport {
             workspace: workspace.clone(),
             member,
@@ -511,15 +579,16 @@ pub fn archive_member(
 #[must_use]
 pub fn find_member<'a>(workspace: &'a Workspace, reference: &str) -> Option<&'a WorkspaceMember> {
     let path = Path::new(reference);
-    let normalized = normalize_existing_dir(path).ok();
-    workspace.members.iter().find(|member| {
-        member.name == reference
-            || member.path.as_path() == path
-            || normalized.as_deref() == Some(member.path.as_path())
-    })
+    workspace
+        .members
+        .iter()
+        .find(|member| member.name == reference || path_matches(path, &member.path))
 }
 
-/// Finds a workspace by id or display name.
+/// Finds a workspace by exact id or exact display name.
+///
+/// User-facing commands should call [`resolve_workspace_ref`], which also
+/// accepts a unique id prefix and matches names case-insensitively.
 #[must_use]
 pub fn find_workspace<'a>(
     registry: &'a WorkspaceRegistry,
@@ -529,6 +598,342 @@ pub fn find_workspace<'a>(
         .workspaces
         .iter()
         .find(|workspace| workspace.id == reference || workspace.name == reference)
+}
+
+/// Resolves a user-supplied workspace reference.
+///
+/// Lookup order: full id, case-insensitive unique name, unique id prefix.
+///
+/// # Errors
+///
+/// Returns an error when the reference is empty, unknown, or ambiguous.
+pub fn resolve_workspace_ref<'a>(
+    registry: &'a WorkspaceRegistry,
+    reference: &str,
+) -> Result<&'a Workspace> {
+    let index = resolve_workspace_index(registry, reference)?;
+    Ok(&registry.workspaces[index])
+}
+
+/// Index of the workspace identified by [`resolve_workspace_ref`].
+///
+/// # Errors
+///
+/// Same as [`resolve_workspace_ref`].
+pub fn resolve_workspace_index(registry: &WorkspaceRegistry, reference: &str) -> Result<usize> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        bail!("workspace reference must not be empty");
+    }
+    if let Some(index) = registry
+        .workspaces
+        .iter()
+        .position(|workspace| workspace.id == reference)
+    {
+        return Ok(index);
+    }
+    let name_matches: Vec<usize> = registry
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, workspace)| names_equal(&workspace.name, reference))
+        .map(|(index, _)| index)
+        .collect();
+    match name_matches.as_slice() {
+        [index] => return Ok(*index),
+        [] => {}
+        _ => bail!("workspace name '{reference}' is ambiguous"),
+    }
+    let prefix_matches: Vec<usize> = registry
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter(|(_, workspace)| workspace.id.starts_with(reference))
+        .map(|(index, _)| index)
+        .collect();
+    match prefix_matches.as_slice() {
+        [index] => Ok(*index),
+        [] => bail!("unknown workspace '{reference}'"),
+        _ => bail!("workspace id prefix '{reference}' is ambiguous"),
+    }
+}
+
+/// Renames a workspace.
+///
+/// Names are unique ignoring ASCII case. [`RESERVED_WORKSPACE_NAMES`] cannot
+/// be used. `expected_revision` rejects a stale editor snapshot.
+///
+/// # Errors
+///
+/// Returns an error for an unknown reference, a reserved or duplicate name, a
+/// revision mismatch, or a failed registry write.
+pub fn rename_workspace(
+    workspaces_root: &Path,
+    workspace_ref: &str,
+    new_name: &str,
+    expected_revision: Option<u64>,
+) -> Result<Workspace> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        bail!("workspace name must not be empty");
+    }
+    ensure_name_allowed(new_name)?;
+    update_registry(workspaces_root, |registry| {
+        let index = resolve_workspace_index(registry, workspace_ref)?;
+        ensure_revision(&registry.workspaces[index], expected_revision)?;
+        let current_id = registry.workspaces[index].id.clone();
+        if registry
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id != current_id && names_equal(&workspace.name, new_name))
+        {
+            bail!("workspace '{new_name}' already exists");
+        }
+        let workspace = &mut registry.workspaces[index];
+        workspace.name = new_name.to_owned();
+        bump_revision(workspace);
+        Ok(workspace.clone())
+    })
+}
+
+/// Removes a workspace from the registry.
+///
+/// Member directories and saved chat sessions stay on disk. The workspace
+/// state directory under `workspaces_root/<id>` (including `workspace.toml` and
+/// shared `testpoints/`) is removed when safe to delete, and any remembered ACP
+/// approval grants scoped to this workspace are cleared when operating on the
+/// active user registry.
+///
+/// # Errors
+///
+/// Returns an error for an unknown reference, a revision mismatch, or a failed
+/// registry write.
+pub fn delete_workspace(
+    workspaces_root: &Path,
+    workspace_ref: &str,
+    expected_revision: Option<u64>,
+) -> Result<Workspace> {
+    let workspace = update_registry(workspaces_root, |registry| {
+        let index = resolve_workspace_index(registry, workspace_ref)?;
+        ensure_revision(&registry.workspaces[index], expected_revision)?;
+        Ok(registry.workspaces.remove(index))
+    })?;
+    if is_safe_workspace_id(&workspace.id) {
+        let state_dir = workspaces_root.join(&workspace.id);
+        if state_dir.parent() == Some(workspaces_root)
+            && std::fs::symlink_metadata(&state_dir)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(&state_dir);
+        }
+    }
+    if workspaces_dir(None)
+        .ok()
+        .is_some_and(|default_root| path_matches(workspaces_root, &default_root))
+    {
+        if let Ok(approvals_path) = crate::approvals::store_path() {
+            let _ = crate::approvals::clear_matching(
+                &approvals_path,
+                &crate::approvals::ApprovalFilter::Workspace(workspace.id.clone()),
+            );
+        }
+    }
+    Ok(workspace)
+}
+
+/// Adds a read-only reference directory to a workspace.
+///
+/// The directory must exist. It may not overlap this workspace's members or
+/// other reference directories, and explicit labels must be unique within the
+/// workspace. The same path may be referenced by several workspaces.
+///
+/// # Errors
+///
+/// Returns an error for a missing path, an overlap, a duplicate label, an
+/// unknown workspace, a revision mismatch, or a failed registry write.
+pub fn add_reference_dir(
+    workspaces_root: &Path,
+    workspace_ref: Option<&str>,
+    path: &Path,
+    label: Option<&str>,
+    expected_revision: Option<u64>,
+) -> Result<Workspace> {
+    let normalized = normalize_existing_dir(path)?;
+    let label = label
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    update_registry(workspaces_root, |registry| {
+        let index = selected_workspace_index(registry, workspace_ref)?;
+        let workspace = &mut registry.workspaces[index];
+        ensure_revision(workspace, expected_revision)?;
+        ensure_reference_not_overlapping(workspace, &normalized)?;
+        if let Some(ref new_label) = label {
+            if workspace.reference_dirs.iter().any(|reference| {
+                reference
+                    .label
+                    .as_deref()
+                    .is_some_and(|existing| existing == new_label)
+            }) {
+                bail!("reference directory label '{new_label}' already exists");
+            }
+        }
+        workspace.reference_dirs.push(ReferenceDir {
+            path: normalized.clone(),
+            label,
+        });
+        bump_revision(workspace);
+        Ok(workspace.clone())
+    })
+}
+
+/// Removes a reference directory by path or label.
+///
+/// # Errors
+///
+/// Returns an error when the workspace or reference cannot be resolved, the
+/// selector is empty or ambiguous, the revision does not match, or the
+/// registry cannot be written.
+pub fn remove_reference_dir(
+    workspaces_root: &Path,
+    workspace_ref: Option<&str>,
+    path_or_label: &str,
+    expected_revision: Option<u64>,
+) -> Result<Workspace> {
+    let trimmed = path_or_label.trim();
+    if trimmed.is_empty() {
+        bail!("reference directory path or label must not be empty");
+    }
+    update_registry(workspaces_root, |registry| {
+        let index = selected_workspace_index(registry, workspace_ref)?;
+        let workspace = &mut registry.workspaces[index];
+        ensure_revision(workspace, expected_revision)?;
+        let exact_matches: Vec<usize> = workspace
+            .reference_dirs
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, reference)| {
+                let matched = reference
+                    .label
+                    .as_deref()
+                    .is_some_and(|label| label == trimmed)
+                    || path_matches(Path::new(trimmed), &reference.path);
+                matched.then_some(pos)
+            })
+            .collect();
+        let position = match exact_matches.as_slice() {
+            [only] => *only,
+            [_, ..] => bail!(
+                "reference directory '{path_or_label}' is ambiguous; pass its full path instead"
+            ),
+            [] => {
+                let display_matches: Vec<usize> = workspace
+                    .reference_dirs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, reference)| {
+                        (reference.display_label() == trimmed).then_some(pos)
+                    })
+                    .collect();
+                match display_matches.as_slice() {
+                    [only] => *only,
+                    [_, ..] => bail!(
+                        "reference directory '{path_or_label}' is ambiguous; pass its full path instead"
+                    ),
+                    [] => bail!("unknown reference directory '{path_or_label}'"),
+                }
+            }
+        };
+        workspace.reference_dirs.remove(position);
+        bump_revision(workspace);
+        Ok(workspace.clone())
+    })
+}
+
+/// Removes a reference directory by its path (supports non-UTF-8 paths and
+/// avoids label collisions).
+///
+/// # Errors
+///
+/// Returns an error when the workspace or reference cannot be resolved, the
+/// path is empty, the revision does not match, or the registry cannot be written.
+pub fn remove_reference_dir_by_path(
+    workspaces_root: &Path,
+    workspace_ref: Option<&str>,
+    path: &Path,
+    expected_revision: Option<u64>,
+) -> Result<Workspace> {
+    if path.as_os_str().is_empty() {
+        bail!("reference directory path must not be empty");
+    }
+    update_registry(workspaces_root, |registry| {
+        let index = selected_workspace_index(registry, workspace_ref)?;
+        let workspace = &mut registry.workspaces[index];
+        ensure_revision(workspace, expected_revision)?;
+        let Some(position) = workspace
+            .reference_dirs
+            .iter()
+            .position(|reference| path_matches(path, &reference.path))
+        else {
+            bail!("unknown reference directory '{}'", path.display());
+        };
+        workspace.reference_dirs.remove(position);
+        bump_revision(workspace);
+        Ok(workspace.clone())
+    })
+}
+
+/// Records that `workspace_id` was opened or switched to.
+///
+/// Best-effort: a contended registry lock is a no-op so TUI exit and project
+/// switches never wait on this write. Does not increment [`Workspace::revision`].
+///
+/// # Errors
+///
+/// Returns an error only when the lock is acquired and the registry cannot be
+/// read or written.
+pub fn touch_last_used(workspaces_root: &Path, workspace_id: &str) -> Result<()> {
+    let path = registry_path(workspaces_root);
+    let now = chrono::Utc::now().to_rfc3339();
+    match try_with_exclusive_lock(&path, || {
+        let mut registry = read_registry_unlocked(&path)?;
+        if registry.version > REGISTRY_VERSION {
+            return Ok(());
+        }
+        let Some(workspace) = registry
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == workspace_id)
+        else {
+            return Ok(());
+        };
+        workspace.last_used_at = Some(now.clone());
+        write_json_unlocked(&path, &registry)?;
+        Ok(())
+    }) {
+        Ok(None) | Ok(Some(())) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Launch directory for `teshi --workspace`.
+///
+/// # Errors
+///
+/// Returns an error when the workspace has no members or the primary member
+/// directory is missing.
+pub fn launch_dir(workspace: &Workspace) -> Result<PathBuf> {
+    let Some(primary) = workspace.members.first() else {
+        bail!("workspace '{}' has no members", workspace.name);
+    };
+    if !primary.path.is_dir() {
+        bail!(
+            "workspace '{}' primary member is missing: {}",
+            workspace.name,
+            primary.path.display()
+        );
+    }
+    Ok(primary.path.clone())
 }
 
 /// Builds the environment that tells a spawned agent where it is.
@@ -591,7 +996,222 @@ pub fn agent_env_at(
         "TESHI_WORKSPACE_MEMBERS".to_owned(),
         serde_json::Value::Array(members).to_string(),
     );
+    env.insert(
+        "TESHI_WORKSPACE_REF_DIRS".to_owned(),
+        reference_dirs_json(workspace).to_string(),
+    );
     Ok(Some(env))
+}
+
+fn reference_dirs_json(workspace: &Workspace) -> serde_json::Value {
+    let resolved = resolve_workspace_paths(workspace);
+    serde_json::Value::Array(
+        workspace
+            .reference_dirs
+            .iter()
+            .map(|reference| {
+                let available = resolved
+                    .available_refs
+                    .iter()
+                    .any(|available| available.path == reference.path);
+                serde_json::json!({
+                    "label": reference.display_label(),
+                    "path": reference.path,
+                    "available": available,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Extra ACP roots from this workspace's available reference directories.
+///
+/// Sibling members are never included. Paths equal to `cwd` after
+/// canonicalization are dropped, as are exact duplicates. Missing reference
+/// directories are returned separately so session start can warn without
+/// failing.
+#[must_use]
+pub fn acp_additional_directories(
+    workspace: &Workspace,
+    cwd: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let resolved = resolve_workspace_paths(workspace);
+    let cwd_canon = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut available = Vec::new();
+    for reference in &resolved.available_refs {
+        let path = dunce::canonicalize(&reference.path).unwrap_or_else(|_| reference.path.clone());
+        if path == cwd_canon || available.iter().any(|existing| existing == &path) {
+            continue;
+        }
+        available.push(path);
+    }
+    let missing = resolved
+        .missing_refs
+        .iter()
+        .map(|reference| reference.path.clone())
+        .collect();
+    (available, missing)
+}
+
+/// [`acp_additional_directories`] for the user-level registry.
+///
+/// Missing or unreadable registries yield empty lists so agent startup never
+/// fails because of workspace metadata.
+#[must_use]
+pub fn acp_additional_directories_for(member: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    workspaces_dir(None)
+        .ok()
+        .and_then(|root| {
+            let registry = load_registry(&root).ok()?;
+            let workspace = workspace_for_path(&registry, member)?;
+            Some(acp_additional_directories(workspace, member))
+        })
+        .unwrap_or_default()
+}
+
+/// Short workspace description for Native and ACP system prompts.
+///
+/// # Errors
+///
+/// Returns an error when the registry cannot be read.
+pub fn agent_prompt_summary_at(workspaces_root: &Path, member: &Path) -> Result<Option<String>> {
+    let registry = load_registry(workspaces_root)?;
+    let Some(workspace) = workspace_for_path(&registry, member) else {
+        return Ok(None);
+    };
+    Ok(Some(format_agent_prompt_summary(workspace, member)))
+}
+
+/// Best-effort [`agent_prompt_summary_at`] for the user-level registry.
+#[must_use]
+pub fn agent_prompt_summary(member: &Path) -> Option<String> {
+    workspaces_dir(None)
+        .ok()
+        .and_then(|root| agent_prompt_summary_at(&root, member).ok().flatten())
+}
+
+/// Human-readable workspace description for `get_workspace_info`.
+#[must_use]
+pub fn format_workspace_info(
+    workspace: &Workspace,
+    agent_dir: &Path,
+    feature_dir: &Path,
+    state_root: &Path,
+) -> String {
+    let current = workspace
+        .member_for_path(agent_dir)
+        .map(|member| member.name.as_str())
+        .unwrap_or("(unknown)");
+    let resolved = resolve_workspace_paths(workspace);
+    let mut lines = vec![
+        format!("Workspace: {} ({})", workspace.name, workspace.id),
+        format!("Current member: {current}"),
+        format!("Teshi feature tools act on: {}", feature_dir.display()),
+        format!(
+            "State directory: {}",
+            state_root.join(&workspace.id).display()
+        ),
+        format!(
+            "Shared build directory: {}",
+            workspace
+                .target_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "(none)".into())
+        ),
+    ];
+    if let Some(member) = workspace.member_for_path(agent_dir) {
+        lines.push(format!(
+            "Port: {}",
+            u32::from(workspace.port_base) + u32::from(member.slot)
+        ));
+    }
+    lines.push("Members:".to_owned());
+    for member in &workspace.members {
+        let missing = resolved
+            .missing_members
+            .iter()
+            .any(|missing| missing.path == member.path);
+        lines.push(format!(
+            "- {} @ {} (slot {}, {}){}{}",
+            member.name,
+            member.branch.as_deref().unwrap_or("detached"),
+            member.slot,
+            member.path.display(),
+            if member.name == current {
+                "  ← current"
+            } else {
+                ""
+            },
+            if missing { "  MISSING" } else { "" }
+        ));
+    }
+    lines.push("Reference directories:".to_owned());
+    if workspace.reference_dirs.is_empty() {
+        lines.push("- (none)".to_owned());
+    } else {
+        for reference in &workspace.reference_dirs {
+            let missing = resolved
+                .missing_refs
+                .iter()
+                .any(|missing| missing.path == reference.path);
+            lines.push(format!(
+                "- {} ({}){}",
+                reference.display_label(),
+                reference.path.display(),
+                if missing { "  MISSING" } else { "  available" }
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_agent_prompt_summary(workspace: &Workspace, member: &Path) -> String {
+    let current = workspace.member_for_path(member);
+    let resolved = resolve_workspace_paths(workspace);
+    let mut lines = vec![format!(
+        "You are working in Teshi workspace '{}' ({}).",
+        workspace.name, workspace.id
+    )];
+    if let Some(current) = current {
+        lines.push(format!(
+            "Current member: {}{}.",
+            current.name,
+            current
+                .branch
+                .as_deref()
+                .map(|branch| format!(" @ {branch}"))
+                .unwrap_or_default()
+        ));
+    }
+    if workspace.reference_dirs.is_empty() {
+        lines.push(
+            "No reference directories are attached. Sibling members are listed by get_workspace_info; they are not extra ACP roots."
+                .to_owned(),
+        );
+    } else {
+        lines.push(
+            "Reference directories are read-only extra context (ACP additionalDirectories when advertised):"
+                .to_owned(),
+        );
+        for reference in &workspace.reference_dirs {
+            let missing = resolved
+                .missing_refs
+                .iter()
+                .any(|missing| missing.path == reference.path);
+            lines.push(format!(
+                "- {} ({}){}",
+                reference.display_label(),
+                reference.path.display(),
+                if missing { " MISSING" } else { "" }
+            ));
+        }
+        lines.push(
+            "Sibling members are not extra ACP roots; use get_workspace_info if you need them."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
 }
 
 /// Best-effort [`agent_env_at`] for the user-level registry.
@@ -729,10 +1349,15 @@ pub fn set_project_id(workspace_id: &str, project_id: &str) -> Result<String> {
             .iter_mut()
             .find(|workspace| workspace.id == workspace_id)
             .with_context(|| format!("unknown workspace '{workspace_id}'"))?;
-        Ok(workspace
+        let inserted = workspace.project_id.is_none();
+        let assigned = workspace
             .project_id
             .get_or_insert_with(|| project_id.to_owned())
-            .clone())
+            .clone();
+        if inserted {
+            bump_revision(workspace);
+        }
+        Ok(assigned)
     })
 }
 
@@ -853,14 +1478,9 @@ fn ensure_unclaimed(registry: &WorkspaceRegistry, dir: &Path) -> Result<()> {
 ///
 /// Windows paths are case-insensitive; canonicalization resolves the on-disk
 /// spelling, which keeps equality checks stable regardless of how the user
-/// typed the path.
+/// typed the path. A leading `~` is expanded first.
 fn normalize_existing_dir(path: &Path) -> Result<PathBuf> {
-    let canonical = dunce::canonicalize(path)
-        .with_context(|| format!("resolve directory {}", path.display()))?;
-    if !canonical.is_dir() {
-        bail!("not a directory: {}", path.display());
-    }
-    Ok(canonical)
+    require_existing_dir(path)
 }
 
 /// Whether `path` is `dir` or lies inside it.
@@ -873,12 +1493,118 @@ fn is_within(path: &Path, dir: &Path) -> bool {
         .starts_with(dir)
 }
 
-fn absolute(path: &Path) -> Result<PathBuf> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
+fn names_equal(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+/// True when `name` is reserved for the unnamed workspace view.
+#[must_use]
+pub fn is_reserved_workspace_name(name: &str) -> bool {
+    let name = name.trim();
+    RESERVED_WORKSPACE_NAMES
+        .iter()
+        .any(|reserved| names_equal(reserved, name))
+}
+
+fn ensure_name_allowed(name: &str) -> Result<()> {
+    if is_reserved_workspace_name(name) {
+        bail!("'{name}' is a reserved workspace name");
     }
-    let cwd = std::env::current_dir().context("resolve current directory")?;
-    Ok(cwd.join(path))
+    Ok(())
+}
+
+fn ensure_name_available(registry: &WorkspaceRegistry, name: &str) -> Result<()> {
+    if registry
+        .workspaces
+        .iter()
+        .any(|workspace| names_equal(&workspace.name, name))
+    {
+        bail!("workspace '{name}' already exists");
+    }
+    Ok(())
+}
+
+fn selected_workspace_index(
+    registry: &WorkspaceRegistry,
+    reference: Option<&str>,
+) -> Result<usize> {
+    match reference.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(reference) => resolve_workspace_index(registry, reference),
+        None if registry.workspaces.len() == 1 => Ok(0),
+        None if registry.workspaces.is_empty() => bail!(
+            "no workspace yet; create one with `teshi workspace new --name <name> --dir <path>`"
+        ),
+        None => {
+            let names: Vec<&str> = registry
+                .workspaces
+                .iter()
+                .map(|workspace| workspace.name.as_str())
+                .collect();
+            bail!(
+                "several workspaces exist ({}); pass --workspace",
+                names.join(", ")
+            )
+        }
+    }
+}
+
+fn bump_revision(workspace: &mut Workspace) {
+    workspace.revision = workspace.revision.saturating_add(1);
+}
+
+fn ensure_revision(workspace: &Workspace, expected: Option<u64>) -> Result<()> {
+    if let Some(expected) = expected {
+        if workspace.revision != expected {
+            bail!(
+                "workspace '{}' was modified (revision {}, expected {expected})",
+                workspace.name,
+                workspace.revision
+            );
+        }
+    }
+    Ok(())
+}
+
+fn ensure_reference_not_overlapping(workspace: &Workspace, candidate: &Path) -> Result<()> {
+    for member in &workspace.members {
+        if paths_overlap(candidate, &member.path) {
+            bail!(
+                "{} overlaps member '{}' ({})",
+                candidate.display(),
+                member.name,
+                member.path.display()
+            );
+        }
+    }
+    for reference in &workspace.reference_dirs {
+        if paths_overlap(candidate, &reference.path) {
+            bail!(
+                "{} overlaps reference directory {}",
+                candidate.display(),
+                reference.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn ensure_member_not_overlapping_refs(workspace: &Workspace, candidate: &Path) -> Result<()> {
+    for reference in &workspace.reference_dirs {
+        if paths_overlap(candidate, &reference.path) {
+            bail!(
+                "{} overlaps reference directory {}",
+                candidate.display(),
+                reference.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_workspace_id(id: &str) -> bool {
+    let mut components = Path::new(id).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 #[cfg(test)]
@@ -1197,6 +1923,56 @@ mod tests {
             serde_json::from_str(&env["TESHI_WORKSPACE_MEMBERS"]).unwrap();
         assert_eq!(members.as_array().unwrap().len(), 2);
         assert_eq!(members[1]["name"], "beta");
+        let refs: serde_json::Value =
+            serde_json::from_str(&env["TESHI_WORKSPACE_REF_DIRS"]).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn agent_env_lists_reference_directories_and_skips_them_as_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let first = dir(root.path(), "alpha");
+        let docs = dir(root.path(), "docs");
+        let workspace =
+            create_workspace(root.path(), "demo", std::slice::from_ref(&first)).unwrap();
+        add_reference_dir(root.path(), Some("demo"), &docs, Some("specs"), None).unwrap();
+
+        let env = agent_env_at(root.path(), &first)
+            .unwrap()
+            .expect("member env");
+        let refs: serde_json::Value =
+            serde_json::from_str(&env["TESHI_WORKSPACE_REF_DIRS"]).unwrap();
+        assert_eq!(refs.as_array().unwrap().len(), 1);
+        assert_eq!(refs[0]["label"], "specs");
+        assert_eq!(refs[0]["available"], true);
+
+        let (extra, missing) =
+            acp_additional_directories(&load_registry(root.path()).unwrap().workspaces[0], &first);
+        assert_eq!(extra, vec![dunce::canonicalize(&docs).unwrap()]);
+        assert!(missing.is_empty());
+        assert_eq!(workspace.name, "demo");
+    }
+
+    #[test]
+    fn additional_directories_exclude_cwd_and_report_missing_refs() {
+        let root = tempfile::tempdir().unwrap();
+        let first = dir(root.path(), "alpha");
+        let docs = dir(root.path(), "docs");
+        create_workspace(root.path(), "demo", std::slice::from_ref(&first)).unwrap();
+        add_reference_dir(root.path(), Some("demo"), &docs, Some("specs"), None).unwrap();
+
+        let gone = root.path().join("gone");
+        std::fs::create_dir_all(&gone).unwrap();
+        add_reference_dir(root.path(), Some("demo"), &gone, Some("old"), None).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+
+        let workspace = load_registry(root.path()).unwrap().workspaces.remove(0);
+        let (extra, missing) = acp_additional_directories(&workspace, &first);
+        assert_eq!(extra, vec![dunce::canonicalize(&docs).unwrap()]);
+        assert!(acp_additional_directories(&workspace, &docs).0.is_empty());
+        assert_eq!(missing.len(), 1);
+        assert!(format_workspace_info(&workspace, &first, &first, root.path()).contains("MISSING"));
+        assert!(format_agent_prompt_summary(&workspace, &first).contains("old"));
     }
 
     #[test]
@@ -1458,5 +2234,273 @@ mod tests {
 
         let stored = workspace.target_dir.expect("explicit target dir");
         assert!(stored.is_absolute(), "{}", stored.display());
+    }
+
+    #[test]
+    fn legacy_index_json_loads_with_default_new_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dunce::canonicalize(dir(root.path(), "alpha")).unwrap();
+        let index = root.path().join(REGISTRY_FILE);
+        std::fs::write(
+            &index,
+            serde_json::json!({
+                "version": 1,
+                "workspaces": [{
+                    "id": "legacy-id",
+                    "name": "legacy",
+                    "port_base": DEFAULT_PORT_BASE,
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "members": [{
+                        "name": "alpha",
+                        "path": member,
+                        "slot": 0
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = load_registry(root.path()).unwrap();
+        let workspace = &registry.workspaces[0];
+        assert_eq!(workspace.id, "legacy-id");
+        assert_eq!(workspace.revision, 0);
+        assert!(workspace.last_used_at.is_none());
+        assert!(workspace.reference_dirs.is_empty());
+        assert_eq!(workspace.members.len(), 1);
+    }
+
+    #[test]
+    fn rejects_reserved_and_case_insensitive_duplicate_names() {
+        let root = tempfile::tempdir().unwrap();
+        let first = dir(root.path(), "alpha");
+        let error =
+            create_workspace(root.path(), "Unspecified", std::slice::from_ref(&first)).unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error}");
+
+        create_workspace(root.path(), "Demo", &[first]).unwrap();
+        let second = dir(root.path(), "beta");
+        let error = create_workspace(root.path(), "demo", &[second]).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn resolve_workspace_ref_matches_id_name_and_unique_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            create_workspace(root.path(), "Demo", &[dir(root.path(), "alpha")]).unwrap();
+        let registry = load_registry(root.path()).unwrap();
+
+        assert_eq!(
+            resolve_workspace_ref(&registry, &workspace.id).unwrap().id,
+            workspace.id
+        );
+        assert_eq!(
+            resolve_workspace_ref(&registry, "demo").unwrap().id,
+            workspace.id
+        );
+        let prefix: String = workspace.id.chars().take(8).collect();
+        assert_eq!(
+            resolve_workspace_ref(&registry, &prefix).unwrap().id,
+            workspace.id
+        );
+        let error = resolve_workspace_ref(&registry, "missing").unwrap_err();
+        assert!(error.to_string().contains("unknown workspace"), "{error}");
+    }
+
+    #[test]
+    fn resolve_workspace_ref_reports_ambiguous_id_prefix() {
+        let registry = WorkspaceRegistry {
+            version: REGISTRY_VERSION,
+            workspaces: vec![
+                stub_workspace("aaaa-1111", "one"),
+                stub_workspace("aaaa-2222", "two"),
+            ],
+        };
+        let error = resolve_workspace_ref(&registry, "aaaa").unwrap_err();
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert_eq!(
+            resolve_workspace_ref(&registry, "aaaa-1111").unwrap().name,
+            "one"
+        );
+    }
+
+    #[test]
+    fn missing_member_directory_still_resolves_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dir(root.path(), "alpha");
+        let workspace =
+            create_workspace(root.path(), "demo", std::slice::from_ref(&member)).unwrap();
+        std::fs::remove_dir_all(&member).unwrap();
+
+        let registry = load_registry(root.path()).unwrap();
+        let found = workspace_for_path(&registry, &member).expect("missing member still matches");
+        assert_eq!(found.id, workspace.id);
+        let resolved = resolve_workspace_paths(found);
+        assert_eq!(resolved.missing_members.len(), 1);
+        assert!(resolved.available_members.is_empty());
+        let error = launch_dir(found).unwrap_err();
+        assert!(
+            error.to_string().contains("primary member is missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn reference_dir_rejects_overlap_and_survives_deletion() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dir(root.path(), "alpha");
+        let docs = dir(root.path(), "docs");
+        let nested = dir(&docs, "api");
+        let workspace =
+            create_workspace(root.path(), "demo", std::slice::from_ref(&member)).unwrap();
+
+        let error = add_reference_dir(root.path(), Some("demo"), &member, None, None).unwrap_err();
+        assert!(error.to_string().contains("overlaps member"), "{error}");
+
+        add_reference_dir(root.path(), Some("demo"), &docs, Some("specs"), None).unwrap();
+        let error = add_reference_dir(root.path(), Some("demo"), &nested, None, None).unwrap_err();
+        assert!(error.to_string().contains("overlaps reference"), "{error}");
+
+        std::fs::remove_dir_all(&docs).unwrap();
+        let registry = load_registry(root.path()).unwrap();
+        let resolved = resolve_workspace_paths(&registry.workspaces[0]);
+        assert_eq!(resolved.missing_refs.len(), 1);
+        assert_eq!(resolved.missing_refs[0].display_label(), "specs");
+
+        let updated = remove_reference_dir(root.path(), Some("demo"), "specs", None).unwrap();
+        assert!(updated.reference_dirs.is_empty());
+        assert_eq!(updated.revision, workspace.revision + 2);
+    }
+
+    #[test]
+    fn reference_dirs_can_be_shared_across_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let docs = dir(root.path(), "docs");
+        create_workspace(root.path(), "one", &[dir(root.path(), "alpha")]).unwrap();
+        create_workspace(root.path(), "two", &[dir(root.path(), "beta")]).unwrap();
+
+        add_reference_dir(root.path(), Some("one"), &docs, None, None).unwrap();
+        add_reference_dir(root.path(), Some("two"), &docs, None, None).unwrap();
+
+        let registry = load_registry(root.path()).unwrap();
+        assert_eq!(registry.workspaces[0].reference_dirs.len(), 1);
+        assert_eq!(registry.workspaces[1].reference_dirs.len(), 1);
+    }
+
+    #[test]
+    fn rename_and_delete_honor_optimistic_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            create_workspace(root.path(), "demo", &[dir(root.path(), "alpha")]).unwrap();
+        assert_eq!(workspace.revision, 0);
+
+        let renamed = rename_workspace(root.path(), "demo", "renamed", Some(0)).unwrap();
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(renamed.revision, 1);
+
+        let error = rename_workspace(root.path(), "renamed", "again", Some(0)).unwrap_err();
+        assert!(error.to_string().contains("was modified"), "{error}");
+
+        let error = delete_workspace(root.path(), "renamed", Some(0)).unwrap_err();
+        assert!(error.to_string().contains("was modified"), "{error}");
+
+        let deleted = delete_workspace(root.path(), "renamed", Some(1)).unwrap();
+        assert_eq!(deleted.id, workspace.id);
+        assert!(load_registry(root.path()).unwrap().workspaces.is_empty());
+        assert!(!root.path().join(&workspace.id).exists());
+    }
+
+    #[test]
+    fn touch_last_used_does_not_bump_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace =
+            create_workspace(root.path(), "demo", &[dir(root.path(), "alpha")]).unwrap();
+        let before = workspace.last_used_at.clone();
+
+        touch_last_used(root.path(), &workspace.id).unwrap();
+
+        let reloaded = load_registry(root.path()).unwrap();
+        assert_eq!(reloaded.workspaces[0].revision, 0);
+        assert_ne!(reloaded.workspaces[0].last_used_at, before);
+    }
+
+    #[test]
+    fn delete_workspace_does_not_traverse_unsafe_id() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = dir(root.path(), "keep-me");
+        let registry = WorkspaceRegistry {
+            version: REGISTRY_VERSION,
+            workspaces: vec![stub_workspace("..", "bad")],
+        };
+        write_json_unlocked(&registry_path(root.path()), &registry).unwrap();
+
+        delete_workspace(root.path(), "bad", None).unwrap();
+        assert!(
+            victim.is_dir(),
+            "unsafe workspace id must not delete parent"
+        );
+    }
+
+    #[test]
+    fn attach_member_rejects_overlap_with_reference_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dir(root.path(), "alpha");
+        let docs = dir(root.path(), "docs");
+        let nested = dir(&docs, "api");
+        create_workspace(root.path(), "demo", &[member]).unwrap();
+        add_reference_dir(root.path(), Some("demo"), &docs, Some("docs"), None).unwrap();
+
+        let error = attach_member(root.path(), Some("demo"), &nested).unwrap_err();
+        assert!(error.to_string().contains("overlaps reference"), "{error}");
+    }
+
+    #[test]
+    fn reference_dir_rejects_duplicate_label_and_matches_display_label() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dir(root.path(), "alpha");
+        let docs_a = dir(root.path(), "docs-a");
+        let docs_b = dir(root.path(), "docs-b");
+        create_workspace(root.path(), "demo", &[member]).unwrap();
+
+        add_reference_dir(root.path(), Some("demo"), &docs_a, Some("specs"), None).unwrap();
+        let error =
+            add_reference_dir(root.path(), Some("demo"), &docs_b, Some("specs"), None).unwrap_err();
+        assert!(error.to_string().contains("already exists"), "{error}");
+
+        add_reference_dir(root.path(), Some("demo"), &docs_b, None, None).unwrap();
+        let updated = remove_reference_dir(root.path(), Some("demo"), "docs-b", None).unwrap();
+        assert_eq!(updated.reference_dirs.len(), 1);
+
+        let updated =
+            remove_reference_dir_by_path(root.path(), Some("demo"), &docs_a, None).unwrap();
+        assert!(updated.reference_dirs.is_empty());
+    }
+
+    #[test]
+    fn touch_last_used_ignores_newer_registry_version() {
+        let root = tempfile::tempdir().unwrap();
+        let raw = r#"{"version": 99, "workspaces": []}"#;
+        std::fs::write(registry_path(root.path()), raw).unwrap();
+        touch_last_used(root.path(), "ws-1").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(registry_path(root.path())).unwrap(),
+            raw
+        );
+    }
+
+    fn stub_workspace(id: &str, name: &str) -> Workspace {
+        Workspace {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            project_id: None,
+            port_base: DEFAULT_PORT_BASE,
+            target_dir: None,
+            created_at: "2024-01-01T00:00:00Z".to_owned(),
+            last_used_at: None,
+            revision: 0,
+            members: Vec::new(),
+            reference_dirs: Vec::new(),
+        }
     }
 }

@@ -2438,7 +2438,7 @@ fn push_pending_diff(out: &mut Vec<Line<'static>>, app: &App, width: usize, view
 
 /// Appends the pending ACP permission prompt, if the active agent has one.
 /// Mirrors Zed's agent permission panel: a highlighted option list with
-/// Enter to allow and Esc to reject.
+/// Enter to allow once, w to remember, and Esc to reject.
 fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: usize) {
     let Some(prompt) = app.agent().pending_acp_permission.as_ref() else {
         return;
@@ -2446,7 +2446,7 @@ fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: us
     out.push(Line::default());
     out.extend(wrap_line_to_width(
         Line::styled(
-            "  ◆ ACP agent requests permission",
+            crate::i18n::t("chat.permission.inline_title"),
             fg(theme::WARNING).add_modifier(Modifier::BOLD),
         ),
         width,
@@ -2461,7 +2461,7 @@ fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: us
     }
     out.extend(wrap_line_to_width(
         Line::styled(
-            "    Enter: allow · Esc: reject · j/k: move",
+            crate::i18n::t("chat.permission.hint"),
             muted().add_modifier(Modifier::ITALIC),
         ),
         width,
@@ -2540,7 +2540,8 @@ fn render_chat_status(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .unwrap_or_else(|| "Teshi is thinking...".to_string()),
         AiStatus::AwaitingApproval => {
             if app.has_acp_permission_prompt() {
-                "◆ ACP permission requested — Enter to allow, Esc to reject".into()
+                crate::i18n::t("status.acp_agent_requests_permission_enter_to_allow_esc_to_reject")
+                    .to_string()
             } else if matches!(app.generation_stage, GenerationStage::Confirming) {
                 format!(
                     "◆ Changes pending — Press Y to accept, N to reject · {}",
