@@ -4,15 +4,15 @@ use std::time::SystemTime;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{
-    AiStatus, App, ChangeKind, ClickableRegion, SessionHitArea, SidebarSearchHit,
-    VerticalScrollTarget,
+    AiSidebarCursor, AiSidebarSection, AiStatus, App, ChangeKind, ClickableRegion, SessionHitArea,
+    SidebarSearchHit, VerticalScrollTarget,
 };
-use crate::keymap::Action;
+use crate::keymap::{Action, NewChatAnchor};
 use crate::theme;
 use unicode_width::UnicodeWidthStr;
 
@@ -37,18 +37,47 @@ impl ShelfKind {
 }
 
 #[derive(Clone)]
+struct GroupHeaderRow {
+    key: String,
+    label: String,
+    count: usize,
+    expanded: bool,
+    focused: bool,
+    active: bool,
+    unspecified: bool,
+    tone: u8,
+    anchor: NewChatAnchor,
+}
+
+#[derive(Clone)]
+struct GroupMoreRow {
+    key: String,
+    hidden_count: usize,
+    expanded_all: bool,
+    focused: bool,
+    unspecified: bool,
+    tone: u8,
+}
+
+#[derive(Clone)]
 enum SidebarRow {
-    Spacer,
-    GroupHeader(String),
+    /// Blank separator. `fill` paints a workspace block through the gap between its cards.
+    Spacer {
+        fill: Option<Color>,
+    },
+    GroupHeader(GroupHeaderRow),
+    GroupMore(GroupMoreRow),
     CardTop {
         target: CardTarget,
         selected: bool,
         settled: bool,
+        fill: Option<Color>,
     },
     CardBottom {
         target: CardTarget,
         selected: bool,
         settled: bool,
+        fill: Option<Color>,
     },
     EmptyNotice(&'static str),
 }
@@ -56,14 +85,12 @@ enum SidebarRow {
 #[derive(Clone)]
 enum CardTarget {
     OpenAgent(usize),
-    GlobalSession(Box<crate::session::Session>),
 }
 
 impl CardTarget {
     fn key_id(&self) -> String {
         match self {
             Self::OpenAgent(idx) => format!("agent:{idx}"),
-            Self::GlobalSession(session) => format!("session:{}", session.id),
         }
     }
 
@@ -74,7 +101,6 @@ impl CardTarget {
                 .agents
                 .get(*idx)
                 .map_or_else(|| format!("agent-idx:{idx}"), |a| format!("agent:{}", a.id)),
-            Self::GlobalSession(session) => format!("session:{}", session.id),
         }
     }
 
@@ -90,14 +116,12 @@ impl CardTarget {
                 .get(*idx)
                 .filter(|agent| !agent.settled && !agent.is_working())
                 .map(|agent| agent.id),
-            Self::GlobalSession(_) => None,
         }
     }
 
     fn click_action(&self) -> Action {
         match self {
             Self::OpenAgent(idx) => Action::AgentSelect(*idx),
-            Self::GlobalSession(session) => Action::AiSidebarOpenGlobalSession(session.id.clone()),
         }
     }
 }
@@ -131,7 +155,10 @@ impl SidebarRow {
     fn card_target(&self) -> Option<&CardTarget> {
         match self {
             Self::CardTop { target, .. } | Self::CardBottom { target, .. } => Some(target),
-            Self::Spacer | Self::GroupHeader(_) | Self::EmptyNotice(_) => None,
+            Self::Spacer { .. }
+            | Self::GroupHeader(_)
+            | Self::GroupMore(_)
+            | Self::EmptyNotice(_) => None,
         }
     }
 }
@@ -152,34 +179,51 @@ fn format_compact_age(at: SystemTime) -> String {
     }
 }
 
-fn parse_millis_timestamp(raw: &str) -> SystemTime {
-    raw.trim()
-        .parse::<u64>()
-        .ok()
-        .map(|millis| std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis))
-        .unwrap_or_else(SystemTime::now)
-}
-
+#[allow(clippy::too_many_arguments)]
 fn grouped_section_rows(
     app: &App,
+    section: AiSidebarSection,
     indices: &[usize],
     settled: bool,
     workspace: Option<&teshi_engine::workspace::Workspace>,
-) -> (Vec<SidebarRow>, Option<usize>) {
+    registry: Option<&teshi_engine::workspace::WorkspaceRegistry>,
+    ensure_unspecified: bool,
+) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
     let project_root = app.project.root_dir.clone();
     let unspecified = crate::i18n::t("workspace.sidebar.unspecified");
-    let groups = crate::workspace_panel::group_sidebar_agents(
+    let mut groups = crate::workspace_panel::group_sidebar_agents(
         indices,
         |idx| {
             app.agents
                 .get(idx)
                 .and_then(|agent| agent.member_dir.clone())
         },
+        |idx| {
+            app.agents
+                .get(idx)
+                .is_some_and(|agent| agent.unassigned_dir)
+        },
         &project_root,
         workspace,
+        registry,
         unspecified,
     );
-    build_grouped_section_card_rows(&groups, app.selected_agent, settled)
+    if ensure_unspecified {
+        crate::workspace_panel::ensure_unspecified_sidebar_group(&mut groups, unspecified);
+    }
+    let focused_cursor = app
+        .ai_sidebar_focused
+        .then(|| app.effective_ai_sidebar_cursor())
+        .flatten();
+    build_grouped_section_card_rows(
+        section,
+        &groups,
+        app.selected_agent,
+        settled,
+        &app.ai_sidebar_collapsed_groups,
+        &app.ai_sidebar_expanded_groups,
+        focused_cursor.as_ref(),
+    )
 }
 
 fn max_grouped_rows_height(rows: &[SidebarRow], max_cards: usize) -> u16 {
@@ -200,49 +244,120 @@ fn max_grouped_rows_height(rows: &[SidebarRow], max_cards: usize) -> u16 {
     height as u16
 }
 
+fn group_fill(group: &crate::workspace_panel::SidebarGroup) -> Color {
+    theme::sidebar_workspace_bg(group.tone, group.is_unspecified)
+}
+
+fn group_anchor(group: &crate::workspace_panel::SidebarGroup) -> NewChatAnchor {
+    if group.is_unspecified {
+        NewChatAnchor::Unspecified
+    } else if let Some(dir) = group.anchor_dir.clone() {
+        NewChatAnchor::Directory(dir)
+    } else {
+        NewChatAnchor::Unspecified
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_grouped_section_card_rows(
+    section: AiSidebarSection,
     groups: &[crate::workspace_panel::SidebarGroup],
     selected_agent: usize,
     settled: bool,
-) -> (Vec<SidebarRow>, Option<usize>) {
+    collapsed: &std::collections::HashSet<String>,
+    expanded_more: &std::collections::HashSet<String>,
+    focused_cursor: Option<&AiSidebarCursor>,
+) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
     let mut rows = Vec::new();
-    let mut selected_start = None;
-    let mut first_card = true;
+    let mut cursor_span = None;
+    let mut selected_card_span = None;
+    let cap = crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS;
     for group in groups {
+        let fill = group_fill(group);
+        let expanded = group.label.is_empty() || !collapsed.contains(&group.key);
         if !group.label.is_empty() {
             if !rows.is_empty() {
-                rows.push(SidebarRow::Spacer);
+                rows.push(SidebarRow::Spacer { fill: None });
             }
-            rows.push(SidebarRow::GroupHeader(group.label.clone()));
-            first_card = true;
+            let header_idx = rows.len();
+            let header_focused = matches!(
+                focused_cursor,
+                Some(AiSidebarCursor::GroupHeader { section: s, key })
+                    if *s == section && key == &group.key
+            );
+            if header_focused {
+                cursor_span = Some((header_idx, 1));
+            }
+            rows.push(SidebarRow::GroupHeader(GroupHeaderRow {
+                key: group.key.clone(),
+                label: group.label.clone(),
+                count: group.indices.len(),
+                expanded,
+                focused: header_focused,
+                active: group.is_active_workspace,
+                unspecified: group.is_unspecified,
+                tone: group.tone,
+                anchor: group_anchor(group),
+            }));
         }
-        for &agent_idx in &group.indices {
+        if !expanded {
+            continue;
+        }
+        let total = group.indices.len();
+        let show_all = total <= cap || expanded_more.contains(&group.key);
+        let visible_limit = if show_all { total } else { cap };
+        let mut first_card = true;
+        for &agent_idx in &group.indices[..visible_limit] {
             if !first_card {
-                rows.push(SidebarRow::Spacer);
+                rows.push(SidebarRow::Spacer { fill: Some(fill) });
             }
             first_card = false;
             let card_start = rows.len();
             let selected = agent_idx == selected_agent;
             if selected {
-                selected_start = Some(card_start);
+                selected_card_span = Some((card_start, 2));
+            }
+            if matches!(focused_cursor, Some(AiSidebarCursor::Agent(idx)) if *idx == agent_idx) {
+                cursor_span = Some((card_start, 2));
             }
             let target = CardTarget::OpenAgent(agent_idx);
             rows.push(SidebarRow::CardTop {
                 target: target.clone(),
                 selected,
                 settled,
+                fill: Some(fill),
             });
             rows.push(SidebarRow::CardBottom {
                 target,
                 selected,
                 settled,
+                fill: Some(fill),
             });
         }
+        if total > cap {
+            let more_idx = rows.len();
+            let more_focused = matches!(
+                focused_cursor,
+                Some(AiSidebarCursor::GroupMore { section: s, key })
+                    if *s == section && key == &group.key
+            );
+            if more_focused {
+                cursor_span = Some((more_idx, 1));
+            }
+            rows.push(SidebarRow::GroupMore(GroupMoreRow {
+                key: group.key.clone(),
+                hidden_count: total - cap,
+                expanded_all: show_all,
+                focused: more_focused,
+                unspecified: group.is_unspecified,
+                tone: group.tone,
+            }));
+        }
     }
-    (rows, selected_start)
+    (rows, cursor_span.or(selected_card_span))
 }
 
-fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<usize>) {
+fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
     let hits = app.ai_sidebar_search_matches();
     if hits.is_empty() {
         return (
@@ -259,7 +374,7 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<usize>) {
     let mut selected_start = None;
     for (pos, hit) in hits.into_iter().enumerate() {
         if pos > 0 {
-            rows.push(SidebarRow::Spacer);
+            rows.push(SidebarRow::Spacer { fill: None });
         }
         let card_start = rows.len();
         let selected = if app.ai_sidebar_searching {
@@ -268,7 +383,7 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<usize>) {
             matches!(hit, SidebarSearchHit::OpenThread { agent_idx, .. } if agent_idx == app.selected_agent)
         };
         if selected {
-            selected_start = Some(card_start);
+            selected_start = Some((card_start, 2));
         }
         let (target, settled) = match hit {
             SidebarSearchHit::OpenThread { agent_idx, .. } => {
@@ -278,20 +393,18 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<usize>) {
                     .is_some_and(|agent| !agent.is_working() && agent.settled);
                 (CardTarget::OpenAgent(agent_idx), settled)
             }
-            SidebarSearchHit::GlobalSession { session, .. } => {
-                let settled = session.settled;
-                (CardTarget::GlobalSession(session), settled)
-            }
         };
         rows.push(SidebarRow::CardTop {
             target: target.clone(),
             selected,
             settled,
+            fill: None,
         });
         rows.push(SidebarRow::CardBottom {
             target,
             selected,
             settled,
+            fill: None,
         });
     }
     (rows, selected_start)
@@ -369,19 +482,49 @@ fn shelf_header_line(
     Line::from(spans)
 }
 
-fn sidebar_card_bg(app: &App, selected: bool, hovered: bool) -> Style {
+fn sidebar_card_focused(app: &App) -> bool {
+    app.ai_sidebar_focused
+        && !matches!(
+            app.ai_sidebar_cursor,
+            Some(AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::GroupMore { .. })
+        )
+}
+
+fn sidebar_card_bg(app: &App, selected: bool, hovered: bool, group_bg: Option<Color>) -> Style {
     if selected {
-        let bg = if app.ai_sidebar_focused {
-            theme::TAB_ACTIVE_BG
+        let card_focused = sidebar_card_focused(app);
+        let bg = if card_focused {
+            // Workspace tints sit near TAB_ACTIVE_BG, so the focused card
+            // takes a surface clearly lighter than every group fill.
+            theme::EDITOR_SELECTION_BG
+        } else if group_bg.is_some() {
+            // The group fill can match the old unfocused selection, so a
+            // selected card on a tinted workspace needs a lighter surface.
+            theme::SELECTION_INACTIVE_BG
         } else {
             theme::BLOCK_BG
         };
         return Style::default().bg(bg);
     }
     if hovered {
-        return Style::default().bg(theme::BLOCK_BG);
+        return Style::default().bg(theme::HOVER_BG);
     }
-    Style::default()
+    match group_bg {
+        Some(bg) => Style::default().bg(bg),
+        None => Style::default(),
+    }
+}
+
+/// Left rail painted on both rows of the selected card.
+///
+/// Group tints make the row fill alone ambiguous, so the open conversation
+/// always keeps a solid rail; it dims only while focus sits on another row.
+fn selected_card_rail(row_bg: Style, selected: bool, card_focused: bool) -> (&'static str, Style) {
+    match (selected, card_focused) {
+        (false, _) => (" ", row_bg),
+        (true, true) => ("▌", row_bg.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+        (true, false) => ("▌", row_bg.fg(theme::PRIMARY_MUTED)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,17 +546,9 @@ fn render_top_line_parts(
     let title_budget = content_w.saturating_sub(right_w + 1);
     let title_text = super::ellipsize_to_cols(title, title_budget as u16);
     let gap = content_w.saturating_sub(title_text.width() + right_w);
-    let (prefix, prefix_style) = if selected && sidebar_focused {
-        ("▸", row_bg.fg(theme::PRIMARY).add_modifier(Modifier::BOLD))
-    } else if selected {
-        ("│", row_bg.fg(theme::MUTED))
-    } else {
-        (" ", row_bg)
-    };
+    let (prefix, prefix_style) = selected_card_rail(row_bg, selected, sidebar_focused);
     let title_style = if settled && !selected {
         row_bg.fg(theme::MUTED)
-    } else if selected && !sidebar_focused {
-        row_bg.fg(theme::TAB_INACTIVE)
     } else {
         row_bg.fg(theme::FG).add_modifier(Modifier::BOLD)
     };
@@ -433,6 +568,7 @@ fn sidebar_card_top_line(
     target: &CardTarget,
     selected: bool,
     settled: bool,
+    group_bg: Option<Color>,
     line1_rect: Rect,
 ) -> Line<'static> {
     let width = line1_rect.width;
@@ -441,8 +577,8 @@ fn sidebar_card_top_line(
     let row_hovered =
         settleable && app.ai_sidebar_hover.hovered_card_key.as_deref() == Some(card_key.as_str());
     let btn_hovered = row_hovered && app.ai_sidebar_hover.hovering_archive_btn;
-    let row_bg = sidebar_card_bg(app, selected, row_hovered);
-    let sidebar_focused = app.ai_sidebar_focused;
+    let row_bg = sidebar_card_bg(app, selected, row_hovered, group_bg);
+    let sidebar_focused = sidebar_card_focused(app);
     match target {
         CardTarget::OpenAgent(agent_idx) => {
             let Some(agent) = app.agents.get(*agent_idx) else {
@@ -506,6 +642,8 @@ fn sidebar_card_top_line(
             } else {
                 let fg = if agent.status == AiStatus::Error {
                     theme::ERROR
+                } else if selected {
+                    theme::TAB_INACTIVE
                 } else {
                     theme::MUTED
                 };
@@ -522,62 +660,6 @@ fn sidebar_card_top_line(
                 width,
             )
         }
-        CardTarget::GlobalSession(session) => {
-            let badge = format_compact_age(parse_millis_timestamp(&session.updated_at));
-            let badge_style = row_bg.fg(theme::MUTED);
-            render_top_line_parts(
-                row_bg,
-                &session.display_title(),
-                badge,
-                badge_style,
-                settled,
-                selected,
-                sidebar_focused,
-                width,
-            )
-        }
-    }
-}
-
-fn global_session_location_label(app: &mut App, session: &crate::session::Session) -> String {
-    let project_name = session
-        .project_root
-        .as_ref()
-        .and_then(|root| root.file_name())
-        .map(|name| name.to_string_lossy().into_owned());
-    let location = if let Some(dir) = session.member_dir.as_ref() {
-        if let Some(root) = session.project_root.as_ref()
-            && let Ok(rel) = dir.strip_prefix(root)
-            && !rel.as_os_str().is_empty()
-        {
-            Some(
-                rel.components()
-                    .filter_map(|comp| match comp {
-                        std::path::Component::Normal(part) => {
-                            Some(part.to_string_lossy().into_owned())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/"),
-            )
-        } else {
-            app.cached_git_branch(dir).or_else(|| {
-                dir.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-        }
-    } else if let Some(root) = session.project_root.as_ref() {
-        app.cached_git_branch(root)
-    } else {
-        None
-    };
-
-    match (project_name, location) {
-        (Some(proj), Some(loc)) if !loc.is_empty() => format!("{proj} · {loc}"),
-        (Some(proj), _) => proj,
-        (None, Some(loc)) => loc,
-        (None, None) => crate::i18n::t("sessions.unassigned").to_string(),
     }
 }
 
@@ -586,12 +668,13 @@ fn sidebar_card_bottom_line(
     target: &CardTarget,
     selected: bool,
     settled: bool,
+    group_bg: Option<Color>,
     width: u16,
 ) -> Line<'static> {
     let card_key = target.stable_card_key(app);
     let row_hovered = target.settleable_agent_id(app, settled).is_some()
         && app.ai_sidebar_hover.hovered_card_key.as_deref() == Some(card_key.as_str());
-    let row_bg = sidebar_card_bg(app, selected, row_hovered);
+    let row_bg = sidebar_card_bg(app, selected, row_hovered, group_bg);
     let content_w = width.saturating_sub(2) as usize;
     if content_w == 0 {
         return Line::raw("").style(row_bg);
@@ -609,13 +692,6 @@ fn sidebar_card_bottom_line(
                 agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
                     || agent.selected_acp_id.is_some()
             });
-            (left, right, is_acp)
-        }
-        CardTarget::GlobalSession(session) => {
-            let left = global_session_location_label(app, session);
-            let right = app.global_session_backend_label(session);
-            let is_acp = session.backend_kind == Some(teshi_agent::backend::AgentBackendKind::Acp)
-                || session.acp_agent_id.is_some();
             (left, right, is_acp)
         }
     };
@@ -643,17 +719,24 @@ fn sidebar_card_bottom_line(
     };
 
     let gap = content_w.saturating_sub(left.width() + right.width());
-    let left_style = row_bg.fg(theme::MUTED);
+    // MUTED loses contrast on the lifted selection fill.
+    let meta_fg = if selected {
+        theme::TAB_INACTIVE
+    } else {
+        theme::MUTED
+    };
+    let left_style = row_bg.fg(meta_fg);
     let right_style = if settled && !selected {
         row_bg.fg(theme::MUTED)
     } else if is_acp {
         row_bg.fg(theme::INFO)
     } else {
-        row_bg.fg(theme::MUTED)
+        row_bg.fg(meta_fg)
     };
+    let (rail, rail_style) = selected_card_rail(row_bg, selected, sidebar_card_focused(app));
 
     Line::from(vec![
-        Span::styled(" ", row_bg),
+        Span::styled(rail, rail_style),
         Span::styled(left, left_style),
         Span::styled(" ".repeat(gap), row_bg),
         Span::styled(right, right_style),
@@ -745,13 +828,131 @@ fn render_sidebar_search_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
+fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16) {
+    let bg = if header.focused {
+        theme::TAB_ACTIVE_BG
+    } else {
+        theme::sidebar_workspace_bg(header.tone, header.unspecified)
+    };
+    let bar = Style::default().bg(bg);
+    if width == 0 {
+        return (Line::raw("").style(bar), 0);
+    }
+    let plus_label = " + ";
+    let plus_w = plus_label.width();
+    let show_plus = width as usize > plus_w + 4;
+    let plus_cols = if show_plus { plus_w as u16 } else { 0 };
+    let count = header.count.to_string();
+    let show_count = show_plus && width as usize >= plus_w + count.width() + 8;
+    let chevron = if header.expanded { "⌄" } else { ">" };
+    let rail = if header.focused { "▎" } else { " " };
+    let prefix_w = rail.width() + chevron.width() + 1;
+    let count_gap = usize::from(show_count);
+    let right_w = if show_plus {
+        plus_w + usize::from(show_count) * count.width()
+    } else {
+        0
+    };
+    let label_budget = (width as usize).saturating_sub(prefix_w + right_w + count_gap);
+    let label = super::ellipsize_to_cols(&header.label, label_budget as u16);
+    let gap = (width as usize).saturating_sub(prefix_w + label.width() + right_w);
+    let label_fg = if header.focused || header.active {
+        theme::PRIMARY
+    } else {
+        theme::FG
+    };
+    let rail_fg = if header.focused {
+        theme::PRIMARY
+    } else {
+        theme::FG
+    };
+    let mut spans = vec![
+        Span::styled(rail, bar.fg(rail_fg).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{chevron} "), bar.fg(theme::FG)),
+        Span::styled(label, bar.fg(label_fg).add_modifier(Modifier::BOLD)),
+        Span::styled(" ".repeat(gap), bar),
+    ];
+    if show_count {
+        spans.push(Span::styled(count, bar.fg(theme::MUTED)));
+    }
+    if show_plus {
+        spans.push(Span::styled(
+            plus_label,
+            bar.fg(theme::SUCCESS).add_modifier(Modifier::BOLD),
+        ));
+    }
+    (Line::from(spans).style(bar), plus_cols)
+}
+
+fn group_more_line(more: &GroupMoreRow, width: u16) -> Line<'static> {
+    let bg = if more.focused {
+        theme::TAB_ACTIVE_BG
+    } else {
+        theme::sidebar_workspace_bg(more.tone, more.unspecified)
+    };
+    let bar = Style::default().bg(bg);
+    if width == 0 {
+        return Line::raw("").style(bar);
+    }
+    let text = if more.expanded_all {
+        crate::i18n::t("chat.sidebar.show_less").to_string()
+    } else {
+        crate::i18n::fill(
+            crate::i18n::t("chat.sidebar.show_more"),
+            &[("count", &more.hidden_count.to_string())],
+        )
+    };
+    let rail = if more.focused { "▎ " } else { "  " };
+    let rail_w = rail.width();
+    let label_budget = (width as usize).saturating_sub(rail_w);
+    let label = super::ellipsize_to_cols(&text, label_budget as u16);
+    let pad = (width as usize).saturating_sub(rail_w + label.width());
+    let text_style = if more.focused {
+        bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+    } else {
+        bar.fg(theme::MUTED)
+    };
+    let rail_style = if more.focused {
+        bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+    } else {
+        bar
+    };
+    Line::from(vec![
+        Span::styled(rail, rail_style),
+        Span::styled(label, text_style),
+        Span::styled(" ".repeat(pad), bar),
+    ])
+    .style(bar)
+}
+
+fn register_group_header_clicks(app: &mut App, header: &GroupHeaderRow, row: Rect, plus_cols: u16) {
+    if row.is_empty() {
+        return;
+    }
+    let toggle_width = row.width.saturating_sub(plus_cols);
+    if toggle_width > 0 {
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: Rect::new(row.x, row.y, toggle_width, 1),
+            action: Action::AiSidebarToggleGroup(header.key.clone()),
+            modal: false,
+        });
+    }
+    if plus_cols > 0 {
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: Rect::new(row.right().saturating_sub(plus_cols), row.y, plus_cols, 1),
+            action: Action::AgentNewAnchored(header.anchor.clone()),
+            modal: false,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_card_list_region(
     frame: &mut Frame<'_>,
     app: &mut App,
     area: Rect,
     rows: &[SidebarRow],
-    selected_start: Option<usize>,
+    selected_span: Option<(usize, usize)>,
     scroll_target: VerticalScrollTarget,
     scroll_offset: usize,
     follow_selection: bool,
@@ -772,12 +973,12 @@ fn render_card_list_region(
 
     let max_scroll = rows.len().saturating_sub(view_h);
     let mut scroll = scroll_offset.min(max_scroll);
-    if follow_selection && let Some(card_start) = selected_start {
-        let card_end = (card_start + 2).min(rows.len());
-        if card_start < scroll {
-            scroll = card_start;
-        } else if card_end > scroll + view_h {
-            scroll = card_end.saturating_sub(view_h);
+    if follow_selection && let Some((item_start, item_height)) = selected_span {
+        let item_end = (item_start + item_height.max(1)).min(rows.len());
+        if item_start < scroll {
+            scroll = item_start;
+        } else if item_end > scroll + view_h {
+            scroll = item_end.saturating_sub(view_h);
         }
         scroll = scroll.min(max_scroll);
     }
@@ -882,23 +1083,38 @@ fn render_card_list_region(
             ));
         }
         let line = match row {
-            SidebarRow::Spacer => Line::raw(""),
-            SidebarRow::GroupHeader(label) => Line::styled(
-                format!(" {label}"),
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            SidebarRow::Spacer { fill } => match fill {
+                Some(color) => Line::styled(
+                    " ".repeat(list_area.width as usize),
+                    Style::default().bg(*color),
+                ),
+                None => Line::raw(""),
+            },
+            SidebarRow::GroupHeader(header) => {
+                let (line, plus_cols) = group_header_line(header, list_area.width);
+                register_group_header_clicks(app, header, line1_rect, plus_cols);
+                line
+            }
+            SidebarRow::GroupMore(more) => {
+                app.clickable_regions.push(ClickableRegion::ActionButton {
+                    rect: line1_rect,
+                    action: Action::AiSidebarToggleGroupMore(more.key.clone()),
+                    modal: false,
+                });
+                group_more_line(more, list_area.width)
+            }
             SidebarRow::CardTop {
                 target,
                 selected,
                 settled,
-            } => sidebar_card_top_line(app, target, *selected, *settled, line1_rect),
+                fill,
+            } => sidebar_card_top_line(app, target, *selected, *settled, *fill, line1_rect),
             SidebarRow::CardBottom {
                 target,
                 selected,
                 settled,
-            } => sidebar_card_bottom_line(app, target, *selected, *settled, list_area.width),
+                fill,
+            } => sidebar_card_bottom_line(app, target, *selected, *settled, *fill, list_area.width),
             SidebarRow::EmptyNotice(msg) => Line::styled(format!(" {msg}"), theme::muted()),
         };
         lines.push(line);
@@ -921,11 +1137,41 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
         return;
     }
     let raw_title = crate::i18n::t("chat.chats.title");
-    let block = if app.ai_sidebar_focused {
-        theme::panel_block(format!(" ● {} ", raw_title.trim()), true)
-    } else {
-        theme::panel_block(raw_title, false).title_style(theme::muted())
+    let ws_name = app.sidebar_workspace().map(|ws| ws.name);
+    let title_line = {
+        let chats_label = raw_title.trim();
+        let base_style = if app.ai_sidebar_focused {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::muted()
+        };
+        let mut spans = Vec::new();
+        if app.ai_sidebar_focused {
+            spans.push(Span::styled(
+                " ● ",
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::raw(" "));
+        }
+        if let Some(name) = ws_name {
+            spans.push(Span::styled(
+                name,
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(format!(" · {chats_label} "), base_style));
+        } else {
+            spans.push(Span::styled(format!("{chats_label} "), base_style));
+        }
+        Line::from(spans)
     };
+    let block = theme::panel_block(title_line, app.ai_sidebar_focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {
@@ -980,10 +1226,27 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                 );
             } else {
                 let sections = app.agent_sidebar_sections();
-                let sidebar_workspace = app.sidebar_workspace();
+                let sidebar_registry = app.sidebar_workspace_registry();
+                let sidebar_workspace = sidebar_registry.as_ref().and_then(|registry| {
+                    teshi_engine::workspace::workspace_for_path(registry, &app.project.root_dir)
+                        .cloned()
+                });
                 let total_h = body_area.height;
-                let min_active_h = if sections.active.is_empty() {
+                let (active_rows, active_selected) = grouped_section_rows(
+                    app,
+                    AiSidebarSection::Active,
+                    &sections.active,
+                    false,
+                    sidebar_workspace.as_ref(),
+                    sidebar_registry.as_ref(),
+                    true,
+                );
+                // Keep at least the unspecified header when every open chat is
+                // docked in Working or Settled.
+                let min_active_h = if active_rows.is_empty() {
                     0u16
+                } else if sections.active.is_empty() {
+                    1u16
                 } else {
                     2u16
                 };
@@ -993,9 +1256,12 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                     if app.ai_sidebar_settled_expanded && !sections.settled.is_empty() {
                         Some(grouped_section_rows(
                             app,
+                            AiSidebarSection::Settled,
                             &sections.settled,
                             true,
                             sidebar_workspace.as_ref(),
+                            sidebar_registry.as_ref(),
+                            false,
                         ))
                     } else {
                         None
@@ -1023,9 +1289,12 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                 let working_grouped = if has_working && app.ai_sidebar_working_expanded {
                     Some(grouped_section_rows(
                         app,
+                        AiSidebarSection::Working,
                         &sections.working,
                         false,
                         sidebar_workspace.as_ref(),
+                        sidebar_registry.as_ref(),
+                        false,
                     ))
                 } else {
                     None
@@ -1047,12 +1316,6 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                     let active_area =
                         Rect::new(body_area.x, body_area.y, body_area.width, active_h);
                     app.ai_sidebar_rect = Some(active_area);
-                    let (active_rows, active_selected) = grouped_section_rows(
-                        app,
-                        &sections.active,
-                        false,
-                        sidebar_workspace.as_ref(),
-                    );
                     app.ai_sidebar_scroll = render_card_list_region(
                         frame,
                         app,
@@ -1478,6 +1741,7 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
             crate::project_context::SwitchOverlay::None
         )
         || app.workspace_panel.is_active()
+        || app.dir_picker.is_active()
     {
         return;
     }

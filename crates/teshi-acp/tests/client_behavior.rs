@@ -1573,7 +1573,8 @@ for raw in sys.stdin:
         drop(conn3);
         drop(conn4);
         let trim_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while pool.idle_connection_count() > 2 || pool.shutdown_pending() {
+        while pool.idle_connection_count() > 2 || pool.shutdown_pending() || pool.prewarm_pending()
+        {
             assert!(
                 tokio::time::Instant::now() < trim_deadline,
                 "excess idle exclusive connections should be trimmed to max_idle"

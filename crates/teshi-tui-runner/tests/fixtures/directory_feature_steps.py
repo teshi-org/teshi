@@ -143,7 +143,7 @@ class World:
         self.command = dict(program=binary, args=args, cwd=str(cwd), locale_override=self.locale,
             binary_sha256=binary_identity(binary))
         self.expect("Explore")
-        self.expect("Project: xxx")
+        self.expect("Workspaces")
 
     def capture(self, run_directory, case, step, attempt, timing="after_step", archive=None):
         event = dict(case_id=case["id"], step_id=f"{case['id']}:L{step['line']}",
@@ -270,9 +270,11 @@ class World:
         elif text.startswith("Feature 列表恰好包含") and "目录及其子目录中的 Feature" in text:
             self.exact([f"{quoted[0]}-direct", f"{quoted[0]}-deep"])
         elif text == "活动项目根目录为项目 xxx":
-            self.expect("Project: xxx")
-            screen = self.screen()
-            assert "Project: features" not in screen and "Project: zh-CN" not in screen, screen
+            self.op("write", ":sessions")
+            self.op("key", "Enter")
+            screen = self.expect("Sessions · xxx")
+            assert "Sessions · features" not in screen and "Sessions · zh-CN" not in screen, screen
+            self.op("key", "Escape")
         elif text in ("Feature 列表为空", "下一次外部文件检查完成后 Feature 列表仍为空"):
             self.expect("(no features)")
             self.exact([])

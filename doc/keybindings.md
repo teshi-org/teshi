@@ -32,7 +32,9 @@ Requirements, `Ctrl+W j/k` moves between the editor and the linked test points
 below it; layouts with no vertical neighbor ignore `Ctrl+W j/k` and
 `Ctrl+W Up/Down`.
 
-All five tab labels and the project header are clickable. Narrow terminals use
+All five tab labels and the top-right Workspaces chip are clickable; in AI Chat,
+the left side of the composer's top border shows the active directory and opens
+the directory picker (`/dir` / `:dir`). Narrow terminals use
 Explore, Map, AI, Req, and Points labels. Wheels target the pane beneath the
 pointer; Shift+wheel scrolls horizontally where supported.
 
@@ -294,8 +296,14 @@ longer switch Agents.
 **Ctrl+W h** (or plain `h`/Left while the chat is in Normal mode) moves focus from
 the chat to the Chats sidebar and **Ctrl+W l** moves back (the chord stops at
 the edges like other pane rows). A focused sidebar shows a highlighted border
-and `j/k` selects the previous/next conversation; `l`, Right, or Esc returns to
-the chat without focusing input, and Enter or `i` returns to the composer.
+and behaves as a collapsible workspace tree (each workspace shows up to 5 chats
+by default with a `+N more` toggle for the rest): `j/k` (Up/Down) moves across
+workspace headers, cards, and `+N more` rows; `Space` collapses or expands the
+focused workspace group (or `+N more`); `h`/Left climbs from a card to its
+workspace header and collapses an open header; `l`/Right expands a collapsed
+header, steps into its first card, or returns focus to the chat from a card;
+`Enter` toggles headers/`+N more` or opens the composer from a card; `i` jumps
+straight to the composer and `Esc` returns to the chat.
 Clicking a conversation focuses the sidebar too.
 
 ### Input

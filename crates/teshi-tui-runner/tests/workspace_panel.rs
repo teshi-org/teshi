@@ -76,10 +76,7 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     let terminal = Terminal::launch(launch_config(&binary, &primary, &store, &app_data)).unwrap();
 
     // Top-bar workspace chip is visible right on the initial Explore tab.
-    terminal
-        .expect_text("Project: member-a", true, 15000)
-        .unwrap();
-    terminal.expect_text("Workspaces", true, 10000).unwrap();
+    terminal.expect_text("Workspaces", true, 15000).unwrap();
 
     // Open overlay via top-bar chip, create a workspace using Ctrl+U to replace prefilled name.
     terminal.click_text("Workspaces", 10000).unwrap();
@@ -103,6 +100,9 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .unwrap();
     write_slow(&terminal, &secondary.to_string_lossy());
     terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("Add member to demo-ws", false, 10000)
+        .unwrap();
     terminal.expect_text("member-b", true, 10000).unwrap();
 
     // Add a reference directory, select it, and verify Open [↵] is hidden while -Ref [x] appears.
@@ -114,9 +114,12 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     terminal.key("Down").unwrap();
     write_slow(&terminal, "docs");
     terminal.key("Enter").unwrap();
-    terminal.expect_text("docs", true, 10000).unwrap();
+    terminal
+        .expect_text("Add reference directory", false, 10000)
+        .unwrap();
+    terminal.expect_text("[ref]", true, 10000).unwrap();
 
-    terminal.click_text("docs", 10000).unwrap();
+    terminal.click_text("[ref]", 10000).unwrap();
     terminal.expect_text("-Ref [x]", true, 10000).unwrap();
     terminal.expect_text("Open [↵]", false, 5000).unwrap();
     terminal.click_text("-Ref [x]", 10000).unwrap();
@@ -132,6 +135,9 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     terminal.key("ctrl+u").unwrap();
     write_slow(&terminal, "renamed-ws");
     terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("Rename demo-ws", false, 10000)
+        .unwrap();
     terminal.expect_text("renamed-ws", true, 10000).unwrap();
 
     // Close overlay (Detail -> Browse -> Closed) and verify top-bar chip displays Workspace: renamed-ws.
@@ -141,8 +147,9 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .expect_text("Workspace: renamed-ws", true, 10000)
         .unwrap();
 
-    // Reopen via top-bar chip and unregister workspace cleanly.
+    // Reopen via top-bar chip (opens Browse list) and unregister workspace cleanly.
     terminal.click_text("Workspace: renamed-ws", 10000).unwrap();
+    terminal.expect_text("Inspect [i]", true, 10000).unwrap();
     terminal.expect_text("renamed-ws", true, 10000).unwrap();
     terminal.click_text("Delete [d]", 10000).unwrap();
     terminal

@@ -150,8 +150,35 @@ pub fn version_info() -> VersionInfo {
 
 /// Cached display string for clap `-V` and other process-wide surfaces.
 pub fn version_display() -> &'static str {
-    static DISPLAY: LazyLock<String> = LazyLock::new(|| version_info().display_string());
+    static DISPLAY: LazyLock<String> = LazyLock::new(resolve_version_display);
     DISPLAY.as_str()
+}
+
+fn resolve_version_display() -> String {
+    let info = version_info();
+    #[cfg(not(target_arch = "wasm32"))]
+    if !matches!(info.channel, Some("stable" | "nightly")) && is_cargo_run_env() {
+        return cargo_run_display_string(info.semver, chrono::Local::now().fixed_offset());
+    }
+    info.display_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_cargo_run_env() -> bool {
+    has_nonempty_runtime_env("CARGO") && has_nonempty_runtime_env("CARGO_MANIFEST_DIR")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_nonempty_runtime_env(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|value| !value.is_empty())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cargo_run_display_string(
+    semver: &str,
+    timestamp: chrono::DateTime<chrono::FixedOffset>,
+) -> String {
+    format!("{semver}-cargo-run-{}", timestamp.format("%Y%m%d.%H%M%z"))
 }
 
 fn nonempty_env(value: Option<&'static str>) -> Option<&'static str> {
@@ -287,6 +314,16 @@ mod tests {
             super::version_display().starts_with(info.semver),
             "display {}",
             super::version_display()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cargo_run_display_formats_startup_timestamp_and_offset() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-03T12:14:30+08:00").unwrap();
+        assert_eq!(
+            super::cargo_run_display_string("0.7.15", timestamp),
+            "0.7.15-cargo-run-20261203.1214+0800"
         );
     }
 }

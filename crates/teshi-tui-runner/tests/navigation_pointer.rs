@@ -440,7 +440,7 @@ fn approval_modal_owns_background_pointer_and_its_option_rows() {
     terminal.key("3").unwrap();
     terminal.expect_text("AI Chat", true, 5000).unwrap();
     terminal
-        .expect_text("╭────────────────", true, 5000)
+        .expect_text("╭─ pointer-project ▾", true, 5000)
         .unwrap();
     focus_composer(&terminal);
     command(&terminal, "/approval");
@@ -473,9 +473,9 @@ fn ai_input_pointer_click_takes_text_focus() {
     // The sidebar label paints before the composer border; wait for the border
     // instead of sampling one frame and failing when it has not drawn yet.
     terminal
-        .expect_text("╭────────────────", true, 5000)
+        .expect_text("╭─ pointer-project ▾", true, 5000)
         .unwrap();
-    let (col, row) = locate(&terminal, "╭────────────────");
+    let (col, row) = locate(&terminal, "╭─ pointer-project ▾");
     terminal
         .write(&format!(
             "\x1b[<0;{};{}M\x1b[<0;{};{}m",

@@ -500,6 +500,7 @@ impl App {
                 crate::project_context::SwitchOverlay::None
             )
             || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
             || self.feature_browser.searching
         {
             return false;
