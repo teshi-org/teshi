@@ -410,6 +410,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.ai_sidebar_rect = None;
     app.ai_sidebar_working_rect = None;
     app.ai_sidebar_settled_rect = None;
+    app.agent_title_rename_rect = None;
     app.ai_sidebar_hit_cache.items.clear();
 
     let [tabs_row, content_row, footer_row] = Layout::default()

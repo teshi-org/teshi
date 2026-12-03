@@ -604,6 +604,9 @@ pub fn run() -> Result<()> {
                     if app.handle_test_points_fe_search_key(key_event) {
                         continue;
                     }
+                    if app.handle_agent_title_rename_key(key_event) {
+                        continue;
+                    }
                     if app.handle_ai_sidebar_search_key(key_event) {
                         continue;
                     }
@@ -621,6 +624,7 @@ pub fn run() -> Result<()> {
                             mindmap_focus: app.mindmap_focus,
                             mindmap_ai_panel_visible: app.mindmap_ai_panel_visible,
                             ai_input_focused: app.ai_input_focused,
+                            ai_composer_button_focused: app.ai_composer_button_focused,
                             ai_sidebar_focused: app.ai_sidebar_focused,
                             ai_sidebar_visible: app.ai_sidebar_visible,
                             slash_suggestion_active: app.slash_suggestion_active,
@@ -676,6 +680,9 @@ pub fn run() -> Result<()> {
                 // The full-screen image viewer has no text input, and a paste
                 // must not edit the draft or document beneath it.
                 Event::Paste(_) if app.screenshot.visible => {}
+                Event::Paste(text) if app.agent_title_rename.is_some() => {
+                    app.paste_agent_title(&text);
+                }
                 Event::Paste(text)
                     if app.workspace_panel.is_form()
                         && !app.quit_pending_confirm

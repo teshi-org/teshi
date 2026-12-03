@@ -8,7 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use teshi_agent::pipeline::GenerationStage;
 use teshi_core::llm::ToolCall;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -670,9 +670,13 @@ pub(super) fn render_chat_panel(
     // A focused pane owns the bright outline. The live composer draws its own,
     // so the enclosing frame stays quiet while the user is typing and only
     // lights up when the chat pane is focused without the caret.
-    let block = theme::panel_block(title, focused && !app.ai_input_focused);
+    let block = theme::panel_block(
+        title,
+        focused && !app.ai_input_focused && !app.ai_composer_button_focused,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_chat_title_rename_overlay(frame, app, area, placement);
     render_approval_badge(frame, app, area);
     render_chats_chip(frame, app, area, placement);
     if inner.width == 0 || inner.height == 0 {
@@ -969,8 +973,21 @@ fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line
     let title_room = room.saturating_sub(title.width() + id_reserve);
     if !conversation.is_empty() && title_room > " · …".width() {
         let text = super::truncate_str(&conversation, title_room - " · ".width());
+        let text_start = title_x + (title.width() + "· ".width()) as u16;
+        let text_width = text.width() as u16;
+        let title_rect = Rect::new(text_start, area.y, text_width.max(1), 1);
+        let hovered = app
+            .mouse_position
+            .is_some_and(|(x, y)| title_rect.contains(ratatui::layout::Position::new(x, y)));
+        let title_style = if hovered {
+            fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+        } else {
+            fg(theme::FG)
+        };
+        app.clickable_regions
+            .push(ClickableRegion::ChatPanelTitle { rect: title_rect });
         title.push_span(Span::styled("· ", muted()));
-        title.push_span(Span::styled(text, fg(theme::FG)));
+        title.push_span(Span::styled(text, title_style));
         title.push_span(Span::raw(" "));
     }
     if let Some(id) = app.agent().session_id().map(str::to_owned) {
@@ -1018,6 +1035,100 @@ fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line
         }
     }
     title
+}
+
+/// Renders a single-line inline title editor with horizontal scroll, block
+/// caret, and IME hardware cursor anchoring.
+pub(super) fn render_inline_title_editor(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    rect: Rect,
+    buffer: &str,
+    cursor: usize,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let chars: Vec<char> = buffer.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let max_prefix_cols = usize::from(rect.width).saturating_sub(1);
+    let mut start_char = 0usize;
+    let mut prefix_cols: usize = chars[..cursor]
+        .iter()
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum();
+    while prefix_cols > max_prefix_cols && start_char < cursor {
+        prefix_cols = prefix_cols.saturating_sub(chars[start_char].width().unwrap_or(0));
+        start_char += 1;
+    }
+    let mut visible = String::new();
+    let mut used_cols = 0usize;
+    let max_cols = usize::from(rect.width);
+    for &ch in &chars[start_char..] {
+        let w = ch.width().unwrap_or(0);
+        if used_cols + w > max_cols {
+            break;
+        }
+        visible.push(ch);
+        used_cols += w;
+    }
+    if used_cols < max_cols {
+        visible.push_str(&" ".repeat(max_cols - used_cols));
+    }
+    frame.render_widget(
+        Paragraph::new(visible).style(theme::input_style(true)),
+        rect,
+    );
+    let caret_x = rect.x.saturating_add(prefix_cols as u16);
+    if caret_x < rect.right() {
+        let under = chars.get(cursor).copied();
+        let caret_width = under.and_then(UnicodeWidthChar::width).unwrap_or(1).max(1) as u16;
+        let caret_style = Style::default()
+            .fg(theme::CURSOR_FG)
+            .bg(theme::CURSOR_BG)
+            .add_modifier(Modifier::BOLD);
+        for dx in 0..caret_width {
+            if caret_x + dx < rect.right() {
+                frame.buffer_mut()[(caret_x + dx, rect.y)].set_style(caret_style);
+            }
+        }
+        frame.set_cursor_position((caret_x, rect.y));
+    }
+    app.agent_title_rename_rect = Some((rect, start_char));
+}
+
+/// Draws the inline rename box over the chat panel's top title bar when
+/// renaming was started by double-clicking the header title.
+fn render_chat_title_rename_overlay(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    placement: ChatPlacement,
+) {
+    let Some((buffer, cursor)) = app.agent_title_rename.as_ref().and_then(|rename| {
+        (rename.origin == crate::app::AgentTitleRenameOrigin::ChatTitle
+            && rename.agent_id == app.agent().id)
+            .then(|| (rename.buffer.clone(), rename.cursor))
+    }) else {
+        return;
+    };
+    let title_x = area.x + 1;
+    let prefix_w = crate::i18n::t("chat.panel.title").width() + "· ".width();
+    let approval_reserve = approval_badge_label(app)
+        .map(|label| label.width() as u16 + 2)
+        .unwrap_or(0);
+    let chats_reserve = chats_chip_reserve(app, area, placement);
+    let max_right = area
+        .right()
+        .saturating_sub(1 + approval_reserve + chats_reserve);
+    let edit_x = title_x.saturating_add(prefix_w as u16);
+    let avail = max_right.saturating_sub(edit_x);
+    if avail < 4 {
+        return;
+    }
+    let desired = (buffer.width() as u16 + 4).clamp(16, 40).min(avail);
+    let edit_rect = Rect::new(edit_x, area.y, desired, 1);
+    render_inline_title_editor(frame, app, edit_rect, &buffer, cursor);
 }
 
 /// Warnings and recovery remain visible; ordinary progress already lives in the transcript.
@@ -1255,19 +1366,23 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         app.chat_selection_dragging = false;
     }
 
-    // Lines are already wrapped, so the row count is exact. `scroll_offset`
-    // counts rows up from the bottom so new output stays pinned by default.
-    // Write back the clamped offset and record `max_start` so scrolling past
-    // the top (or jumping to top) never creates a downward dead zone.
+    // Lines are already wrapped, so the row count is exact. When the user is
+    // pinned to the bottom (`scroll_anchor_top` is `None` and `scroll_offset`
+    // is `0`), new output stays followed automatically. Once the user scrolls
+    // up, `scroll_anchor_top` locks the first visible row so streaming output
+    // below never drifts or jitters the viewport, while `scroll_offset` stays
+    // synchronized with `max_start - start`.
     let total = projection.lines.len();
     let height = body.height as usize;
     let max_start = total.saturating_sub(height);
     app.chat_max_scroll = Some((app.selected_agent, max_start));
-    let clamped_offset = app.agent().scroll_offset.min(max_start);
-    if app.agent().scroll_offset != clamped_offset {
-        app.agent_mut().scroll_offset = clamped_offset;
+    let start = app.agent().chat_scroll_start(max_start);
+    let clamped_offset = max_start.saturating_sub(start);
+    {
+        let agent = app.agent_mut();
+        agent.scroll_offset = clamped_offset;
+        agent.scroll_anchor_top = (clamped_offset > 0).then_some(start);
     }
-    let start = max_start.saturating_sub(clamped_offset);
     let mut visible: Vec<Line<'static>> = (start..start.saturating_add(height).min(total))
         .map(|index| projection.highlighted_line(index, selection))
         .collect();
@@ -1275,27 +1390,45 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     for (row, projected) in projection.lines.iter().skip(start).take(height).enumerate() {
         if let Some(action) = &projected.action {
             let copy_block = matches!(action, crate::keymap::Action::AiCopyCodeBlock { .. });
-            let rect = Rect::new(
-                if copy_block {
-                    body.right().saturating_sub(copy_width)
-                } else {
-                    body.x
-                },
-                body.y + row as u16,
-                if copy_block {
-                    copy_width
-                } else if matches!(action, crate::keymap::Action::AiToggleThought(_)) {
-                    body.width.min(14)
-                } else {
-                    body.width
-                },
-                1,
-            );
+            let continue_button = matches!(action, crate::keymap::Action::AiContinueTask);
+            let rect = if copy_block {
+                Rect::new(
+                    body.right().saturating_sub(copy_width),
+                    body.y + row as u16,
+                    copy_width,
+                    1,
+                )
+            } else if continue_button {
+                let label = crate::i18n::t("chat.continue_button");
+                let rail_w = QUIET_RAIL.width() as u16;
+                let btn_w = (label.width() as u16).min(body.width.saturating_sub(rail_w));
+                Rect::new(body.x + rail_w, body.y + row as u16, btn_w, 1)
+            } else {
+                Rect::new(
+                    body.x,
+                    body.y + row as u16,
+                    if matches!(action, crate::keymap::Action::AiToggleThought(_)) {
+                        body.width.min(14)
+                    } else {
+                        body.width
+                    },
+                    1,
+                )
+            };
+            let hovered = app
+                .mouse_position
+                .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
             if copy_block && let Some(line) = visible.get_mut(row) {
-                let hovered = app
-                    .mouse_position
-                    .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
                 overlay_copy_label(line, body.width, hovered);
+            } else if continue_button
+                && hovered
+                && let Some(line) = visible.get_mut(row)
+                && let Some(span) = line.spans.last_mut()
+            {
+                span.style = Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
@@ -1306,7 +1439,63 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     }
     frame.render_widget(Paragraph::new(Text::from(visible)), body);
     place_history_images(frame, app, &projection.lines, body, start);
+    if clamped_offset > 0 {
+        render_jump_to_bottom_pill(frame, app, body);
+    }
     render_scrollbar(frame, app, scrollbar, total, height, start);
+}
+
+/// Draws a floating bottom-center pill over the chat viewport whenever the
+/// user has scrolled up away from the latest output. Clicking it jumps back
+/// to the bottom and resumes auto-follow.
+fn render_jump_to_bottom_pill(frame: &mut Frame<'_>, app: &mut App, body: Rect) {
+    if body.width < 3 || body.height == 0 {
+        return;
+    }
+    let streaming = matches!(
+        app.agent().status,
+        AiStatus::Waiting | AiStatus::AwaitingApproval
+    );
+    let primary_label = if streaming {
+        crate::i18n::t("chat.scroll.jump_streaming")
+    } else {
+        crate::i18n::t("chat.scroll.jump_bottom")
+    };
+    let compact_label = crate::i18n::t("chat.scroll.jump_compact");
+    let label = if primary_label.width() as u16 <= body.width {
+        primary_label
+    } else if compact_label.width() as u16 <= body.width {
+        compact_label
+    } else {
+        " ↓ "
+    };
+    let width = label.width() as u16;
+    if width == 0 || width > body.width {
+        return;
+    }
+    let x = body.x + body.width.saturating_sub(width) / 2;
+    let y = body.bottom().saturating_sub(1);
+    let rect = Rect::new(x, y, width, 1);
+    let hovered = app
+        .mouse_position
+        .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
+    let style = if hovered {
+        Style::default()
+            .fg(theme::CHIP_FG)
+            .bg(theme::PRIMARY)
+            .add_modifier(Modifier::BOLD)
+    } else if streaming {
+        theme::action_chip_styles(theme::ActionTone::Primary).1
+    } else {
+        theme::action_chip_styles(theme::ActionTone::Neutral).1
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(label).style(style), rect);
+    app.clickable_regions.push(ClickableRegion::ActionButton {
+        rect,
+        action: crate::keymap::Action::AiScrollBottom,
+        modal: false,
+    });
 }
 
 /// Places the visible rows of each image box, and notes boxes whose pixels
@@ -1841,6 +2030,20 @@ fn build_chat_projection(
     let mut permission = Vec::new();
     push_acp_permission_prompt(&mut permission, app, width);
     append_unselectable(&mut out, permission);
+    if agent.turn_cancelled() {
+        let label = crate::i18n::t("chat.continue_button");
+        let (_, chip_style) = theme::action_chip_styles(theme::ActionTone::Primary);
+        out.push(std::rc::Rc::new(ChatProjectedLine {
+            line: Line::from(vec![
+                Span::styled(QUIET_RAIL, fg(theme::BORDER)),
+                Span::styled(label, chip_style),
+            ]),
+            source: None,
+            action: Some(crate::keymap::Action::AiContinueTask),
+            image: None,
+        }));
+        append_blank(&mut out);
+    }
     carry_rail_through_gaps(&mut out);
     ChatProjection { lines: out, blocks }
 }
@@ -1867,7 +2070,7 @@ pub(crate) fn chat_anchor_at(app: &App, col: u16, row: u16) -> Option<ChatAnchor
     let total = projection.lines.len();
     let height = rect.height as usize;
     let max_start = total.saturating_sub(height);
-    let start = max_start.saturating_sub(app.agent().scroll_offset.min(max_start));
+    let start = app.agent().chat_scroll_start(max_start);
     projection.anchor_at(
         start + row.saturating_sub(rect.y) as usize,
         col.saturating_sub(rect.x) as usize,
@@ -2614,8 +2817,25 @@ fn render_slash_suggestions(
 }
 
 /// Right-side controls disappear as a unit in very narrow composers.
+///
+/// The reservation tracks the widest Send/Queue/Stop label so a longer
+/// translation is not clipped, and still hides the button below 26 columns.
 fn composer_button_width(inner_width: u16) -> u16 {
-    if inner_width >= 26 { 9 } else { 0 }
+    let needed = [
+        crate::i18n::t("chat.composer.send"),
+        crate::i18n::t("chat.composer.queue"),
+        crate::i18n::t("chat.composer.stop"),
+    ]
+    .into_iter()
+    .map(|label| label.width() as u16)
+    .max()
+    .unwrap_or(0);
+    let reserve = needed.saturating_add(17).max(26);
+    if needed > 0 && inner_width >= reserve {
+        needed
+    } else {
+        0
+    }
 }
 
 fn composer_text_width(outer_width: u16) -> u16 {
@@ -2627,14 +2847,63 @@ fn composer_text_width(outer_width: u16) -> u16 {
         .max(1)
 }
 
-/// Draws `member @ branch` on the composer's top-left border.
+/// Formats the composer workspace badge as `<full-path>(<branch>)` (or
+/// `<full-path>` when no branch is known), middle-ellipsizing the path while
+/// keeping `(<branch>)` intact if the composer border is narrower than the full
+/// label.
+fn format_workspace_badge(
+    path: &std::path::Path,
+    branch: Option<&str>,
+    max_width: u16,
+) -> Option<String> {
+    if max_width == 0 {
+        return None;
+    }
+    let path_text = path.display().to_string();
+    let max_cols = usize::from(max_width);
+    let Some(branch) = branch.filter(|branch| !branch.is_empty()) else {
+        return Some(if path_text.width() <= max_cols {
+            path_text
+        } else {
+            super::middle_ellipsize_to_cols(&path_text, max_width)
+        });
+    };
+    let full = format!("{path_text}({branch})");
+    if full.width() <= max_cols {
+        return Some(full);
+    }
+    let suffix = format!("({branch})");
+    let suffix_width = suffix.width();
+    if suffix_width + 2 <= max_cols {
+        let path_budget = (max_cols - suffix_width) as u16;
+        Some(format!(
+            "{}{suffix}",
+            super::middle_ellipsize_to_cols(&path_text, path_budget)
+        ))
+    } else {
+        Some(super::middle_ellipsize_to_cols(&full, max_width))
+    }
+}
+
+/// Draws `<full-path>(<branch>)` on the composer's top-left border.
 ///
 /// Clicking switches the selected empty conversation to the next member when
 /// the workspace has more than one member.
 fn render_workspace_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some((badge, member_count)) = app
-        .workspace_context()
-        .map(|context| (context.badge(), context.member_count))
+    let Some((member_path, context_branch, member_count)) =
+        app.workspace_context().map(|context| {
+            (
+                context.member_path.clone(),
+                context.branch.clone(),
+                context.member_count,
+            )
+        })
+    else {
+        return;
+    };
+    let max_text_width = area.width.saturating_sub(5);
+    let branch = app.cached_git_branch(&member_path).or(context_branch);
+    let Some(badge) = format_workspace_badge(&member_path, branch.as_deref(), max_text_width)
     else {
         return;
     };
@@ -2732,7 +3001,7 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
         });
     }
     let agent = app.agent();
-    if active && text_width > 0 {
+    if active && text_width > 0 && app.agent_title_rename.is_none() {
         let position = (text_x + cursor.1, inner.y + cursor.0 - scroll);
         let under = agent.input.chars().nth(agent.input.cursor());
         paint_block_cursor(frame, text_area, position, under);
@@ -2742,27 +3011,66 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
     }
     if button_width > 0 {
         let busy = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval);
-        let label = if busy { " Queue ↵ " } else { " Send ↵  " };
         let has_payload = !agent.input.is_empty() || !agent.attached_contexts.is_empty();
-        let action = if has_payload {
-            crate::keymap::Action::AiSendMessage
-        } else {
-            crate::keymap::Action::AiFocusInput
-        };
-        let tone = if busy {
-            theme::ActionTone::Warning
+        let (label, action, tone) = if busy && !has_payload {
+            (
+                crate::i18n::t("chat.composer.stop"),
+                crate::keymap::Action::AiCancel,
+                theme::ActionTone::Danger,
+            )
+        } else if busy {
+            (
+                crate::i18n::t("chat.composer.queue"),
+                crate::keymap::Action::AiSendMessage,
+                theme::ActionTone::Warning,
+            )
         } else if has_payload {
-            theme::ActionTone::Success
+            (
+                crate::i18n::t("chat.composer.send"),
+                crate::keymap::Action::AiSendMessage,
+                theme::ActionTone::Success,
+            )
         } else {
-            theme::ActionTone::Primary
+            (
+                crate::i18n::t("chat.composer.send"),
+                crate::keymap::Action::AiFocusInput,
+                theme::ActionTone::Primary,
+            )
         };
-        let (_, button_style) = theme::action_chip_styles(tone);
         let button = Rect::new(
             inner.right() - button_width,
             inner.bottom() - 1,
             button_width,
             1,
         );
+        let hovered = app
+            .mouse_position
+            .is_some_and(|(mx, my)| button.contains(ratatui::layout::Position::new(mx, my)));
+        let button_focused = app.ai_composer_button_focused
+            && (app.active_tab == crate::app::MainTab::Ai
+                || (app.active_tab == crate::app::MainTab::MindMap
+                    && app.mindmap_focus == crate::app::MindMapFocus::AiPanel));
+        let (_, mut button_style) = theme::action_chip_styles(tone);
+        if hovered || button_focused {
+            button_style = match tone {
+                theme::ActionTone::Danger => Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::ERROR)
+                    .add_modifier(Modifier::BOLD),
+                theme::ActionTone::Warning => Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::WARNING)
+                    .add_modifier(Modifier::BOLD),
+                theme::ActionTone::Success => Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::SUCCESS)
+                    .add_modifier(Modifier::BOLD),
+                _ => Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            };
+        }
         frame.render_widget(Paragraph::new(label).style(button_style), button);
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect: button,
@@ -4929,7 +5237,16 @@ mod tests {
                 },
             );
             if ending == "cancellation" {
-                assert_reply_color(&app, "[cancelled", theme::MUTED);
+                let rows = row_texts(&build_chat_lines(&app, 100, 60, ChatPlacement::Tab));
+                assert!(
+                    !rows.iter().any(|row| row.contains("[cancelled")),
+                    "cancelled turn must not render [cancelled]: {rows:?}"
+                );
+                assert!(
+                    rows.iter()
+                        .any(|row| row.contains(crate::i18n::t("chat.continue_button"))),
+                    "cancelled turn should render inline Continue button: {rows:?}"
+                );
             }
         }
     }
@@ -5705,6 +6022,638 @@ mod tests {
         assert!(
             app.ai_sidebar_hover.hovered_card_key.is_none(),
             "keyboard navigation suppresses hover even on redraw until pointer moves"
+        );
+    }
+
+    #[test]
+    fn format_workspace_badge_renders_full_path_and_branch() {
+        let path = std::path::Path::new("/home/user/Projects/teshi-worktrees/fix-tui-scroll");
+        assert_eq!(
+            format_workspace_badge(path, Some("fix/tui-scroll"), 100).as_deref(),
+            Some("/home/user/Projects/teshi-worktrees/fix-tui-scroll(fix/tui-scroll)")
+        );
+        assert_eq!(
+            format_workspace_badge(path, None, 100).as_deref(),
+            Some("/home/user/Projects/teshi-worktrees/fix-tui-scroll")
+        );
+    }
+
+    #[test]
+    fn format_workspace_badge_ellipsizes_path_while_keeping_branch_on_narrow_width() {
+        let path = std::path::Path::new("/home/user/Projects/teshi-worktrees/fix-tui-scroll");
+        let rendered = format_workspace_badge(path, Some("fix/tui-scroll"), 40)
+            .expect("narrow badge should still render");
+        assert!(
+            rendered.width() <= 40,
+            "rendered width overflow: {rendered}"
+        );
+        assert!(
+            rendered.ends_with("(fix/tui-scroll)"),
+            "branch suffix should stay intact: {rendered}"
+        );
+        assert!(
+            rendered.contains('…'),
+            "path should be ellipsized: {rendered}"
+        );
+        assert_eq!(
+            format_workspace_badge(path, Some("fix/tui-scroll"), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn composer_button_width_fits_the_widest_label_and_hides_when_narrow() {
+        let widest = [
+            crate::i18n::t("chat.composer.send"),
+            crate::i18n::t("chat.composer.queue"),
+            crate::i18n::t("chat.composer.stop"),
+        ]
+        .into_iter()
+        .map(|label| label.width() as u16)
+        .max()
+        .unwrap_or(0);
+        assert!(widest > 0);
+        assert_eq!(composer_button_width(25), 0);
+        assert_eq!(composer_button_width(widest + 17), widest);
+    }
+
+    #[test]
+    fn streaming_keeps_scrolled_viewport_fixed_and_jump_pill_returns_to_bottom() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        let history = (0..40)
+            .map(|i| format!("history-row-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::Assistant, &history, None));
+        app.agents[0].status = AiStatus::Waiting;
+        *app.agents[0].partial_response_mut() = "stream-line-00\nstream-line-01".to_string();
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 28)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, app: &mut crate::app::App| {
+            app.clickable_regions.clear();
+            terminal
+                .draw(|frame| render_chat_panel(frame, app, frame.area(), true, ChatPlacement::Tab))
+                .unwrap();
+        };
+
+        // Initially pinned at bottom: no jump pill.
+        draw(&mut terminal, &mut app);
+        let body = app.chat_history_rect.expect("chat history rect");
+        assert_eq!(app.agent().scroll_offset, 0);
+        assert_eq!(app.agent().scroll_anchor_top, None);
+        assert!(
+            !app.clickable_regions.iter().any(|r| matches!(
+                r,
+                ClickableRegion::ActionButton {
+                    action: crate::keymap::Action::AiScrollBottom,
+                    ..
+                }
+            )),
+            "jump pill must stay hidden when pinned at bottom"
+        );
+
+        // User scrolls up via mouse wheel to read earlier messages.
+        for _ in 0..3 {
+            app.handle_mouse_event(
+                MouseEventKind::ScrollUp,
+                body.x + 2,
+                body.y + 2,
+                KeyModifiers::NONE,
+            )
+            .unwrap();
+        }
+        draw(&mut terminal, &mut app);
+        let anchored_top = app
+            .agent()
+            .scroll_anchor_top
+            .expect("scrolling up latches a top-row anchor");
+        let snapshot_rows = |terminal: &Terminal<TestBackend>, body: Rect| -> Vec<String> {
+            let buf = terminal.backend().buffer();
+            (0..5.min(body.height))
+                .map(|dy| {
+                    (body.x..body.right())
+                        .map(|x| buf[(x, body.y + dy)].symbol())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        let rows_before_stream = snapshot_rows(&terminal, body);
+        let offset_before_stream = app.agent().scroll_offset;
+        assert!(offset_before_stream > 0);
+
+        // Agent keeps streaming new lines while the user stays scrolled up.
+        for step in 2..20 {
+            app.agents[0]
+                .partial_response_mut()
+                .push_str(&format!("\nstream-line-{step:02}"));
+            draw(&mut terminal, &mut app);
+            assert_eq!(
+                app.agent().scroll_anchor_top,
+                Some(anchored_top),
+                "top anchor must stay fixed at step {step}"
+            );
+            assert_eq!(
+                snapshot_rows(&terminal, body),
+                rows_before_stream,
+                "visible rows must not drift or jitter while streaming at step {step}"
+            );
+        }
+        assert!(
+            app.agent().scroll_offset > offset_before_stream,
+            "scroll_offset tracks distance from the newly grown bottom"
+        );
+
+        // Bottom-center jump pill is rendered and centered within body.
+        let pill_rect = app
+            .clickable_regions
+            .iter()
+            .rev()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiScrollBottom,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("jump-to-bottom pill should render while scrolled up");
+        assert_eq!(pill_rect.y, body.bottom().saturating_sub(1));
+        let expected_x = body.x + body.width.saturating_sub(pill_rect.width) / 2;
+        assert_eq!(
+            pill_rect.x, expected_x,
+            "pill should be centered horizontally"
+        );
+        let pill_text: String = (pill_rect.x..pill_rect.right())
+            .map(|x| terminal.backend().buffer()[(x, pill_rect.y)].symbol())
+            .collect();
+        assert_eq!(pill_text, crate::i18n::t("chat.scroll.jump_streaming"));
+
+        // Hovering the pill highlights it.
+        app.handle_mouse_event(
+            MouseEventKind::Moved,
+            pill_rect.x + 1,
+            pill_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        draw(&mut terminal, &mut app);
+        assert_eq!(
+            terminal.backend().buffer()[(pill_rect.x + 1, pill_rect.y)].bg,
+            theme::PRIMARY
+        );
+
+        // Clicking the pill jumps straight to the bottom without starting selection.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            pill_rect.x + 1,
+            pill_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.agent().scroll_offset, 0);
+        assert_eq!(app.agent().scroll_anchor_top, None);
+        assert!(
+            app.chat_selection.is_none(),
+            "clicking the jump pill must not start text selection"
+        );
+
+        // Next render shows latest streamed lines and hides the jump pill.
+        draw(&mut terminal, &mut app);
+        assert!(
+            !app.clickable_regions.iter().any(|r| matches!(
+                r,
+                ClickableRegion::ActionButton {
+                    action: crate::keymap::Action::AiScrollBottom,
+                    ..
+                }
+            )),
+            "jump pill disappears once back at the bottom"
+        );
+        let screen: String = (body.y..body.bottom())
+            .map(|y| {
+                (body.x..body.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("stream-line-19"),
+            "jumping to bottom must reveal latest output, got:\n{screen}"
+        );
+
+        // Auto-follow resumes for subsequent streamed lines.
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("\nstream-line-20");
+        draw(&mut terminal, &mut app);
+        assert_eq!(app.agent().scroll_offset, 0);
+        assert_eq!(app.agent().scroll_anchor_top, None);
+        let screen_after: String = (body.y..body.bottom())
+            .map(|y| {
+                (body.x..body.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen_after.contains("stream-line-20"),
+            "auto-follow must resume after jumping to bottom, got:\n{screen_after}"
+        );
+    }
+
+    #[test]
+    fn busy_composer_shows_stop_button_and_cancelled_turn_renders_clickable_continue() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agents[0].status = AiStatus::Waiting;
+        *app.agents[0].partial_response_mut() = "Halfway answer".to_string();
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        let draw = |terminal: &mut Terminal<TestBackend>, app: &mut crate::app::App| {
+            app.clickable_regions.clear();
+            terminal
+                .draw(|frame| render_chat_panel(frame, app, frame.area(), true, ChatPlacement::Tab))
+                .unwrap();
+        };
+
+        // 1. Busy with empty composer shows Stop button (not Queue).
+        draw(&mut terminal, &mut app);
+        let stop_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiCancel,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("busy empty composer must expose Stop button");
+        let stop_text: String = (stop_rect.x..stop_rect.right())
+            .map(|x| terminal.backend().buffer()[(x, stop_rect.y)].symbol())
+            .collect();
+        assert_eq!(stop_text, crate::i18n::t("chat.composer.stop"));
+
+        // 2. Clicking Stop cancels the turn without adding `[cancelled]`.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            stop_rect.x + 1,
+            stop_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.agent().status, AiStatus::Idle);
+        assert!(app.agent().turn_cancelled());
+        assert!(
+            !app.agent()
+                .messages()
+                .iter()
+                .any(|m| m.content.contains("[cancelled"))
+        );
+
+        // 3. Transcript shows partial reply + clickable Continue button, never `[cancelled]`.
+        draw(&mut terminal, &mut app);
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("Halfway answer"), "{screen}");
+        assert!(!screen.contains("[cancelled"), "{screen}");
+        let continue_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiContinueTask,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("cancelled turn must render clickable Continue button");
+        let continue_text: String = (continue_rect.x..continue_rect.right())
+            .map(|x| terminal.backend().buffer()[(x, continue_rect.y)].symbol())
+            .collect();
+        assert_eq!(continue_text, crate::i18n::t("chat.continue_button"));
+
+        // 4. Clicking Continue dispatches continuation and does not start text selection.
+        app.agent_mut().input.set_text("keep draft".to_string());
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            continue_rect.x + 1,
+            continue_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.agent().turn_cancelled());
+        assert!(
+            app.chat_selection.is_none(),
+            "clicking inline Continue must not start text selection"
+        );
+        assert_eq!(
+            app.agent().input.text(),
+            "keep draft",
+            "continuing must not overwrite composer draft"
+        );
+    }
+
+    #[test]
+    fn sidebar_distinguishes_awaiting_approval_from_running_and_sorts_it_first() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::time::{Duration, Instant};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agents[0].title = "Idle chat".to_string();
+
+        let mut running = crate::app::AgentThread::new_with_backend(
+            1,
+            "Still running",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        running.status = AiStatus::Waiting;
+        running.task_started = Some(Instant::now() - Duration::from_secs(30));
+
+        let mut awaiting = crate::app::AgentThread::new_with_backend(
+            2,
+            "Needs confirm",
+            teshi_agent::backend::AgentBackendKind::Acp,
+        );
+        awaiting.status = AiStatus::AwaitingApproval;
+        awaiting.task_started = Some(Instant::now() - Duration::from_secs(5));
+        app.agents.push(running);
+        app.agents.push(awaiting);
+
+        let sections = app.agent_sidebar_sections();
+        assert_eq!(
+            sections.working,
+            vec![2, 1],
+            "awaiting-approval chats should sort ahead of running chats in the Working shelf"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(34, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::ui::pointer_controls::render_agent_sidebar(frame, &mut app, frame.area())
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let screen = rows.join("\n");
+        let approval_badge = crate::i18n::t("chat.sidebar.awaiting_approval");
+        let awaiting_row = rows
+            .iter()
+            .position(|row| row.contains("Needs confirm"))
+            .expect("awaiting-approval card renders");
+        let running_row = rows
+            .iter()
+            .position(|row| row.contains("Still running"))
+            .expect("running card renders");
+        assert!(
+            awaiting_row < running_row,
+            "awaiting card should render above running card:\n{screen}"
+        );
+        assert!(
+            rows[awaiting_row].contains(approval_badge),
+            "awaiting card should show `{approval_badge}` instead of Working:\n{screen}"
+        );
+        assert!(
+            !rows[awaiting_row].contains(crate::i18n::t("chat.sidebar.working")),
+            "awaiting card must not show Working:\n{screen}"
+        );
+        assert!(
+            screen.contains("· ◆ 1"),
+            "Working shelf header should surface awaiting approval count:\n{screen}"
+        );
+        let badge_col = (0..buf.area.width)
+            .find(|&x| buf[(x, awaiting_row as u16)].symbol() == "◆")
+            .expect("approval diamond glyph");
+        assert_eq!(
+            buf[(badge_col, awaiting_row as u16)].fg,
+            theme::ACCENT,
+            "approval indicator should use accent highlight"
+        );
+    }
+
+    #[test]
+    fn tab_cycles_ai_focus_across_transcript_input_and_composer_button() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = false;
+        app.ai_composer_button_focused = false;
+        app.ai_sidebar_focused = false;
+
+        // Transcript -> Composer Input
+        app.handle_action(crate::keymap::Action::AiFocusCycleNext)
+            .unwrap();
+        assert!(app.ai_input_focused);
+        assert!(!app.ai_composer_button_focused);
+        assert!(
+            app.agent().attached_contexts.is_empty(),
+            "Tab must not silently attach a context capsule bar"
+        );
+
+        // Composer Input -> Composer Button (Send / Stop)
+        app.handle_action(crate::keymap::Action::AiFocusCycleNext)
+            .unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(app.ai_composer_button_focused);
+
+        // Focused composer button highlights visually in the rendered frame.
+        app.agents[0].status = AiStatus::Waiting;
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        app.clickable_regions.clear();
+        terminal
+            .draw(|frame| {
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab)
+            })
+            .unwrap();
+        let stop_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiCancel,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("busy composer button renders");
+        assert_eq!(
+            terminal.backend().buffer()[(stop_rect.x + 1, stop_rect.y)].bg,
+            theme::ERROR,
+            "focused Stop button should highlight with active fill"
+        );
+
+        // Activating the focused Stop button cancels the running turn.
+        app.handle_action(crate::keymap::Action::AiComposerButtonActivate)
+            .unwrap();
+        assert_eq!(app.agent().status, AiStatus::Idle);
+        assert!(app.agent().turn_cancelled());
+        assert!(!app.ai_composer_button_focused);
+
+        // Backward cycle: Transcript -> Composer Button -> Composer Input -> Transcript.
+        app.handle_action(crate::keymap::Action::AiFocusCyclePrev)
+            .unwrap();
+        assert!(app.ai_composer_button_focused);
+        assert!(!app.ai_input_focused);
+        app.handle_action(crate::keymap::Action::AiFocusCyclePrev)
+            .unwrap();
+        assert!(app.ai_input_focused);
+        assert!(!app.ai_composer_button_focused);
+        app.handle_action(crate::keymap::Action::AiFocusCyclePrev)
+            .unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(!app.ai_composer_button_focused);
+    }
+
+    #[test]
+    fn double_clicking_sidebar_card_or_chat_header_renames_conversation_inline() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agents[0].title = "Agent 1".to_string();
+
+        // 1. Double-click the sidebar card to start inline rename.
+        let mut terminal = Terminal::new(TestBackend::new(110, 26)).unwrap();
+        let draw_full = |terminal: &mut Terminal<TestBackend>, app: &mut crate::app::App| {
+            terminal
+                .draw(|frame| crate::ui::render(frame, app))
+                .unwrap();
+        };
+        draw_full(&mut terminal, &mut app);
+        let card_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AgentSelect(0),
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("sidebar card should be clickable");
+
+        // Single click selects without opening rename.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            card_rect.x + 2,
+            card_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.agent_title_rename.is_none());
+
+        // Second click within double-click window opens inline sidebar rename.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            card_rect.x + 2,
+            card_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.agent_title_rename.as_ref().map(|r| r.origin),
+            Some(crate::app::AgentTitleRenameOrigin::Sidebar)
+        );
+        draw_full(&mut terminal, &mut app);
+        assert!(
+            app.agent_title_rename_rect.is_some(),
+            "inline sidebar rename editor should record its rect"
+        );
+
+        // Clear with Ctrl+U, type a Chinese title, press Enter to save.
+        assert!(app.handle_agent_title_rename_key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        for ch in "滚动修复会话".chars() {
+            assert!(app.handle_agent_title_rename_key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        assert!(
+            app.handle_agent_title_rename_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE,))
+        );
+        assert!(app.agent_title_rename.is_none());
+        assert_eq!(app.agent().title, "滚动修复会话");
+        assert_eq!(app.agent().custom_title.as_deref(), Some("滚动修复会话"));
+
+        // 2. Double-click the chat panel top title bar to rename again, and Esc cancels.
+        draw_full(&mut terminal, &mut app);
+        let header_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ChatPanelTitle { rect } => Some(*rect),
+                _ => None,
+            })
+            .expect("chat panel title should be clickable");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            header_rect.x + 1,
+            header_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.agent_title_rename.is_none());
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            header_rect.x + 1,
+            header_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.agent_title_rename.as_ref().map(|r| r.origin),
+            Some(crate::app::AgentTitleRenameOrigin::ChatTitle)
+        );
+        draw_full(&mut terminal, &mut app);
+        assert!(app.agent_title_rename_rect.is_some());
+        assert!(
+            app.handle_agent_title_rename_key(KeyEvent::new(
+                KeyCode::Char('!'),
+                KeyModifiers::NONE,
+            ))
+        );
+        assert!(
+            app.handle_agent_title_rename_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
+        );
+        assert!(app.agent_title_rename.is_none());
+        assert_eq!(
+            app.agent().title,
+            "滚动修复会话",
+            "Esc must discard inline title edits"
         );
     }
 }

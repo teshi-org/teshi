@@ -18,6 +18,8 @@ pub struct KeyContext {
     pub mindmap_focus: MindMapFocus,
     pub mindmap_ai_panel_visible: bool,
     pub ai_input_focused: bool,
+    /// Whether the AI composer's right-side action button (Send/Stop/Queue) has focus.
+    pub ai_composer_button_focused: bool,
     /// Whether the AI tab's Chat sidebar owns list navigation.
     pub ai_sidebar_focused: bool,
     /// Whether the AI tab's Chat sidebar is on screen and can take focus.
@@ -166,7 +168,9 @@ pub enum Action {
     Redo,
     PendingChar(char),
     // AI context capsules
-    /// Mount the pending last-focused context capsule onto the AI composer (`Tab` / click).
+    /// Mount the pending last-focused context capsule onto the AI composer.
+    ///
+    /// `Tab` cycles composer focus and does not invoke this action.
     AiAttachSuggestedContext,
     /// Detach a mounted context capsule by index from the AI composer bar (click).
     AiRemoveAttachedContext(usize),
@@ -505,12 +509,20 @@ pub enum Action {
     AiInterruptConfirm,
     /// Dismiss the interrupt prompt and keep the turn running.
     AiInterruptDismiss,
+    /// Cycle focus forward across AI chat transcript -> composer input -> composer button.
+    AiFocusCycleNext,
+    /// Cycle focus backward across AI chat transcript <- composer input <- composer button.
+    AiFocusCyclePrev,
+    /// Activate the focused AI composer button (Send / Queue / Stop).
+    AiComposerButtonActivate,
     // ── Agent lifecycle ──────────────────────────────
     AgentNew,
     AgentClose,
     AgentToggleSettle,
     AgentNext,
     AgentPrev,
+    /// Jump to the next conversation that finished with an unread answer (`✓ Done`).
+    AgentNextCompleted,
     /// Select the visible conversation at this index without creating a turn.
     AgentSelect(usize),
     /// Focus the AI sidebar global session search bar.
@@ -1354,6 +1366,11 @@ impl Action {
         {
             return Some(Self::CommandLineOpen);
         }
+        // Global shortcut to jump directly to the next completed chat conversation
+        // from any tab or input mode (whenever no modal dialog is open).
+        if matches!(event.code, KeyCode::Char('n' | 'N')) && event.modifiers == KeyModifiers::ALT {
+            return Some(Self::AgentNextCompleted);
+        }
         if !text_input {
             // A blurred chat owns j/k/g/G for transcript scrolling; global
             // first/last navigation would otherwise steal the vim keys.
@@ -1433,11 +1450,15 @@ impl Action {
                 }
                 (KeyCode::Char('['), KeyModifiers::NONE) => Some(Self::AgentPrev),
                 (KeyCode::Char(']'), KeyModifiers::NONE) => Some(Self::AgentNext),
+                (KeyCode::Char('n'), KeyModifiers::NONE) => Some(Self::AgentNextCompleted),
                 (KeyCode::Enter, _) | (KeyCode::Char('i'), KeyModifiers::NONE) => {
                     Some(Self::AiFocusInput)
                 }
                 (KeyCode::Tab, KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
-                    Some(Self::AiAttachSuggestedContext)
+                    Some(Self::AiFocusCycleNext)
+                }
+                (KeyCode::BackTab, _) if context.active_tab == MainTab::Ai => {
+                    Some(Self::AiFocusCyclePrev)
                 }
                 (KeyCode::Right, _)
                 | (KeyCode::Char('l'), KeyModifiers::NONE)
@@ -1506,17 +1527,29 @@ impl Action {
                 {
                     Some(Self::AiToggleSidebar)
                 }
+                (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE)
+                    if context.ai_composer_button_focused =>
+                {
+                    Some(Self::AiComposerButtonActivate)
+                }
+                (KeyCode::Esc, _) if context.ai_composer_button_focused => Some(Self::AiBlurInput),
                 (KeyCode::Enter, _) | (KeyCode::Char('i'), KeyModifiers::NONE) => {
                     Some(Self::AiFocusInput)
                 }
                 (KeyCode::Tab, KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
-                    Some(Self::AiAttachSuggestedContext)
+                    Some(Self::AiFocusCycleNext)
+                }
+                (KeyCode::BackTab, _) if context.active_tab == MainTab::Ai => {
+                    Some(Self::AiFocusCyclePrev)
                 }
                 (KeyCode::Char('['), KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
                     Some(Self::AgentPrev)
                 }
                 (KeyCode::Char(']'), KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
                     Some(Self::AgentNext)
+                }
+                (KeyCode::Char('n'), KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
+                    Some(Self::AgentNextCompleted)
                 }
                 (KeyCode::Char('a'), KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
                     Some(Self::AgentNew)
@@ -2066,7 +2099,10 @@ impl Action {
                 | (KeyCode::Char('j'), KeyModifiers::CONTROL) => Some(Self::AiNewline),
                 (KeyCode::Enter, _) => Some(Self::AiSendMessage),
                 (KeyCode::Tab, KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
-                    Some(Self::AiAttachSuggestedContext)
+                    Some(Self::AiFocusCycleNext)
+                }
+                (KeyCode::BackTab, _) if context.active_tab == MainTab::Ai => {
+                    Some(Self::AiFocusCyclePrev)
                 }
                 // Editing chords precede the generic Backspace/Delete/arrow
                 // arms below; terminals that send raw control bytes are
@@ -2738,6 +2774,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         }
     }
@@ -2893,6 +2930,7 @@ mod tests {
     fn command_line_owns_keys_while_quit_still_wins() {
         let context = KeyContext {
             command_line_active: true,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
             ..chat_context(MainTab::Explore, MindMapFocus::Main, false)
         };
@@ -3058,6 +3096,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         let action = Action::from_key_event(
@@ -3110,6 +3149,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         let action = Action::from_key_event(
@@ -3162,6 +3202,7 @@ mod tests {
             acp_permission_pending: true,
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         let keys = [
@@ -3258,6 +3299,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         assert_eq!(
@@ -3320,6 +3362,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         assert_eq!(
@@ -3382,6 +3425,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         assert_eq!(
@@ -3469,6 +3513,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         let action = Action::from_key_event(
@@ -3521,6 +3566,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         let action = Action::from_key_event(
@@ -3573,6 +3619,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         assert_eq!(
@@ -3649,6 +3696,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         let copy_context = KeyContext {
@@ -3721,6 +3769,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         assert_eq!(
@@ -4013,6 +4062,7 @@ mod tests {
             acp_permission_pending: false, // project context covered
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         }
     }
@@ -4250,23 +4300,61 @@ mod tests {
     }
 
     #[test]
-    fn test_ai_tab_attaches_suggested_context_unless_slash_popup_is_active() {
+    fn test_ai_tab_cycles_focus_unless_slash_or_mention_popup_is_active() {
         let mut context = KeyContext {
             active_tab: MainTab::Ai,
             ai_input_focused: false,
+            ai_composer_button_focused: false,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
             ..requirements_tree_context()
         };
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), context),
-            Some(Action::AiAttachSuggestedContext)
+            Some(Action::AiFocusCycleNext)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                context
+            ),
+            Some(Action::AiFocusCyclePrev)
         );
         context.ai_input_focused = true;
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), context),
-            Some(Action::AiAttachSuggestedContext)
+            Some(Action::AiFocusCycleNext)
         );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                context
+            ),
+            Some(Action::AiFocusCyclePrev)
+        );
+        context.ai_input_focused = false;
+        context.ai_composer_button_focused = true;
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), context),
+            Some(Action::AiComposerButtonActivate)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+                context
+            ),
+            Some(Action::AiComposerButtonActivate)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), context),
+            Some(Action::AiBlurInput)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), context),
+            Some(Action::AiFocusCycleNext)
+        );
+        context.ai_composer_button_focused = false;
+        context.ai_input_focused = true;
         context.slash_suggestion_active = true;
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), context),
@@ -4876,6 +4964,74 @@ mod tests {
             tree_key(KeyCode::Char('b'), KeyModifiers::NONE),
             Some(Action::TpToggleFeSidebar),
             "the sidebar toggle works from any Test Points pane"
+        );
+    }
+
+    #[test]
+    fn jump_to_completed_chat_shortcut_works_globally_and_in_ai_modes() {
+        // Alt+N works globally from Explore, AI Input, and AI Normal modes.
+        for context in [
+            KeyContext {
+                active_tab: MainTab::Explore,
+                ..requirements_tree_context()
+            },
+            KeyContext {
+                active_tab: MainTab::Ai,
+                ai_input_focused: true,
+                ..requirements_tree_context()
+            },
+            KeyContext {
+                active_tab: MainTab::Ai,
+                ai_input_focused: false,
+                ..requirements_tree_context()
+            },
+        ] {
+            assert_eq!(
+                Action::from_key_event(
+                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT),
+                    context
+                ),
+                Some(Action::AgentNextCompleted)
+            );
+        }
+
+        // Plain `n` works in AI Normal mode and AI Sidebar mode, without stealing composer typing.
+        let ai_normal = KeyContext {
+            active_tab: MainTab::Ai,
+            ai_input_focused: false,
+            ..requirements_tree_context()
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                ai_normal
+            ),
+            Some(Action::AgentNextCompleted)
+        );
+        let ai_sidebar = KeyContext {
+            active_tab: MainTab::Ai,
+            ai_input_focused: false,
+            ai_sidebar_focused: true,
+            ..requirements_tree_context()
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                ai_sidebar
+            ),
+            Some(Action::AgentNextCompleted)
+        );
+        let ai_input = KeyContext {
+            active_tab: MainTab::Ai,
+            ai_input_focused: true,
+            ..requirements_tree_context()
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                ai_input
+            ),
+            Some(Action::AiSendChar('n'))
         );
     }
 }

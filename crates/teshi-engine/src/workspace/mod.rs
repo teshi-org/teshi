@@ -1268,6 +1268,8 @@ pub struct WorkspaceContext {
     pub workspace_id: String,
     /// Member name inside the workspace.
     pub member_name: String,
+    /// Absolute normalized directory path of the member.
+    pub member_path: PathBuf,
     /// Checked-out branch, when known.
     pub branch: Option<String>,
     /// Port slot inside the workspace.
@@ -1304,6 +1306,7 @@ pub fn context_at(workspaces_root: &Path, member: &Path) -> Result<Option<Worksp
         workspace_name: workspace.name.clone(),
         workspace_id: workspace.id.clone(),
         member_name: found.name.clone(),
+        member_path: found.path.clone(),
         branch: found.branch.clone(),
         slot: found.slot,
         member_count: workspace.members.len(),
@@ -2016,6 +2019,7 @@ mod tests {
 
         assert_eq!(context.workspace_name, "demo");
         assert_eq!(context.member_name, "beta");
+        assert_eq!(context.member_path, paths::absolute(&second).unwrap());
         assert_eq!(context.slot, 1);
         assert_eq!(context.member_count, 2);
         assert_eq!(context.badge(), "beta");
@@ -2027,6 +2031,7 @@ mod tests {
             workspace_name: "demo".to_owned(),
             workspace_id: "id".to_owned(),
             member_name: "beta".to_owned(),
+            member_path: PathBuf::from("/tmp/beta"),
             branch: Some("dev/x".to_owned()),
             slot: 0,
             member_count: 2,

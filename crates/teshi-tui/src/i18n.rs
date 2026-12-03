@@ -650,6 +650,13 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.image.loading" => "Loading image…",
         "chat.image.error" => "Cannot show image: {reason}",
         "chat.image.scroll" => "Scroll to show the image",
+        "chat.scroll.jump_bottom" => " ↓ Jump to bottom ",
+        "chat.scroll.jump_streaming" => " ↓ New output · Jump to bottom ",
+        "chat.scroll.jump_compact" => " ↓ Latest ",
+        "chat.composer.send" => " Send ↵  ",
+        "chat.composer.queue" => " Queue ↵ ",
+        "chat.composer.stop" => " ■ Stop  ",
+        "chat.continue_button" => " ▶ Continue ",
         "chat.chats.title" => " Chats ",
         "chat.new" => " New [a]",
         "chat.close" => " Close [x]",
@@ -659,6 +666,8 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.reopen.key" => "↺ Reopen [s]",
         "chat.sidebar.search" => "Search…",
         "chat.sidebar.working" => "Working",
+        "chat.sidebar.awaiting_approval" => "◆ Approval",
+        "chat.sidebar.awaiting_approval_compact" => "◆ Ask",
         "chat.sidebar.settled" => "Settled",
         "chat.sidebar.done" => "✓ Done",
         "chat.sidebar.no_matches" => "No matching sessions",
@@ -675,7 +684,7 @@ fn en(key: &str) -> Option<&'static str> {
         "mode.chats" => "[CHATS] ",
         "chat.hint.chats_normal" => "Esc then j/k scroll",
         "chat.hint.chats_browse" => {
-            "j/k chat · Enter open · s settle · / search · z settled · l back"
+            "j/k chat · Enter open · n done · s settle · / search · z settled · l back"
         }
         "chat.hint.chats_search" => {
             "Type to search all sessions · ↑↓ select · Enter open · Esc clear"
@@ -683,7 +692,7 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.hint.normal_sidebar" => {
             "h chats · j/k/l/Arrows scroll · g/G ends · Ctrl+D/U half · [/] chat"
         }
-        "chat.hint.normal" => "hjkl/Arrows scroll · g/G ends · Ctrl+D/U half · [/] chat",
+        "chat.hint.normal" => "hjkl/Arrows scroll · g/G ends · [/] chat · n/Alt+N done",
         "chat.pending.title" => " Pending Agent Change ",
         "chat.permission.title" => " ACP permission requested ",
         "chat.change.accept" => " Accept",
@@ -1235,6 +1244,7 @@ fn en(key: &str) -> Option<&'static str> {
             "Context compacted: {removed_count} message(s) → summary ({arg0} token window)"
         }
         "status.conversation_renamed_to" => "Conversation renamed to '{title}'",
+        "status.could_not_rename_conversation" => "Could not rename conversation: {error}",
         "status.conversation_title_reset_to" => "Conversation title reset to '{arg0}'",
         "status.copied_code_block_line_s" => "Copied code block ({lines} line(s))",
         "status.copied_code_block_line_s_2" => "Copied code block {arg0} ({lines} line(s))",
@@ -1358,6 +1368,9 @@ fn en(key: &str) -> Option<&'static str> {
         "status.switched_to_agent" => "Switched to agent: {arg0}",
         "status.switched_to_model" => "Switched to model: {arg0}",
         "status.switched_to" => "Switched to {arg0}",
+        "status.jumped_to_completed_chat" => "Jumped to completed chat: {arg0}",
+        "status.jumped_to_completed_chat_more" => "Jumped to completed chat: {arg0} ({more} more)",
+        "status.no_completed_chat_waiting" => "No unread completed conversations",
         "status.unknown_auth_subcommand_try_auth_auth_add_auth_status_auth_r" => {
             "Unknown auth subcommand: '{arg0}'. Try: auth, auth add, auth status, auth remove <provider>"
         }
@@ -1967,6 +1980,13 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.image.loading" => "正在加载图片…",
         "chat.image.error" => "无法显示图片：{reason}",
         "chat.image.scroll" => "滚动以显示图片",
+        "chat.scroll.jump_bottom" => " ↓ 回到底部 ",
+        "chat.scroll.jump_streaming" => " ↓ 正在输出 · 回到底部 ",
+        "chat.scroll.jump_compact" => " ↓ 到底部 ",
+        "chat.composer.send" => " 发送 ↵  ",
+        "chat.composer.queue" => " 排队 ↵  ",
+        "chat.composer.stop" => " ■ 中断  ",
+        "chat.continue_button" => " ▶ 继续 ",
         "chat.chats.title" => " 会话 ",
         "chat.new" => " 新建 [a]",
         "chat.close" => " 关闭 [x]",
@@ -1976,6 +1996,8 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.reopen.key" => "↺ 恢复 [s]",
         "chat.sidebar.search" => "搜索…",
         "chat.sidebar.working" => "运行中",
+        "chat.sidebar.awaiting_approval" => "◆ 待确认",
+        "chat.sidebar.awaiting_approval_compact" => "◆ 问",
         "chat.sidebar.settled" => "已收尾",
         "chat.sidebar.done" => "✓ 已完成",
         "chat.sidebar.no_matches" => "无匹配会话",
@@ -1991,12 +2013,14 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.chats_chip.key" => " 会话 [Ctrl+g]",
         "mode.chats" => "[会话] ",
         "chat.hint.chats_normal" => "Esc 后 j/k 滚动",
-        "chat.hint.chats_browse" => "j/k 会话 · Enter 打开 · s 收尾 · / 搜索 · z 已收尾 · l 返回",
+        "chat.hint.chats_browse" => {
+            "j/k 会话 · Enter 打开 · n 已完成 · s 收尾 · / 搜索 · z 已收尾 · l 返回"
+        }
         "chat.hint.chats_search" => "输入搜索全局会话 · ↑↓ 选择 · Enter 打开 · Esc 清除",
         "chat.hint.normal_sidebar" => {
             "h 会话 · j/k/l/方向键 滚动 · g/G 到首尾 · Ctrl+D/U 半页 · [/] 会话"
         }
-        "chat.hint.normal" => "hjkl/方向键 滚动 · g/G 到首尾 · Ctrl+D/U 半页 · [/] 会话",
+        "chat.hint.normal" => "hjkl/方向键 滚动 · g/G 到首尾 · [/] 会话 · n/Alt+N 已完成",
         "chat.pending.title" => " 待确认的 Agent 变更 ",
         "chat.permission.title" => " ACP 请求权限 ",
         "chat.change.accept" => " 接受",
@@ -2482,6 +2506,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "上下文已压缩：{removed_count} 条消息 → 摘要（{arg0} token 窗口）"
         }
         "status.conversation_renamed_to" => "会话已重命名为“{title}”",
+        "status.could_not_rename_conversation" => "无法重命名会话：{error}",
         "status.conversation_title_reset_to" => "会话标题已重置为“{arg0}”",
         "status.copied_code_block_line_s" => "已复制代码块（{lines} 行）",
         "status.copied_code_block_line_s_2" => "已复制代码块 {arg0}（{lines} 行）",
@@ -2595,6 +2620,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.switched_to_agent" => "已切换到 Agent：{arg0}",
         "status.switched_to_model" => "已切换到模型：{arg0}",
         "status.switched_to" => "已切换到 {arg0}",
+        "status.jumped_to_completed_chat" => "已跳转到已完成对话：{arg0}",
+        "status.jumped_to_completed_chat_more" => "已跳转到已完成对话：{arg0}（还有 {more} 个）",
+        "status.no_completed_chat_waiting" => "暂无已完成的未读对话",
         "status.unknown_auth_subcommand_try_auth_auth_add_auth_status_auth_r" => {
             "未知 auth 子命令：“{arg0}”。可尝试：auth、auth add、auth status、auth remove <provider>"
         }

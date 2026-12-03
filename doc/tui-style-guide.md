@@ -131,7 +131,7 @@ stay next to their anchor instead of centering.
 | Status | `● ○ ◆ ✓ ✗` |
 | Spinner | `◐◓◑◒` |
 | Rail | User `▌` accent, finished answer `▌` green, activity `│` quiet |
-| Composer | Prompt `›`, submit `↵` |
+| Composer | Prompt `›`, submit `↵`, stop `■`, continue `▶`, jump to bottom `↓` |
 | Scrollbar | Vertical solid cells; horizontal `▄` |
 | Bullets | `• ▪ ‣ ⭑ ◦` |
 | Current menu item | `◦` |

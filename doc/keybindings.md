@@ -280,7 +280,9 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | `gg/G`, Home/End | History top/bottom |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Scroll history |
 | Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing |
+| `n` / Alt+N | Jump to the next completed unread conversation (`Alt+N` works from any tab or while typing) |
 | `i` / Enter | Focus input |
+| `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
 | Ctrl+Shift+C | Copy the chat selection |
 | Esc (AI tab, request running) | Withdraw the newest queued follow-up, or ask before interrupting the turn |
 | Esc (AI tab, agent idle) | Ask to quit Teshi |
