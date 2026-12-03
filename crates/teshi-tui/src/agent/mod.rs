@@ -3575,6 +3575,7 @@ mod pipeline_gate_tests {
             acp_permission_pending: false,
             project_switch_active: false,
             command_line_active: false,
+            ai_composer_button_focused: false,
             has_copyable_selection: false,
         };
         assert_eq!(

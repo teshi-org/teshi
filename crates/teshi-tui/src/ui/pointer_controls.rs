@@ -414,15 +414,24 @@ fn render_shelf_header_row(
     frame: &mut Frame<'_>,
     app: &mut App,
     area: Rect,
-    label: &'static str,
     count: usize,
-    expanded: bool,
+    awaiting_count: usize,
     kind: ShelfKind,
 ) {
     if area.is_empty() {
         return;
     }
-    let line = shelf_header_line(label, count, expanded, area.width);
+    let (label, expanded) = match kind {
+        ShelfKind::Working => (
+            crate::i18n::t("chat.sidebar.working"),
+            app.ai_sidebar_working_expanded,
+        ),
+        ShelfKind::Settled => (
+            crate::i18n::t("chat.sidebar.settled"),
+            app.ai_sidebar_settled_expanded,
+        ),
+    };
+    let line = shelf_header_line(label, count, awaiting_count, expanded, area.width);
     frame.render_widget(Paragraph::new(line), area);
     app.clickable_regions.push(ClickableRegion::ActionButton {
         rect: area,
@@ -434,6 +443,7 @@ fn render_shelf_header_row(
 fn shelf_header_line(
     label: &'static str,
     count: usize,
+    awaiting_count: usize,
     expanded: bool,
     width: u16,
 ) -> Line<'static> {
@@ -442,18 +452,34 @@ fn shelf_header_line(
     let content_w = width.saturating_sub(2) as usize;
     let label_w = label.width();
     let right_w = right.width();
-    let gap = content_w.saturating_sub(label_w + right_w);
+    let awaiting_text = (awaiting_count > 0).then(|| format!(" · ◆ {awaiting_count}"));
+    let show_awaiting = awaiting_text
+        .as_ref()
+        .is_some_and(|text| label_w + text.width() + 1 + right_w <= content_w);
+    let left_w = label_w
+        + if show_awaiting {
+            awaiting_text.as_ref().map_or(0, |text| text.width())
+        } else {
+            0
+        };
+    let gap = content_w.saturating_sub(left_w + right_w);
     let label_style = Style::default()
         .fg(theme::MUTED)
         .add_modifier(Modifier::BOLD);
     let right_style = Style::default().fg(theme::MUTED);
-    Line::from(vec![
-        Span::raw(" "),
-        Span::styled(label, label_style),
-        Span::raw(" ".repeat(gap)),
-        Span::styled(right, right_style),
-        Span::raw(" "),
-    ])
+    let mut spans = vec![Span::raw(" "), Span::styled(label, label_style)];
+    if show_awaiting && let Some(text) = awaiting_text {
+        spans.push(Span::styled(
+            text,
+            Style::default()
+                .fg(theme::ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(Span::styled(right, right_style));
+    spans.push(Span::raw(" "));
+    Line::from(spans)
 }
 
 fn sidebar_card_focused(app: &App) -> bool {
@@ -468,7 +494,9 @@ fn sidebar_card_bg(app: &App, selected: bool, hovered: bool, group_bg: Option<Co
     if selected {
         let card_focused = sidebar_card_focused(app);
         let bg = if card_focused {
-            theme::TAB_ACTIVE_BG
+            // Workspace tints sit near TAB_ACTIVE_BG, so the focused card
+            // takes a surface clearly lighter than every group fill.
+            theme::EDITOR_SELECTION_BG
         } else if group_bg.is_some() {
             // The group fill can match the old unfocused selection, so a
             // selected card on a tinted workspace needs a lighter surface.
@@ -484,6 +512,18 @@ fn sidebar_card_bg(app: &App, selected: bool, hovered: bool, group_bg: Option<Co
     match group_bg {
         Some(bg) => Style::default().bg(bg),
         None => Style::default(),
+    }
+}
+
+/// Left rail painted on both rows of the selected card.
+///
+/// Group tints make the row fill alone ambiguous, so the open conversation
+/// always keeps a solid rail; it dims only while focus sits on another row.
+fn selected_card_rail(row_bg: Style, selected: bool, card_focused: bool) -> (&'static str, Style) {
+    match (selected, card_focused) {
+        (false, _) => (" ", row_bg),
+        (true, true) => ("▌", row_bg.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+        (true, false) => ("▌", row_bg.fg(theme::PRIMARY_MUTED)),
     }
 }
 
@@ -506,17 +546,9 @@ fn render_top_line_parts(
     let title_budget = content_w.saturating_sub(right_w + 1);
     let title_text = super::ellipsize_to_cols(title, title_budget as u16);
     let gap = content_w.saturating_sub(title_text.width() + right_w);
-    let (prefix, prefix_style) = if selected && sidebar_focused {
-        ("▸", row_bg.fg(theme::PRIMARY).add_modifier(Modifier::BOLD))
-    } else if selected {
-        ("│", row_bg.fg(theme::MUTED))
-    } else {
-        (" ", row_bg)
-    };
+    let (prefix, prefix_style) = selected_card_rail(row_bg, selected, sidebar_focused);
     let title_style = if settled && !selected {
         row_bg.fg(theme::MUTED)
-    } else if selected && !sidebar_focused {
-        row_bg.fg(theme::TAB_INACTIVE)
     } else {
         row_bg.fg(theme::FG).add_modifier(Modifier::BOLD)
     };
@@ -566,6 +598,16 @@ fn sidebar_card_top_line(
                         .bg(theme::ACTION_CHIP_PRIMARY_BG)
                 };
                 (label, style)
+            } else if agent.is_awaiting_approval() {
+                let label = if width >= 28 {
+                    crate::i18n::t("chat.sidebar.awaiting_approval")
+                } else {
+                    crate::i18n::t("chat.sidebar.awaiting_approval_compact")
+                };
+                (
+                    label.to_string(),
+                    row_bg.fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+                )
             } else if agent.is_working() {
                 const WORKING_FRAMES: [&str; 10] =
                     ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -600,6 +642,8 @@ fn sidebar_card_top_line(
             } else {
                 let fg = if agent.status == AiStatus::Error {
                     theme::ERROR
+                } else if selected {
+                    theme::TAB_INACTIVE
                 } else {
                     theme::MUTED
                 };
@@ -675,17 +719,24 @@ fn sidebar_card_bottom_line(
     };
 
     let gap = content_w.saturating_sub(left.width() + right.width());
-    let left_style = row_bg.fg(theme::MUTED);
+    // MUTED loses contrast on the lifted selection fill.
+    let meta_fg = if selected {
+        theme::TAB_INACTIVE
+    } else {
+        theme::MUTED
+    };
+    let left_style = row_bg.fg(meta_fg);
     let right_style = if settled && !selected {
         row_bg.fg(theme::MUTED)
     } else if is_acp {
         row_bg.fg(theme::INFO)
     } else {
-        row_bg.fg(theme::MUTED)
+        row_bg.fg(meta_fg)
     };
+    let (rail, rail_style) = selected_card_rail(row_bg, selected, sidebar_card_focused(app));
 
     Line::from(vec![
-        Span::styled(" ", row_bg),
+        Span::styled(rail, rail_style),
         Span::styled(left, left_style),
         Span::styled(" ".repeat(gap), row_bg),
         Span::styled(right, right_style),
@@ -1002,6 +1053,7 @@ fn render_card_list_region(
     }
 
     let mut lines = Vec::with_capacity(visible_rows.len());
+    let mut rename_overlay: Option<(Rect, String, usize)> = None;
     for (row_idx, row) in visible_rows.iter().enumerate() {
         let line1_rect = Rect::new(
             list_area.x,
@@ -1009,6 +1061,27 @@ fn render_card_list_region(
             list_area.width,
             1,
         );
+        if let SidebarRow::CardTop {
+            target: CardTarget::OpenAgent(agent_idx),
+            ..
+        } = row
+            && let Some(agent) = app.agents.get(*agent_idx)
+            && let Some(rename) = app.agent_title_rename.as_ref()
+            && rename.origin == crate::app::AgentTitleRenameOrigin::Sidebar
+            && rename.agent_id == agent.id
+            && line1_rect.width >= 4
+        {
+            rename_overlay = Some((
+                Rect::new(
+                    line1_rect.x + 1,
+                    line1_rect.y,
+                    line1_rect.width.saturating_sub(2),
+                    1,
+                ),
+                rename.buffer.clone(),
+                rename.cursor,
+            ));
+        }
         let line = match row {
             SidebarRow::Spacer { fill } => match fill {
                 Some(color) => Line::styled(
@@ -1047,6 +1120,9 @@ fn render_card_list_region(
         lines.push(line);
     }
     frame.render_widget(Paragraph::new(Text::from(lines)), list_area);
+    if let Some((edit_rect, buffer, cursor)) = rename_overlay {
+        super::chat::render_inline_title_editor(frame, app, edit_rect, &buffer, cursor);
+    }
 
     if let Some(bar_rect) = bar_area {
         super::render_vertical_scrollbar(frame, app, scroll_target, bar_rect, rows.len(), scroll);
@@ -1266,14 +1342,18 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
 
                 // Middle-bottom: Working shelf (max 4 visible cards + internal scrollbar).
                 if working_total_h > 0 {
+                    let awaiting_count = sections
+                        .working
+                        .iter()
+                        .filter(|&&idx| app.agents[idx].is_awaiting_approval())
+                        .count();
                     let working_header_rect = Rect::new(body_area.x, cursor_y, body_area.width, 1);
                     render_shelf_header_row(
                         frame,
                         app,
                         working_header_rect,
-                        crate::i18n::t("chat.sidebar.working"),
                         sections.working.len(),
-                        app.ai_sidebar_working_expanded,
+                        awaiting_count,
                         ShelfKind::Working,
                     );
                     cursor_y += 1;
@@ -1305,9 +1385,8 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                         frame,
                         app,
                         settled_header_rect,
-                        crate::i18n::t("chat.sidebar.settled"),
                         sections.settled.len(),
-                        app.ai_sidebar_settled_expanded,
+                        0,
                         ShelfKind::Settled,
                     );
                     cursor_y += 1;

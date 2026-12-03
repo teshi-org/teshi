@@ -568,6 +568,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
+| `n` / `Alt+N` | 快速跳转到下一个已完成的对话（`Alt+N` 全局生效） |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
 | `s` | 收尾 / 恢复当前会话 |
 | `z` | 展开 / 折叠「已收尾」分组 |
@@ -584,6 +585,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Ctrl+R` | 搜索历史提示词 |
 | `Ctrl+O` | 打开全屏草稿编辑器 |
 | `Esc` | 返回浏览模式 |
+| `Tab` / `Shift+Tab` | 在聊天记录、输入框与发送/中断按钮之间循环切换焦点 |
 
 ## ACP 权限提示
 
@@ -617,6 +619,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces or `+N more` |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
+| `n` / `Alt+N` | Jump to the next completed conversation (`Alt+N` works globally) |
 | `a` / `x` | New conversation / close current |
 | `s` | Settle / reopen conversation |
 | `z` | Expand / collapse Settled shelf |
@@ -633,6 +636,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `Ctrl+R` | Search persisted prompt history |
 | `Ctrl+O` | Open fullscreen draft editor |
 | `Esc` | Return to Normal mode |
+| `Tab` / `Shift+Tab` | Cycle focus across transcript, composer input, and Send/Stop button |
 
 ## ACP Permission Prompt
 

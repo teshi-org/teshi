@@ -14,9 +14,10 @@ session_models = {}
 session_turns = {}
 
 
-def record(method):
+def record(method, **extra):
+    # Keep "method" first: callers match the `"method": "<name>"` prefix.
     with trace.open("a", encoding="utf-8") as output:
-        output.write(json.dumps({"method": method, "pid": os.getpid()}) + "\n")
+        output.write(json.dumps({"method": method, "pid": os.getpid(), **extra}) + "\n")
 
 
 def send(message):
@@ -30,7 +31,10 @@ def options(model):
                          {"value": "b", "name": "Beta"}]}]
 
 
-record("spawn")
+# cwd and workspace env are part of the pool connection key; recording them
+# shows whether an extra spawn came from a key mismatch.
+record("spawn", cwd=os.getcwd(),
+       env={k: v for k, v in sorted(os.environ.items()) if k.startswith("TESHI_WORKSPACE_")})
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -67,3 +71,7 @@ for line in sys.stdin:
         result = {"stopReason": "end_turn"}
     if "id" in message:
         send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+# Distinguishes a closed stdin (host retired the process) from a killed one,
+# which never reaches this line.
+record("eof")

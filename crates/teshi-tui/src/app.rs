@@ -263,6 +263,30 @@ pub(crate) enum ClickTarget {
     DirPickerRow(usize),
     MindMapLocation(usize),
     PreviewPanel,
+    /// Double-click target for renaming a conversation card in the AI sidebar (keyed by stable agent id).
+    AiSidebarAgent(usize),
+    /// Double-click target for renaming the active conversation from the chat panel title bar.
+    ChatPanelTitle(usize),
+}
+
+/// Anchor for an active inline conversation title rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentTitleRenameOrigin {
+    Sidebar,
+    ChatTitle,
+}
+
+/// Active inline rename state for an open AI conversation title.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentTitleRename {
+    /// Stable [`AgentThread::id`] being renamed.
+    pub agent_id: usize,
+    /// Editable title text.
+    pub buffer: String,
+    /// Cursor position in Unicode scalar indices (`0..=buffer.chars().count()`).
+    pub cursor: usize,
+    /// Surface where the inline editor is drawn.
+    pub origin: AgentTitleRenameOrigin,
 }
 
 /// Threshold within which two left-clicks on the same target count as a double-click.
@@ -291,6 +315,10 @@ pub struct AgentThread {
     pub(crate) attached_contexts: Vec<crate::ai_context::ContextCapsule>,
     pub tool_status: Option<String>,
     pub scroll_offset: usize,
+    /// Top-row anchor latched while scrolled away from the bottom so streaming
+    /// output below the viewport never shifts or jitters what the user reads.
+    /// `None` keeps the transcript pinned to the newest output at the bottom.
+    pub scroll_anchor_top: Option<usize>,
     pub horizontal_scroll: usize,
     /// Whether supporting reasoning and tool titles are expanded in this conversation.
     pub activity_details_expanded: bool,
@@ -614,6 +642,7 @@ impl AgentThread {
             attached_contexts: Vec::new(),
             tool_status: None,
             scroll_offset: 0,
+            scroll_anchor_top: None,
             horizontal_scroll: 0,
             activity_details_expanded: false,
             chat: Default::default(),
@@ -654,6 +683,26 @@ impl AgentThread {
             last_session_snapshot: String::new(),
             last_session_save: None,
         }
+    }
+
+    /// First visible wrapped row index for a transcript whose maximum top row
+    /// is `max_start`.
+    ///
+    /// When the user has scrolled away from the bottom (`scroll_anchor_top` is
+    /// `Some`), the viewport stays anchored to that top row even as new
+    /// streaming output appends below. Otherwise it follows `scroll_offset`
+    /// from the bottom (`0` keeps new output pinned to the end).
+    pub(crate) fn chat_scroll_start(&self, max_start: usize) -> usize {
+        match self.scroll_anchor_top {
+            Some(top) => top.min(max_start),
+            None => max_start.saturating_sub(self.scroll_offset.min(max_start)),
+        }
+    }
+
+    /// Re-pins the chat transcript to the latest output at the bottom.
+    pub(crate) fn reset_scroll(&mut self) {
+        self.scroll_offset = 0;
+        self.scroll_anchor_top = None;
     }
 
     /// Reconstruct an `AgentThread` from a persisted `Session` without spawning its backend.
@@ -882,6 +931,12 @@ impl AgentThread {
         matches!(self.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
     }
 
+    /// Whether this conversation is paused waiting for the user to answer an
+    /// ask/permission prompt or approve pending agent changes.
+    pub(crate) fn is_awaiting_approval(&self) -> bool {
+        self.status == AiStatus::AwaitingApproval || self.pending_acp_permission.is_some()
+    }
+
     /// Record recent activity for Active/Settled ordering and relative timestamps.
     pub(crate) fn touch_activity(&mut self) {
         self.last_activity_at = SystemTime::now();
@@ -893,6 +948,17 @@ impl AgentThread {
             Some("refusal" | "max_tokens" | "max_turn_requests")
         ) && self.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
             && self.status == AiStatus::Idle
+    }
+
+    /// Whether the last turn was interrupted/cancelled and can be resumed
+    /// inline with a Continue button.
+    pub fn turn_cancelled(&self) -> bool {
+        self.last_finish_reason.as_deref() == Some("cancelled") && self.status == AiStatus::Idle
+    }
+
+    /// Whether the current conversation can be resumed via [`Action::AiContinueTask`].
+    pub fn can_continue_turn(&self) -> bool {
+        self.task_interrupted() || self.turn_cancelled()
     }
 
     /// Saved session id for the current conversation, when one exists.
@@ -2119,6 +2185,8 @@ pub struct App {
     pub composer_editor: Option<crate::prompt_history::ComposerEditorState>,
     /// Whether the AI tab input bar has keyboard focus (Esc toggles this off).
     pub ai_input_focused: bool,
+    /// Whether the AI composer's right-side action button (Send/Stop/Queue) has keyboard focus.
+    pub ai_composer_button_focused: bool,
     /// Width in cells of the last rendered composer text area. Zero before the
     /// first frame; vertical caret movement falls back to logical lines then.
     pub composer_text_width: u16,
@@ -2169,6 +2237,10 @@ pub struct App {
     pub(crate) ai_sidebar_cursor: Option<AiSidebarCursor>,
     /// Whether the AI sidebar search input currently captures typing.
     pub ai_sidebar_searching: bool,
+    /// Active inline rename session for a conversation title (sidebar or chat header).
+    pub(crate) agent_title_rename: Option<AgentTitleRename>,
+    /// Last rendered `(edit_rect, start_char_index)` for an active inline title rename.
+    pub(crate) agent_title_rename_rect: Option<(ratatui::layout::Rect, usize)>,
     /// Current query in the AI sidebar filter bar.
     pub ai_sidebar_query: String,
     /// Selected index inside the sidebar search result list.
@@ -2491,6 +2563,8 @@ pub(crate) fn is_chat_inline_control(action: &Action) -> bool {
             | Action::OpenImageViewer(_)
             | Action::AiAttachSuggestedContext
             | Action::AiRemoveAttachedContext(_)
+            | Action::AiScrollBottom
+            | Action::AiContinueTask
     )
 }
 
@@ -2658,6 +2732,10 @@ pub enum ClickableRegion {
     },
     /// The actual rendered chat input rectangle.
     ChatInput {
+        rect: ratatui::layout::Rect,
+    },
+    /// The rendered conversation title inside the AI chat panel header (double-click to rename).
+    ChatPanelTitle {
         rect: ratatui::layout::Rect,
     },
     Tab {
@@ -4768,6 +4846,7 @@ impl App {
             history_search: None,
             composer_editor: None,
             ai_input_focused: true,
+            ai_composer_button_focused: false,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -4790,6 +4869,8 @@ impl App {
             ai_sidebar_expanded_groups: HashSet::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
+            agent_title_rename: None,
+            agent_title_rename_rect: None,
             ai_sidebar_query: String::new(),
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
@@ -4967,6 +5048,7 @@ impl App {
             history_search: None,
             composer_editor: None,
             ai_input_focused: true,
+            ai_composer_button_focused: false,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -4989,6 +5071,8 @@ impl App {
             ai_sidebar_expanded_groups: HashSet::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
+            agent_title_rename: None,
+            agent_title_rename_rect: None,
             ai_sidebar_query: String::new(),
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
@@ -5236,6 +5320,7 @@ impl App {
             history_search: None,
             composer_editor: None,
             ai_input_focused: true,
+            ai_composer_button_focused: false,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -5258,6 +5343,8 @@ impl App {
             ai_sidebar_expanded_groups: HashSet::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
+            agent_title_rename: None,
+            agent_title_rename_rect: None,
             ai_sidebar_query: String::new(),
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
@@ -5874,15 +5961,8 @@ impl App {
             agent.touch_activity();
             agent.partial_response_mut().clear();
             agent.tool_status = None;
-            agent.messages_mut().push(AiChatMessage {
-                role: AiRole::Assistant,
-                content: "[cancelled]".to_string(),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-                source: Some("agent_progress".into()),
-                activity: None,
-            });
+            agent.last_finish_reason = Some("cancelled".to_string());
+            agent.last_stop_detail = None;
             self.status = crate::i18n::t("status.ai_request_cancelled").to_string();
         }
         self.selection_anchor = None;
@@ -6195,8 +6275,42 @@ impl App {
         true
     }
 
+    /// Cycle keyboard focus in the AI chat view across:
+    /// chat transcript -> composer input -> composer right-side button (Send/Queue/Stop).
+    fn cycle_ai_focus(&mut self, forward: bool) {
+        self.slash_suggestion_active = false;
+        self.slash_suggestion_selection = 0;
+        self.reset_mention_popup();
+        if self.ai_sidebar_focused {
+            self.ai_sidebar_focused = false;
+            self.ai_input_focused = false;
+            self.ai_composer_button_focused = !forward;
+            return;
+        }
+        if forward {
+            if self.ai_input_focused {
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = true;
+            } else if self.ai_composer_button_focused {
+                self.ai_composer_button_focused = false;
+                self.ai_input_focused = false;
+            } else {
+                self.focus_ai_input();
+            }
+        } else if self.ai_input_focused {
+            self.ai_input_focused = false;
+            self.ai_composer_button_focused = false;
+        } else if self.ai_composer_button_focused {
+            self.focus_ai_input();
+        } else {
+            self.ai_input_focused = false;
+            self.ai_composer_button_focused = true;
+        }
+    }
+
     fn focus_ai_input(&mut self) {
         self.ai_input_focused = true;
+        self.ai_composer_button_focused = false;
         self.ai_sidebar_focused = false;
         self.ai_sidebar_cursor = None;
         self.ai_sidebar_searching = false;
@@ -6647,9 +6761,14 @@ impl App {
                 .then_with(|| self.agents[b].id.cmp(&self.agents[a].id))
         });
         sections.working.sort_by(|&a, &b| {
-            self.agents[a]
-                .task_started
-                .cmp(&self.agents[b].task_started)
+            self.agents[b]
+                .is_awaiting_approval()
+                .cmp(&self.agents[a].is_awaiting_approval())
+                .then_with(|| {
+                    self.agents[a]
+                        .task_started
+                        .cmp(&self.agents[b].task_started)
+                })
                 .then_with(|| self.agents[a].id.cmp(&self.agents[b].id))
         });
         sections.settled.sort_by(|&a, &b| {
@@ -6923,6 +7042,85 @@ impl App {
         order
     }
 
+    /// Jump to the next conversation with an unread completed answer (`✓ Done`).
+    ///
+    /// Cycles in sidebar order starting after the active conversation so
+    /// repeated presses visit every completed conversation, switches to the AI
+    /// tab when triggered from another tab, clears the target's unread mark,
+    /// and resets its scroll to the newly completed response.
+    ///
+    /// The conversation whose transcript is already on screen is not a target.
+    /// Pressing the shortcut there must not yank a reader back to the bottom
+    /// when no other unread answer is waiting. From any other tab the selected
+    /// conversation still counts, because that transcript is not visible.
+    fn jump_to_next_completed_agent(&mut self) {
+        let mut order = self.agent_sidebar_visible_order();
+        for idx in 0..self.agents.len() {
+            if !order.contains(&idx) {
+                order.push(idx);
+            }
+        }
+        if order.is_empty() {
+            self.status = crate::i18n::t("status.no_completed_chat_waiting").to_string();
+            self.set_status_message(self.status.clone());
+            return;
+        }
+        let transcript_visible = self.active_tab == MainTab::Ai
+            || (self.active_tab == MainTab::MindMap && self.mindmap_focus == MindMapFocus::AiPanel);
+        let start = order
+            .iter()
+            .position(|&idx| idx == self.selected_agent)
+            .map_or(0, |pos| (pos + 1) % order.len());
+        let target = (0..order.len())
+            .map(|offset| order[(start + offset) % order.len()])
+            .find(|&idx| {
+                self.agents[idx].unseen_completion
+                    && !(transcript_visible && idx == self.selected_agent)
+            });
+        let Some(target) = target else {
+            self.status = crate::i18n::t("status.no_completed_chat_waiting").to_string();
+            self.set_status_message(self.status.clone());
+            return;
+        };
+        self.active_tab = MainTab::Ai;
+        self.clear_ai_sidebar_hover();
+        self.clear_chat_selection();
+        self.reset_mention_popup();
+        self.selected_agent = target;
+        self.agents[target].unseen_completion = false;
+        self.agents[target].reset_scroll();
+        if self.agents[target].settled {
+            self.ai_sidebar_settled_expanded = true;
+        }
+        self.ai_sidebar_searching = false;
+        self.ai_sidebar_follow_selection = true;
+        self.save_sidebar_workspace(false);
+        if self.ai_input_focused {
+            self.focus_ai_input();
+        }
+        let remaining = self
+            .agents
+            .iter()
+            .filter(|agent| agent.unseen_completion)
+            .count();
+        let title = self.agent().title.clone();
+        self.status = if remaining > 0 {
+            crate::i18n::fill(
+                crate::i18n::t("status.jumped_to_completed_chat_more"),
+                &[
+                    ("arg0", &crate::i18n::arg(&title)),
+                    ("more", &crate::i18n::arg(&remaining)),
+                ],
+            )
+        } else {
+            crate::i18n::fill(
+                crate::i18n::t("status.jumped_to_completed_chat"),
+                &[("arg0", &crate::i18n::arg(&title))],
+            )
+        };
+        self.set_status_message(self.status.clone());
+    }
+
     /// Enter sidebar list search without loading cross-project disk sessions.
     pub(crate) fn begin_ai_sidebar_search(&mut self) {
         self.ai_sidebar_focused = true;
@@ -7098,6 +7296,226 @@ impl App {
     }
 
     /// Handle inline typing and navigation while the AI sidebar global search bar is active.
+    /// Starts inline renaming for the conversation with stable `agent_id`.
+    pub(crate) fn begin_agent_title_rename(
+        &mut self,
+        agent_id: usize,
+        origin: AgentTitleRenameOrigin,
+    ) {
+        let Some(agent) = self.agents.iter().find(|agent| agent.id == agent_id) else {
+            return;
+        };
+        let buffer = agent.title.clone();
+        let cursor = buffer.chars().count();
+        self.agent_title_rename = Some(AgentTitleRename {
+            agent_id,
+            buffer,
+            cursor,
+            origin,
+        });
+        self.ai_input_focused = false;
+        self.ai_composer_button_focused = false;
+        self.ai_sidebar_searching = false;
+        self.clear_chat_selection();
+        self.reset_mention_popup();
+    }
+
+    /// Commits the active inline conversation title rename, persisting `custom_title`.
+    ///
+    /// On a checkpoint failure the previous title is restored and the editor
+    /// stays open. The status line carries the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the checkpoint error after restoring the previous title. Callers
+    /// that must keep the TUI alive should report that error from the status
+    /// line instead of unwinding the event loop.
+    pub(crate) fn commit_agent_title_rename(&mut self) -> Result<()> {
+        let Some(rename) = self.agent_title_rename.clone() else {
+            return Ok(());
+        };
+        let trimmed = rename.buffer.trim();
+        if trimmed.is_empty() {
+            self.cancel_agent_title_rename();
+            return Ok(());
+        }
+        let title: String = trimmed
+            .chars()
+            .take(crate::chat_title::TITLE_MAX_CHARS)
+            .collect();
+        let Some(idx) = self
+            .agents
+            .iter()
+            .position(|agent| agent.id == rename.agent_id)
+        else {
+            self.cancel_agent_title_rename();
+            return Ok(());
+        };
+        if self.agents[idx].title == title
+            && self.agents[idx].custom_title.as_deref() == Some(title.as_str())
+        {
+            self.cancel_agent_title_rename();
+            return Ok(());
+        }
+        let previous_custom = self.agents[idx].custom_title.clone();
+        self.agents[idx].set_custom_title(title.clone());
+        if let Err(error) = self.save_sessions(true) {
+            if let Some(previous) = previous_custom {
+                self.agents[idx].set_custom_title(previous);
+            } else {
+                self.agents[idx].clear_custom_title();
+            }
+            // `save_sessions` already wrote the sidebar with the new title.
+            // Write it again so a failed checkpoint does not leave that file ahead
+            // of the restored in-memory title.
+            self.save_sidebar_workspace(true);
+            self.agent_title_rename = Some(rename);
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.could_not_rename_conversation"),
+                &[("error", &crate::i18n::arg(&error))],
+            );
+            self.set_status_message(self.status.clone());
+            return Err(error);
+        }
+        self.agent_title_rename = None;
+        self.agent_title_rename_rect = None;
+        self.save_sidebar_workspace(true);
+        self.status = crate::i18n::fill(
+            crate::i18n::t("status.conversation_renamed_to"),
+            &[("title", &crate::i18n::arg(&title))],
+        );
+        self.set_status_message(self.status.clone());
+        Ok(())
+    }
+
+    /// Discards the active inline conversation title rename without saving.
+    pub(crate) fn cancel_agent_title_rename(&mut self) {
+        self.agent_title_rename = None;
+        self.agent_title_rename_rect = None;
+    }
+
+    /// Handles keyboard input while an inline conversation title rename is active.
+    pub(crate) fn handle_agent_title_rename_key(&mut self, event: KeyEvent) -> bool {
+        if self.agent_title_rename.is_none() {
+            return false;
+        }
+        // Keep quit and save available. A failed rename must not block Ctrl+S,
+        // and Ctrl+Q remains the emergency quit chord.
+        if matches!(event.code, KeyCode::Char('q' | 's'))
+            && event.modifiers == KeyModifiers::CONTROL
+        {
+            return false;
+        }
+        match (event.code, event.modifiers) {
+            (KeyCode::Esc, _) => {
+                self.cancel_agent_title_rename();
+                true
+            }
+            (KeyCode::Enter, _) => {
+                // Checkpoint errors stay on the status line and leave the editor
+                // open. Propagating them would exit the TUI with the draft title
+                // still uncommitted.
+                let _ = self.commit_agent_title_rename();
+                true
+            }
+            (KeyCode::Left, _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    rename.cursor = rename.cursor.saturating_sub(1);
+                }
+                true
+            }
+            (KeyCode::Right, _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    let len = rename.buffer.chars().count();
+                    rename.cursor = (rename.cursor + 1).min(len);
+                }
+                true
+            }
+            (KeyCode::Home, _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    rename.cursor = 0;
+                }
+                true
+            }
+            (KeyCode::End, _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    rename.cursor = rename.buffer.chars().count();
+                }
+                true
+            }
+            (KeyCode::Backspace, _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut()
+                    && rename.cursor > 0
+                {
+                    let mut chars: Vec<char> = rename.buffer.chars().collect();
+                    rename.cursor -= 1;
+                    chars.remove(rename.cursor);
+                    rename.buffer = chars.into_iter().collect();
+                }
+                true
+            }
+            (KeyCode::Delete, _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    let mut chars: Vec<char> = rename.buffer.chars().collect();
+                    if rename.cursor < chars.len() {
+                        chars.remove(rename.cursor);
+                        rename.buffer = chars.into_iter().collect();
+                    }
+                }
+                true
+            }
+            (KeyCode::Char('u'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{15}'), _) => {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    rename.buffer.clear();
+                    rename.cursor = 0;
+                }
+                true
+            }
+            (KeyCode::Char(ch), modifiers)
+                if !ch.is_control()
+                    && (modifiers.is_empty() || modifiers == KeyModifiers::SHIFT) =>
+            {
+                if let Some(rename) = self.agent_title_rename.as_mut() {
+                    let mut chars: Vec<char> = rename.buffer.chars().collect();
+                    if chars.len() < crate::chat_title::TITLE_MAX_CHARS {
+                        let idx = rename.cursor.min(chars.len());
+                        chars.insert(idx, ch);
+                        rename.cursor = idx + 1;
+                        rename.buffer = chars.into_iter().collect();
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Inserts pasted text into the active conversation-title editor.
+    ///
+    /// Newlines and tabs become spaces. Characters past
+    /// [`crate::chat_title::TITLE_MAX_CHARS`] are dropped.
+    pub(crate) fn paste_agent_title(&mut self, text: &str) {
+        let Some(rename) = self.agent_title_rename.as_mut() else {
+            return;
+        };
+        let mut chars: Vec<char> = rename.buffer.chars().collect();
+        let mut idx = rename.cursor.min(chars.len());
+        for ch in text.chars() {
+            let ch = match ch {
+                '\n' | '\r' | '\t' => ' ',
+                ch if ch.is_control() => continue,
+                ch => ch,
+            };
+            if chars.len() >= crate::chat_title::TITLE_MAX_CHARS {
+                break;
+            }
+            chars.insert(idx, ch);
+            idx += 1;
+        }
+        rename.cursor = idx;
+        rename.buffer = chars.into_iter().collect();
+    }
+
     pub(crate) fn handle_ai_sidebar_search_key(&mut self, event: KeyEvent) -> bool {
         if self.active_tab != MainTab::Ai
             || !self.ai_sidebar_focused
@@ -9209,7 +9627,7 @@ impl App {
         self.agents[agent_idx].chat.rate.clear();
         self.agents[agent_idx].chat.last_activity = Some(Instant::now());
         self.agents[agent_idx].task_started = Some(Instant::now());
-        self.agents[agent_idx].scroll_offset = 0;
+        self.agents[agent_idx].reset_scroll();
         // The turn is accepted, so a refresh for the previous transcript is
         // now stale; cancel it before the new user line changes the history.
         self.agents[agent_idx].cancel_title_job();
@@ -14600,7 +15018,7 @@ impl App {
                     self.agent_mut().status = AiStatus::Waiting;
                     self.agent_mut().touch_activity();
                     self.agent_mut().partial_response_mut().clear();
-                    self.agent_mut().scroll_offset = 0;
+                    self.agent_mut().reset_scroll();
                     if !self.start_agent_backend(self.selected_agent) {
                         return Ok(());
                     }
@@ -16761,12 +17179,8 @@ impl App {
                 self.agent_mut().horizontal_scroll =
                     self.agent().horizontal_scroll.saturating_add(5);
             }
-            Action::AiScrollTop => {
-                self.agent_mut().scroll_offset = self.chat_max_scroll().unwrap_or(usize::MAX);
-            }
-            Action::AiScrollBottom => {
-                self.agent_mut().scroll_offset = 0;
-            }
+            Action::AiScrollTop => self.scroll_chat_to_top(),
+            Action::AiScrollBottom => self.agent_mut().reset_scroll(),
             Action::AiHalfPageUp => self.scroll_chat_half_page(true),
             Action::AiHalfPageDown => self.scroll_chat_half_page(false),
             Action::AiPageUp => self.scroll_chat_page(true),
@@ -16924,9 +17338,35 @@ impl App {
             }
             Action::AiBlurInput => {
                 self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
                 self.slash_suggestion_active = false;
                 self.slash_suggestion_selection = 0;
                 self.reset_mention_popup();
+            }
+            Action::AiFocusCycleNext => {
+                self.cycle_ai_focus(true);
+                self.quit_pending_confirm = false;
+            }
+            Action::AiFocusCyclePrev => {
+                self.cycle_ai_focus(false);
+                self.quit_pending_confirm = false;
+            }
+            Action::AiComposerButtonActivate => {
+                self.ai_composer_button_focused = false;
+                let busy = matches!(
+                    self.agent().status,
+                    AiStatus::Waiting | AiStatus::AwaitingApproval
+                );
+                let has_payload =
+                    !self.agent().input.is_empty() || !self.agent().attached_contexts.is_empty();
+                if busy && !has_payload {
+                    self.cancel_ai_turn();
+                } else if has_payload {
+                    self.handle_action(Action::AiSendMessage)?;
+                } else {
+                    self.focus_ai_input();
+                }
+                self.quit_pending_confirm = false;
             }
             Action::AiCancel => {
                 self.cancel_ai_turn();
@@ -17216,6 +17656,10 @@ impl App {
                 }
                 self.quit_pending_confirm = false;
             }
+            Action::AgentNextCompleted => {
+                self.jump_to_next_completed_agent();
+                self.quit_pending_confirm = false;
+            }
             Action::AgentSelect(index) => {
                 if index < self.agents.len() {
                     self.clear_chat_selection();
@@ -17321,17 +17765,11 @@ impl App {
                     {
                         self.cancel_agent_turn();
                         let agent = self.agent_mut();
+                        agent.touch_activity();
                         agent.partial_response_mut().clear();
                         agent.tool_status = None;
-                        agent.messages_mut().push(AiChatMessage {
-                            role: AiRole::Assistant,
-                            content: "[cancelled]".to_string(),
-                            tool_calls: None,
-                            tool_call_id: None,
-                            reasoning_content: None,
-                            source: None,
-                            activity: None,
-                        });
+                        agent.last_finish_reason = Some("cancelled".to_string());
+                        agent.last_stop_detail = None;
                         self.status = crate::i18n::t("status.ai_request_cancelled").to_string();
                     } else {
                         self.status = crate::i18n::t("status.input_cleared").to_string();
@@ -18574,7 +19012,7 @@ impl App {
         };
         let height = bar.view();
         let max_start = bar.max_start();
-        let start = max_start.saturating_sub(self.agent().scroll_offset.min(max_start));
+        let start = self.agent().chat_scroll_start(max_start);
         match scrollbar_mouse(kind, pos, &bar, start) {
             Some(ScrollbarAction::Grab(offset)) => {
                 self.chat_scrollbar_grab = Some(offset);
@@ -18600,10 +19038,15 @@ impl App {
         }
     }
 
-    /// Positions the transcript by its first visible row. The stored offset
-    /// counts rows up from the bottom, so new output still pins to the end.
+    /// Positions the transcript by its first visible row. Staying at the end
+    /// (`start >= max_start`) re-pins auto-follow; any position above the end
+    /// latches `scroll_anchor_top` so streaming output below never drifts the view.
     fn set_chat_scroll_start(&mut self, start: usize, max_start: usize) {
-        self.agent_mut().scroll_offset = max_start.saturating_sub(start);
+        let clamped_start = start.min(max_start);
+        let offset = max_start.saturating_sub(clamped_start);
+        let agent = self.agent_mut();
+        agent.scroll_offset = offset;
+        agent.scroll_anchor_top = (offset > 0).then_some(clamped_start);
     }
 
     /// Pointer handling for vertical scrollbars across Explore, MindMap,
@@ -18781,19 +19224,38 @@ impl App {
     }
 
     fn scroll_chat_up(&mut self, rows: usize) {
-        let mut next = self.agent().scroll_offset.saturating_add(rows);
         if let Some(max_start) = self.chat_max_scroll() {
-            next = next.min(max_start);
+            let current_start = self.agent().chat_scroll_start(max_start);
+            let next_start = current_start.saturating_sub(rows);
+            self.set_chat_scroll_start(next_start, max_start);
+        } else {
+            let agent = self.agent_mut();
+            agent.scroll_offset = agent.scroll_offset.saturating_add(rows);
         }
-        self.agent_mut().scroll_offset = next;
     }
 
     fn scroll_chat_down(&mut self, rows: usize) {
-        let mut current = self.agent().scroll_offset;
         if let Some(max_start) = self.chat_max_scroll() {
-            current = current.min(max_start);
+            let current_start = self.agent().chat_scroll_start(max_start);
+            let next_start = current_start.saturating_add(rows).min(max_start);
+            self.set_chat_scroll_start(next_start, max_start);
+        } else {
+            let agent = self.agent_mut();
+            agent.scroll_offset = agent.scroll_offset.saturating_sub(rows);
+            if agent.scroll_offset == 0 {
+                agent.scroll_anchor_top = None;
+            }
         }
-        self.agent_mut().scroll_offset = current.saturating_sub(rows);
+    }
+
+    fn scroll_chat_to_top(&mut self) {
+        if let Some(max_start) = self.chat_max_scroll() {
+            self.set_chat_scroll_start(0, max_start);
+        } else {
+            let agent = self.agent_mut();
+            agent.scroll_offset = usize::MAX;
+            agent.scroll_anchor_top = Some(0);
+        }
     }
 
     /// Move the chat by half of the last rendered viewport, mirroring Ctrl+D/U.
@@ -19936,6 +20398,28 @@ impl App {
     ) -> Result<()> {
         // Pane and modal handlers may consume motion; update hover coordinates
         // first so moving away from a control always clears its feedback.
+        if matches!(kind, MouseEventKind::Down(_)) {
+            self.ai_composer_button_focused = false;
+            if self.agent_title_rename.is_some() {
+                let pos = ratatui::layout::Position::new(col, row);
+                if let Some((edit_rect, start_char)) = self.agent_title_rename_rect
+                    && edit_rect.contains(pos)
+                {
+                    if let Some(rename) = self.agent_title_rename.as_mut() {
+                        let visible: String = rename.buffer.chars().skip(start_char).collect();
+                        let rel_col = usize::from(col.saturating_sub(edit_rect.x));
+                        let offset = Self::char_index_for_display_col(&visible, rel_col);
+                        rename.cursor = (start_char + offset).min(rename.buffer.chars().count());
+                    }
+                    return Ok(());
+                }
+                if self.commit_agent_title_rename().is_err() {
+                    // Status already explains the failure and the editor stays open.
+                    // Swallowing the click avoids selecting another target underneath.
+                    return Ok(());
+                }
+            }
+        }
         if matches!(kind, MouseEventKind::Moved) {
             self.mouse_position = Some((col, row));
         }
@@ -21044,7 +21528,8 @@ impl App {
                 | ClickableRegion::ExploreDetailTab { rect, .. }
                 | ClickableRegion::ExploreDetailItem { rect, .. }
                 | ClickableRegion::ExploreRunRow { rect, .. }
-                | ClickableRegion::ChatInput { rect } => rect.contains(*pos),
+                | ClickableRegion::ChatInput { rect }
+                | ClickableRegion::ChatPanelTitle { rect } => rect.contains(*pos),
                 _ => false,
             })
         {
@@ -21085,7 +21570,8 @@ impl App {
                 | ClickableRegion::SessionRow { .. }
                 | ClickableRegion::WorkspacePanelRow { .. }
                 | ClickableRegion::MindMapLocation { .. }
-                | ClickableRegion::ChatInput { .. } => {}
+                | ClickableRegion::ChatInput { .. }
+                | ClickableRegion::ChatPanelTitle { .. } => {}
                 ClickableRegion::Tab { rect, .. } => {
                     if rect.contains(*pos) {
                         return Some(region);
@@ -21307,7 +21793,17 @@ impl App {
         }
         match region {
             ClickableRegion::ActionButton { action, .. } => {
-                self.handle_action(action.clone())?;
+                if let Action::AgentSelect(index) = action {
+                    let agent_id = self.agents.get(*index).map(|agent| agent.id);
+                    let is_double = agent_id
+                        .is_some_and(|id| self.register_click(ClickTarget::AiSidebarAgent(id)));
+                    self.handle_action(Action::AgentSelect(*index))?;
+                    if is_double && let Some(id) = agent_id {
+                        self.begin_agent_title_rename(id, AgentTitleRenameOrigin::Sidebar);
+                    }
+                } else {
+                    self.handle_action(action.clone())?;
+                }
             }
             ClickableRegion::RequirementFilterOption { index, .. } => {
                 use crate::authoring_tab::RequirementsOverlay;
@@ -21492,6 +21988,12 @@ impl App {
                 self.scenario_dropdown_selection = *index;
                 if is_double {
                     self.handle_action(Action::ScenarioDropdownSelect)?;
+                }
+            }
+            ClickableRegion::ChatPanelTitle { .. } => {
+                let agent_id = self.agent().id;
+                if self.register_click(ClickTarget::ChatPanelTitle(agent_id)) {
+                    self.begin_agent_title_rename(agent_id, AgentTitleRenameOrigin::ChatTitle);
                 }
             }
             ClickableRegion::ChatInput { .. } => {
@@ -23299,12 +23801,33 @@ impl App {
     }
 
     fn continue_interrupted_task(&mut self) -> Result<()> {
-        if !self.agent().task_interrupted() {
+        if !self.agent().can_continue_turn() {
             self.status = crate::i18n::t("status.no_interrupted_acp_task_to_continue").into();
             return Ok(());
         }
+        let prompt = if self.agent().task_interrupted() {
+            "Continue the interrupted task from the last checkpoint. First verify which operations have already completed; do not repeat completed tool actions. If you cannot safely continue, explain what is blocking progress.".to_string()
+        } else {
+            "Continue from where you stopped.".to_string()
+        };
+        let agent_idx = self.selected_agent;
+        let saved_draft = self.agents[agent_idx].input.text().to_string();
+        let saved_cursor = self.agents[agent_idx].input.cursor();
+        let saved_capsules = self.agents[agent_idx].attached_contexts.clone();
+        let saved_images = self.agents[agent_idx].input_images.clone();
+        let saved_pastes = self.agents[agent_idx].input_pastes.clone();
         // Dispatch through the existing backend without replacing its ACP session.
-        self.dispatch_user_message("Continue the interrupted task from the last checkpoint. First verify which operations have already completed; do not repeat completed tool actions. If you cannot safely continue, explain what is blocking progress.".into())
+        // A rejected send restores the composer through `restore_ai_draft`, which
+        // keeps only the continuation prompt and drops images and folded pastes.
+        // Put the snapshot back afterwards so an unsent draft survives intact.
+        let dispatched =
+            self.dispatch_user_message_for_agent(agent_idx, prompt, Vec::new(), true)?;
+        if !dispatched {
+            self.write_ai_draft(agent_idx, saved_draft, saved_images, saved_pastes);
+            self.agents[agent_idx].input.set_cursor(saved_cursor);
+            self.agents[agent_idx].attached_contexts = saved_capsules;
+        }
+        Ok(())
     }
 
     fn cmd_project(&mut self, argument: Option<&str>) -> Result<()> {
@@ -23614,7 +24137,7 @@ impl App {
         self.agent_mut().input.set_text(String::new());
         self.agent_mut().status = AiStatus::Idle;
         self.agent_mut().tool_status = None;
-        self.agent_mut().scroll_offset = 0;
+        self.agent_mut().reset_scroll();
         let id = self.agent().id;
         let profile_id = self.agent().profile_id.clone();
         let member_dir = self.agent().member_dir.clone();
@@ -23662,7 +24185,7 @@ impl App {
                 self.agent_mut().partial_response_mut().clear();
                 self.clear_ai_draft();
                 self.agent_mut().status = AiStatus::Idle;
-                self.agent_mut().scroll_offset = 0;
+                self.agent_mut().reset_scroll();
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.resumed_session_from_messages"),
                     &[("arg0", &crate::i18n::arg(&self.agent().messages().len()))],
@@ -23675,7 +24198,7 @@ impl App {
             self.agent_mut().partial_response_mut().clear();
             self.clear_ai_draft();
             self.agent_mut().status = AiStatus::Idle;
-            self.agent_mut().scroll_offset = 0;
+            self.agent_mut().reset_scroll();
             self.status = crate::i18n::fill(
                 crate::i18n::t("status.resumed_session_from_messages"),
                 &[("arg0", &crate::i18n::arg(&self.agent().messages().len()))],
@@ -24062,12 +24585,13 @@ mod tests {
     use anyhow::Context;
 
     use super::{
-        AgentPanelMode, AgentThread, AiChatMessage, AiRole, AiStatus, App, BddFocusSlot,
-        ChatAnchor, ChatSelection, ClickableRegion, ColumnFocus, GitStatusRefreshResult, MainTab,
-        MindMapFocus, ModelPanelMode, RunDetailTab, RunStatus, ScrollbarBar, VerticalScrollTarget,
-        ViewStage, attach_prompt_images, completed_assistant_responses, content_wheel_step,
-        current_step_keyword_index, default_persist_sidebar_state, half_page_scroll_step,
-        interrupted_acp_message, page_scroll_step, replace_step_keyword_line,
+        AgentPanelMode, AgentThread, AgentTitleRenameOrigin, AiChatMessage, AiRole, AiStatus, App,
+        BddFocusSlot, ChatAnchor, ChatSelection, ClickableRegion, ColumnFocus,
+        GitStatusRefreshResult, MainTab, MindMapFocus, ModelPanelMode, RunDetailTab, RunStatus,
+        ScrollbarBar, VerticalScrollTarget, ViewStage, attach_prompt_images,
+        completed_assistant_responses, content_wheel_step, current_step_keyword_index,
+        default_persist_sidebar_state, half_page_scroll_step, interrupted_acp_message,
+        page_scroll_step, replace_step_keyword_line,
     };
     use crate::bdd_nav::step_edit_start_col;
     use crate::editor_buffer::EditorBuffer;
@@ -25776,6 +26300,44 @@ mod tests {
     }
 
     #[test]
+    fn composer_workspace_badge_displays_full_path_and_branch() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            let git_dir = project.path().join(".git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix/tui-scroll\n").unwrap();
+
+            let workspace = teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                &[project.path().to_path_buf()],
+            )
+            .unwrap();
+            let expected = format!("{}(fix/tui-scroll)", workspace.members[0].path.display());
+
+            app.active_tab = MainTab::Ai;
+            let backend = ratatui::backend::TestBackend::new(160, 40);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+
+            let buffer = terminal.backend().buffer();
+            let mut rendered = String::new();
+            for y in 0..buffer.area.height {
+                for x in 0..buffer.area.width {
+                    rendered.push_str(buffer[(x, y)].symbol());
+                }
+                rendered.push('\n');
+            }
+            assert!(
+                rendered.contains(&expected),
+                "expected composer border to display `{expected}`, got:\n{rendered}"
+            );
+        });
+    }
+
+    #[test]
     fn workspace_panel_creates_workspace_attaches_member_and_renders_clickable_buttons() {
         with_workspaces_dir(|registry| {
             let (mut app, project, _store) = slash_test_app();
@@ -26925,6 +27487,148 @@ mod tests {
     }
 
     #[test]
+    fn jump_to_next_completed_agent_cycles_unread_done_chats_across_tabs() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agents[0] = AgentThread::new_with_backend(
+            0,
+            "First",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        app.agents.push(AgentThread::new_with_backend(
+            1,
+            "Second",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.agents.push(AgentThread::new_with_backend(
+            2,
+            "Third",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.active_tab = MainTab::Explore;
+        app.selected_agent = 0;
+
+        // Nothing completed yet: stays on Explore and reports a quiet status.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.active_tab, MainTab::Explore);
+        assert_eq!(app.selected_agent, 0);
+        assert_eq!(
+            app.status,
+            crate::i18n::t("status.no_completed_chat_waiting")
+        );
+
+        // Two background chats finish while on Explore.
+        app.agents[1].unseen_completion = true;
+        app.agents[1].scroll_offset = 12;
+        app.agents[1].scroll_anchor_top = Some(4);
+        app.agents[2].unseen_completion = true;
+
+        // First jump switches to AI tab, selects a completed chat, clears its
+        // unread mark, resets its scroll to bottom, and notes 1 more waiting.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.active_tab, MainTab::Ai);
+        let first_target = app.selected_agent;
+        assert!(first_target == 1 || first_target == 2);
+        assert!(!app.agents[first_target].unseen_completion);
+        assert_eq!(app.agents[first_target].scroll_offset, 0);
+        assert_eq!(app.agents[first_target].scroll_anchor_top, None);
+        assert!(app.status.contains('1'));
+
+        // Second jump moves to the remaining completed chat and clears its mark.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        let second_target = app.selected_agent;
+        assert_ne!(second_target, first_target);
+        assert!(second_target == 1 || second_target == 2);
+        assert!(!app.agents[second_target].unseen_completion);
+
+        // Third jump reports none waiting and leaves selection unchanged.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, second_target);
+        assert_eq!(
+            app.status,
+            crate::i18n::t("status.no_completed_chat_waiting")
+        );
+
+        // Already reading the only unread transcript: stay put and keep the scroll anchor.
+        app.selected_agent = 0;
+        app.agents[0].unseen_completion = true;
+        app.agents[0].scroll_offset = 9;
+        app.agents[0].scroll_anchor_top = Some(3);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.active_tab, MainTab::Ai);
+        assert_eq!(app.selected_agent, 0);
+        assert!(app.agents[0].unseen_completion);
+        assert_eq!(app.agents[0].scroll_offset, 9);
+        assert_eq!(app.agents[0].scroll_anchor_top, Some(3));
+        assert_eq!(
+            app.status,
+            crate::i18n::t("status.no_completed_chat_waiting")
+        );
+
+        // From another tab the same unread conversation is a real jump target.
+        app.active_tab = MainTab::Explore;
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.active_tab, MainTab::Ai);
+        assert_eq!(app.selected_agent, 0);
+        assert!(!app.agents[0].unseen_completion);
+        assert_eq!(app.agents[0].scroll_offset, 0);
+        assert_eq!(app.agents[0].scroll_anchor_top, None);
+    }
+
+    #[test]
+    fn rejected_continue_restores_composer_images_and_pastes() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agents[0] =
+            AgentThread::new_with_backend(0, "ACP", teshi_agent::backend::AgentBackendKind::Acp);
+        app.agents[0].status = AiStatus::Idle;
+        app.agents[0].last_finish_reason = Some("cancelled".to_string());
+        let image = app.agents[0]
+            .input_images
+            .attach(std::path::PathBuf::from("/tmp/shot.png"));
+        let paste = app.agents[0].input_pastes.attach("alpha\nbeta".to_string());
+        let draft = format!("see {image} {paste}");
+        app.agents[0].input.set_text(draft.clone());
+        app.agents[0].input.set_cursor(3);
+
+        app.handle_action(Action::AiContinueTask).unwrap();
+
+        assert_eq!(app.agent().input.text(), draft);
+        assert_eq!(app.agent().input.cursor(), 3);
+        assert_eq!(
+            app.agent()
+                .input_images
+                .path(1)
+                .map(std::path::Path::to_path_buf),
+            Some(std::path::PathBuf::from("/tmp/shot.png"))
+        );
+        assert_eq!(app.agent().input_pastes.text(1), Some("alpha\nbeta"));
+        if std::env::var_os("TESHI_ACP_PROGRAM").is_none() {
+            assert!(
+                !app.agent()
+                    .messages()
+                    .iter()
+                    .any(|message| { message.content.contains("Continue from where you stopped") }),
+                "a missing ACP program must reject the continuation before it is committed"
+            );
+        }
+    }
+
+    #[test]
+    fn title_rename_paste_inserts_text_and_ctrl_s_stays_available() {
+        let (mut app, _project, _store) = slash_test_app();
+        let original = app.agent().title.clone();
+        app.begin_agent_title_rename(app.agent().id, AgentTitleRenameOrigin::Sidebar);
+        app.paste_agent_title("foo\nbar");
+        let rename = app.agent_title_rename.as_ref().expect("rename stays open");
+        assert_eq!(rename.buffer, format!("{original}foo bar"));
+        assert!(!rename.buffer.contains('\n'));
+        assert!(!app.handle_agent_title_rename_key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(app.agent_title_rename.is_some());
+    }
+
+    #[test]
     fn confirming_the_interrupt_ends_the_turn_once() {
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0] = AgentThread::new_with_backend(
@@ -26937,9 +27641,12 @@ mod tests {
         app.handle_action(Action::AiInterruptConfirm).unwrap();
         assert!(!app.ai_interrupt_confirm);
         assert_eq!(app.agents[0].status, AiStatus::Idle);
-        assert_eq!(
-            app.agent().messages().last().map(|m| m.content.as_str()),
-            Some("[cancelled]")
+        assert!(app.agent().turn_cancelled());
+        assert!(
+            !app.agent()
+                .messages()
+                .iter()
+                .any(|m| m.content.contains("[cancelled"))
         );
     }
 
@@ -29930,9 +30637,12 @@ mod tests {
         assert_eq!(app.agent().status, AiStatus::Waiting);
         app.handle_action(Action::AiInterruptConfirm).unwrap();
         assert_eq!(app.agent().status, AiStatus::Idle);
-        assert_eq!(
-            app.agent().messages().last().map(|m| m.content.as_str()),
-            Some("[cancelled]")
+        assert!(app.agent().turn_cancelled());
+        assert!(
+            !app.agent()
+                .messages()
+                .iter()
+                .any(|m| m.content.contains("[cancelled"))
         );
         assert!(
             app.agent().backend.is_connected(),
@@ -34621,6 +35331,7 @@ mod tests {
             history_search: None,
             composer_editor: None,
             ai_input_focused: true,
+            ai_composer_button_focused: false,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -34643,6 +35354,8 @@ mod tests {
             ai_sidebar_expanded_groups: HashSet::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
+            agent_title_rename: None,
+            agent_title_rename_rect: None,
             ai_sidebar_query: String::new(),
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
@@ -34893,6 +35606,7 @@ Feature: B
             history_search: None,
             composer_editor: None,
             ai_input_focused: true,
+            ai_composer_button_focused: false,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -34915,6 +35629,8 @@ Feature: B
             ai_sidebar_expanded_groups: HashSet::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
+            agent_title_rename: None,
+            agent_title_rename_rect: None,
             ai_sidebar_query: String::new(),
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),

@@ -301,7 +301,9 @@ fn cancelling_a_turn_keeps_its_followup_available_for_editing() {
         .expect_text("Interrupt the current run?", true, 10000)
         .unwrap();
     terminal.key("Enter").unwrap();
-    terminal.expect_text("cancelled", true, 10000).unwrap();
+    // Interrupted turns keep the partial reply and expose Continue, not `[cancelled]`.
+    terminal.expect_text("▶ Continue", true, 10000).unwrap();
+    terminal.expect_text("[cancelled]", false, 10000).unwrap();
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(
         fs::read_to_string(root.path().join("trace.jsonl"))
@@ -403,9 +405,11 @@ fn native_streaming_keeps_the_composer_active_and_sends_the_next_turn_once() {
     terminal
         .expect_text("NATIVE_REASONING", true, 10000)
         .unwrap();
-    terminal.expect_text("Queue ↵", true, 10000).unwrap();
+    // An empty busy composer shows Stop; Queue appears only after a follow-up is typed.
+    terminal.expect_text("■ Stop", true, 10000).unwrap();
     terminal.expect_text("tok/s", false, 10000).unwrap();
     terminal.write("NATIVE_QUEUED_PROMPT").unwrap();
+    terminal.expect_text("Queue ↵", true, 10000).unwrap();
     terminal.click_text("Queue ↵", 10000).unwrap();
     terminal.expect_text("Queued 1:", true, 10000).unwrap();
     terminal.expect_text("NATIVE_DONE_2", false, 1000).unwrap();

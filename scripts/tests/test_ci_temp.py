@@ -67,7 +67,9 @@ class ComparisonTests(unittest.TestCase):
             environment = dict(os.environ, RUNNER_TEMP=str(root), GITHUB_ENV=str(env_file))
             result = subprocess.run(["pwsh", "-NoProfile", "-File", str(ROOT / "scripts/prepare-ci-temp.ps1"),
                 "-Mode", "runner", "-Evidence", str(root / "evidence")], env=environment,
-                text=True, encoding="utf-8", capture_output=True, timeout=30)
+                # pwsh startup plus a cold rustc probe build can exceed 30s on
+                # busy Windows runners.
+                text=True, encoding="utf-8", capture_output=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             record = json.loads((root / "evidence/temp-environment.json").read_text(encoding="utf-8-sig"))
             self.assertEqual(Path(record["python_temp"]), Path(record["rust_temp"]))
