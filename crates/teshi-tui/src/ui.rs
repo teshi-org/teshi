@@ -269,11 +269,11 @@ fn step_line_display(
     (out, pad, pad_start)
 }
 
-/// Workspace identity pinned to the right of the tab row: project name, then
-/// build version.
+/// Workspace identity pinned to the right of the tab row: workspace chip,
+/// project name, then build version.
 ///
-/// The project label is the only affordance for the switcher, so it keeps the
-/// row; the version yields entirely when the two cannot share it.
+/// The project label is always kept; the workspace chip sits immediately left
+/// of it across every tab when room permits, and the version yields first.
 fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     let tabs_end = app
         .clickable_regions
@@ -293,6 +293,17 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     let version_text = format!("v{}", app.version);
     let project_label = crate::i18n::t("footer.project")
         .replace("{name}", &app.project_switch.active.identity.display_name());
+    let workspace_name = app
+        .workspace_context()
+        .map(|context| context.workspace_name.clone());
+    let workspace_full = match workspace_name.as_deref() {
+        Some(name) => {
+            crate::i18n::fill(crate::i18n::t("topbar.workspace_named"), &[("name", name)])
+        }
+        None => crate::i18n::t("topbar.workspace").to_string(),
+    };
+    let workspace_compact = crate::i18n::t("topbar.workspace").to_string();
+
     const META_GAP: u16 = 1;
     let version_width = if app.version.is_empty() {
         0
@@ -300,17 +311,63 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         version_text.width() as u16
     };
     let project_width = project_label.width() as u16;
-    let show_version = version_width > 0 && project_width + META_GAP + version_width <= room;
+    let full_ws_width = workspace_full.width() as u16;
+    let compact_ws_width = workspace_compact.width() as u16;
+
+    // Pick workspace chip label (full -> compact -> hidden) while preserving
+    // the project control.
+    let workspace_label = if full_ws_width + META_GAP + project_width <= room {
+        Some((workspace_full, full_ws_width))
+    } else if compact_ws_width + META_GAP + project_width <= room {
+        Some((workspace_compact, compact_ws_width))
+    } else {
+        None
+    };
+    let ws_slot = workspace_label
+        .as_ref()
+        .map_or(0, |(_, width)| *width + META_GAP);
+
+    // Version yields first when the row cannot hold all three controls.
+    let show_version =
+        version_width > 0 && ws_slot + project_width + META_GAP + version_width <= room;
     let version_width = if show_version { version_width } else { 0 };
-    let project_room = room.saturating_sub(version_width).saturating_sub(META_GAP);
+    let version_slot = if show_version {
+        version_width + META_GAP
+    } else {
+        0
+    };
+
+    let project_room = room.saturating_sub(version_slot).saturating_sub(ws_slot);
     let project_width = project_width.min(project_room);
+    let project_x = row.right().saturating_sub(version_slot + project_width);
+
+    if let Some((label, ws_width)) = workspace_label
+        && project_x >= tabs_end.saturating_add(1 + ws_width + META_GAP)
+    {
+        let rect = Rect::new(project_x - META_GAP - ws_width, row.y, ws_width, 1);
+        let mut style = if workspace_name.is_some() {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(theme::CHAT_CHIP_BG)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            theme::muted().bg(theme::TOPBAR_BG)
+        };
+        if app
+            .mouse_position
+            .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+        {
+            style = style.bg(theme::HOVER_BG).fg(theme::PRIMARY);
+        }
+        frame.render_widget(Paragraph::new(label).style(style), rect);
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect,
+            action: Action::WorkspacePanelOpen,
+            modal: false,
+        });
+    }
     if project_width > 0 {
-        let rect = Rect::new(
-            row.right() - version_width - project_width,
-            row.y,
-            project_width,
-            1,
-        );
+        let rect = Rect::new(project_x, row.y, project_width, 1);
         frame.render_widget(
             Paragraph::new(project_label).style(theme::project_chip_style()),
             rect,
@@ -530,6 +587,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     if app.quit_pending_confirm {
+        app.clickable_regions.clear();
         render_quit_panel(frame, app, frame.area());
     }
 
@@ -1177,6 +1235,15 @@ fn neutral_button(label: &str) -> DialogButton<'_> {
     DialogButton {
         label,
         tone: ButtonTone::Neutral,
+        focused: false,
+    }
+}
+
+/// A secondary destructive action button inside a dense dialog bar.
+fn danger_button(label: &str) -> DialogButton<'_> {
+    DialogButton {
+        label,
+        tone: ButtonTone::Danger,
         focused: false,
     }
 }
@@ -9463,18 +9530,71 @@ fn render_project_picker(frame: &mut Frame<'_>, app: &mut App, area: Rect, selec
     }
     lines.push(Line::raw(""));
     let open_y = panel.y + 2 + list_height as u16;
-    lines.extend(footer);
+    lines.extend(footer.clone());
     frame.render_widget(Clear, panel);
     frame.render_widget(
         Paragraph::new(lines).block(theme::popup_block(crate::i18n::t("project.open"))),
         panel,
     );
     if open_y < panel.bottom().saturating_sub(1) {
-        app.clickable_regions
-            .push(crate::app::ClickableRegion::ProjectOpenPath {
-                rect: Rect::new(panel.x + 1, open_y, inner_width as u16, 1),
-            });
+        let mut open_path_registered = false;
+        for (line_offset, line) in footer.iter().enumerate() {
+            let row_y = open_y + line_offset as u16;
+            if row_y >= panel.bottom().saturating_sub(1) {
+                break;
+            }
+            let text: String = line
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            if !open_path_registered && let Some(start) = text.find("[O]") {
+                let tail = &text[start..];
+                let segment = tail.split(" · ").next().unwrap_or(tail);
+                let x = panel.x + 1 + text[..start].width() as u16;
+                let w = (segment.width() as u16).min(panel.right().saturating_sub(1 + x));
+                if w > 0 {
+                    app.clickable_regions
+                        .push(crate::app::ClickableRegion::ProjectOpenPath {
+                            rect: Rect::new(x, row_y, w, 1),
+                        });
+                    open_path_registered = true;
+                }
+            }
+            if let Some(start) = text.find("[W]") {
+                let tail = &text[start..];
+                let segment = tail.split(" · ").next().unwrap_or(tail);
+                let x = panel.x + 1 + text[..start].width() as u16;
+                let w = (segment.width() as u16).min(panel.right().saturating_sub(1 + x));
+                if w > 0 {
+                    app.clickable_regions
+                        .push(crate::app::ClickableRegion::ActionButton {
+                            rect: Rect::new(x, row_y, w, 1),
+                            action: Action::WorkspacePanelOpen,
+                            modal: true,
+                        });
+                }
+            }
+        }
+        if !open_path_registered {
+            app.clickable_regions
+                .push(crate::app::ClickableRegion::ProjectOpenPath {
+                    rect: Rect::new(panel.x + 1, open_y, inner_width as u16, 1),
+                });
+        }
     }
+}
+
+fn workspace_form_notes(form_error: Option<&str>, hint: &str) -> Vec<Line<'static>> {
+    let mut notes = Vec::new();
+    if let Some(error) = form_error {
+        notes.push(Line::styled(
+            error.to_string(),
+            Style::default().fg(theme::ERROR),
+        ));
+    }
+    notes.push(Line::styled(hint.to_string(), theme::muted()));
+    notes
 }
 
 fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -9501,16 +9621,46 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 })
                 .collect();
             let mut notes = Vec::new();
+            if let Some(error) = app.workspace_panel.form_error.as_deref() {
+                notes.push(Line::styled(
+                    error.to_string(),
+                    Style::default().fg(theme::ERROR),
+                ));
+            }
             if empty {
                 notes.push(Line::styled(
                     format!(" {}", crate::i18n::t("workspace.panel.empty")),
                     theme::muted(),
                 ));
             }
-            notes.push(Line::styled(
-                crate::i18n::t("workspace.panel.browse.notes"),
-                theme::muted(),
-            ));
+            let (buttons, actions): (Vec<DialogButton<'_>>, Vec<Action>) = if empty {
+                (
+                    vec![
+                        confirm_button(crate::i18n::t("workspace.panel.new")),
+                        cancel_button(crate::i18n::t("dialog.close.esc")),
+                    ],
+                    vec![Action::WorkspaceCreateBegin, Action::OverlayCancel],
+                )
+            } else {
+                (
+                    vec![
+                        confirm_button(crate::i18n::t("workspace.panel.open_short")),
+                        neutral_button(crate::i18n::t("workspace.panel.new")),
+                        neutral_button(crate::i18n::t("workspace.panel.inspect")),
+                        neutral_button(crate::i18n::t("workspace.panel.rename_btn")),
+                        danger_button(crate::i18n::t("workspace.panel.delete_btn")),
+                        cancel_button(crate::i18n::t("dialog.close.esc")),
+                    ],
+                    vec![
+                        Action::OverlayConfirm,
+                        Action::WorkspaceCreateBegin,
+                        Action::WorkspaceInspect,
+                        Action::WorkspaceRenameBegin,
+                        Action::WorkspaceDeleteBegin,
+                        Action::OverlayCancel,
+                    ],
+                )
+            };
             render_picker_dialog(
                 frame,
                 app,
@@ -9520,12 +9670,9 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     rows,
                     selected: selection,
                     notes,
-                    buttons: vec![
-                        confirm_button(crate::i18n::t("workspace.panel.open")),
-                        cancel_button(crate::i18n::t("dialog.close.esc")),
-                    ],
+                    buttons,
                 },
-                &[Action::OverlayConfirm, Action::OverlayCancel],
+                &actions,
             );
             retarget_workspace_rows(app);
         }
@@ -9557,17 +9704,91 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     .collect(),
                 None => Vec::new(),
             };
+            let selected_row = app.workspace_panel.selected_detail_row();
             let mut notes = Vec::new();
+            if let Some(ws) = workspace.as_ref() {
+                let ports = format!(
+                    "{}–{}",
+                    ws.port_base,
+                    ws.port_base
+                        .saturating_add(teshi_engine::workspace::PORT_BLOCK_SIZE - 1)
+                );
+                let mut meta = crate::i18n::fill(
+                    crate::i18n::t("workspace.panel.meta"),
+                    &[("id", ws.id.as_str()), ("ports", ports.as_str())],
+                );
+                if let Some(target) = ws.target_dir.as_ref() {
+                    let target_display = target.display().to_string();
+                    meta.push_str(&crate::i18n::fill(
+                        crate::i18n::t("workspace.panel.meta_target"),
+                        &[("dir", target_display.as_str())],
+                    ));
+                }
+                notes.push(Line::styled(meta, theme::muted()));
+            }
+            if !app.workspace_init_rx.is_empty() {
+                notes.push(Line::styled(
+                    crate::i18n::t("workspace.panel.initializing").to_string(),
+                    Style::default().fg(theme::INFO),
+                ));
+            }
+            if let Some(error) = app.workspace_panel.form_error.as_deref() {
+                notes.push(Line::styled(
+                    error.to_string(),
+                    Style::default().fg(theme::ERROR),
+                ));
+            }
             if workspace.is_none() {
                 notes.push(Line::styled(
                     format!(" {}", crate::i18n::t("workspace.panel.empty")),
                     theme::muted(),
                 ));
             }
-            notes.push(Line::styled(
-                crate::i18n::t("workspace.panel.detail.notes"),
-                theme::muted(),
-            ));
+            let (buttons, actions): (Vec<DialogButton<'_>>, Vec<Action>) = match workspace.as_ref()
+            {
+                Some(ws) => {
+                    let mut buttons = Vec::new();
+                    let mut actions = Vec::new();
+                    if !matches!(selected_row, Some(DetailRow::Reference { .. })) {
+                        buttons.push(confirm_button(crate::i18n::t("workspace.panel.open_short")));
+                        actions.push(Action::OverlayConfirm);
+                    }
+                    buttons.push(neutral_button(crate::i18n::t(
+                        "workspace.panel.add_member_btn",
+                    )));
+                    actions.push(Action::WorkspaceAttachMemberBegin);
+                    buttons.push(neutral_button(crate::i18n::t(
+                        "workspace.panel.add_ref_btn",
+                    )));
+                    actions.push(Action::WorkspaceAddRefBegin);
+                    match selected_row {
+                        Some(DetailRow::Reference { .. }) => {
+                            buttons.push(neutral_button(crate::i18n::t(
+                                "workspace.panel.remove_ref_btn",
+                            )));
+                            actions.push(Action::WorkspaceRemoveRefBegin);
+                        }
+                        Some(DetailRow::Member { .. }) if ws.members.len() > 1 => {
+                            buttons.push(neutral_button(crate::i18n::t(
+                                "workspace.panel.archive_member_btn",
+                            )));
+                            actions.push(Action::WorkspaceArchiveMemberBegin);
+                        }
+                        _ => {}
+                    }
+                    buttons.push(neutral_button(crate::i18n::t("workspace.panel.rename_btn")));
+                    actions.push(Action::WorkspaceRenameBegin);
+                    buttons.push(danger_button(crate::i18n::t("workspace.panel.delete_btn")));
+                    actions.push(Action::WorkspaceDeleteBegin);
+                    buttons.push(cancel_button(crate::i18n::t("workspace.panel.back")));
+                    actions.push(Action::OverlayCancel);
+                    (buttons, actions)
+                }
+                None => (
+                    vec![cancel_button(crate::i18n::t("workspace.panel.back"))],
+                    vec![Action::OverlayCancel],
+                ),
+            };
             render_picker_dialog(
                 frame,
                 app,
@@ -9577,14 +9798,92 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     rows,
                     selected: selection,
                     notes,
-                    buttons: vec![
-                        confirm_button(crate::i18n::t("workspace.panel.open")),
-                        cancel_button(crate::i18n::t("workspace.panel.back")),
-                    ],
+                    buttons,
                 },
-                &[Action::OverlayConfirm, Action::OverlayCancel],
+                &actions,
             );
             retarget_workspace_rows(app);
+        }
+        WorkspacePanelView::Create => {
+            let name = app.workspace_panel.create_name.clone();
+            let dir = app.workspace_panel.create_dir.clone();
+            let focus = app.workspace_panel.create_focus;
+            let notes = workspace_form_notes(
+                app.workspace_panel.form_error.as_deref(),
+                crate::i18n::t("workspace.panel.create.notes"),
+            );
+            let targets = FormDialog {
+                title: crate::i18n::t("workspace.panel.create"),
+                fields: vec![
+                    form_field(
+                        crate::i18n::t("workspace.panel.create.name"),
+                        &name,
+                        focus == 0,
+                    ),
+                    form_field(
+                        crate::i18n::t("workspace.panel.create.dir"),
+                        &dir,
+                        focus == 1,
+                    ),
+                ],
+                notes,
+                buttons: vec![
+                    confirm_button(crate::i18n::t("workspace.panel.create.confirm")),
+                    cancel_button(crate::i18n::t("dialog.cancel.esc")),
+                ],
+            }
+            .render_targets(frame, area);
+            app.modal_card_rect = Some(targets.panel);
+            for (index, rect) in targets.fields.into_iter().enumerate() {
+                if !rect.is_empty() {
+                    app.clickable_regions.push(ClickableRegion::ActionButton {
+                        rect,
+                        action: Action::WorkspaceFocusField(index),
+                        modal: true,
+                    });
+                }
+            }
+            register_dialog_buttons(
+                app,
+                targets.buttons,
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
+        }
+        WorkspacePanelView::AddMember => {
+            let name = app
+                .workspace_panel
+                .detail_workspace()
+                .map(|workspace| workspace.name.as_str())
+                .unwrap_or_default();
+            let title = crate::i18n::fill(
+                crate::i18n::t("workspace.panel.add_member"),
+                &[("name", name)],
+            );
+            let dir = app.workspace_panel.member_path.clone();
+            let notes = workspace_form_notes(
+                app.workspace_panel.form_error.as_deref(),
+                crate::i18n::t("workspace.panel.add_member.notes"),
+            );
+            let targets = FormDialog {
+                title: title.as_str(),
+                fields: vec![form_field(
+                    crate::i18n::t("workspace.panel.add_member.dir"),
+                    &dir,
+                    true,
+                )],
+                notes,
+                buttons: vec![
+                    confirm_button(crate::i18n::t("workspace.panel.add_member.confirm")),
+                    cancel_button(crate::i18n::t("dialog.cancel.esc")),
+                ],
+            }
+            .render_targets(frame, area);
+            app.modal_card_rect = Some(targets.panel);
+            register_dialog_buttons(
+                app,
+                targets.buttons,
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
         }
         WorkspacePanelView::Rename => {
             let name = app
@@ -9595,30 +9894,40 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             let title =
                 crate::i18n::fill(crate::i18n::t("workspace.panel.rename"), &[("name", name)]);
             let rename = app.workspace_panel.rename.clone();
-            let rects = FormDialog {
+            let notes = workspace_form_notes(
+                app.workspace_panel.form_error.as_deref(),
+                crate::i18n::t("workspace.panel.rename.notes"),
+            );
+            let targets = FormDialog {
                 title: title.as_str(),
                 fields: vec![form_field(
                     crate::i18n::t("workspace.panel.rename.field"),
                     &rename,
                     true,
                 )],
-                notes: vec![Line::styled(
-                    crate::i18n::t("workspace.panel.rename.notes"),
-                    theme::muted(),
-                )],
+                notes,
                 buttons: vec![
                     confirm_button(crate::i18n::t("workspace.panel.rename.confirm")),
                     cancel_button(crate::i18n::t("dialog.cancel.esc")),
                 ],
             }
-            .render(frame, area);
-            register_dialog_buttons(app, rects, &[Action::OverlayConfirm, Action::OverlayCancel]);
+            .render_targets(frame, area);
+            app.modal_card_rect = Some(targets.panel);
+            register_dialog_buttons(
+                app,
+                targets.buttons,
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
         }
         WorkspacePanelView::AddRef => {
             let path = app.workspace_panel.add_path.clone();
             let label = app.workspace_panel.add_label.clone();
             let focus = app.workspace_panel.add_focus;
-            let rects = FormDialog {
+            let notes = workspace_form_notes(
+                app.workspace_panel.form_error.as_deref(),
+                crate::i18n::t("workspace.panel.add_ref.notes"),
+            );
+            let targets = FormDialog {
                 title: crate::i18n::t("workspace.panel.add_ref"),
                 fields: vec![
                     form_field(
@@ -9632,17 +9941,28 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         focus == 1,
                     ),
                 ],
-                notes: vec![Line::styled(
-                    crate::i18n::t("workspace.panel.add_ref.notes"),
-                    theme::muted(),
-                )],
+                notes,
                 buttons: vec![
                     confirm_button(crate::i18n::t("workspace.panel.add_ref.confirm")),
                     cancel_button(crate::i18n::t("dialog.cancel.esc")),
                 ],
             }
-            .render(frame, area);
-            register_dialog_buttons(app, rects, &[Action::OverlayConfirm, Action::OverlayCancel]);
+            .render_targets(frame, area);
+            app.modal_card_rect = Some(targets.panel);
+            for (index, rect) in targets.fields.into_iter().enumerate() {
+                if !rect.is_empty() {
+                    app.clickable_regions.push(ClickableRegion::ActionButton {
+                        rect,
+                        action: Action::WorkspaceFocusField(index),
+                        modal: true,
+                    });
+                }
+            }
+            register_dialog_buttons(
+                app,
+                targets.buttons,
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
         }
         WorkspacePanelView::ConfirmDelete => {
             let name = app
@@ -9666,15 +9986,11 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             );
         }
         WorkspacePanelView::ConfirmRemoveRef => {
-            let label = match app.workspace_panel.selected_detail_row() {
-                Some(DetailRow::Reference { index, .. }) => app
-                    .workspace_panel
-                    .detail_workspace()
-                    .and_then(|workspace| workspace.reference_dirs.get(index))
-                    .map(|reference| reference.display_label())
-                    .unwrap_or_default(),
-                _ => String::new(),
-            };
+            let label = app
+                .workspace_panel
+                .pending_remove_ref()
+                .map(|reference| reference.display_label())
+                .unwrap_or_default();
             render_confirm_dialog(
                 frame,
                 app,
@@ -9686,6 +10002,32 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         &[("label", label.as_str())],
                     ))],
                     crate::i18n::t("workspace.panel.remove_ref.confirm"),
+                ),
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
+        }
+        WorkspacePanelView::ConfirmArchiveMember => {
+            let name = app
+                .workspace_panel
+                .pending_archive_member()
+                .map(|member| member.name.clone())
+                .unwrap_or_default();
+            let body_key = if app.workspace_panel.archive_member_is_worktree {
+                "workspace.panel.archive_member.body_worktree"
+            } else {
+                "workspace.panel.archive_member.body_plain"
+            };
+            render_confirm_dialog(
+                frame,
+                app,
+                area,
+                delete_dialog(
+                    crate::i18n::t("workspace.panel.archive_member"),
+                    vec![dialog_question(crate::i18n::fill(
+                        crate::i18n::t(body_key),
+                        &[("name", name.as_str())],
+                    ))],
+                    crate::i18n::t("workspace.panel.archive_member.confirm"),
                 ),
                 &[Action::OverlayConfirm, Action::OverlayCancel],
             );
@@ -11149,6 +11491,7 @@ mod truncate_tests {
             .map(|x| wide.backend().buffer()[(x, 0)].symbol())
             .collect();
         assert!(row.contains("Test Points [5]"), "tabs keep their row");
+        assert!(row.contains("Workspaces"), "{row}");
         assert!(row.contains("Project:"), "{row}");
         assert!(row.ends_with("(1234567)"), "{row}");
         assert_eq!(
@@ -11157,14 +11500,26 @@ mod truncate_tests {
             "the version sits in the corner"
         );
 
-        // A narrow row keeps the project control and drops the version.
+        // A narrow row keeps the workspace & project controls and drops the version.
         let mut narrow = Terminal::new(TestBackend::new(120, 24)).unwrap();
         narrow.draw(|frame| render(frame, &mut app)).unwrap();
         let row: String = (0..120)
             .map(|x| narrow.backend().buffer()[(x, 0)].symbol())
             .collect();
+        assert!(row.contains("Workspaces"), "{row}");
         assert!(row.contains("Project: "), "{row}");
         assert!(!row.contains("v0.7.10-local"), "{row}");
+        assert!(
+            app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: Action::WorkspacePanelOpen,
+                    modal: false,
+                    ..
+                }
+            )),
+            "the workspace chip stays clickable on the top bar"
+        );
         assert!(
             app.clickable_regions
                 .iter()

@@ -653,6 +653,7 @@ impl AgentThread {
         id: usize,
         session: crate::session::Session,
         selection_root: Option<PathBuf>,
+        current_project_root: &Path,
     ) -> Self {
         let kind = session
             .backend_kind
@@ -661,9 +662,19 @@ impl AgentThread {
         agent.selection_root = selection_root;
         *agent.messages_mut() = session.messages.clone();
         agent.selected_acp_id = session.acp_agent_id.clone();
-        // An archived worktree no longer exists; resuming there would fail to
-        // spawn the agent, so fall back to the project root.
-        agent.member_dir = session.member_dir.clone().filter(|dir| dir.is_dir());
+        // Preserve cross-member directory ownership when restoring a shared
+        // workspace sidebar session from another member: sessions started in
+        // their own project root persist `member_dir = None` and record their
+        // directory in `project_root`. An archived worktree no longer exists,
+        // so fall back to the active project root when the directory is gone.
+        agent.member_dir = session
+            .member_dir
+            .as_ref()
+            .or(session.project_root.as_ref())
+            .filter(|dir| {
+                dir.is_dir() && !teshi_engine::workspace::path_matches(dir, current_project_root)
+            })
+            .cloned();
         agent.backend_selected = session.backend_kind.is_some();
         agent.chat = crate::chat_state::ChatState {
             queue: session.pending_messages.clone(),
@@ -731,20 +742,6 @@ impl AgentThread {
                     teshi_engine::workspace::workspace_for_path(&registry, project).cloned()
                 }),
         };
-        if let Some(saved) = self.saved_session.as_ref()
-            && let Some(owner) = saved.project_root.as_ref()
-        {
-            let same_project = teshi_engine::ProjectIdentity::new(owner)?
-                == teshi_engine::ProjectIdentity::new(project)?;
-            let same_workspace = resolved_workspace.as_ref().is_some_and(|workspace| {
-                saved.workspace_id.as_deref() == Some(workspace.id.as_str())
-                    || workspace.member_for_path(owner).is_some()
-            });
-            anyhow::ensure!(
-                same_project || same_workspace,
-                "Cannot checkpoint a session owned by another project"
-            );
-        }
         let mut messages = self.messages().to_vec();
         if !self.partial_response().is_empty() || !self.backend.partial_reasoning().is_empty() {
             messages.push(AiChatMessage {
@@ -776,6 +773,26 @@ impl AgentThread {
                         .map(|workspace| workspace.id.clone())
                 }
             });
+        let owner_root = self
+            .saved_session
+            .as_ref()
+            .and_then(|session| session.project_root.as_deref())
+            .or_else(|| self.saved_session.is_none().then_some(project));
+        // A session restored in the member it targets keeps `self.member_dir = None`
+        // while open there, even when its persisted `project_root` is another member.
+        // Persist the effective member directory relative to `owner_root` so a
+        // subsequent checkpoint never rewrites cross-member ownership back to `owner_root`.
+        let persisted_member_dir = match owner_root {
+            Some(owner) => {
+                let effective = self.member_dir.as_deref().unwrap_or(project);
+                if teshi_engine::workspace::path_matches(effective, owner) {
+                    None
+                } else {
+                    Some(effective.to_path_buf())
+                }
+            }
+            None => self.member_dir.clone(),
+        };
         let snapshot = serde_json::to_string(&(
             &messages,
             &self.chat.queue,
@@ -784,7 +801,7 @@ impl AgentThread {
             &acp_session_id,
             &model,
             project,
-            &self.member_dir,
+            &persisted_member_dir,
             &workspace_id,
             // A turn can finish without touching the transcript: the final
             // answer is already streamed in, only its mark is new.
@@ -798,6 +815,22 @@ impl AgentThread {
         ))?;
         if snapshot == self.last_session_snapshot {
             return Ok(());
+        }
+        if let Some(saved) = self.saved_session.as_ref()
+            && let Some(owner) = saved.project_root.as_ref()
+        {
+            let same_project = teshi_engine::ProjectIdentity::new(owner)
+                .ok()
+                .zip(teshi_engine::ProjectIdentity::new(project).ok())
+                .is_some_and(|(left, right)| left == right);
+            let same_workspace = resolved_workspace.as_ref().is_some_and(|workspace| {
+                saved.workspace_id.as_deref() == Some(workspace.id.as_str())
+                    || workspace.member_for_path(owner).is_some()
+            });
+            anyhow::ensure!(
+                same_project || same_workspace,
+                "Cannot checkpoint a session owned by another project"
+            );
         }
         let mut session = self
             .saved_session
@@ -815,7 +848,7 @@ impl AgentThread {
         session.backend_kind = Some(self.backend_kind());
         session.acp_agent_id = self.selected_acp_id.clone();
         session.acp_session_id = acp_session_id;
-        session.member_dir = self.member_dir.clone();
+        session.member_dir = persisted_member_dir;
         session.workspace_id = workspace_id;
         session.completed_answers = self.completed_answers.iter().copied().collect();
         session.generated_title = self.generated_title.clone();
@@ -2225,6 +2258,8 @@ pub struct App {
     pub project_switch: crate::project_context::ProjectSwitchState,
     /// Overlay opened by `/workspace`.
     pub workspace_panel: crate::workspace_panel::WorkspacePanelState,
+    /// Background `workspace.toml` member initializations currently running.
+    pub(crate) workspace_init_rx: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
 struct PreparedProjectContext {
@@ -3226,6 +3261,10 @@ impl App {
                     )
                     .to_string();
                 }
+                Action::OverlayInsert('w' | 'W') | Action::WorkspacePanelOpen => {
+                    self.project_switch.cancel();
+                    self.cmd_workspace(None)?;
+                }
                 _ => {}
             },
             SwitchOverlay::OpenPath { .. } => match action {
@@ -3315,6 +3354,13 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn has_unsaved_requirement_prompt(&self) -> bool {
+        matches!(
+            self.authoring_ui.overlay,
+            crate::authoring_tab::RequirementsOverlay::Unsaved { .. }
+        )
+    }
+
     fn workspace_panel_action(&mut self, action: Action) -> Result<()> {
         use crate::workspace_panel::WorkspacePanelView;
         match self.workspace_panel.view {
@@ -3329,9 +3375,18 @@ impl App {
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
                     self.confirm_workspace_browse()?;
                 }
-                Action::OverlayInsert('i' | 'I') => self.workspace_panel.inspect_selected(),
-                Action::OverlayInsert('r' | 'R') => self.workspace_panel.begin_rename(),
-                Action::OverlayInsert('d' | 'D') => self.workspace_panel.begin_delete(),
+                Action::OverlayInsert('n' | 'N') | Action::WorkspaceCreateBegin => {
+                    self.begin_workspace_create();
+                }
+                Action::OverlayInsert('i' | 'I') | Action::WorkspaceInspect => {
+                    self.workspace_panel.inspect_selected();
+                }
+                Action::OverlayInsert('r' | 'R') | Action::WorkspaceRenameBegin => {
+                    self.workspace_panel.begin_rename();
+                }
+                Action::OverlayInsert('d' | 'D') | Action::WorkspaceDeleteBegin => {
+                    self.workspace_panel.begin_delete();
+                }
                 Action::ClearInputState | Action::OverlayCancel => {
                     self.workspace_panel.close();
                     self.status = crate::i18n::t("status.workspace_panel_closed").to_string();
@@ -3348,13 +3403,100 @@ impl App {
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
                     self.confirm_workspace_detail()?;
                 }
-                Action::OverlayInsert('a' | 'A') => self.workspace_panel.begin_add_ref(),
-                Action::OverlayInsert('x' | 'X') => self.workspace_panel.begin_remove_ref(),
-                Action::OverlayInsert('r' | 'R') => self.workspace_panel.begin_rename(),
-                Action::OverlayInsert('d' | 'D') => self.workspace_panel.begin_delete(),
+                Action::OverlayInsert('m' | 'M') | Action::WorkspaceAttachMemberBegin => {
+                    self.workspace_panel.begin_add_member();
+                }
+                Action::OverlayInsert('a' | 'A') | Action::WorkspaceAddRefBegin => {
+                    self.workspace_panel.begin_add_ref();
+                }
+                Action::OverlayInsert('x' | 'X') => {
+                    use crate::workspace_panel::DetailRow;
+                    match self.workspace_panel.selected_detail_row() {
+                        Some(DetailRow::Reference { .. }) => {
+                            self.workspace_panel.begin_remove_ref();
+                        }
+                        Some(DetailRow::Member { .. }) => {
+                            if self
+                                .workspace_panel
+                                .detail_workspace()
+                                .is_some_and(|workspace| workspace.members.len() > 1)
+                            {
+                                self.workspace_panel.begin_archive_member();
+                            } else {
+                                self.set_workspace_form_error(
+                                    crate::i18n::t("status.workspace_archive_last_member")
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Action::WorkspaceArchiveMemberBegin => {
+                    use crate::workspace_panel::DetailRow;
+                    if matches!(
+                        self.workspace_panel.selected_detail_row(),
+                        Some(DetailRow::Member { .. })
+                    ) {
+                        if self
+                            .workspace_panel
+                            .detail_workspace()
+                            .is_some_and(|workspace| workspace.members.len() > 1)
+                        {
+                            self.workspace_panel.begin_archive_member();
+                        } else {
+                            self.set_workspace_form_error(
+                                crate::i18n::t("status.workspace_archive_last_member").to_string(),
+                            );
+                        }
+                    } else {
+                        self.set_workspace_form_error(
+                            crate::i18n::t("status.workspace_select_member_to_archive").to_string(),
+                        );
+                    }
+                }
+                Action::WorkspaceRemoveRefBegin => {
+                    if self
+                        .workspace_panel
+                        .selected_detail_row()
+                        .is_some_and(|row| row.is_reference())
+                    {
+                        self.workspace_panel.begin_remove_ref();
+                    } else {
+                        self.set_workspace_form_error(
+                            crate::i18n::t("status.workspace_select_ref_to_remove").to_string(),
+                        );
+                    }
+                }
+                Action::OverlayInsert('r' | 'R') | Action::WorkspaceRenameBegin => {
+                    self.workspace_panel.begin_rename();
+                }
+                Action::OverlayInsert('d' | 'D') | Action::WorkspaceDeleteBegin => {
+                    self.workspace_panel.begin_delete();
+                }
                 Action::ClearInputState | Action::OverlayCancel => {
                     self.workspace_panel.back_to_browse();
                 }
+                _ => {}
+            },
+            WorkspacePanelView::Create => match action {
+                Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
+                Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
+                Action::NextTab | Action::PrevTab => self.workspace_panel.focus_next_field(),
+                Action::WorkspaceFocusField(index) => self.workspace_panel.focus_field(index),
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.apply_workspace_create()?;
+                }
+                Action::ClearInputState | Action::OverlayCancel => self.cancel_workspace_form(),
+                _ => {}
+            },
+            WorkspacePanelView::AddMember => match action {
+                Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
+                Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.apply_workspace_add_member()?;
+                }
+                Action::ClearInputState | Action::OverlayCancel => self.cancel_workspace_form(),
                 _ => {}
             },
             WorkspacePanelView::Rename => match action {
@@ -3370,6 +3512,7 @@ impl App {
                 Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
                 Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
                 Action::NextTab | Action::PrevTab => self.workspace_panel.focus_next_field(),
+                Action::WorkspaceFocusField(index) => self.workspace_panel.focus_field(index),
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
                     self.apply_workspace_add_ref()?;
                 }
@@ -3400,6 +3543,18 @@ impl App {
                 }
                 _ => {}
             },
+            WorkspacePanelView::ConfirmArchiveMember => match action {
+                Action::OverlayConfirm
+                | Action::Enter
+                | Action::AiSendMessage
+                | Action::OverlayInsert('y' | 'Y') => self.apply_workspace_archive_member()?,
+                Action::ClearInputState
+                | Action::OverlayCancel
+                | Action::OverlayInsert('n' | 'N') => {
+                    self.cancel_workspace_form();
+                }
+                _ => {}
+            },
         }
         self.set_status_message(self.status.clone());
         Ok(())
@@ -3407,12 +3562,181 @@ impl App {
 
     fn cancel_workspace_form(&mut self) {
         use crate::workspace_panel::WorkspacePanelView;
+        self.workspace_panel.form_error = None;
+        self.workspace_panel.clear_action_targets();
         if self.workspace_panel.detail_id.is_some() {
             self.workspace_panel.view = WorkspacePanelView::Detail;
         } else {
             self.workspace_panel.view = WorkspacePanelView::Browse;
         }
         self.workspace_panel.clamp_selection();
+    }
+
+    fn begin_workspace_create(&mut self) {
+        if self.workspace_panel.current_id.is_none() {
+            let dir = self.project.root_dir.display().to_string();
+            let default_name = self
+                .project
+                .root_dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            self.workspace_panel.begin_create(&default_name, &dir);
+        } else {
+            self.workspace_panel.begin_create("", "");
+        }
+    }
+
+    fn set_workspace_form_error(&mut self, msg: String) {
+        self.workspace_panel.form_error = Some(msg.clone());
+        self.status = msg;
+    }
+
+    fn apply_workspace_create(&mut self) -> Result<()> {
+        let name = self.workspace_panel.create_name.text().trim().to_string();
+        if name.is_empty() {
+            self.set_workspace_form_error(
+                crate::i18n::t("status.workspace_name_cannot_be_empty").to_string(),
+            );
+            return Ok(());
+        }
+        let dir = self.workspace_panel.create_dir.text().trim().to_string();
+        if dir.is_empty() {
+            self.set_workspace_form_error(
+                crate::i18n::t("status.workspace_dir_cannot_be_empty").to_string(),
+            );
+            return Ok(());
+        }
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+        match teshi_engine::workspace::create_workspace(&root, &name, &[PathBuf::from(&dir)]) {
+            Ok(created) => {
+                self.invalidate_workspace_caches();
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_created"),
+                    &[("name", created.name.as_str())],
+                );
+                self.workspace_panel.form_error = None;
+                self.workspace_panel.detail_id = Some(created.id);
+                self.workspace_panel.view = crate::workspace_panel::WorkspacePanelView::Detail;
+                self.workspace_panel.selection = 0;
+                self.refresh_workspace_panel();
+            }
+            Err(error) => {
+                let msg = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_create_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.set_workspace_form_error(msg);
+                self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_add_member(&mut self) -> Result<()> {
+        let Some(workspace) = self.workspace_panel.detail_workspace().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let dir = self.workspace_panel.member_path.text().trim().to_string();
+        if dir.is_empty() {
+            self.set_workspace_form_error(
+                crate::i18n::t("status.workspace_dir_cannot_be_empty").to_string(),
+            );
+            return Ok(());
+        }
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+        match teshi_engine::workspace::attach_member(&root, Some(&workspace.id), Path::new(&dir)) {
+            Ok(updated) => {
+                let config_result =
+                    teshi_engine::workspace::config::load_config(&root, &updated.id);
+                self.invalidate_workspace_caches();
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+                match config_result {
+                    Ok(config) if config.include.is_empty() && config.setup.is_empty() => {
+                        self.status = crate::i18n::t("status.workspace_member_added").to_string();
+                    }
+                    Ok(config) => {
+                        let source = updated.members.first().map(|member| member.path.clone());
+                        let member = updated
+                            .member_for_path(Path::new(&dir))
+                            .map(|member| member.path.clone());
+                        if let (Some(source_path), Some(member_path)) = (source, member) {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let outcome = teshi_engine::workspace::config::initialize_member(
+                                    &source_path,
+                                    &member_path,
+                                    &config,
+                                )
+                                .map(|_| ())
+                                .map_err(|error| error.to_string());
+                                let _ = tx.send(outcome);
+                            });
+                            self.workspace_init_rx.push(rx);
+                            self.status =
+                                crate::i18n::t("status.workspace_member_initializing").to_string();
+                        } else {
+                            self.status =
+                                crate::i18n::t("status.workspace_member_added").to_string();
+                        }
+                    }
+                    Err(error) => {
+                        let msg = crate::i18n::fill(
+                            crate::i18n::t("status.workspace_member_init_failed"),
+                            &[("error", &crate::i18n::arg(&error))],
+                        );
+                        self.set_workspace_form_error(msg);
+                    }
+                }
+            }
+            Err(error) => {
+                let msg = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_member_add_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.set_workspace_form_error(msg);
+                self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    /// Poll background `workspace.toml` member initialization jobs.
+    pub fn poll_workspace_init(&mut self) {
+        if self.workspace_init_rx.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.workspace_init_rx.len());
+        for rx in std::mem::take(&mut self.workspace_init_rx) {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.status = crate::i18n::t("status.workspace_member_init_done").to_string();
+                    self.set_status_message(self.status.clone());
+                }
+                Ok(Err(error)) => {
+                    let msg = crate::i18n::fill(
+                        crate::i18n::t("status.workspace_member_init_failed"),
+                        &[("error", &error)],
+                    );
+                    if self.workspace_panel.is_active() {
+                        self.set_workspace_form_error(msg.clone());
+                    } else {
+                        self.status = msg.clone();
+                    }
+                    self.set_status_message(msg);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => remaining.push(rx),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        self.workspace_init_rx = remaining;
     }
 
     fn invalidate_workspace_caches(&mut self) {
@@ -3436,7 +3760,7 @@ impl App {
 
     fn confirm_workspace_browse(&mut self) -> Result<()> {
         let Some(workspace) = self.workspace_panel.selected_workspace().cloned() else {
-            self.status = crate::i18n::t("status.workspace_panel_empty").to_string();
+            self.begin_workspace_create();
             return Ok(());
         };
         match teshi_engine::workspace::launch_dir(&workspace) {
@@ -3445,10 +3769,11 @@ impl App {
                 self.request_project_switch(path)
             }
             Err(error) => {
-                self.status = crate::i18n::fill(
+                let msg = crate::i18n::fill(
                     crate::i18n::t("status.workspace_open_failed"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                self.set_workspace_form_error(msg);
                 Ok(())
             }
         }
@@ -3469,13 +3794,14 @@ impl App {
                     } else {
                         "status.workspace_member_missing"
                     };
-                    self.status = crate::i18n::fill(
+                    let msg = crate::i18n::fill(
                         crate::i18n::t(key),
                         &[
                             ("name", workspace.name.as_str()),
                             ("path", &member.path.display().to_string()),
                         ],
                     );
+                    self.set_workspace_form_error(msg);
                     return Ok(());
                 }
                 let path = workspace.members[index].path.clone();
@@ -3483,7 +3809,9 @@ impl App {
                 self.request_project_switch(path)
             }
             Some(DetailRow::Reference { .. }) => {
-                self.status = crate::i18n::t("status.workspace_ref_is_context_only").to_string();
+                self.set_workspace_form_error(
+                    crate::i18n::t("status.workspace_ref_is_context_only").to_string(),
+                );
                 Ok(())
             }
             None => Ok(()),
@@ -3497,7 +3825,9 @@ impl App {
         };
         let name = self.workspace_panel.rename.text().trim().to_string();
         if name.is_empty() {
-            self.status = crate::i18n::t("status.workspace_name_cannot_be_empty").to_string();
+            self.set_workspace_form_error(
+                crate::i18n::t("status.workspace_name_cannot_be_empty").to_string(),
+            );
             return Ok(());
         }
         let Some(root) = self.workspace_root_or_status() else {
@@ -3519,10 +3849,11 @@ impl App {
                 self.refresh_workspace_panel();
             }
             Err(error) => {
-                self.status = crate::i18n::fill(
+                let msg = crate::i18n::fill(
                     crate::i18n::t("status.workspace_rename_failed"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                self.set_workspace_form_error(msg);
                 self.refresh_workspace_panel();
             }
         }
@@ -3536,7 +3867,9 @@ impl App {
         };
         let path = self.workspace_panel.add_path.text().trim().to_string();
         if path.is_empty() {
-            self.status = crate::i18n::t("status.workspace_ref_path_cannot_be_empty").to_string();
+            self.set_workspace_form_error(
+                crate::i18n::t("status.workspace_ref_path_cannot_be_empty").to_string(),
+            );
             return Ok(());
         }
         let label = self.workspace_panel.add_label.text().trim().to_owned();
@@ -3558,14 +3891,94 @@ impl App {
                 self.refresh_workspace_panel();
             }
             Err(error) => {
-                self.status = crate::i18n::fill(
+                let msg = crate::i18n::fill(
                     crate::i18n::t("status.workspace_ref_add_failed"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                self.set_workspace_form_error(msg);
                 self.refresh_workspace_panel();
             }
         }
         Ok(())
+    }
+
+    /// Drops cross-member conversations that no longer belong to the active
+    /// project/workspace scope and rebinds/shuts down any thread pointing at a
+    /// removed or deleted member directory.
+    fn reconcile_agents_after_workspace_change(&mut self, removed_member_dir: Option<&Path>) {
+        let current_root = self.project.root_dir.clone();
+        let active_identity = teshi_engine::ProjectIdentity::new(&current_root).ok();
+        let active_workspace = self.sidebar_workspace();
+        let dir_in_scope = |dir: &Path| -> bool {
+            if removed_member_dir
+                .is_some_and(|removed| teshi_engine::workspace::path_matches(dir, removed))
+            {
+                return false;
+            }
+            if !dir.is_dir() {
+                return false;
+            }
+            if teshi_engine::workspace::path_matches(dir, &current_root) {
+                return true;
+            }
+            active_workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.member_for_path(dir).is_some())
+        };
+
+        let mut kept = Vec::with_capacity(self.agents.len());
+        let mut new_selected: Option<usize> = None;
+        let old_selected = self.selected_agent;
+        for (idx, agent) in self.agents.drain(..).enumerate() {
+            let foreign_saved = agent.saved_session.as_ref().is_some_and(|saved| {
+                saved.project_root.is_some()
+                    && !Self::session_belongs_to_scope(
+                        saved,
+                        active_identity.as_ref(),
+                        active_workspace.as_ref(),
+                    )
+            });
+            let foreign_pending_acp = agent.saved_session.is_none()
+                && agent.messages().is_empty()
+                && agent.pending_acp_session_id.is_some()
+                && agent
+                    .member_dir
+                    .as_deref()
+                    .is_some_and(|dir| !dir_in_scope(dir));
+            if foreign_saved || foreign_pending_acp {
+                self.closed_agent_backends
+                    .extend(agent.into_live_backends());
+                continue;
+            }
+            if idx == old_selected {
+                new_selected = Some(kept.len());
+            }
+            kept.push(agent);
+        }
+
+        if kept.is_empty() {
+            let id = self.next_agent_id;
+            self.next_agent_id += 1;
+            let mut blank = AgentThread::new(id, &format!("Agent {}", id + 1));
+            blank.selection_root = Some(self.project.root_dir.clone());
+            kept.push(blank);
+            new_selected = Some(0);
+        }
+        self.agents = kept;
+        self.selected_agent = new_selected
+            .unwrap_or_else(|| self.selected_agent.min(self.agents.len().saturating_sub(1)));
+
+        for idx in 0..self.agents.len() {
+            let needs_rebind = self.agents[idx]
+                .member_dir
+                .as_deref()
+                .is_some_and(|dir| !dir_in_scope(dir));
+            if needs_rebind {
+                self.bind_agent_member(idx, None);
+            }
+        }
+        self.ai_sidebar_follow_selection = true;
+        self.save_sidebar_workspace(true);
     }
 
     fn apply_workspace_delete(&mut self) -> Result<()> {
@@ -3576,6 +3989,9 @@ impl App {
         let Some(root) = self.workspace_root_or_status() else {
             return Ok(());
         };
+        // Checkpoint cross-member conversations while the workspace still
+        // exists in the registry, then drop out-of-scope threads afterward.
+        let _ = self.save_sessions(true);
         match teshi_engine::workspace::delete_workspace(
             &root,
             &workspace.id,
@@ -3583,38 +3999,191 @@ impl App {
         ) {
             Ok(deleted) => {
                 self.invalidate_workspace_caches();
+                self.reconcile_agents_after_workspace_change(None);
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.workspace_deleted"),
                     &[("name", deleted.name.as_str())],
                 );
+                self.set_status_message(self.status.clone());
                 self.workspace_panel.detail_id = None;
+                self.workspace_panel.clear_action_targets();
                 self.workspace_panel.view = crate::workspace_panel::WorkspacePanelView::Browse;
                 self.refresh_workspace_panel();
             }
             Err(error) => {
-                self.status = crate::i18n::fill(
+                let msg = crate::i18n::fill(
                     crate::i18n::t("status.workspace_delete_failed"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
                 self.cancel_workspace_form();
                 self.refresh_workspace_panel();
+                self.set_workspace_form_error(msg);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_workspace_archive_member(&mut self) -> Result<()> {
+        let Some(workspace) = self.workspace_panel.detail_workspace().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let Some(member) = self.workspace_panel.pending_archive_member().cloned() else {
+            self.cancel_workspace_form();
+            return Ok(());
+        };
+        let Some(root) = self.workspace_root_or_status() else {
+            return Ok(());
+        };
+
+        let archiving_current =
+            teshi_engine::workspace::path_matches(&self.project.root_dir, &member.path);
+        let is_linked_worktree =
+            teshi_engine::workspace::worktree::linked_worktree_common_dir(&member.path).is_some();
+
+        if archiving_current && is_linked_worktree {
+            if self.dirty || !self.project_dirty_objects().is_empty() || self.project_tasks_busy() {
+                self.set_workspace_form_error(
+                    crate::i18n::t("status.workspace_archive_active_worktree_dirty_or_busy")
+                        .to_string(),
+                );
+                return Ok(());
+            }
+            let Some(next_dir) = workspace
+                .members
+                .iter()
+                .find(|candidate| candidate.name != member.name && candidate.path.is_dir())
+                .map(|candidate| candidate.path.clone())
+            else {
+                self.set_workspace_form_error(
+                    crate::i18n::t("status.workspace_archive_active_worktree_no_fallback")
+                        .to_string(),
+                );
+                return Ok(());
+            };
+            // Switch off the active worktree BEFORE deleting it from disk so
+            // open handles/agents are released and a cancelled or async switch
+            // can never strand the TUI in a deleted directory.
+            self.workspace_panel.close();
+            self.request_project_switch(next_dir)?;
+            if teshi_engine::workspace::path_matches(&self.project.root_dir, &member.path) {
+                return Ok(());
+            }
+            match teshi_engine::workspace::archive_member(
+                &root,
+                Some(&workspace.id),
+                &member.name,
+                false,
+            ) {
+                Ok(report) => {
+                    self.invalidate_workspace_caches();
+                    self.reconcile_agents_after_workspace_change(Some(&report.member.path));
+                    let key = if report.target_dir_cleared {
+                        "status.workspace_member_archived_target_cleared"
+                    } else if report.worktree_removed {
+                        "status.workspace_member_archived_worktree"
+                    } else {
+                        "status.workspace_member_archived"
+                    };
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t(key),
+                        &[("name", report.member.name.as_str())],
+                    );
+                    self.set_status_message(self.status.clone());
+                }
+                Err(error) => {
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("status.workspace_member_archive_failed"),
+                        &[("error", &crate::i18n::arg(&error))],
+                    );
+                    self.set_status_message(self.status.clone());
+                }
+            }
+            return Ok(());
+        }
+
+        if is_linked_worktree {
+            let member_busy = self.agents.iter().any(|agent| {
+                agent.is_working()
+                    && agent
+                        .member_dir
+                        .as_deref()
+                        .is_some_and(|dir| teshi_engine::workspace::path_matches(dir, &member.path))
+            });
+            if member_busy {
+                let msg = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_archive_member_agent_busy"),
+                    &[("name", member.name.as_str())],
+                );
+                self.set_workspace_form_error(msg);
+                return Ok(());
+            }
+        }
+
+        // Checkpoint sessions before mutating workspace membership.
+        let _ = self.save_sessions(true);
+        if is_linked_worktree {
+            // Release idle backends spawned inside the sibling worktree before
+            // `git worktree remove` deletes its directory.
+            for idx in 0..self.agents.len() {
+                if self.agents[idx]
+                    .member_dir
+                    .as_deref()
+                    .is_some_and(|dir| teshi_engine::workspace::path_matches(dir, &member.path))
+                    && self.agents[idx].backend.is_connected()
+                {
+                    let kind = self.agents[idx].backend.kind();
+                    self.agents[idx].replace_backend(kind);
+                }
+            }
+        }
+
+        match teshi_engine::workspace::archive_member(
+            &root,
+            Some(&workspace.id),
+            &member.name,
+            false,
+        ) {
+            Ok(report) => {
+                self.invalidate_workspace_caches();
+                self.reconcile_agents_after_workspace_change(Some(&report.member.path));
+                let key = if report.target_dir_cleared {
+                    "status.workspace_member_archived_target_cleared"
+                } else if report.worktree_removed {
+                    "status.workspace_member_archived_worktree"
+                } else {
+                    "status.workspace_member_archived"
+                };
+                self.status = crate::i18n::fill(
+                    crate::i18n::t(key),
+                    &[("name", report.member.name.as_str())],
+                );
+                self.set_status_message(self.status.clone());
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+            }
+            Err(error) => {
+                let msg = crate::i18n::fill(
+                    crate::i18n::t("status.workspace_member_archive_failed"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.cancel_workspace_form();
+                self.refresh_workspace_panel();
+                self.set_workspace_form_error(msg);
             }
         }
         Ok(())
     }
 
     fn apply_workspace_remove_ref(&mut self) -> Result<()> {
-        use crate::workspace_panel::DetailRow;
         let Some(workspace) = self.workspace_panel.detail_workspace().cloned() else {
             self.cancel_workspace_form();
             return Ok(());
         };
-        let Some(DetailRow::Reference { index, .. }) = self.workspace_panel.selected_detail_row()
-        else {
+        let Some(reference) = self.workspace_panel.pending_remove_ref().cloned() else {
             self.cancel_workspace_form();
             return Ok(());
         };
-        let reference = &workspace.reference_dirs[index];
         let Some(root) = self.workspace_root_or_status() else {
             return Ok(());
         };
@@ -3631,12 +4200,13 @@ impl App {
                 self.refresh_workspace_panel();
             }
             Err(error) => {
-                self.status = crate::i18n::fill(
+                let msg = crate::i18n::fill(
                     crate::i18n::t("status.workspace_ref_remove_failed"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
                 self.cancel_workspace_form();
                 self.refresh_workspace_panel();
+                self.set_workspace_form_error(msg);
             }
         }
         Ok(())
@@ -4262,6 +4832,7 @@ impl App {
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
             workspace_panel: Default::default(),
+            workspace_init_rx: Vec::new(),
         };
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
@@ -4543,6 +5114,7 @@ impl App {
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
             workspace_panel: Default::default(),
+            workspace_init_rx: Vec::new(),
         };
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
@@ -4801,6 +5373,7 @@ impl App {
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
             workspace_panel: Default::default(),
+            workspace_init_rx: Vec::new(),
         };
         app.authoring_ui
             .set_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
@@ -5437,8 +6010,10 @@ impl App {
                 label: option.label.clone(),
                 kind: option.kind.clone(),
             }];
+            // Honor any explicitly highlighted allowing choice (including
+            // `allow_always`), while still rejecting deny/cancel/negated items.
             if let Ok(teshi_acp::PermissionDecision::Selected { option_id }) =
-                teshi_acp::PermissionPolicy::Auto.choose(&single)
+                teshi_acp::PermissionPolicy::Bypass.choose(&single)
             {
                 return Some(option_id);
             }
@@ -6360,7 +6935,7 @@ impl App {
                 pending_acp_tabs.push(crate::session::PendingAcpWorkspaceTab {
                     acp_agent_id: agent.selected_acp_id.clone(),
                     acp_session_id,
-                    member_dir: agent.member_dir.clone(),
+                    member_dir: Some(self.agent_dir(idx).to_path_buf()),
                     agent_title: agent.agent_title.clone(),
                     custom_title: agent.custom_title.clone(),
                     settled: agent.settled,
@@ -6449,6 +7024,7 @@ impl App {
                 id,
                 session,
                 selection_root.clone(),
+                &self.project.root_dir,
             ));
         }
 
@@ -6463,7 +7039,14 @@ impl App {
             thread.selection_root = selection_root.clone();
             thread.selected_acp_id = pending.acp_agent_id.clone();
             thread.pending_acp_session_id = Some(pending.acp_session_id.clone());
-            thread.member_dir = pending.member_dir.clone().filter(|dir| dir.is_dir());
+            thread.member_dir = pending
+                .member_dir
+                .as_ref()
+                .filter(|dir| {
+                    dir.is_dir()
+                        && !teshi_engine::workspace::path_matches(dir, &self.project.root_dir)
+                })
+                .cloned();
             thread.backend_selected = true;
             thread.agent_title = pending.agent_title.clone();
             thread.custom_title = pending.custom_title.clone();
@@ -6526,13 +7109,18 @@ impl App {
             && self.agents[0].chat.queue.is_empty()
             && !self.agents[0].is_working();
         if replace_blank {
-            self.agents[0] = AgentThread::from_saved_session(0, session, selection_root);
+            self.agents[0] =
+                AgentThread::from_saved_session(0, session, selection_root, &self.project.root_dir);
             self.selected_agent = 0;
         } else {
             let id = self.next_agent_id;
             self.next_agent_id += 1;
-            self.agents
-                .push(AgentThread::from_saved_session(id, session, selection_root));
+            self.agents.push(AgentThread::from_saved_session(
+                id,
+                session,
+                selection_root,
+                &self.project.root_dir,
+            ));
             self.selected_agent = self.agents.len() - 1;
         }
         if settled {
@@ -7732,6 +8320,7 @@ impl App {
         let project = self.project.root_dir.clone();
         let model = self.active_model_label.clone();
         let active_workspace = self.sidebar_workspace();
+        let mut first_error: Option<anyhow::Error> = None;
         for agent in &mut self.agents {
             if !force
                 && agent
@@ -7740,15 +8329,23 @@ impl App {
             {
                 continue;
             }
-            agent.save_session_to_with_workspace(
+            let result = agent.save_session_to_with_workspace(
                 &root,
                 &project,
                 model.clone(),
                 Some(active_workspace.as_ref()),
-            )?;
+            );
             agent.last_session_save = Some(std::time::Instant::now());
+            if let Err(error) = result
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
         }
         self.save_sidebar_workspace(force);
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -10222,7 +10819,12 @@ impl App {
                 } => (name.clone(), text.clone()),
                 _ => unreachable!(),
             };
-            let full_path = self.project.root_dir.join(&file_name);
+            let full_path =
+                crate::agent::validate_relative_feature_path(&self.project.root_dir, &file_name)?;
+            if let Some(parent) = full_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create directory {}", parent.display()))?;
+            }
             std::fs::write(&full_path, &text)
                 .with_context(|| format!("failed to create {}", full_path.display()))?;
             let feature = gherkin::parse_feature(&text, full_path.clone());
@@ -13105,13 +13707,16 @@ impl App {
         ) {
             return self.project_switch_action(action);
         }
-        if self.workspace_panel.is_active() && !matches!(action, Action::Quit) {
-            return self.workspace_panel_action(action);
-        }
         if let crate::authoring_tab::RequirementsOverlay::Unsaved { pending } =
             self.authoring_ui.overlay.clone()
         {
             return self.resolve_unsaved_requirement(action, pending);
+        }
+        if self.workspace_panel.is_active()
+            && !self.quit_pending_confirm
+            && !matches!(action, Action::Quit)
+        {
+            return self.workspace_panel_action(action);
         }
         // The `:` prompt owns its keys unless a prompt that edits files or asks
         // for a decision is open, so those keep their input and the buffered
@@ -15769,6 +16374,7 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AiOpenAgentSelector => self.execute_slash_command("agent")?,
+            Action::WorkspacePanelOpen => self.cmd_workspace(None)?,
             Action::WorkspaceNextMember => self.bind_agent_to_next_workspace_member()?,
             Action::AiToggleTurn(start) => {
                 self.agent_mut().chat.revision += 1;
@@ -16054,12 +16660,14 @@ impl App {
                     let root = crate::session::Session::storage_dir();
                     let model = self.active_model_label.clone();
                     let active_workspace = self.sidebar_workspace();
-                    self.agents[self.selected_agent].save_session_to_with_workspace(
-                        &root,
-                        &self.project.root_dir,
-                        model,
-                        Some(active_workspace.as_ref()),
-                    )?;
+                    let save_error = self.agents[self.selected_agent]
+                        .save_session_to_with_workspace(
+                            &root,
+                            &self.project.root_dir,
+                            model,
+                            Some(active_workspace.as_ref()),
+                        )
+                        .err();
                     let closed = self.agents.remove(self.selected_agent);
                     let name = closed.title.clone();
                     self.closed_agent_backends
@@ -16069,7 +16677,15 @@ impl App {
                     }
                     self.ai_sidebar_follow_selection = true;
                     self.save_sidebar_workspace(true);
-                    self.status = crate::i18n::fill(crate::i18n::t("status.closed"), &[("name", &crate::i18n::arg(&name))]);
+                    self.status = if let Some(error) = save_error {
+                        format!("Closed {name} (checkpoint skipped: {error})")
+                    } else {
+                        crate::i18n::fill(
+                            crate::i18n::t("status.closed"),
+                            &[("name", &crate::i18n::arg(&name))],
+                        )
+                    };
+                    self.set_status_message(self.status.clone());
                     if self.ai_input_focused {
                         self.focus_ai_input();
                     }
@@ -16299,7 +16915,17 @@ impl App {
             | Action::HelpPanelClose
             | Action::HelpSelectTopic(_)
             | Action::HelpCycleLanguage
-            | Action::CommandLineAutocomplete => {}
+            | Action::CommandLineAutocomplete
+            // Workspace overlay actions are handled in `workspace_panel_action`.
+            | Action::WorkspaceCreateBegin
+            | Action::WorkspaceInspect
+            | Action::WorkspaceAttachMemberBegin
+            | Action::WorkspaceArchiveMemberBegin
+            | Action::WorkspaceAddRefBegin
+            | Action::WorkspaceRemoveRefBegin
+            | Action::WorkspaceRenameBegin
+            | Action::WorkspaceDeleteBegin
+            | Action::WorkspaceFocusField(_) => {}
         }
         self.clamp_cursor();
         Ok(())
@@ -16490,6 +17116,7 @@ impl App {
         "models",
         "sessions",
         "project",
+        "workspace",
         "agents",
         "explore",
         "mindmap",
@@ -16579,6 +17206,11 @@ impl App {
             "model" | "models" => self.handle_action(Action::ModelPanelOpen)?,
             "session" | "sessions" => self.handle_action(Action::SessionPanelOpen)?,
             "proj" | "project" => self.cmd_project(None)?,
+            "ws" | "workspace" | "workspaces" => self.cmd_workspace(None)?,
+            cmd if cmd.starts_with("workspace ") || cmd.starts_with("ws ") => {
+                let arg = cmd.split_once(' ').map(|(_, rest)| rest);
+                self.cmd_workspace(arg)?;
+            }
             "agent" | "agents" => self.handle_action(Action::AiOpenAgentSelector)?,
             "explore" | "1" => self.select_tab(MainTab::Explore),
             "mindmap" | "map" | "2" => self.select_tab(MainTab::MindMap),
@@ -18917,20 +19549,43 @@ impl App {
             }
             return Ok(());
         }
-        if self.workspace_panel.is_active() {
+        if self.workspace_panel.is_active() && !self.quit_pending_confirm {
             let pos = ratatui::layout::Position::new(col, row);
-            if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-                if let Some(region) = self.hit_test(&pos).cloned()
-                    && (matches!(
-                        region,
-                        ClickableRegion::ActionButton { modal: true, .. }
-                            | ClickableRegion::WorkspacePanelRow { .. }
-                    ))
-                {
-                    self.handle_region_click(&region, &pos)?;
-                } else if self.modal_card_rect.is_some_and(|card| !card.contains(pos)) {
-                    self.workspace_panel.close();
+            match kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(region) = self.hit_test(&pos).cloned()
+                        && (matches!(
+                            region,
+                            ClickableRegion::ActionButton { modal: true, .. }
+                                | ClickableRegion::WorkspacePanelRow { .. }
+                        ))
+                    {
+                        self.handle_region_click(&region, &pos)?;
+                    } else if !self.workspace_panel.is_confirmation()
+                        && self.modal_card_rect.is_some_and(|card| !card.contains(pos))
+                    {
+                        self.handle_action(Action::OverlayCancel)?;
+                    }
                 }
+                MouseEventKind::ScrollUp => {
+                    if matches!(
+                        self.workspace_panel.view,
+                        crate::workspace_panel::WorkspacePanelView::Browse
+                            | crate::workspace_panel::WorkspacePanelView::Detail
+                    ) {
+                        self.workspace_panel.move_selection(-1);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if matches!(
+                        self.workspace_panel.view,
+                        crate::workspace_panel::WorkspacePanelView::Browse
+                            | crate::workspace_panel::WorkspacePanelView::Detail
+                    ) {
+                        self.workspace_panel.move_selection(1);
+                    }
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -22695,7 +23350,8 @@ impl App {
         let id = self.agent().id;
         let selection_root = self.agent().selection_root.clone();
         self.active_model_label = session.model_label.clone();
-        let restored = AgentThread::from_saved_session(id, session, selection_root);
+        let restored =
+            AgentThread::from_saved_session(id, session, selection_root, &self.project.root_dir);
         let settled = restored.settled;
         *self.agent_mut() = restored;
         if settled {
@@ -24107,6 +24763,320 @@ mod tests {
         });
     }
 
+    fn action_button_rect(app: &App, target: &Action, modal_only: bool) -> ratatui::layout::Rect {
+        app.clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action,
+                    modal,
+                } if action == target && *modal == modal_only => Some(*rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing button for {target:?} (modal={modal_only})"))
+    }
+
+    fn click_action_button(app: &mut App, target: &Action, modal_only: bool) {
+        let rect = action_button_rect(app, target, modal_only);
+        app.handle_mouse_event(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            rect.x + rect.width / 2,
+            rect.y + rect.height / 2,
+            crossterm::event::KeyModifiers::NONE,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn topbar_workspace_button_opens_overlay_across_tabs_and_badge_switches_member() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            let sibling = tempdir().unwrap();
+            let workspace = teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                &[project.path().to_path_buf(), sibling.path().to_path_buf()],
+            )
+            .unwrap();
+
+            // Global top-bar workspace chip works on Explore as well as AI.
+            app.active_tab = MainTab::Explore;
+            render_test_app(&mut app, 120);
+            let explore_ws_rect = action_button_rect(&app, &Action::WorkspacePanelOpen, false);
+            assert_eq!(
+                explore_ws_rect.y, 0,
+                "workspace chip sits on the top tab bar"
+            );
+            click_action_button(&mut app, &Action::WorkspacePanelOpen, false);
+            assert!(app.workspace_panel.is_active());
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Detail
+            );
+
+            // Closing and switching to AI keeps the top-bar chip clickable while
+            // the composer top-left badge still cycles member binding.
+            app.workspace_panel.close();
+            app.active_tab = MainTab::Ai;
+            render_test_app(&mut app, 120);
+            let ai_ws_rect = action_button_rect(&app, &Action::WorkspacePanelOpen, false);
+            assert_eq!(
+                ai_ws_rect.y, 0,
+                "workspace chip stays on the top tab bar in AI"
+            );
+            click_action_button(&mut app, &Action::WorkspaceNextMember, false);
+            assert_eq!(
+                app.agent().member_dir.as_deref(),
+                Some(workspace.members[1].path.as_path()),
+                "clicking the composer top-left badge should switch member without being swallowed by ChatInput"
+            );
+        });
+    }
+
+    #[test]
+    fn workspace_panel_creates_workspace_attaches_member_and_renders_clickable_buttons() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            render_test_app(&mut app, 120);
+
+            // Open from the composer border button when no workspaces exist yet.
+            click_action_button(&mut app, &Action::WorkspacePanelOpen, false);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Browse
+            );
+
+            // Empty Browse exposes New + Close buttons; clicking New opens Create form pre-filled.
+            render_test_app(&mut app, 120);
+            click_action_button(&mut app, &Action::WorkspaceCreateBegin, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Create
+            );
+            assert_eq!(
+                app.workspace_panel.create_dir.text(),
+                app.project.root_dir.display().to_string()
+            );
+
+            // Replace name and submit via modal Confirm button.
+            app.workspace_panel.create_name = crate::authoring_tab::LineInput::new("alpha-ws");
+            render_test_app(&mut app, 120);
+            click_action_button(&mut app, &Action::OverlayConfirm, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Detail
+            );
+            assert_eq!(
+                teshi_engine::workspace::load_registry(registry)
+                    .unwrap()
+                    .workspaces
+                    .len(),
+                1
+            );
+
+            // Detail renders clickable buttons on one dense row; click +Member to attach a second dir.
+            render_test_app(&mut app, 120);
+            let detail_actions = [
+                Action::OverlayConfirm,
+                Action::WorkspaceAttachMemberBegin,
+                Action::WorkspaceAddRefBegin,
+                Action::WorkspaceRenameBegin,
+                Action::WorkspaceDeleteBegin,
+                Action::OverlayCancel,
+            ];
+            let first_y = action_button_rect(&app, &detail_actions[0], true).y;
+            for act in &detail_actions {
+                let rect = action_button_rect(&app, act, true);
+                assert_eq!(rect.y, first_y, "{act:?} should share one button row");
+            }
+            click_action_button(&mut app, &Action::WorkspaceAttachMemberBegin, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::AddMember
+            );
+
+            let second_member = tempdir().unwrap();
+            app.workspace_panel.member_path =
+                crate::authoring_tab::LineInput::new(second_member.path().display().to_string());
+            render_test_app(&mut app, 120);
+            click_action_button(&mut app, &Action::OverlayConfirm, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Detail
+            );
+            assert_eq!(
+                app.workspace_panel
+                    .detail_workspace()
+                    .unwrap()
+                    .members
+                    .len(),
+                2
+            );
+
+            // Invalid ref path surfaces error inside the modal; valid ref enables -Ref button.
+            render_test_app(&mut app, 120);
+            click_action_button(&mut app, &Action::WorkspaceAddRefBegin, true);
+            app.workspace_panel.add_path = crate::authoring_tab::LineInput::new(
+                project.path().join("missing-ref").display().to_string(),
+            );
+            render_test_app(&mut app, 120);
+            click_action_button(&mut app, &Action::OverlayConfirm, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::AddRef
+            );
+            assert!(app.workspace_panel.form_error.is_some());
+
+            let ref_dir = tempdir().unwrap();
+            app.workspace_panel.add_path =
+                crate::authoring_tab::LineInput::new(ref_dir.path().display().to_string());
+            render_test_app(&mut app, 120);
+            click_action_button(&mut app, &Action::OverlayConfirm, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Detail
+            );
+            render_test_app(&mut app, 120);
+            let _archive_member_btn =
+                action_button_rect(&app, &Action::WorkspaceArchiveMemberBegin, true);
+            app.workspace_panel.select(2);
+            render_test_app(&mut app, 120);
+            let _remove_ref_btn = action_button_rect(&app, &Action::WorkspaceRemoveRefBegin, true);
+            assert!(
+                !app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::OverlayConfirm,
+                        modal: true,
+                        ..
+                    }
+                )),
+                "reference rows are read-only context and must not show the Open primary button"
+            );
+
+            // Back to Browse exposes all 6 clickable management buttons on one row.
+            click_action_button(&mut app, &Action::OverlayCancel, true);
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Browse
+            );
+            render_test_app(&mut app, 120);
+            let browse_actions = [
+                Action::OverlayConfirm,
+                Action::WorkspaceCreateBegin,
+                Action::WorkspaceInspect,
+                Action::WorkspaceRenameBegin,
+                Action::WorkspaceDeleteBegin,
+                Action::OverlayCancel,
+            ];
+            let browse_y = action_button_rect(&app, &browse_actions[0], true).y;
+            for act in &browse_actions {
+                let rect = action_button_rect(&app, act, true);
+                assert_eq!(
+                    rect.y, browse_y,
+                    "{act:?} should share one Browse button row"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn quit_confirmation_takes_precedence_over_workspace_panel() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                &[project.path().to_path_buf()],
+            )
+            .unwrap();
+            app.dirty = true;
+            app.cmd_workspace(None).unwrap();
+            app.workspace_panel.begin_delete();
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::ConfirmDelete
+            );
+
+            // Pressing Ctrl+Q while dirty opens the quit dialog above the workspace overlay.
+            app.handle_action(Action::Quit).unwrap();
+            assert!(app.quit_pending_confirm);
+
+            // Rendering clears underlying workspace buttons so only quit buttons are hit-testable.
+            render_test_app(&mut app, 120);
+            assert!(
+                app.clickable_regions
+                    .iter()
+                    .any(|r| matches!(r, ClickableRegion::QuitConfirmYes { .. }))
+            );
+            assert!(
+                !app.clickable_regions
+                    .iter()
+                    .any(|r| matches!(r, ClickableRegion::ActionButton { modal: true, .. }))
+            );
+
+            // Confirming quit via keyboard exits without deleting the workspace.
+            app.handle_action(Action::DeleteConfirm).unwrap();
+            assert!(app.should_quit);
+            assert_eq!(
+                teshi_engine::workspace::load_registry(registry)
+                    .unwrap()
+                    .workspaces
+                    .len(),
+                1,
+                "quit confirmation must not trigger underlying workspace deletion"
+            );
+        });
+    }
+
+    #[test]
+    fn workspace_panel_member_attach_runs_init_asynchronously() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            std::fs::write(project.path().join("seed.txt"), "hello").unwrap();
+            let ws = teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                &[project.path().to_path_buf()],
+            )
+            .unwrap();
+            let config = teshi_engine::workspace::config::WorkspaceConfig {
+                include: vec!["seed.txt".into()],
+                setup: Vec::new(),
+                env: Default::default(),
+            };
+            teshi_engine::workspace::config::save_config(registry, &ws.id, &config).unwrap();
+
+            app.cmd_workspace(None).unwrap();
+            app.workspace_panel.begin_add_member();
+            let extra = tempdir().unwrap();
+            app.workspace_panel.member_path =
+                crate::authoring_tab::LineInput::new(extra.path().display().to_string());
+            app.handle_action(Action::OverlayConfirm).unwrap();
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Detail
+            );
+            assert!(
+                !app.workspace_init_rx.is_empty(),
+                "non-empty workspace.toml init should run on a background thread"
+            );
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !app.workspace_init_rx.is_empty() && std::time::Instant::now() < deadline {
+                app.poll_workspace_init();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(app.workspace_init_rx.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(extra.path().join("seed.txt")).unwrap(),
+                "hello"
+            );
+        });
+    }
+
     #[test]
     fn acp_allow_option_id_respects_least_permissive_policy_and_rejects_cancel() {
         let options = vec![
@@ -24192,6 +25162,417 @@ mod tests {
                     crate::session::SidebarWorkspaceState::load_for_project(project_a.path())
                         .expect("shared sidebar state");
                 assert!(shared.open_session_ids.contains(&saved_id));
+            });
+        });
+    }
+
+    #[test]
+    fn shared_workspace_member_switch_preserves_member_dir_for_saved_and_pending_acp_tabs() {
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                let project_b = tempdir().unwrap();
+                fs::write(
+                    project_b.path().join("b.feature"),
+                    "Feature: Beta\n  Scenario: S\n    Given b\n",
+                )
+                .unwrap();
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "demo",
+                    &[
+                        project_a.path().to_path_buf(),
+                        project_b.path().to_path_buf(),
+                    ],
+                )
+                .unwrap();
+                app.persist_sidebar_state = true;
+                app.agents[0].messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "Hello from alpha".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+
+                let mut pending_acp = AgentThread::new_with_backend(
+                    1,
+                    "Agent 2",
+                    teshi_agent::backend::AgentBackendKind::Acp,
+                );
+                pending_acp.selected_acp_id = Some("codex".into());
+                pending_acp.pending_acp_session_id = Some("acp-alpha-1".into());
+                pending_acp.backend_selected = true;
+                app.agents.push(pending_acp);
+                app.next_agent_id = 2;
+
+                app.save_sessions(true).unwrap();
+                let saved_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                // Switching to sibling member beta must keep both alpha threads bound to alpha.
+                app.request_project_switch(project_b.path()).unwrap();
+                let restored_saved_idx = app
+                    .agents
+                    .iter()
+                    .position(|agent| agent.session_id() == Some(saved_id.as_str()))
+                    .expect("restored alpha saved session");
+                assert!(
+                    teshi_engine::workspace::path_matches(
+                        app.agent_dir(restored_saved_idx),
+                        project_a.path()
+                    ),
+                    "restored saved session must stay bound to alpha, got {}",
+                    app.agent_dir(restored_saved_idx).display()
+                );
+
+                let restored_pending_idx = app
+                    .agents
+                    .iter()
+                    .position(|agent| {
+                        agent.pending_acp_session_id.as_deref() == Some("acp-alpha-1")
+                    })
+                    .expect("restored alpha pending ACP tab");
+                assert!(
+                    teshi_engine::workspace::path_matches(
+                        app.agent_dir(restored_pending_idx),
+                        project_a.path()
+                    ),
+                    "restored pending ACP tab must stay bound to alpha, got {}",
+                    app.agent_dir(restored_pending_idx).display()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn cross_member_session_checkpoint_in_target_member_preserves_ownership() {
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                let project_b = tempdir().unwrap();
+                fs::write(
+                    project_b.path().join("b.feature"),
+                    "Feature: Beta\n  Scenario: S\n    Given b\n",
+                )
+                .unwrap();
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "demo",
+                    &[
+                        project_a.path().to_path_buf(),
+                        project_b.path().to_path_buf(),
+                    ],
+                )
+                .unwrap();
+                app.persist_sidebar_state = true;
+                // Start a cross-member conversation from alpha targeting beta.
+                app.agents[0].member_dir = Some(project_b.path().to_path_buf());
+                app.agents[0].messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "Work in beta from alpha".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                app.save_sessions(true).unwrap();
+                let saved_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                // Switch to beta and run an automatic non-forced checkpoint (like the TUI tick).
+                app.request_project_switch(project_b.path()).unwrap();
+                app.save_sessions(false).unwrap();
+
+                // Persisted session must still point at beta even though `project_root` is alpha.
+                let reloaded =
+                    crate::session::Session::load_by_id(&saved_id).expect("saved session");
+                assert!(
+                    reloaded.member_dir.as_deref().is_some_and(|dir| {
+                        teshi_engine::workspace::path_matches(dir, project_b.path())
+                    }),
+                    "checkpoint in target member must keep member_dir = beta, got {:?}",
+                    reloaded.member_dir
+                );
+
+                // Switching back to alpha must still bind this conversation to beta.
+                app.request_project_switch(project_a.path()).unwrap();
+                let restored_idx = app
+                    .agents
+                    .iter()
+                    .position(|agent| agent.session_id() == Some(saved_id.as_str()))
+                    .expect("restored cross-member session in alpha");
+                assert!(
+                    teshi_engine::workspace::path_matches(
+                        app.agent_dir(restored_idx),
+                        project_b.path()
+                    ),
+                    "restored session in alpha must still target beta, got {}",
+                    app.agent_dir(restored_idx).display()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn unsaved_requirement_prompt_beats_workspace_panel_on_quit() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project_a, _store) = slash_test_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "demo",
+                &[project_a.path().to_path_buf()],
+            )
+            .unwrap();
+            app.cmd_workspace(None).unwrap();
+            app.workspace_panel.back_to_browse();
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Browse
+            );
+
+            // Simulate an unsaved requirement overlay triggered by Ctrl+Q while workspace panel is open.
+            app.authoring_ui.overlay = crate::authoring_tab::RequirementsOverlay::Unsaved {
+                pending: crate::authoring_tab::RequirementsPendingAction::Action(Action::Quit),
+            };
+
+            // Clicking Discard (`OverlayInsert('d')`) must resolve the unsaved prompt and quit,
+            // never triggering `begin_delete()` on the underlying workspace panel.
+            app.handle_action(Action::OverlayInsert('d')).unwrap();
+            assert!(
+                app.should_quit,
+                "Discard on unsaved prompt should finish quitting"
+            );
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Browse,
+                "underlying workspace panel must not enter ConfirmDelete"
+            );
+        });
+    }
+
+    #[test]
+    fn unregistering_workspace_with_cross_member_session_allows_save_switch_and_close() {
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                let project_b = tempdir().unwrap();
+                fs::write(
+                    project_b.path().join("b.feature"),
+                    "Feature: Beta\n  Scenario: S\n    Given b\n",
+                )
+                .unwrap();
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "demo",
+                    &[
+                        project_a.path().to_path_buf(),
+                        project_b.path().to_path_buf(),
+                    ],
+                )
+                .unwrap();
+                app.persist_sidebar_state = true;
+                app.agents[0].messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "Hello from alpha".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                app.save_sessions(true).unwrap();
+
+                // Switch to beta so alpha's session is restored in memory, then add a beta thread.
+                app.request_project_switch(project_b.path()).unwrap();
+                let mut beta_thread = AgentThread::new(app.next_agent_id, "Beta Chat");
+                app.next_agent_id += 1;
+                beta_thread.messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "Hello from beta".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                app.agents.push(beta_thread);
+                app.save_sessions(true).unwrap();
+
+                // Unregister the workspace from the TUI panel.
+                app.cmd_workspace(None).unwrap();
+                app.workspace_panel.begin_delete();
+                app.handle_action(Action::OverlayConfirm).unwrap();
+
+                // Periodic/forced session save must succeed without ownership errors.
+                app.save_sessions(true).unwrap();
+
+                // Closing an agent must not error or crash even if a foreign session existed.
+                app.agents
+                    .push(AgentThread::new(app.next_agent_id, "Extra"));
+                app.next_agent_id += 1;
+                app.selected_agent = 0;
+                app.handle_action(Action::AgentClose).unwrap();
+
+                // Project switch must not be blocked by stale cross-member sessions.
+                app.request_project_switch(project_a.path()).unwrap();
+                assert!(teshi_engine::workspace::path_matches(
+                    &app.project.root_dir,
+                    project_a.path()
+                ));
+            });
+        });
+    }
+
+    #[test]
+    fn archiving_current_member_reconciles_cross_member_sessions() {
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                let project_b = tempdir().unwrap();
+                fs::write(
+                    project_b.path().join("b.feature"),
+                    "Feature: Beta\n  Scenario: S\n    Given b\n",
+                )
+                .unwrap();
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "demo",
+                    &[
+                        project_a.path().to_path_buf(),
+                        project_b.path().to_path_buf(),
+                    ],
+                )
+                .unwrap();
+                app.persist_sidebar_state = true;
+                app.agents[0].messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "Hello from alpha".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                app.save_sessions(true).unwrap();
+                let alpha_session_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                // Switch to beta, then remove beta from the workspace.
+                app.request_project_switch(project_b.path()).unwrap();
+                app.cmd_workspace(None).unwrap();
+                app.workspace_panel.select(1);
+                app.workspace_panel.begin_archive_member();
+                app.handle_action(Action::OverlayConfirm).unwrap();
+
+                assert!(
+                    !app.agents
+                        .iter()
+                        .any(|agent| agent.session_id() == Some(alpha_session_id.as_str())),
+                    "out-of-scope alpha session should be removed after archiving current member"
+                );
+                app.save_sessions(true).unwrap();
+            });
+        });
+    }
+
+    #[test]
+    fn archiving_linked_worktree_guards_dirty_active_and_clears_sibling_agent_member_dir() {
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !git_ok {
+            return;
+        }
+        with_workspaces_dir(|registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let root = tempdir().unwrap();
+                let main_repo = root.path().join("main");
+                let wt_a = root.path().join("wt-a");
+                let wt_b = root.path().join("wt-b");
+                fs::create_dir_all(&main_repo).unwrap();
+                fs::write(
+                    main_repo.join("demo.feature"),
+                    "Feature: Demo\n  Scenario: S\n    Given ok\n",
+                )
+                .unwrap();
+
+                let run_git = |cwd: &Path, args: &[&str]| {
+                    let out = std::process::Command::new("git")
+                        .current_dir(cwd)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "git {args:?} failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                };
+                run_git(&main_repo, &["init"]);
+                run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+                run_git(&main_repo, &["config", "user.name", "Test"]);
+                run_git(&main_repo, &["add", "."]);
+                run_git(&main_repo, &["commit", "-m", "init"]);
+                run_git(
+                    &main_repo,
+                    &["worktree", "add", "-b", "branch-a", wt_a.to_str().unwrap()],
+                );
+                run_git(
+                    &main_repo,
+                    &["worktree", "add", "-b", "branch-b", wt_b.to_str().unwrap()],
+                );
+
+                teshi_engine::workspace::create_workspace(
+                    registry,
+                    "wt-demo",
+                    &[main_repo.clone(), wt_a.clone(), wt_b.clone()],
+                )
+                .unwrap();
+
+                let (mut app, _unused, _store) = slash_test_app();
+                app.request_project_switch(&wt_a).unwrap();
+                assert!(teshi_engine::workspace::path_matches(
+                    &app.project.root_dir,
+                    &wt_a
+                ));
+
+                // 1) Archiving active linked worktree while dirty must refuse BEFORE deleting disk dir.
+                app.dirty = true;
+                app.cmd_workspace(None).unwrap();
+                app.workspace_panel.select(1); // wt-a
+                app.workspace_panel.begin_archive_member();
+                app.handle_action(Action::OverlayConfirm).unwrap();
+                assert!(
+                    wt_a.is_dir(),
+                    "dirty active worktree must not be deleted from disk"
+                );
+                assert!(app.workspace_panel.form_error.is_some());
+
+                // 2) Archiving sibling linked worktree `wt-b` clears agent member_dir pointing to it.
+                app.dirty = false;
+                app.agents[0].member_dir = Some(wt_b.clone());
+                app.cmd_workspace(None).unwrap();
+                app.workspace_panel.select(2); // wt-b
+                app.workspace_panel.begin_archive_member();
+                app.handle_action(Action::OverlayConfirm).unwrap();
+                assert!(!wt_b.exists(), "sibling worktree should be removed");
+                assert!(
+                    app.agents[0].member_dir.is_none(),
+                    "agent member_dir pointing to archived worktree must be cleared"
+                );
+
+                // 3) Archiving clean active linked worktree switches away first, then removes it.
+                app.cmd_workspace(None).unwrap();
+                app.workspace_panel.select(1); // wt-a
+                app.workspace_panel.begin_archive_member();
+                app.handle_action(Action::OverlayConfirm).unwrap();
+                assert!(
+                    teshi_engine::workspace::path_matches(&app.project.root_dir, &main_repo),
+                    "TUI should switch to surviving primary member before removing active worktree"
+                );
+                assert!(!wt_a.exists(), "clean active worktree should be archived");
             });
         });
     }
@@ -32181,6 +33562,7 @@ mod tests {
                 teshi_engine::ProjectIdentity::from_root("."),
             ),
             workspace_panel: Default::default(),
+            workspace_init_rx: Vec::new(),
         };
 
         app.handle_action(Action::EnterEdit)
@@ -32450,6 +33832,7 @@ Feature: B
                 teshi_engine::ProjectIdentity::from_root("."),
             ),
             workspace_panel: Default::default(),
+            workspace_init_rx: Vec::new(),
         };
 
         app.explore_selected_feature = 0;

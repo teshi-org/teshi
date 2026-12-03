@@ -401,6 +401,7 @@ pub fn run() -> Result<()> {
         app.poll_requirement_search();
         app.poll_external_feature_changes();
         app.poll_external_requirement_changes();
+        app.poll_workspace_init();
         app.poll_status_message_expiry();
         if let Some(watcher) = update_exit.as_mut()
             && watcher.poll().is_some()
@@ -515,9 +516,14 @@ pub fn run() -> Result<()> {
                         }
                         continue;
                     }
-                    // Rename / add-ref fields must accept j/k as text; the
-                    // overlay keymap otherwise treats them as list movement.
-                    if app.workspace_panel.is_form() {
+                    // Rename / create / add-member / add-ref fields must accept
+                    // j/k as text; the overlay keymap otherwise treats them as
+                    // list movement. Quit and unsaved-requirement confirmations
+                    // always take precedence.
+                    if app.workspace_panel.is_form()
+                        && !app.quit_pending_confirm
+                        && !app.has_unsaved_requirement_prompt()
+                    {
                         match (key_event.code, key_event.modifiers) {
                             (KeyCode::Char('q' | 'Q'), modifiers)
                                 if modifiers.contains(KeyModifiers::CONTROL) =>
@@ -534,6 +540,28 @@ pub fn run() -> Result<()> {
                                 app.handle_action(Action::OverlayBackspace)?;
                             }
                             (KeyCode::Delete, _) => app.workspace_panel.delete_char(),
+                            (KeyCode::Char('u' | 'U'), modifiers)
+                                if modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                app.workspace_panel.clear_active_field();
+                            }
+                            (KeyCode::Char('w' | 'W'), modifiers)
+                                if modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                app.workspace_panel.delete_word_back();
+                            }
+                            (KeyCode::Char('a' | 'A'), modifiers)
+                                if modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Home);
+                            }
+                            (KeyCode::Char('e' | 'E'), modifiers)
+                                if modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::End);
+                            }
                             (KeyCode::Left, _) => {
                                 app.workspace_panel
                                     .move_cursor(authoring_tab::CursorMotion::Left);
@@ -550,7 +578,7 @@ pub fn run() -> Result<()> {
                                 app.workspace_panel
                                     .move_cursor(authoring_tab::CursorMotion::End);
                             }
-                            (KeyCode::Tab | KeyCode::BackTab, _) => {
+                            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down, _) => {
                                 app.workspace_panel.focus_next_field();
                             }
                             (KeyCode::Char(ch), modifiers)
@@ -624,7 +652,8 @@ pub fn run() -> Result<()> {
                             project_switch_active: !matches!(
                                 app.project_switch.overlay,
                                 crate::project_context::SwitchOverlay::None
-                            ) || app.workspace_panel.is_active(),
+                            ) || (app.workspace_panel.is_active()
+                                && !app.has_unsaved_requirement_prompt()),
                             command_line_active: app.command_line.is_some(),
                             // Selection was already handled above for Ctrl+C.
                             has_copyable_selection: false,
@@ -647,12 +676,19 @@ pub fn run() -> Result<()> {
                 // The full-screen image viewer has no text input, and a paste
                 // must not edit the draft or document beneath it.
                 Event::Paste(_) if app.screenshot.visible => {}
-                Event::Paste(text) if app.workspace_panel.is_form() => {
+                Event::Paste(text)
+                    if app.workspace_panel.is_form()
+                        && !app.quit_pending_confirm
+                        && !app.has_unsaved_requirement_prompt() =>
+                {
                     for ch in text.chars().filter(|ch| !ch.is_control()) {
                         app.workspace_panel.insert_char(ch);
                     }
                 }
-                Event::Paste(_) if app.workspace_panel.is_active() => {}
+                Event::Paste(_)
+                    if app.workspace_panel.is_active()
+                        && !app.quit_pending_confirm
+                        && !app.has_unsaved_requirement_prompt() => {}
                 Event::Paste(text)
                     if app.active_tab == crate::app::MainTab::Explore
                         && app.feature_browser.searching =>

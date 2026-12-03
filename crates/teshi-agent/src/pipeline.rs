@@ -417,6 +417,8 @@ pub struct FeaturePlan {
     pub file_name: String,
     pub feature_name: String,
     #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub background_steps: Vec<String>,
@@ -1033,6 +1035,7 @@ mod tests {
             features: vec![FeaturePlan {
                 file_name: "auth.feature".into(),
                 feature_name: "Auth".into(),
+                language: None,
                 tags: vec![],
                 background_steps: vec![],
                 scenarios: vec![ScenarioPlan {

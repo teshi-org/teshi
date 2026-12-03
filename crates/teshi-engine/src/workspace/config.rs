@@ -61,6 +61,9 @@ pub fn config_path(workspaces_root: &Path, workspace_id: &str) -> PathBuf {
 ///
 /// Returns an error when the file exists but cannot be read or parsed.
 pub fn load_config(workspaces_root: &Path, workspace_id: &str) -> Result<WorkspaceConfig> {
+    if !super::is_safe_workspace_id(workspace_id) {
+        bail!("invalid workspace id '{workspace_id}'");
+    }
     let path = config_path(workspaces_root, workspace_id);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -83,6 +86,9 @@ pub fn save_config(
     workspace_id: &str,
     config: &WorkspaceConfig,
 ) -> Result<()> {
+    if !super::is_safe_workspace_id(workspace_id) {
+        bail!("invalid workspace id '{workspace_id}'");
+    }
     let path = config_path(workspaces_root, workspace_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -97,6 +103,9 @@ pub fn save_config(
 ///
 /// Returns an error when the file cannot be written.
 pub fn ensure_config(workspaces_root: &Path, workspace_id: &str) -> Result<PathBuf> {
+    if !super::is_safe_workspace_id(workspace_id) {
+        bail!("invalid workspace id '{workspace_id}'");
+    }
     let path = config_path(workspaces_root, workspace_id);
     if !path.is_file() {
         save_config(workspaces_root, workspace_id, &WorkspaceConfig::default())?;

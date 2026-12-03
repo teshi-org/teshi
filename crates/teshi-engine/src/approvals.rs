@@ -44,7 +44,9 @@ impl ApprovalScope {
     #[must_use]
     pub fn matches(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Workspace { id: left }, Self::Workspace { id: right }) => left == right,
+            (Self::Workspace { id: left }, Self::Workspace { id: right }) => {
+                !left.trim().is_empty() && left == right
+            }
             (Self::Workdir { path: left }, Self::Workdir { path: right }) => {
                 path_matches(left, right)
             }
@@ -113,12 +115,27 @@ pub fn scope_for_dir(dir: &Path) -> ApprovalScope {
         })
 }
 
-fn normalize_scope(scope: ApprovalScope) -> ApprovalScope {
+fn normalize_scope(scope: ApprovalScope) -> Result<ApprovalScope> {
     match scope {
-        ApprovalScope::Workspace { id } => ApprovalScope::Workspace { id },
-        ApprovalScope::Workdir { path } => ApprovalScope::Workdir {
-            path: workspace::paths::comparable_path(&path),
-        },
+        ApprovalScope::Workspace { id } => {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                bail!("approval workspace id cannot be empty");
+            }
+            Ok(ApprovalScope::Workspace {
+                id: trimmed.to_owned(),
+            })
+        }
+        ApprovalScope::Workdir { path } => {
+            if path.as_os_str().is_empty() {
+                bail!("approval workdir path cannot be empty");
+            }
+            let normalized = workspace::paths::comparable_path(&path);
+            if normalized.as_os_str().is_empty() {
+                bail!("approval workdir path cannot be empty");
+            }
+            Ok(ApprovalScope::Workdir { path: normalized })
+        }
     }
 }
 
@@ -171,6 +188,9 @@ pub fn list_grants(path: &Path) -> Result<Vec<ApprovalGrant>> {
 ///
 /// Returns an error when the store cannot be read.
 pub fn has_grant(path: &Path, scope: &ApprovalScope, capability: &str) -> Result<bool> {
+    if capability.trim().is_empty() {
+        return Ok(false);
+    }
     Ok(load_store(path)?
         .grants
         .iter()
@@ -180,6 +200,9 @@ pub fn has_grant(path: &Path, scope: &ApprovalScope, capability: &str) -> Result
 /// Convenience for [`has_grant`] against the user-level store and `dir`'s scope.
 #[must_use]
 pub fn has_acp_grant_for(dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
     store_path()
         .and_then(|path| has_grant(&path, &scope_for_dir(dir), ACP_PERMISSION))
         .unwrap_or(false)
@@ -189,9 +212,13 @@ pub fn has_acp_grant_for(dir: &Path) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error when the store cannot be locked or written.
+/// Returns an error when `scope` or `capability` is empty, or when the store
+/// cannot be locked or written.
 pub fn remember(path: &Path, scope: ApprovalScope, capability: &str) -> Result<ApprovalGrant> {
-    let scope = normalize_scope(scope);
+    if capability.trim().is_empty() {
+        bail!("approval capability cannot be empty");
+    }
+    let scope = normalize_scope(scope)?;
     with_exclusive_lock(path, || {
         let mut store = load_store_unlocked(path)?;
         if let Some(existing) = store
@@ -218,8 +245,11 @@ pub fn remember(path: &Path, scope: ApprovalScope, capability: &str) -> Result<A
 ///
 /// # Errors
 ///
-/// Returns an error when the store cannot be resolved or written.
+/// Returns an error when `dir` is empty or the store cannot be resolved or written.
 pub fn remember_acp_permission(dir: &Path) -> Result<ApprovalGrant> {
+    if dir.as_os_str().is_empty() {
+        bail!("approval directory path cannot be empty");
+    }
     remember(&store_path()?, scope_for_dir(dir), ACP_PERMISSION)
 }
 
@@ -526,5 +556,43 @@ mod tests {
             clear_matching(&path, &ApprovalFilter::Workdir(real)).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn empty_paths_ids_and_capabilities_are_rejected_and_never_match_cwd() {
+        assert!(workspace::normalize_literal_path(Path::new("")).is_err());
+        assert!(workspace::paths::comparable_path(Path::new(""))
+            .as_os_str()
+            .is_empty());
+
+        let (_dir, path) = temp_store();
+        assert!(remember(
+            &path,
+            ApprovalScope::Workdir {
+                path: PathBuf::new()
+            },
+            ACP_PERMISSION
+        )
+        .is_err());
+        assert!(remember(
+            &path,
+            ApprovalScope::Workspace { id: "   ".into() },
+            ACP_PERMISSION
+        )
+        .is_err());
+        assert!(remember(&path, ApprovalScope::Workspace { id: "ws-1".into() }, "").is_err());
+
+        let cwd = std::env::current_dir().unwrap();
+        remember(&path, ApprovalScope::Workdir { path: cwd }, ACP_PERMISSION).unwrap();
+        assert!(!has_grant(
+            &path,
+            &ApprovalScope::Workdir {
+                path: PathBuf::new()
+            },
+            ACP_PERMISSION
+        )
+        .unwrap());
+        assert!(!has_acp_grant_for(Path::new("")));
+        assert!(remember_acp_permission(Path::new("")).is_err());
     }
 }

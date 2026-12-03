@@ -790,7 +790,18 @@ Left **FE Requirement sidebar** (`b` to toggle) groups test points by requiremen
 | `:set` / `:settings` / `:pref` | 打开应用设置 |
 | `:models` / `:sessions` / `:agent` | 打开模型 / 会话 / Agent 管理面板 |
 | `:project` | 打开项目切换器 |
+| `:workspace` / `:ws` | 打开工作区管理面板（或按名称切换） |
 | `:1`–`:5` 或 `:explore`/`:map`/`:ai`/`:req`/`:tp` | 快速切换对应标签页 |
+
+## 工作区管理面板
+
+点击顶栏右上 `工作区` / `工作区：<名称>` 芯片、在项目切换器中按 `w`，或执行 `:workspace` / `/workspace` 打开：
+
+| 视图 | 快捷键（所有操作均提供可点击按钮） |
+|---|---|
+| 列表 | `j/k` 选行，`Enter` 打开，`n` 新建，`i` 查看详情，`r` 重命名，`d` 注销，`Esc` 关闭 |
+| 详情 | `Enter` 打开成员，`m` 添加成员，`a` 添加参考目录，`x` 移除成员或参考，`r` 重命名，`d` 注销，`Esc` 返回 |
+| 表单 | `Tab` / `↑/↓` 切换字段，`Ctrl+U` 清空，`Ctrl+W` 删词，`Ctrl+A`/`Ctrl+E` 首尾，`Enter` 提交，`Esc` 取消 |
 "#
         }
         (6, EffectiveUiLocale::En) => {
@@ -821,7 +832,18 @@ Press `:` in any Normal/Browse mode to enter an Ex command, and press `Tab` to a
 | `:set` / `:settings` / `:pref` | Open App Settings |
 | `:models` / `:sessions` / `:agent` | Open Models / Sessions / Agent panel |
 | `:project` | Open Project Picker |
+| `:workspace` / `:ws` | Open Workspace overlay (or switch by name) |
 | `:1`–`:5` or `:explore`/`:map`/`:ai`/`:req`/`:tp` | Switch active tab |
+
+## Workspace Overlay
+
+Open from any tab by clicking the top-bar `Workspaces` / `Workspace: <name>` chip, pressing `w` in Project Picker, or running `:workspace` / `/workspace`:
+
+| View | Keys (all actions also have clickable buttons) |
+|---|---|
+| Browse | `j/k` move, `Enter` open, `n` new, `i` inspect, `r` rename, `d` delete, `Esc` close |
+| Detail | `Enter` open member, `m` attach member, `a` add ref, `x` remove member/ref, `r` rename, `d` delete, `Esc` back |
+| Forms | `Tab` / `↑/↓` switch fields, `Ctrl+U` clear, `Ctrl+W` delete word, `Ctrl+A`/`Ctrl+E` home/end, `Enter` save, `Esc` cancel |
 "#
         }
         (7, EffectiveUiLocale::ZhCn) => {
@@ -831,7 +853,7 @@ Teshi 所有核心工作流均可完全通过鼠标完成，悬停任意可交�
 
 ## 点击与双击
 
-- **顶栏标签与项目芯片**：点击标签切换视图；点击右上 `Project:` 芯片切换项目。
+- **顶栏标签、工作区与项目芯片**：点击标签切换视图；点击右上 `工作区` 芯片管理工作区，点击 `项目：` 芯片切换项目。
 - **目录树**：在 Explore 和 Requirements 中，**单击目录即可展开/折叠**。
 - **双击快捷操作**：
   - 双击 Explore 场景行 → 进入源码编辑
@@ -855,7 +877,7 @@ Every major Teshi workflow works smoothly with the mouse, with live hover tintin
 
 ## Click & Double-Click
 
-- **Top bar**: Click tabs to switch views; click the right-hand `Project:` chip to switch projects.
+- **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` chip to manage workspaces and `Project:` to switch projects.
 - **Folder trees**: Single-clicking a folder in both Explore and Requirements toggles expand/collapse immediately.
 - **Double-click actions**:
   - Double-click an Explore scenario → open Feature source editor

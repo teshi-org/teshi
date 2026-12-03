@@ -101,6 +101,8 @@ fn en(key: &str) -> Option<&'static str> {
         "footer.save" => " Save",
         "footer.save_key" => " Save",
         "footer.project" => " Project: {name} ",
+        "topbar.workspace" => " Workspaces ",
+        "topbar.workspace_named" => " Workspace: {name} ",
         "footer.explore.focus" => " Focus [Tab/←→] ",
         "footer.explore.navigate" => " Navigate [↑↓] ",
         "footer.explore.edit" => " Edit [e/→] ",
@@ -466,7 +468,9 @@ fn en(key: &str) -> Option<&'static str> {
         "auth.key" => " key: ",
         // ── Project picker and switch overlays ──────────────
         "project.recent.empty" => "No recent projects",
-        "project.picker.hint" => "[O] Open path · ↑/↓ select · Enter open · Esc cancel",
+        "project.picker.hint" => {
+            "[O] Open path · [W] Workspaces · ↑/↓ select · Enter open · Esc cancel"
+        }
         "project.open" => " Open project ",
         "project.open_path" => " Open project path ",
         "project.open_path.prompt" => "Type a project directory and press Enter:",
@@ -482,27 +486,57 @@ fn en(key: &str) -> Option<&'static str> {
         "workspace.panel.browse" => " Workspaces ",
         "workspace.panel.detail" => " {name} ",
         "workspace.panel.empty" => "No workspaces yet",
-        "workspace.panel.browse.notes" => "[i] inspect   [r] rename   [d] delete",
-        "workspace.panel.detail.notes" => "[a] add ref   [x] remove ref   [r] rename   [d] delete",
-        "workspace.panel.open" => "Open [Enter]",
+        "workspace.panel.open_short" => "Open [↵]",
+        "workspace.panel.new" => "New [n]",
+        "workspace.panel.inspect" => "Inspect [i]",
+        "workspace.panel.add_member_btn" => "+Member [m]",
+        "workspace.panel.archive_member_btn" => "-Member [x]",
+        "workspace.panel.add_ref_btn" => "+Ref [a]",
+        "workspace.panel.remove_ref_btn" => "-Ref [x]",
+        "workspace.panel.rename_btn" => "Rename [r]",
+        "workspace.panel.delete_btn" => "Delete [d]",
         "workspace.panel.back" => "Back [Esc]",
         "workspace.panel.counts" => "({members} members, {refs} refs)",
+        "workspace.panel.meta" => "ID: {id} · Ports: {ports}",
+        "workspace.panel.meta_target" => " · Target: {dir}",
+        "workspace.panel.initializing" => "Running workspace.toml initialization…",
         "workspace.panel.missing" => "missing",
         "workspace.panel.ref" => "ref",
+        "workspace.panel.create" => " New workspace ",
+        "workspace.panel.create.name" => "Name",
+        "workspace.panel.create.dir" => "Directory",
+        "workspace.panel.create.notes" => {
+            "Tab/↑↓ switch fields · Ctrl+U clear · Enter create · Esc cancel"
+        }
+        "workspace.panel.create.confirm" => "Create [Enter]",
+        "workspace.panel.add_member" => " Add member to {name} ",
+        "workspace.panel.add_member.dir" => "Directory",
+        "workspace.panel.add_member.notes" => "Ctrl+U clear · Enter attach · Esc cancel",
+        "workspace.panel.add_member.confirm" => "Add [Enter]",
         "workspace.panel.rename" => " Rename {name} ",
         "workspace.panel.rename.field" => "Name",
-        "workspace.panel.rename.notes" => "Enter save · Esc cancel",
+        "workspace.panel.rename.notes" => "Ctrl+U clear · Enter save · Esc cancel",
         "workspace.panel.rename.confirm" => "Rename [Enter]",
         "workspace.panel.add_ref" => " Add reference directory ",
         "workspace.panel.add_ref.path" => "Path",
         "workspace.panel.add_ref.label" => "Label",
-        "workspace.panel.add_ref.notes" => "Tab switches fields · Enter add · Esc cancel",
+        "workspace.panel.add_ref.notes" => {
+            "Tab/↑↓ switch fields · Ctrl+U clear · Enter add · Esc cancel"
+        }
         "workspace.panel.add_ref.confirm" => "Add [Enter]",
         "workspace.panel.delete" => " Unregister workspace ",
         "workspace.panel.delete.body" => "Unregister '{name}'? Member directories stay on disk.",
         "workspace.panel.remove_ref" => " Remove reference ",
         "workspace.panel.remove_ref.body" => "Remove reference '{label}'?",
         "workspace.panel.remove_ref.confirm" => "Remove [Enter/y]",
+        "workspace.panel.archive_member" => " Remove member ",
+        "workspace.panel.archive_member.body_plain" => {
+            "Remove '{name}' from this workspace? The directory stays on disk."
+        }
+        "workspace.panel.archive_member.body_worktree" => {
+            "Archive worktree '{name}'? The worktree directory will be removed; its git branch is kept."
+        }
+        "workspace.panel.archive_member.confirm" => "Remove [Enter/y]",
         "workspace.sidebar.unspecified" => "Unspecified",
         "project.switch.to" => "Switch to {path}",
         // ── Requirements tree and editor ────────────────────
@@ -915,15 +949,49 @@ fn en(key: &str) -> Option<&'static str> {
         "status.workspace_panel_closed" => "Workspace panel closed",
         "status.workspace_panel_empty" => "No workspace is available",
         "status.workspace_panel_select_enter_open_esc_close" => {
-            "Workspace: Enter open · i inspect · r rename · d delete · Esc close"
+            "Workspace: Enter open · n new · i inspect · r rename · d delete · Esc close"
         }
         "status.workspace_panel_detail_hint" => {
-            "Workspace: Enter open · a add ref · x remove ref · r rename · d delete · Esc back"
+            "Workspace: Enter open · m add member · a add ref · x remove · r rename · d delete · Esc back"
         }
         "status.workspace_registry_unavailable" => "Workspace registry unavailable: {error}",
         "status.workspace_open_failed" => "Cannot open workspace: {error}",
         "status.workspace_unknown" => "Unknown workspace: {error}",
         "status.workspace_name_cannot_be_empty" => "Workspace name cannot be empty",
+        "status.workspace_dir_cannot_be_empty" => "Directory path cannot be empty",
+        "status.workspace_created" => "Created workspace {name}",
+        "status.workspace_create_failed" => "Cannot create workspace: {error}",
+        "status.workspace_member_added" => "Attached workspace member",
+        "status.workspace_member_add_failed" => "Cannot attach member: {error}",
+        "status.workspace_member_initializing" => {
+            "Attached member; running workspace.toml initialization…"
+        }
+        "status.workspace_member_init_done" => "Workspace member initialization completed",
+        "status.workspace_member_init_failed" => {
+            "Attached member, but workspace.toml init failed: {error}"
+        }
+        "status.workspace_archive_last_member" => {
+            "Cannot remove the only member; unregister the workspace instead"
+        }
+        "status.workspace_select_member_to_archive" => "Select a member directory to remove",
+        "status.workspace_member_archived" => "Removed member {name} (directory kept)",
+        "status.workspace_member_archived_worktree" => {
+            "Archived worktree member {name} (branch kept)"
+        }
+        "status.workspace_member_archived_target_cleared" => {
+            "Archived worktree member {name} (branch kept; shared target dir cleared)"
+        }
+        "status.workspace_member_archive_failed" => "Cannot remove member: {error}",
+        "status.workspace_archive_active_worktree_dirty_or_busy" => {
+            "Save or discard unsaved changes and stop running tasks before archiving the active worktree"
+        }
+        "status.workspace_archive_active_worktree_no_fallback" => {
+            "No other available workspace member directory to switch to before archiving this worktree"
+        }
+        "status.workspace_archive_member_agent_busy" => {
+            "Stop the running conversation in {name} before archiving its worktree"
+        }
+        "status.workspace_select_ref_to_remove" => "Select a reference directory to remove",
         "status.workspace_renamed_to" => "Renamed workspace to {name}",
         "status.workspace_rename_failed" => "Cannot rename workspace: {error}",
         "status.workspace_deleted" => "Unregistered workspace {name}",
@@ -1372,6 +1440,8 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "footer.save" => " 保存",
         "footer.save_key" => " 保存",
         "footer.project" => " 项目：{name} ",
+        "topbar.workspace" => " 工作区 ",
+        "topbar.workspace_named" => " 工作区：{name} ",
         "footer.explore.focus" => " 焦点 [Tab/←→] ",
         "footer.explore.navigate" => " 导航 [↑↓] ",
         "footer.explore.edit" => " 编辑 [e/→] ",
@@ -1732,7 +1802,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "auth.key" => " 密钥：",
         // ── Project picker and switch overlays ──────────────
         "project.recent.empty" => "没有最近项目",
-        "project.picker.hint" => "[O] 打开路径 · ↑/↓ 选择 · Enter 打开 · Esc 取消",
+        "project.picker.hint" => "[O] 打开路径 · [W] 工作区管理 · ↑/↓ 选择 · Enter 打开 · Esc 取消",
         "project.open" => " 打开项目 ",
         "project.open_path" => " 打开项目路径 ",
         "project.open_path.prompt" => "输入项目目录后按 Enter：",
@@ -1748,29 +1818,53 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "workspace.panel.browse" => " 工作区 ",
         "workspace.panel.detail" => " {name} ",
         "workspace.panel.empty" => "还没有工作区",
-        "workspace.panel.browse.notes" => "[i] 查看   [r] 重命名   [d] 删除",
-        "workspace.panel.detail.notes" => {
-            "[a] 添加参考目录   [x] 移除参考目录   [r] 重命名   [d] 删除"
-        }
-        "workspace.panel.open" => "打开 [Enter]",
+        "workspace.panel.open_short" => "打开 [↵]",
+        "workspace.panel.new" => "新建 [n]",
+        "workspace.panel.inspect" => "查看 [i]",
+        "workspace.panel.add_member_btn" => "+成员 [m]",
+        "workspace.panel.archive_member_btn" => "-成员 [x]",
+        "workspace.panel.add_ref_btn" => "+参考 [a]",
+        "workspace.panel.remove_ref_btn" => "-参考 [x]",
+        "workspace.panel.rename_btn" => "重命名 [r]",
+        "workspace.panel.delete_btn" => "注销 [d]",
         "workspace.panel.back" => "返回 [Esc]",
         "workspace.panel.counts" => "({members} 个成员, {refs} 个参考)",
+        "workspace.panel.meta" => "ID: {id} · 端口段: {ports}",
+        "workspace.panel.meta_target" => " · 构建目录: {dir}",
+        "workspace.panel.initializing" => "正在后台执行 workspace.toml 初始化…",
         "workspace.panel.missing" => "缺失",
         "workspace.panel.ref" => "参考",
+        "workspace.panel.create" => " 新建工作区 ",
+        "workspace.panel.create.name" => "名称",
+        "workspace.panel.create.dir" => "目录",
+        "workspace.panel.create.notes" => "Tab/↑↓ 切换字段 · Ctrl+U 清空 · Enter 创建 · Esc 取消",
+        "workspace.panel.create.confirm" => "创建 [Enter]",
+        "workspace.panel.add_member" => " 为 {name} 添加成员 ",
+        "workspace.panel.add_member.dir" => "目录",
+        "workspace.panel.add_member.notes" => "Ctrl+U 清空 · Enter 添加 · Esc 取消",
+        "workspace.panel.add_member.confirm" => "添加 [Enter]",
         "workspace.panel.rename" => " 重命名 {name} ",
         "workspace.panel.rename.field" => "名称",
-        "workspace.panel.rename.notes" => "Enter 保存 · Esc 取消",
+        "workspace.panel.rename.notes" => "Ctrl+U 清空 · Enter 保存 · Esc 取消",
         "workspace.panel.rename.confirm" => "重命名 [Enter]",
         "workspace.panel.add_ref" => " 添加参考目录 ",
         "workspace.panel.add_ref.path" => "路径",
         "workspace.panel.add_ref.label" => "标签",
-        "workspace.panel.add_ref.notes" => "Tab 切换字段 · Enter 添加 · Esc 取消",
+        "workspace.panel.add_ref.notes" => "Tab/↑↓ 切换字段 · Ctrl+U 清空 · Enter 添加 · Esc 取消",
         "workspace.panel.add_ref.confirm" => "添加 [Enter]",
         "workspace.panel.delete" => " 注销工作区 ",
         "workspace.panel.delete.body" => "注销“{name}”？成员目录仍保留在磁盘上。",
         "workspace.panel.remove_ref" => " 移除参考目录 ",
         "workspace.panel.remove_ref.body" => "移除参考目录“{label}”？",
         "workspace.panel.remove_ref.confirm" => "移除 [Enter/y]",
+        "workspace.panel.archive_member" => " 移除成员 ",
+        "workspace.panel.archive_member.body_plain" => {
+            "从当前工作区移除成员“{name}”？本地目录会保留，仅取消注册。"
+        }
+        "workspace.panel.archive_member.body_worktree" => {
+            "归档 worktree 成员“{name}”？将删除该 worktree 目录，并保留其 git 分支。"
+        }
+        "workspace.panel.archive_member.confirm" => "移除 [Enter/y]",
         "workspace.sidebar.unspecified" => "未指定",
         "project.switch.to" => "切换到 {path}",
         // ── Requirements tree and editor ────────────────────
@@ -2132,15 +2226,45 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.workspace_panel_closed" => "已关闭工作区面板",
         "status.workspace_panel_empty" => "没有可用的工作区",
         "status.workspace_panel_select_enter_open_esc_close" => {
-            "工作区：Enter 打开 · i 查看 · r 重命名 · d 删除 · Esc 关闭"
+            "工作区：Enter 打开 · n 新建 · i 查看 · r 重命名 · d 注销 · Esc 关闭"
         }
         "status.workspace_panel_detail_hint" => {
-            "工作区：Enter 打开 · a 添加参考目录 · x 移除参考目录 · r 重命名 · d 删除 · Esc 返回"
+            "工作区：Enter 打开 · m 添加成员 · a 添加参考 · x 移除 · r 重命名 · d 注销 · Esc 返回"
         }
         "status.workspace_registry_unavailable" => "无法读取工作区注册表：{error}",
         "status.workspace_open_failed" => "无法打开工作区：{error}",
         "status.workspace_unknown" => "未知工作区：{error}",
         "status.workspace_name_cannot_be_empty" => "工作区名称不能为空",
+        "status.workspace_dir_cannot_be_empty" => "目录路径不能为空",
+        "status.workspace_created" => "已创建工作区 {name}",
+        "status.workspace_create_failed" => "无法创建工作区：{error}",
+        "status.workspace_member_added" => "已添加工作区成员",
+        "status.workspace_member_add_failed" => "无法添加工作区成员：{error}",
+        "status.workspace_member_initializing" => "已添加成员，正在后台执行 workspace.toml 初始化…",
+        "status.workspace_member_init_done" => "工作区成员初始化完成",
+        "status.workspace_member_init_failed" => {
+            "已添加成员，但 workspace.toml 初始化失败：{error}"
+        }
+        "status.workspace_archive_last_member" => {
+            "工作区仅剩最后一个成员，无法移除；如需清理请注销工作区"
+        }
+        "status.workspace_select_member_to_archive" => "请先选择要移除的成员目录",
+        "status.workspace_member_archived" => "已移除成员 {name}（目录已保留）",
+        "status.workspace_member_archived_worktree" => "已归档 worktree 成员 {name}（分支已保留）",
+        "status.workspace_member_archived_target_cleared" => {
+            "已归档 worktree 成员 {name}（分支已保留；共享构建目录已清除）"
+        }
+        "status.workspace_member_archive_failed" => "无法移除成员：{error}",
+        "status.workspace_archive_active_worktree_dirty_or_busy" => {
+            "归档当前 worktree 前请先保存或放弃未保存修改，并停止运行中的任务"
+        }
+        "status.workspace_archive_active_worktree_no_fallback" => {
+            "工作区中没有其他可用的成员目录可切换，无法归档当前 worktree"
+        }
+        "status.workspace_archive_member_agent_busy" => {
+            "归档 {name} 的 worktree 前请先停止该目录中运行中的会话"
+        }
+        "status.workspace_select_ref_to_remove" => "请先选择要移除的参考目录",
         "status.workspace_renamed_to" => "已将工作区重命名为 {name}",
         "status.workspace_rename_failed" => "无法重命名工作区：{error}",
         "status.workspace_deleted" => "已注销工作区 {name}",
@@ -2666,7 +2790,7 @@ mod tests {
             ("chat.panel.title", " AI 对话 "),
             ("chat.role.you", "你"),
             ("chat.queue.more", "Enter 继续排队"),
-            ("chat.permission.reject", " 驳回 [Esc]"),
+            ("chat.permission.reject", " 拒绝 [Esc]"),
             ("req.overlay.unsaved.title", "需求未保存"),
             ("req.overlay.tags.title", "{title} 的标签"),
             ("req.overlay.query.matches", "匹配 {count} 条需求"),

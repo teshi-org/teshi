@@ -511,8 +511,8 @@ cancels/closes. Text forms preserve printable `j/k`.
 
 | Dialog | Additional keys / behavior |
 |--------|----------------------------|
-| Project picker | Up/Down or j/k, Enter to open, `o/O` to type a path; Esc cancels |
-| Workspace overlay | Browse: Up/Down or j/k, Enter opens, `i` inspects, `r` renames, `d` deletes, Esc closes; Detail: Enter opens member, `a` adds ref, `x` removes ref, `r` renames, `d` deletes, Esc returns to Browse; Forms: Tab/Shift+Tab switches fields, Left/Right/Home/End/Delete edit, Enter saves, Esc cancels; Confirmations: Enter/y confirms, Esc/n cancels |
+| Project picker | Up/Down or j/k, Enter to open, `o/O` to type a path, `w/W` to open Workspace overlay; Esc cancels |
+| Workspace overlay | Browse: Up/Down or j/k (or mouse wheel), Enter opens (or creates when empty), `n` creates, `i` inspects, `r` renames, `d` deletes, Esc closes (all actions also available as clickable buttons); Detail: shows workspace ID/ports/target dir, Enter opens member (hidden on reference rows), `m` attaches member (running `workspace.toml` init in background), `a` adds ref, `x` removes selected member or ref, `r` renames, `d` deletes, Esc returns to Browse; Forms: Tab/Shift+Tab, Up/Down, or clicking a field switches fields, Left/Right/Home/End/Ctrl+A/Ctrl+E/Delete/Ctrl+U/Ctrl+W edit, Enter saves, Esc cancels; Confirmations: Enter/y confirms, Esc/n cancels (openable via `/workspace`, `:workspace`, Project picker `w`, or clicking the global top-bar `Workspaces` / `Workspace: <name>` chip) |
 | Project path | Printable text, including j/k; Backspace deletes; Enter switches; Esc cancels |
 | Dirty project switch | S save-and-switch, D discard-and-switch, Esc cancel |
 | Busy project switch | S stop-and-switch, Esc cancel; timeout leaves current project active |

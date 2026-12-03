@@ -68,7 +68,10 @@ pub struct AcpBackendConfig {
     ///
     /// Sent on `session/new`, `session/load`, and `session/resume` only when
     /// the agent advertises the capability. Teshi fills this from workspace
-    /// `reference_dirs`, never from sibling members.
+    /// `reference_dirs`, never from sibling members. Note that the ACP
+    /// `additionalDirectories` protocol field has no read-only flag; whether
+    /// writes are prevented inside these directories depends on the external
+    /// ACP agent and the active permission policy.
     pub additional_directories: Vec<PathBuf>,
 }
 

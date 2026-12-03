@@ -90,8 +90,28 @@ pub struct KeyContext {
 pub enum Action {
     /// Open the session Agent selector from the chat configuration row.
     AiOpenAgentSelector,
+    /// Open the workspace management overlay from the chat border button.
+    WorkspacePanelOpen,
     /// Switch to the next member of the workspace shown on the composer border.
     WorkspaceNextMember,
+    /// Start creating a new workspace inside the workspace overlay.
+    WorkspaceCreateBegin,
+    /// Inspect the selected workspace inside the workspace overlay.
+    WorkspaceInspect,
+    /// Start attaching a member directory inside the workspace detail view.
+    WorkspaceAttachMemberBegin,
+    /// Start archiving the selected member directory inside the workspace detail view.
+    WorkspaceArchiveMemberBegin,
+    /// Start adding a reference directory inside the workspace detail view.
+    WorkspaceAddRefBegin,
+    /// Start removing the selected reference directory inside the workspace detail view.
+    WorkspaceRemoveRefBegin,
+    /// Start renaming the focused workspace inside the workspace overlay.
+    WorkspaceRenameBegin,
+    /// Start unregistering the focused workspace inside the workspace overlay.
+    WorkspaceDeleteBegin,
+    /// Focus one text field row inside a multi-field workspace form dialog.
+    WorkspaceFocusField(usize),
     /// Toggle the completed process of a user turn without moving input focus.
     AiToggleTurn(usize),
     /// Toggle one reasoning body; `usize::MAX` identifies live native reasoning.
@@ -740,7 +760,7 @@ impl Action {
                 return action;
             }
         }
-        if context.project_switch_active {
+        if context.project_switch_active && !context.quit_pending_confirm {
             return match (event.code, event.modifiers) {
                 (KeyCode::Esc, _) => Some(Self::ClearInputState),
                 (KeyCode::Enter, _) => Some(Self::OverlayConfirm),

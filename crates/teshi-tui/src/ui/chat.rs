@@ -2627,10 +2627,10 @@ fn composer_text_width(outer_width: u16) -> u16 {
         .max(1)
 }
 
-/// Draws `member @ branch` on the composer's top border.
+/// Draws `member @ branch` on the composer's top-left border.
 ///
-/// The label is display-only: it tells the user which workspace member this chat
-/// is anchored to without consuming a toolbar slot.
+/// Clicking switches the selected empty conversation to the next member when
+/// the workspace has more than one member.
 fn render_workspace_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let Some((badge, member_count)) = app
         .workspace_context()
@@ -2644,14 +2644,21 @@ fn render_workspace_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
     let rect = Rect::new(area.x + 2, area.y, width, 1);
-    frame.render_widget(Paragraph::new(label).style(muted()), rect);
+    let mut style = muted();
     if member_count > 1 {
+        if app
+            .mouse_position
+            .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+        {
+            style = style.bg(theme::HOVER_BG).fg(theme::PRIMARY);
+        }
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect,
             action: crate::keymap::Action::WorkspaceNextMember,
             modal: false,
         });
     }
+    frame.render_widget(Paragraph::new(label).style(style), rect);
 }
 
 fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: bool) {
@@ -2668,11 +2675,12 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    render_workspace_badge(frame, app, area);
     let button_width = composer_button_width(inner.width);
     let text_width = composer_text_width(area.width).min(inner.width.saturating_sub(2));
     let text_x = inner.x + 2.min(inner.width);
     let text_area = Rect::new(text_x, inner.y, text_width, inner.height);
+    // Register `ChatInput` before border chips so reverse-order hit-testing
+    // hits the border buttons instead of focusing the input underneath.
     app.clickable_regions.push(ClickableRegion::ChatInput {
         rect: Rect::new(
             area.x,
@@ -2682,6 +2690,7 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
             area.height,
         ),
     });
+    render_workspace_badge(frame, app, area);
     frame.render_widget(
         Paragraph::new("›").style(fg(if active { theme::ACCENT } else { theme::MUTED })),
         Rect::new(inner.x, inner.y, 1, 1),

@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use teshi_engine::workspace::{
-    ResolvedWorkspacePaths, Workspace, WorkspaceMember, WorkspaceRegistry, path_matches,
-    resolve_workspace_paths,
+    ReferenceDir, ResolvedWorkspacePaths, Workspace, WorkspaceMember, WorkspaceRegistry,
+    path_matches, resolve_workspace_paths,
 };
 
 use crate::authoring_tab::{CursorMotion, LineInput};
@@ -24,6 +24,10 @@ pub enum WorkspacePanelView {
     Browse,
     /// Members then reference directories of one workspace.
     Detail,
+    /// Create a new workspace with name and primary directory.
+    Create,
+    /// Attach an existing directory as a member of the inspected workspace.
+    AddMember,
     /// Rename the workspace shown in detail, or the browse selection.
     Rename,
     /// Path + optional label for a new reference directory.
@@ -32,6 +36,8 @@ pub enum WorkspacePanelView {
     ConfirmDelete,
     /// Confirm removing the selected reference directory.
     ConfirmRemoveRef,
+    /// Confirm archiving/removing the selected member directory.
+    ConfirmArchiveMember,
 }
 
 /// One selectable row on the detail card.
@@ -74,6 +80,14 @@ pub struct WorkspacePanelState {
     pub selection: usize,
     /// Workspace shown on the detail card.
     pub detail_id: Option<String>,
+    /// New workspace name draft.
+    pub create_name: LineInput,
+    /// New workspace primary directory draft.
+    pub create_dir: LineInput,
+    /// Focused create field: 0 = name, 1 = directory.
+    pub create_focus: usize,
+    /// Member directory path draft for `AddMember`.
+    pub member_path: LineInput,
     /// Rename draft.
     pub rename: LineInput,
     /// Reference-directory path draft.
@@ -82,6 +96,16 @@ pub struct WorkspacePanelState {
     pub add_label: LineInput,
     /// Focused add-ref field: 0 = path, 1 = label.
     pub add_focus: usize,
+    /// Validation or persistence error shown inside the active form.
+    pub form_error: Option<String>,
+    /// Workspace id pinned by an open rename or delete flow.
+    pub action_workspace_id: Option<String>,
+    /// Member name pinned by an open archive-member confirmation.
+    pub archive_member_name: Option<String>,
+    /// Reference path pinned by an open remove-reference confirmation.
+    pub remove_ref_path: Option<PathBuf>,
+    /// Cached worktree check for the member pending archive confirmation.
+    pub archive_member_is_worktree: bool,
     /// Cached path resolution per workspace id, populated on open/refresh.
     pub resolved: HashMap<String, ResolvedWorkspacePaths>,
 }
@@ -94,10 +118,19 @@ impl Default for WorkspacePanelState {
             current_id: None,
             selection: 0,
             detail_id: None,
+            create_name: LineInput::new(""),
+            create_dir: LineInput::new(""),
+            create_focus: 0,
+            member_path: LineInput::new(""),
             rename: LineInput::new(""),
             add_path: LineInput::new(""),
             add_label: LineInput::new(""),
             add_focus: 0,
+            form_error: None,
+            action_workspace_id: None,
+            archive_member_name: None,
+            remove_ref_path: None,
+            archive_member_is_worktree: false,
             resolved: HashMap::new(),
         }
     }
@@ -115,12 +148,28 @@ impl WorkspacePanelState {
     pub fn is_form(&self) -> bool {
         matches!(
             self.view,
-            WorkspacePanelView::Rename | WorkspacePanelView::AddRef
+            WorkspacePanelView::Create
+                | WorkspacePanelView::AddMember
+                | WorkspacePanelView::Rename
+                | WorkspacePanelView::AddRef
+        )
+    }
+
+    /// Whether a destructive confirmation dialog is currently shown.
+    #[must_use]
+    pub fn is_confirmation(&self) -> bool {
+        matches!(
+            self.view,
+            WorkspacePanelView::ConfirmDelete
+                | WorkspacePanelView::ConfirmRemoveRef
+                | WorkspacePanelView::ConfirmArchiveMember
         )
     }
 
     /// Load `registry` into browse or detail, keeping the current project highlighted.
     pub fn open(&mut self, registry: &WorkspaceRegistry, current: &Path, prefer_detail: bool) {
+        self.form_error = None;
+        self.clear_action_targets();
         self.replace_registry(registry, current);
         if prefer_detail && self.current_id.is_some() {
             self.detail_id = self.current_id.clone();
@@ -153,6 +202,7 @@ impl WorkspacePanelState {
 
     /// Move the highlighted row by `delta`, clamped to the visible list.
     pub fn move_selection(&mut self, delta: isize) {
+        self.form_error = None;
         let count = self.row_count();
         if count == 0 {
             self.selection = 0;
@@ -167,8 +217,17 @@ impl WorkspacePanelState {
 
     /// Highlight `index` when it is on the current list.
     pub fn select(&mut self, index: usize) {
+        self.form_error = None;
         let count = self.row_count();
         self.selection = if count == 0 { 0 } else { index.min(count - 1) };
+    }
+
+    /// Clear pinned targets for in-progress form or confirmation flows.
+    pub fn clear_action_targets(&mut self) {
+        self.action_workspace_id = None;
+        self.archive_member_name = None;
+        self.remove_ref_path = None;
+        self.archive_member_is_worktree = false;
     }
 
     /// Open detail for the browse selection.
@@ -176,6 +235,8 @@ impl WorkspacePanelState {
         let Some(workspace) = self.selected_workspace().cloned() else {
             return;
         };
+        self.form_error = None;
+        self.clear_action_targets();
         self.detail_id = Some(workspace.id);
         self.view = WorkspacePanelView::Detail;
         self.selection = 0;
@@ -183,6 +244,8 @@ impl WorkspacePanelState {
 
     /// Return from detail, rename, add-ref, or a confirmation to browse.
     pub fn back_to_browse(&mut self) {
+        self.form_error = None;
+        self.clear_action_targets();
         let id = self.detail_id.take();
         self.view = WorkspacePanelView::Browse;
         self.selection = id
@@ -194,12 +257,36 @@ impl WorkspacePanelState {
             .unwrap_or(0);
     }
 
+    /// Start creating a new workspace, optionally pre-filled with a name and directory.
+    pub fn begin_create(&mut self, default_name: &str, default_dir: &str) {
+        self.create_name = LineInput::new(default_name);
+        self.create_dir = LineInput::new(default_dir);
+        self.create_focus = 0;
+        self.form_error = None;
+        self.clear_action_targets();
+        self.view = WorkspacePanelView::Create;
+    }
+
+    /// Start attaching a member directory to the detail workspace.
+    pub fn begin_add_member(&mut self) {
+        if self.detail_workspace().is_none() {
+            return;
+        }
+        self.member_path = LineInput::new("");
+        self.form_error = None;
+        self.clear_action_targets();
+        self.view = WorkspacePanelView::AddMember;
+    }
+
     /// Start renaming the workspace that browse or detail is focused on.
     pub fn begin_rename(&mut self) {
-        let Some(workspace) = self.target_workspace() else {
+        let Some(workspace) = self.target_workspace().cloned() else {
             return;
         };
-        self.rename = LineInput::new(workspace.name.clone());
+        self.rename = LineInput::new(workspace.name);
+        self.form_error = None;
+        self.clear_action_targets();
+        self.action_workspace_id = Some(workspace.id);
         self.view = WorkspacePanelView::Rename;
     }
 
@@ -211,36 +298,83 @@ impl WorkspacePanelState {
         self.add_path = LineInput::new("");
         self.add_label = LineInput::new("");
         self.add_focus = 0;
+        self.form_error = None;
+        self.clear_action_targets();
         self.view = WorkspacePanelView::AddRef;
     }
 
     /// Ask before unregistering the focused workspace.
     pub fn begin_delete(&mut self) {
-        if self.target_workspace().is_some() {
+        if let Some(workspace) = self.target_workspace().cloned() {
+            self.form_error = None;
+            self.clear_action_targets();
+            self.action_workspace_id = Some(workspace.id);
             self.view = WorkspacePanelView::ConfirmDelete;
         }
     }
 
     /// Ask before removing the highlighted reference directory.
     pub fn begin_remove_ref(&mut self) {
-        if self
-            .selected_detail_row()
-            .is_some_and(|row| row.is_reference())
-        {
+        let ref_path = match self.selected_detail_row() {
+            Some(DetailRow::Reference { index, .. }) => self
+                .detail_workspace()
+                .and_then(|workspace| workspace.reference_dirs.get(index))
+                .map(|reference| reference.path.clone()),
+            _ => None,
+        };
+        if let Some(path) = ref_path {
+            self.form_error = None;
+            self.clear_action_targets();
+            self.remove_ref_path = Some(path);
             self.view = WorkspacePanelView::ConfirmRemoveRef;
         }
     }
 
-    /// Cycle the add-ref field focus.
+    /// Ask before archiving the highlighted member directory.
+    pub fn begin_archive_member(&mut self) {
+        let member = match self.selected_detail_row() {
+            Some(DetailRow::Member { index, .. }) => self
+                .detail_workspace()
+                .filter(|workspace| workspace.members.len() > 1)
+                .and_then(|workspace| workspace.members.get(index))
+                .map(|member| (member.name.clone(), member.path.clone())),
+            _ => None,
+        };
+        if let Some((name, path)) = member {
+            self.form_error = None;
+            self.clear_action_targets();
+            self.archive_member_name = Some(name);
+            self.archive_member_is_worktree =
+                teshi_engine::workspace::worktree::linked_worktree_common_dir(&path).is_some();
+            self.view = WorkspacePanelView::ConfirmArchiveMember;
+        }
+    }
+
+    /// Cycle the focused field inside multi-field forms.
     pub fn focus_next_field(&mut self) {
-        if self.view == WorkspacePanelView::AddRef {
-            self.add_focus = 1 - self.add_focus;
+        match self.view {
+            WorkspacePanelView::Create => self.create_focus = 1 - self.create_focus,
+            WorkspacePanelView::AddRef => self.add_focus = 1 - self.add_focus,
+            _ => {}
+        }
+    }
+
+    /// Focus a specific field row inside multi-field forms (e.g. from mouse click).
+    pub fn focus_field(&mut self, index: usize) {
+        match self.view {
+            WorkspacePanelView::Create => self.create_focus = index.min(1),
+            WorkspacePanelView::AddRef => self.add_focus = index.min(1),
+            _ => {}
         }
     }
 
     /// Insert `ch` into the active form field.
     pub fn insert_char(&mut self, ch: char) {
+        self.form_error = None;
         match self.view {
+            WorkspacePanelView::Create if self.create_focus == 0 => self.create_name.insert(ch),
+            WorkspacePanelView::Create => self.create_dir.insert(ch),
+            WorkspacePanelView::AddMember => self.member_path.insert(ch),
             WorkspacePanelView::Rename => self.rename.insert(ch),
             WorkspacePanelView::AddRef if self.add_focus == 0 => self.add_path.insert(ch),
             WorkspacePanelView::AddRef => self.add_label.insert(ch),
@@ -250,7 +384,11 @@ impl WorkspacePanelState {
 
     /// Delete the character before the caret in the active form field.
     pub fn backspace(&mut self) {
+        self.form_error = None;
         match self.view {
+            WorkspacePanelView::Create if self.create_focus == 0 => self.create_name.backspace(),
+            WorkspacePanelView::Create => self.create_dir.backspace(),
+            WorkspacePanelView::AddMember => self.member_path.backspace(),
             WorkspacePanelView::Rename => self.rename.backspace(),
             WorkspacePanelView::AddRef if self.add_focus == 0 => self.add_path.backspace(),
             WorkspacePanelView::AddRef => self.add_label.backspace(),
@@ -271,14 +409,51 @@ impl WorkspacePanelState {
         self.workspaces.iter().find(|workspace| workspace.id == id)
     }
 
-    /// Workspace rename/delete act on: detail when open, otherwise browse selection.
+    /// Workspace rename/delete act on: pinned target when set, then detail, otherwise browse selection.
     #[must_use]
     pub fn target_workspace(&self) -> Option<&Workspace> {
         match self.view {
             WorkspacePanelView::Browse => self.selected_workspace(),
+            WorkspacePanelView::Rename | WorkspacePanelView::ConfirmDelete => {
+                if let Some(id) = self.action_workspace_id.as_deref() {
+                    self.workspaces.iter().find(|workspace| workspace.id == id)
+                } else {
+                    self.detail_workspace()
+                        .or_else(|| self.selected_workspace())
+                }
+            }
             _ => self
                 .detail_workspace()
                 .or_else(|| self.selected_workspace()),
+        }
+    }
+
+    /// Member pinned for archive confirmation in the active detail workspace.
+    #[must_use]
+    pub fn pending_archive_member(&self) -> Option<&WorkspaceMember> {
+        let workspace = self.detail_workspace()?;
+        if let Some(name) = self.archive_member_name.as_deref() {
+            workspace.members.iter().find(|member| member.name == name)
+        } else if let Some(DetailRow::Member { index, .. }) = self.selected_detail_row() {
+            workspace.members.get(index)
+        } else {
+            None
+        }
+    }
+
+    /// Reference directory pinned for removal confirmation in the active detail workspace.
+    #[must_use]
+    pub fn pending_remove_ref(&self) -> Option<&ReferenceDir> {
+        let workspace = self.detail_workspace()?;
+        if let Some(path) = self.remove_ref_path.as_deref() {
+            workspace
+                .reference_dirs
+                .iter()
+                .find(|reference| path_matches(&reference.path, path))
+        } else if let Some(DetailRow::Reference { index, .. }) = self.selected_detail_row() {
+            workspace.reference_dirs.get(index)
+        } else {
+            None
         }
     }
 
@@ -314,6 +489,11 @@ impl WorkspacePanelState {
     /// Move the caret in the active form field.
     pub fn move_cursor(&mut self, motion: CursorMotion) {
         match self.view {
+            WorkspacePanelView::Create if self.create_focus == 0 => {
+                self.create_name.move_cursor(motion);
+            }
+            WorkspacePanelView::Create => self.create_dir.move_cursor(motion),
+            WorkspacePanelView::AddMember => self.member_path.move_cursor(motion),
             WorkspacePanelView::Rename => self.rename.move_cursor(motion),
             WorkspacePanelView::AddRef if self.add_focus == 0 => {
                 self.add_path.move_cursor(motion);
@@ -325,11 +505,37 @@ impl WorkspacePanelState {
 
     /// Delete the character at the caret in the active form field.
     pub fn delete_char(&mut self) {
+        self.form_error = None;
+        if let Some(input) = self.active_input_mut() {
+            input.delete();
+        }
+    }
+
+    /// Clear all text in the active form field (`Ctrl+U`).
+    pub fn clear_active_field(&mut self) {
+        self.form_error = None;
+        if let Some(input) = self.active_input_mut() {
+            *input = LineInput::new("");
+        }
+    }
+
+    /// Delete the word before the caret in the active form field (`Ctrl+W`).
+    pub fn delete_word_back(&mut self) {
+        self.form_error = None;
+        if let Some(input) = self.active_input_mut() {
+            input.delete_word_back();
+        }
+    }
+
+    fn active_input_mut(&mut self) -> Option<&mut LineInput> {
         match self.view {
-            WorkspacePanelView::Rename => self.rename.delete(),
-            WorkspacePanelView::AddRef if self.add_focus == 0 => self.add_path.delete(),
-            WorkspacePanelView::AddRef => self.add_label.delete(),
-            _ => {}
+            WorkspacePanelView::Create if self.create_focus == 0 => Some(&mut self.create_name),
+            WorkspacePanelView::Create => Some(&mut self.create_dir),
+            WorkspacePanelView::AddMember => Some(&mut self.member_path),
+            WorkspacePanelView::Rename => Some(&mut self.rename),
+            WorkspacePanelView::AddRef if self.add_focus == 0 => Some(&mut self.add_path),
+            WorkspacePanelView::AddRef => Some(&mut self.add_label),
+            _ => None,
         }
     }
 
@@ -346,6 +552,7 @@ impl WorkspacePanelState {
             && !self.workspaces.iter().any(|workspace| workspace.id == *id)
         {
             self.detail_id = None;
+            self.clear_action_targets();
             if !matches!(
                 self.view,
                 WorkspacePanelView::Closed | WorkspacePanelView::Browse
@@ -353,7 +560,27 @@ impl WorkspacePanelState {
                 self.view = WorkspacePanelView::Browse;
             }
         }
-        let count = self.row_count();
+        let target_missing = match self.view {
+            WorkspacePanelView::Rename | WorkspacePanelView::ConfirmDelete => {
+                self.target_workspace().is_none()
+            }
+            WorkspacePanelView::ConfirmArchiveMember => self.pending_archive_member().is_none(),
+            WorkspacePanelView::ConfirmRemoveRef => self.pending_remove_ref().is_none(),
+            _ => false,
+        };
+        if target_missing {
+            self.clear_action_targets();
+            self.view = if self.detail_id.is_some() {
+                WorkspacePanelView::Detail
+            } else {
+                WorkspacePanelView::Browse
+            };
+        }
+        let count = if self.detail_id.is_some() {
+            self.detail_rows().len()
+        } else {
+            self.workspaces.len()
+        };
         if count == 0 {
             self.selection = 0;
         } else {
@@ -717,5 +944,132 @@ mod tests {
         panel.clamp_selection();
         assert!(panel.detail_id.is_none());
         assert_eq!(panel.view, WorkspacePanelView::Browse);
+    }
+
+    #[test]
+    fn create_and_add_member_forms_edit_and_switch_fields_cleanly() {
+        let mut panel = WorkspacePanelState {
+            view: WorkspacePanelView::Detail,
+            workspaces: vec![workspace("a", "alpha", None, Vec::new())],
+            detail_id: Some("a".into()),
+            ..WorkspacePanelState::default()
+        };
+        panel.begin_create("demo", "/tmp/demo");
+        assert!(panel.is_form());
+        assert_eq!(panel.create_focus, 0);
+        panel.insert_char('2');
+        assert_eq!(panel.create_name.text(), "demo2");
+        panel.focus_next_field();
+        assert_eq!(panel.create_focus, 1);
+        panel.insert_char('x');
+        assert_eq!(panel.create_dir.text(), "/tmp/demox");
+        panel.backspace();
+        assert_eq!(panel.create_dir.text(), "/tmp/demo");
+        panel.clear_active_field();
+        assert_eq!(panel.create_dir.text(), "");
+        for ch in "alpha beta".chars() {
+            panel.insert_char(ch);
+        }
+        panel.delete_word_back();
+        assert_eq!(panel.create_dir.text(), "alpha ");
+
+        panel.detail_id = Some("a".into());
+        panel.begin_add_member();
+        assert_eq!(panel.view, WorkspacePanelView::AddMember);
+        assert!(panel.is_form());
+        panel.form_error = Some("bad path".into());
+        panel.insert_char('/');
+        assert!(panel.form_error.is_none());
+        assert_eq!(panel.member_path.text(), "/");
+    }
+
+    #[test]
+    fn failed_browse_rename_preserves_selection_and_pinned_target_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let alpha_dir = root.path().join("alpha");
+        let beta_dir = root.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+
+        let registry = WorkspaceRegistry {
+            version: 1,
+            workspaces: vec![
+                workspace("a", "alpha", None, vec![member("alpha", &alpha_dir)]),
+                workspace("b", "beta", None, vec![member("beta", &beta_dir)]),
+            ],
+        };
+        let mut panel = WorkspacePanelState::default();
+        panel.open(&registry, root.path(), false);
+        panel.select(1);
+        assert_eq!(panel.target_workspace().map(|ws| ws.id.as_str()), Some("b"));
+
+        panel.begin_rename();
+        assert_eq!(panel.view, WorkspacePanelView::Rename);
+        assert_eq!(panel.action_workspace_id.as_deref(), Some("b"));
+
+        // Simulate a failed rename calling `replace_registry` -> `clamp_selection`.
+        panel.replace_registry(&registry, root.path());
+        assert_eq!(panel.view, WorkspacePanelView::Rename);
+        assert_eq!(panel.selection, 1);
+        assert_eq!(panel.target_workspace().map(|ws| ws.id.as_str()), Some("b"));
+
+        // Even if an external update reorders `beta` to index 0, target stays pinned to `b`.
+        let reordered = WorkspaceRegistry {
+            version: 1,
+            workspaces: vec![
+                workspace("a", "alpha", None, vec![member("alpha", &alpha_dir)]),
+                workspace(
+                    "b",
+                    "beta",
+                    Some("2026-01-02T00:00:00Z"),
+                    vec![member("beta", &beta_dir)],
+                ),
+            ],
+        };
+        panel.replace_registry(&reordered, root.path());
+        assert_eq!(panel.workspaces[0].id, "b");
+        assert_eq!(panel.target_workspace().map(|ws| ws.id.as_str()), Some("b"));
+
+        // If the pinned workspace is externally deleted, the form exits back to Browse.
+        let removed = WorkspaceRegistry {
+            version: 1,
+            workspaces: vec![workspace(
+                "a",
+                "alpha",
+                None,
+                vec![member("alpha", &alpha_dir)],
+            )],
+        };
+        panel.replace_registry(&removed, root.path());
+        assert_eq!(panel.view, WorkspacePanelView::Browse);
+        assert!(panel.action_workspace_id.is_none());
+    }
+
+    #[test]
+    fn detail_form_refresh_preserves_highlighted_detail_row() {
+        let root = tempfile::tempdir().unwrap();
+        let alpha_dir = root.path().join("alpha");
+        let beta_dir = root.path().join("beta");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_dir).unwrap();
+
+        let registry = WorkspaceRegistry {
+            version: 1,
+            workspaces: vec![workspace(
+                "a",
+                "alpha",
+                None,
+                vec![member("alpha", &alpha_dir), member("beta", &beta_dir)],
+            )],
+        };
+        let mut panel = WorkspacePanelState::default();
+        panel.open(&registry, &alpha_dir, true);
+        panel.select(1);
+        assert_eq!(panel.selection, 1);
+
+        panel.begin_add_ref();
+        panel.replace_registry(&registry, &alpha_dir);
+        assert_eq!(panel.view, WorkspacePanelView::AddRef);
+        assert_eq!(panel.selection, 1);
     }
 }

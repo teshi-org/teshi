@@ -68,8 +68,12 @@ pub fn expand_user_path(path: &Path) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Returns an error when the current directory cannot be resolved for a relative path.
+/// Returns an error when `path` is empty or the current directory cannot be
+/// resolved for a relative path.
 pub fn normalize_literal_path(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        bail!("path cannot be empty");
+    }
     let expanded = expand_user_path(path);
     Ok(collapse_dot_components(absolute(&expanded)?))
 }
@@ -159,6 +163,9 @@ fn dir_exists(path: &Path) -> bool {
 }
 
 pub(crate) fn comparable_path(path: &Path) -> PathBuf {
+    if path.as_os_str().is_empty() {
+        return PathBuf::new();
+    }
     let expanded = expand_user_path(path);
     if let Ok(canonical) = dunce::canonicalize(&expanded) {
         return canonical;

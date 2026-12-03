@@ -113,10 +113,13 @@ fn get_all_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "insert_scenario".into(),
-            description: "Insert a new Scenario (or Scenario Outline) into a \
-                          specified feature file. The change is staged in the \
-                          editor buffer and requires user confirmation before \
-                          being applied."
+            description: "Insert a new Scenario or Scenario Outline into a specified \
+                          feature file. Automatically uses the target file's `# language:` \
+                          dialect keywords (e.g. Scenario/Scenario Outline/Examples or \
+                          场景/场景大纲/例子). Supports Examples tables via \
+                          examples_headers/examples_rows or examples. The change is staged \
+                          in the editor buffer and requires user confirmation before being \
+                          applied."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -129,11 +132,57 @@ fn get_all_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "The name/title of the Scenario (e.g. 'Account locked after 3 failed attempts')"
                     },
+                    "is_outline": {
+                        "type": "boolean",
+                        "description": "Optional: set true for a Scenario Outline (inferred automatically when examples are provided)"
+                    },
                     "steps": {
                         "type": "array",
-                        "description": "Ordered step lines (e.g. ['Given a registered user', 'When I enter an incorrect password 3 times', 'Then my account should be temporarily locked'])",
+                        "description": "Ordered step lines matching the target file's language (e.g. ['Given a registered user', 'When ...', 'Then ...'] or ['假如 ...', '当 ...', '那么 ...'])",
                         "items": {
                             "type": "string"
+                        }
+                    },
+                    "examples_headers": {
+                        "type": "array",
+                        "description": "Optional column headers for an Examples table on a Scenario Outline",
+                        "items": {
+                            "type": "string"
+                        }
+                    },
+                    "examples_rows": {
+                        "type": "array",
+                        "description": "Optional data rows for the Examples table (each row is an array of cell strings matching examples_headers)",
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "examples": {
+                        "type": "array",
+                        "description": "Optional list of Examples tables for a Scenario Outline (alternative to examples_headers/examples_rows when multiple or tagged Examples tables are needed)",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tags": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                },
+                                "headers": {
+                                    "type": "array",
+                                    "items": { "type": "string" }
+                                },
+                                "rows": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "array",
+                                        "items": { "type": "string" }
+                                    }
+                                }
+                            },
+                            "required": ["headers", "rows"]
                         }
                     },
                     "insert_after_line": {
@@ -191,21 +240,26 @@ fn get_all_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "create_feature_file".into(),
-            description: "Create a new .feature file with the given name, feature name, \
-                          optional description, tags, and background steps. The file is \
-                          created in the project root directory. The change requires user \
-                          confirmation before being applied."
+            description: "Create a new .feature file with `# language: <code>`, localized \
+                          Feature/Background keywords, optional description, tags, and \
+                          background steps. The file is created relative to the project \
+                          root directory. The change requires user confirmation before \
+                          being applied."
                 .into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "file_name": {
                         "type": "string",
-                        "description": "Name of the new feature file (must end with .feature, e.g. 'authentication.feature')"
+                        "description": "Name or relative path of the new feature file (must end with .feature, e.g. 'authentication.feature')"
                     },
                     "feature_name": {
                         "type": "string",
                         "description": "The name/title of the Feature (e.g. 'User Authentication')"
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Optional Gherkin language code (e.g. 'en', 'zh-CN', 'zh-TW', 'ja', 'fr'). Writes `# language: <code>` and localized Feature/Background keywords. Inferred from plan, sibling features, path, or background_steps when omitted."
                     },
                     "description": {
                         "type": "array",
@@ -219,7 +273,7 @@ fn get_all_tools() -> Vec<ToolDefinition> {
                     },
                     "background_steps": {
                         "type": "array",
-                        "description": "Optional background steps (e.g. ['Given a registered user'])",
+                        "description": "Optional background steps (e.g. ['Given a registered user'] or ['假如 ...'])",
                         "items": { "type": "string" }
                     }
                 },
@@ -531,6 +585,7 @@ fn get_all_tools() -> Vec<ToolDefinition> {
                             "properties": {
                                 "file_name": { "type": "string", "description": "Feature file name (must end with .feature)" },
                                 "feature_name": { "type": "string", "description": "The feature title" },
+                                "language": { "type": "string", "description": "Optional Gherkin language code (e.g. 'en', 'zh-CN')" },
                                 "tags": { "type": "array", "items": { "type": "string" }, "description": "Feature-level tags" },
                                 "background_steps": { "type": "array", "items": { "type": "string" }, "description": "Optional background steps" },
                                 "scenarios": {
@@ -880,5 +935,29 @@ mod tests {
         let required = submit.parameters["required"].as_array().unwrap();
         assert!(required.iter().any(|v| v == "feature_name"));
         assert!(!required.iter().any(|v| v == "scenario_descriptions"));
+    }
+
+    #[test]
+    fn test_create_feature_file_and_insert_scenario_schemas_support_language_and_examples() {
+        let tools = get_all_tools();
+        let create = tools
+            .iter()
+            .find(|t| t.name == "create_feature_file")
+            .unwrap();
+        let create_props = create.parameters["properties"].as_object().unwrap();
+        assert!(create_props.contains_key("language"));
+
+        let insert = tools.iter().find(|t| t.name == "insert_scenario").unwrap();
+        let insert_props = insert.parameters["properties"].as_object().unwrap();
+        assert!(insert_props.contains_key("is_outline"));
+        assert!(insert_props.contains_key("examples_headers"));
+        assert!(insert_props.contains_key("examples_rows"));
+        assert!(insert_props.contains_key("examples"));
+
+        let plan = tools.iter().find(|t| t.name == "generate_plan").unwrap();
+        let feature_props = plan.parameters["properties"]["features"]["items"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(feature_props.contains_key("language"));
     }
 }

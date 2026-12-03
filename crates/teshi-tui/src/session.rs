@@ -253,10 +253,15 @@ pub struct SidebarWorkspaceState {
 }
 
 impl SidebarWorkspaceState {
-    fn workspace_file(workspace_id: &str) -> PathBuf {
-        Session::storage_dir()
-            .join("workspaces")
-            .join(format!("ws-{workspace_id}.json"))
+    fn workspace_file(workspace_id: &str) -> Option<PathBuf> {
+        if !teshi_engine::workspace::is_safe_workspace_id(workspace_id) {
+            return None;
+        }
+        Some(
+            Session::storage_dir()
+                .join("workspaces")
+                .join(format!("ws-{workspace_id}.json")),
+        )
     }
 
     fn project_file(project_root: &std::path::Path) -> PathBuf {
@@ -273,7 +278,7 @@ impl SidebarWorkspaceState {
 
     fn preferred_file(project_root: &std::path::Path) -> PathBuf {
         teshi_engine::workspace::context(project_root)
-            .map(|ctx| Self::workspace_file(&ctx.workspace_id))
+            .and_then(|ctx| Self::workspace_file(&ctx.workspace_id))
             .unwrap_or_else(|| Self::project_file(project_root))
     }
 
@@ -467,6 +472,17 @@ mod tests {
         super::with_temp_session_dir(|_| {
             unsafe { std::env::set_var(super::SESSION_DIR_ENV, "   ") };
             assert_ne!(super::Session::storage_dir(), PathBuf::from("   "));
+        });
+    }
+
+    #[test]
+    fn workspace_file_rejects_unsafe_workspace_ids() {
+        super::with_temp_session_dir(|_| {
+            assert!(super::SidebarWorkspaceState::workspace_file("ws-1").is_some());
+            assert!(super::SidebarWorkspaceState::workspace_file("").is_none());
+            assert!(super::SidebarWorkspaceState::workspace_file("..").is_none());
+            assert!(super::SidebarWorkspaceState::workspace_file("../escape").is_none());
+            assert!(super::SidebarWorkspaceState::workspace_file("a\\b").is_none());
         });
     }
 }

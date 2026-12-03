@@ -23,7 +23,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::app_data::app_data_dir;
-use crate::fs_util::{try_with_exclusive_lock, with_exclusive_lock, write_json_unlocked};
+use crate::fs_util::{
+    try_with_exclusive_lock, with_exclusive_lock, with_shared_lock, write_json_unlocked,
+};
 
 /// Environment override for the user-level workspaces directory.
 pub const WORKSPACES_DIR_ENV: &str = "TESHI_WORKSPACES_DIR";
@@ -96,15 +98,19 @@ pub struct Workspace {
     pub revision: u64,
     /// Member directories in registration order. The first member is primary.
     pub members: Vec<WorkspaceMember>,
-    /// Read-only reference directories (docs, specs, related source).
+    /// Reference directories (docs, specs, related source) attached as extra
+    /// context for agents.
     ///
-    /// These are context for agents only: they are not members, do not receive
-    /// `workspace.toml` initialization, and are not scanned for `.feature` files.
+    /// They are not members, do not receive `workspace.toml` initialization,
+    /// and are not scanned for `.feature` files. They are intended to be
+    /// read-only (advised in system prompts), though ACP `additionalDirectories`
+    /// has no wire-level read-only enforcement and write boundaries depend on
+    /// the external ACP agent and permission policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reference_dirs: Vec<ReferenceDir>,
 }
 
-/// A read-only directory attached to a workspace as extra agent context.
+/// A reference directory attached to a workspace as extra agent context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceDir {
     /// Normalized absolute path, retained even if the directory later goes missing.
@@ -239,7 +245,13 @@ pub fn workspaces_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
 ///
 /// Returns an error when the file exists but cannot be read or parsed.
 pub fn load_registry(workspaces_root: &Path) -> Result<WorkspaceRegistry> {
-    read_registry_unlocked(&registry_path(workspaces_root))
+    let path = registry_path(workspaces_root);
+    if let Err(error) = std::fs::symlink_metadata(&path) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Ok(WorkspaceRegistry::default());
+        }
+    }
+    with_shared_lock(&path, || read_registry_unlocked(&path))
 }
 
 /// Replaces the registry file under an exclusive lock.
@@ -741,7 +753,12 @@ pub fn delete_workspace(
     Ok(workspace)
 }
 
-/// Adds a read-only reference directory to a workspace.
+/// Adds a reference directory (extra context) to a workspace.
+///
+/// Reference directories are intended as read-only context (advised in system
+/// prompts) and are never initialized from `workspace.toml` or scanned for
+/// features. When forwarded via ACP `additionalDirectories`, enforcement of
+/// read-only access depends on the external ACP agent and permission policy.
 ///
 /// The directory must exist. It may not overlap this workspace's members or
 /// other reference directories, and explicit labels must be unique within the
@@ -1191,7 +1208,7 @@ fn format_agent_prompt_summary(workspace: &Workspace, member: &Path) -> String {
         );
     } else {
         lines.push(
-            "Reference directories are read-only extra context (ACP additionalDirectories when advertised):"
+            "Reference directories are read-only extra context (ACP additionalDirectories when advertised); do not modify files inside them:"
                 .to_owned(),
         );
         for reference in &workspace.reference_dirs {
@@ -1376,10 +1393,14 @@ pub fn testpoints_path(project_root: &Path) -> Result<PathBuf> {
     let root = workspaces_dir(None)?;
     let registry = load_registry(&root)?;
     Ok(match workspace_for_path(&registry, project_root) {
-        Some(workspace) => root
-            .join(&workspace.id)
-            .join("testpoints")
-            .join("testpoints.json"),
+        Some(workspace) => {
+            if !is_safe_workspace_id(&workspace.id) {
+                bail!("invalid workspace id '{}'", workspace.id);
+            }
+            root.join(&workspace.id)
+                .join("testpoints")
+                .join("testpoints.json")
+        }
         None => teshi_core::authoring::testpoints_file(project_root),
     })
 }
@@ -1601,10 +1622,17 @@ fn ensure_member_not_overlapping_refs(workspace: &Workspace, candidate: &Path) -
     Ok(())
 }
 
-fn is_safe_workspace_id(id: &str) -> bool {
+/// Whether `id` is a single safe path segment suitable for workspace state files.
+#[must_use]
+pub fn is_safe_workspace_id(id: &str) -> bool {
+    if id.is_empty() || id.contains(['/', '\\', '\0']) {
+        return false;
+    }
     let mut components = Path::new(id).components();
-    matches!(components.next(), Some(std::path::Component::Normal(_)))
-        && components.next().is_none()
+    matches!(
+        components.next(),
+        Some(std::path::Component::Normal(name)) if name == std::ffi::OsStr::new(id)
+    ) && components.next().is_none()
 }
 
 #[cfg(test)]
@@ -2487,6 +2515,51 @@ mod tests {
             std::fs::read_to_string(registry_path(root.path())).unwrap(),
             raw
         );
+    }
+
+    #[test]
+    fn is_safe_workspace_id_rejects_trailing_separators_and_dot_segments() {
+        assert!(is_safe_workspace_id("ws-1"));
+        assert!(!is_safe_workspace_id(""));
+        assert!(!is_safe_workspace_id("."));
+        assert!(!is_safe_workspace_id(".."));
+        assert!(!is_safe_workspace_id("foo/"));
+        assert!(!is_safe_workspace_id("foo/."));
+        assert!(!is_safe_workspace_id("foo\\bar"));
+        assert!(!is_safe_workspace_id("foo\0bar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_workspace_does_not_follow_symlink_via_trailing_slash_id() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("keep.txt");
+        std::fs::write(&sentinel, "important").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("victim")).unwrap();
+
+        let mut registry = WorkspaceRegistry::default();
+        registry
+            .workspaces
+            .push(stub_workspace("victim/", "tampered"));
+        save_registry(root.path(), &registry).unwrap();
+
+        let deleted = delete_workspace(root.path(), "tampered", None).unwrap();
+        assert_eq!(deleted.id, "victim/");
+        assert!(
+            sentinel.exists(),
+            "symlink target contents must remain untouched"
+        );
+    }
+
+    #[test]
+    fn load_registry_reads_consistent_data_under_shared_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let member = dir(root.path(), "alpha");
+        create_workspace(root.path(), "demo", &[member]).unwrap();
+        let loaded = load_registry(root.path()).unwrap();
+        assert_eq!(loaded.workspaces.len(), 1);
+        assert!(registry_path(root.path()).with_extension("lock").exists());
     }
 
     fn stub_workspace(id: &str, name: &str) -> Workspace {
