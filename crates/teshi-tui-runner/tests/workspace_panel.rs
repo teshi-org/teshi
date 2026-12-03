@@ -100,6 +100,9 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .unwrap();
     write_slow(&terminal, &secondary.to_string_lossy());
     terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("Add member to demo-ws", false, 10000)
+        .unwrap();
     terminal.expect_text("member-b", true, 10000).unwrap();
 
     // Add a reference directory, select it, and verify Open [↵] is hidden while -Ref [x] appears.
@@ -111,9 +114,12 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     terminal.key("Down").unwrap();
     write_slow(&terminal, "docs");
     terminal.key("Enter").unwrap();
-    terminal.expect_text("docs", true, 10000).unwrap();
+    terminal
+        .expect_text("Add reference directory", false, 10000)
+        .unwrap();
+    terminal.expect_text("[ref]", true, 10000).unwrap();
 
-    terminal.click_text("docs", 10000).unwrap();
+    terminal.click_text("[ref]", 10000).unwrap();
     terminal.expect_text("-Ref [x]", true, 10000).unwrap();
     terminal.expect_text("Open [↵]", false, 5000).unwrap();
     terminal.click_text("-Ref [x]", 10000).unwrap();
@@ -129,6 +135,9 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     terminal.key("ctrl+u").unwrap();
     write_slow(&terminal, "renamed-ws");
     terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("Rename demo-ws", false, 10000)
+        .unwrap();
     terminal.expect_text("renamed-ws", true, 10000).unwrap();
 
     // Close overlay (Detail -> Browse -> Closed) and verify top-bar chip displays Workspace: renamed-ws.

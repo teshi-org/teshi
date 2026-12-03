@@ -524,6 +524,7 @@ fn schedule_exclusive_prewarm(
                 NotifyErr(AcpError, Option<oneshot::Sender<AcpResult<Arc<PoolEntry>>>>),
             }
 
+            let mut drop_outside_lock = Vec::new();
             let action = {
                 let Ok(mut guard) = state.lock() else {
                     if let Ok((client, _)) = result {
@@ -556,12 +557,21 @@ fn schedule_exclusive_prewarm(
                                 .entry(key_clone.clone())
                                 .or_default()
                                 .push(Arc::clone(&entry));
+                            if waiter.is_none() {
+                                drop_outside_lock.extend(trim_excess_idle_locked(
+                                    &mut guard,
+                                    &task_handle,
+                                    &key_clone,
+                                    effective_max_idle,
+                                ));
+                            }
                             Action::Deliver(entry, waiter)
                         }
                         Err(err) => Action::NotifyErr(err, waiter),
                     }
                 }
             };
+            drop(drop_outside_lock);
 
             match action {
                 Action::ShutdownAndNotify(client, waiter) => {
@@ -1030,6 +1040,15 @@ impl AcpConnectionPool {
             }
         };
         drop(remaining_entries);
+    }
+
+    /// Whether any background exclusive standby prewarm tasks are still in flight.
+    pub fn prewarm_pending(&self) -> bool {
+        let Ok(mut guard) = self.inner.state.lock() else {
+            return false;
+        };
+        guard.prewarm_tasks.retain(|task| !task.is_finished());
+        !guard.prewarms.is_empty() || !guard.prewarm_tasks.is_empty()
     }
 
     /// Whether any background shutdown tasks initiated by [`Self::request_shutdown`],
