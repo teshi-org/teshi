@@ -270,10 +270,10 @@ fn step_line_display(
 }
 
 /// Workspace identity pinned to the right of the tab row: workspace chip,
-/// project name, then build version.
+/// then build version.
 ///
-/// The project label is always kept; the workspace chip sits immediately left
-/// of it across every tab when room permits, and the version yields first.
+/// The workspace chip stays across every tab when room permits, and the version
+/// yields first on narrow terminals.
 fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     let tabs_end = app
         .clickable_regions
@@ -291,11 +291,7 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     }
 
     let version_text = format!("v{}", app.version);
-    let project_label = crate::i18n::t("footer.project")
-        .replace("{name}", &app.project_switch.active.identity.display_name());
-    let workspace_name = app
-        .workspace_context()
-        .map(|context| context.workspace_name.clone());
+    let workspace_name = app.sidebar_workspace().map(|ws| ws.name);
     let workspace_full = match workspace_name.as_deref() {
         Some(name) => {
             crate::i18n::fill(crate::i18n::t("topbar.workspace_named"), &[("name", name)])
@@ -310,26 +306,26 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     } else {
         version_text.width() as u16
     };
-    let project_width = project_label.width() as u16;
     let full_ws_width = workspace_full.width() as u16;
     let compact_ws_width = workspace_compact.width() as u16;
 
-    // Pick workspace chip label (full -> compact -> hidden) while preserving
-    // the project control.
-    let workspace_label = if full_ws_width + META_GAP + project_width <= room {
+    // Pick workspace chip label (full -> compact -> hidden).
+    let workspace_label = if full_ws_width <= room {
         Some((workspace_full, full_ws_width))
-    } else if compact_ws_width + META_GAP + project_width <= room {
+    } else if compact_ws_width <= room {
         Some((workspace_compact, compact_ws_width))
     } else {
         None
     };
-    let ws_slot = workspace_label
-        .as_ref()
-        .map_or(0, |(_, width)| *width + META_GAP);
+    let ws_width_only = workspace_label.as_ref().map_or(0, |(_, width)| *width);
 
-    // Version yields first when the row cannot hold all three controls.
-    let show_version =
-        version_width > 0 && ws_slot + project_width + META_GAP + version_width <= room;
+    // Version yields first when the row cannot hold both controls.
+    let ws_plus_gap = if ws_width_only > 0 {
+        ws_width_only + META_GAP
+    } else {
+        0
+    };
+    let show_version = version_width > 0 && ws_plus_gap + version_width <= room;
     let version_width = if show_version { version_width } else { 0 };
     let version_slot = if show_version {
         version_width + META_GAP
@@ -337,14 +333,10 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         0
     };
 
-    let project_room = room.saturating_sub(version_slot).saturating_sub(ws_slot);
-    let project_width = project_width.min(project_room);
-    let project_x = row.right().saturating_sub(version_slot + project_width);
-
     if let Some((label, ws_width)) = workspace_label
-        && project_x >= tabs_end.saturating_add(1 + ws_width + META_GAP)
+        && row.right().saturating_sub(version_slot + ws_width) >= tabs_end.saturating_add(1)
     {
-        let rect = Rect::new(project_x - META_GAP - ws_width, row.y, ws_width, 1);
+        let rect = Rect::new(row.right() - version_slot - ws_width, row.y, ws_width, 1);
         let mut style = if workspace_name.is_some() {
             Style::default()
                 .fg(theme::PRIMARY)
@@ -365,15 +357,6 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
             action: Action::WorkspacePanelOpen,
             modal: false,
         });
-    }
-    if project_width > 0 {
-        let rect = Rect::new(project_x, row.y, project_width, 1);
-        frame.render_widget(
-            Paragraph::new(project_label).style(theme::project_chip_style()),
-            rect,
-        );
-        app.clickable_regions
-            .push(ClickableRegion::ProjectControl { rect });
     }
     if version_width > 0 {
         frame.render_widget(
@@ -547,6 +530,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
             crate::project_context::SwitchOverlay::None
         )
         || app.workspace_panel.is_active()
+        || app.dir_picker.is_active()
     {
         // Modal rendering replaces the interactive layer, not just its pixels.
         app.clickable_regions.clear();
@@ -576,6 +560,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     if app.workspace_panel.is_active() {
         app.clickable_regions.clear();
         render_workspace_panel(frame, app, frame.area());
+    }
+
+    if app.dir_picker.is_active() {
+        app.clickable_regions.clear();
+        render_dir_picker(frame, app, frame.area());
     }
 
     if app.history_search.is_some() {
@@ -896,6 +885,7 @@ fn render_tree_pointer_feedback(frame: &mut Frame<'_>, app: &mut App) {
             crate::project_context::SwitchOverlay::None
         )
         || app.workspace_panel.is_active()
+        || app.dir_picker.is_active()
     {
         return;
     }
@@ -1014,9 +1004,9 @@ fn render_pointer_feedback(frame: &mut Frame<'_>, app: &App) {
             | ClickableRegion::StepKeywordRow { rect, .. }
             | ClickableRegion::SessionRow { rect, .. }
             | ClickableRegion::WorkspacePanelRow { rect, .. }
+            | ClickableRegion::DirPickerRow { rect, .. }
             | ClickableRegion::MindMapLocation { rect, .. }
             | ClickableRegion::Tab { rect, .. }
-            | ClickableRegion::ProjectControl { rect }
             | ClickableRegion::ProjectRecent { rect, .. }
             | ClickableRegion::ProjectOpenPath { rect, .. }
             | ClickableRegion::QuitConfirmYes { rect }
@@ -10047,6 +10037,119 @@ fn retarget_workspace_rows(app: &mut App) {
     }
 }
 
+fn render_dir_picker(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    use crate::dir_picker::DirPickerView;
+    match app.dir_picker.view {
+        DirPickerView::Closed => {}
+        DirPickerView::List => {
+            let selection = app.dir_picker.selection;
+            let empty = app.dir_picker.entries.is_empty();
+            let member_tag = crate::i18n::t("dir.picker.member_tag");
+            let unassigned_hint = crate::i18n::t("dir.picker.unassigned_hint");
+            let rows: Vec<Line<'static>> = app
+                .dir_picker
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let current_mark = if entry.is_current { " ●" } else { "" };
+                    let kind_tag = if entry.is_member {
+                        format!(" [{member_tag}]")
+                    } else {
+                        String::new()
+                    };
+                    let detail = if entry.is_unassigned {
+                        unassigned_hint.to_string()
+                    } else {
+                        entry.path.display().to_string()
+                    };
+                    picker_row(
+                        format!(" {}{kind_tag}  {detail}{current_mark}", entry.title),
+                        index == selection,
+                    )
+                })
+                .collect();
+            let mut notes = Vec::new();
+            if empty {
+                notes.push(Line::styled(
+                    format!(" {}", crate::i18n::t("dir.picker.empty")),
+                    theme::muted(),
+                ));
+            }
+            let (buttons, actions): (Vec<DialogButton<'_>>, Vec<Action>) = if empty {
+                (
+                    vec![
+                        confirm_button(crate::i18n::t("dir.picker.input_btn")),
+                        cancel_button(crate::i18n::t("dialog.close.esc")),
+                    ],
+                    vec![Action::DirPickerInputBegin, Action::OverlayCancel],
+                )
+            } else {
+                (
+                    vec![
+                        confirm_button(crate::i18n::t("dir.picker.open_btn")),
+                        neutral_button(crate::i18n::t("dir.picker.input_btn")),
+                        cancel_button(crate::i18n::t("dialog.close.esc")),
+                    ],
+                    vec![
+                        Action::OverlayConfirm,
+                        Action::DirPickerInputBegin,
+                        Action::OverlayCancel,
+                    ],
+                )
+            };
+            render_picker_dialog(
+                frame,
+                app,
+                area,
+                ListDialog {
+                    title: crate::i18n::t("dir.picker.title"),
+                    rows,
+                    selected: selection,
+                    notes,
+                    buttons,
+                },
+                &actions,
+            );
+            for region in &mut app.clickable_regions {
+                if let ClickableRegion::RequirementFilterOption { rect, index } = region {
+                    *region = ClickableRegion::DirPickerRow {
+                        index: *index,
+                        rect: *rect,
+                    };
+                }
+            }
+        }
+        DirPickerView::InputPath => {
+            let input = app.dir_picker.path_input.clone();
+            let notes = workspace_form_notes(
+                app.dir_picker.form_error.as_deref(),
+                crate::i18n::t("dir.picker.input_notes"),
+            );
+            let targets = FormDialog {
+                title: crate::i18n::t("dir.picker.input_title"),
+                fields: vec![form_field(
+                    crate::i18n::t("dir.picker.input_field"),
+                    &input,
+                    true,
+                )],
+                notes,
+                buttons: vec![
+                    confirm_button(crate::i18n::t("dir.picker.input_confirm")),
+                    cancel_button(crate::i18n::t("dialog.cancel.esc")),
+                ],
+            }
+            .render_targets(frame, area);
+            app.modal_card_rect = Some(targets.panel);
+            register_dialog_buttons(
+                app,
+                targets.buttons,
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
+        }
+    }
+}
+
 fn detail_row_label(
     workspace: &teshi_engine::workspace::Workspace,
     row: &crate::workspace_panel::DetailRow,
@@ -11484,7 +11587,7 @@ mod truncate_tests {
         app.set_ui_locale(teshi_engine::UiLocalePreference::En);
         app.version = "0.7.10-local.20261014.1700+0800 (1234567)".into();
 
-        // A wide row seats the project label left of the version.
+        // A wide row seats the workspace chip left of the version, with no project chip.
         let mut wide = Terminal::new(TestBackend::new(200, 24)).unwrap();
         wide.draw(|frame| render(frame, &mut app)).unwrap();
         let row: String = (0..200)
@@ -11492,7 +11595,7 @@ mod truncate_tests {
             .collect();
         assert!(row.contains("Test Points [5]"), "tabs keep their row");
         assert!(row.contains("Workspaces"), "{row}");
-        assert!(row.contains("Project:"), "{row}");
+        assert!(!row.contains("Project:"), "{row}");
         assert!(row.ends_with("(1234567)"), "{row}");
         assert_eq!(
             wide.backend().buffer()[(199, 0)].fg,
@@ -11500,14 +11603,14 @@ mod truncate_tests {
             "the version sits in the corner"
         );
 
-        // A narrow row keeps the workspace & project controls and drops the version.
+        // A narrow row keeps the workspace control and drops the version.
         let mut narrow = Terminal::new(TestBackend::new(120, 24)).unwrap();
         narrow.draw(|frame| render(frame, &mut app)).unwrap();
         let row: String = (0..120)
             .map(|x| narrow.backend().buffer()[(x, 0)].symbol())
             .collect();
         assert!(row.contains("Workspaces"), "{row}");
-        assert!(row.contains("Project: "), "{row}");
+        assert!(!row.contains("Project: "), "{row}");
         assert!(!row.contains("v0.7.10-local"), "{row}");
         assert!(
             app.clickable_regions.iter().any(|region| matches!(
@@ -11519,12 +11622,6 @@ mod truncate_tests {
                 }
             )),
             "the workspace chip stays clickable on the top bar"
-        );
-        assert!(
-            app.clickable_regions
-                .iter()
-                .any(|region| matches!(region, ClickableRegion::ProjectControl { .. })),
-            "the project label stays clickable when the version yields"
         );
     }
 
@@ -14732,21 +14829,25 @@ mod gui_chrome_tests {
             assert_eq!(buffer[(tab_rect.x, tab_rect.y)].bg, theme::TAB_ACTIVE_BG);
             assert_eq!(buffer[(0, 1)].symbol(), "╭");
 
-            let project_rect = app
+            let ws_rect = app
                 .clickable_regions
                 .iter()
                 .find_map(|r| match r {
-                    ClickableRegion::ProjectControl { rect } => Some(*rect),
+                    ClickableRegion::ActionButton {
+                        action: Action::WorkspacePanelOpen,
+                        modal: false,
+                        rect,
+                    } => Some(*rect),
                     _ => None,
                 })
-                .expect("project control region");
-            let resting_bg = buffer[(project_rect.x, project_rect.y)].bg;
-            app.mouse_position = Some((project_rect.x, project_rect.y));
+                .expect("workspace topbar control region");
+            let resting_bg = buffer[(ws_rect.x, ws_rect.y)].bg;
+            app.mouse_position = Some((ws_rect.x, ws_rect.y));
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
-            let hovered_bg = terminal.backend().buffer()[(project_rect.x, project_rect.y)].bg;
+            let hovered_bg = terminal.backend().buffer()[(ws_rect.x, ws_rect.y)].bg;
             assert_ne!(
                 hovered_bg, resting_bg,
-                "hovering the project control lifts its chip fill"
+                "hovering the workspace control lifts its chip fill"
             );
         }
     }

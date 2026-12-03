@@ -76,10 +76,7 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     let terminal = Terminal::launch(launch_config(&binary, &primary, &store, &app_data)).unwrap();
 
     // Top-bar workspace chip is visible right on the initial Explore tab.
-    terminal
-        .expect_text("Project: member-a", true, 15000)
-        .unwrap();
-    terminal.expect_text("Workspaces", true, 10000).unwrap();
+    terminal.expect_text("Workspaces", true, 15000).unwrap();
 
     // Open overlay via top-bar chip, create a workspace using Ctrl+U to replace prefilled name.
     terminal.click_text("Workspaces", 10000).unwrap();
@@ -141,8 +138,9 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .expect_text("Workspace: renamed-ws", true, 10000)
         .unwrap();
 
-    // Reopen via top-bar chip and unregister workspace cleanly.
+    // Reopen via top-bar chip (opens Browse list) and unregister workspace cleanly.
     terminal.click_text("Workspace: renamed-ws", 10000).unwrap();
+    terminal.expect_text("Inspect [i]", true, 10000).unwrap();
     terminal.expect_text("renamed-ws", true, 10000).unwrap();
     terminal.click_text("Delete [d]", 10000).unwrap();
     terminal

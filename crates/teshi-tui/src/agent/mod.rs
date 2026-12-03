@@ -115,6 +115,34 @@ fn execute_tool_impl(
     tool_call_id: &str,
     agent_idx: usize,
 ) -> Result<String> {
+    let is_project_scoped_tool = matches!(
+        name,
+        "get_project_info"
+            | "highlight_mindmap_nodes"
+            | "apply_mindmap_filter"
+            | "get_feature_content"
+            | "insert_scenario"
+            | "update_step"
+            | "create_feature_file"
+            | "delete_scenario"
+            | "rename_scenario"
+            | "reorder_steps"
+            | "search_features"
+            | "run_tests"
+            | "list_requirement_documents"
+            | "read_requirement_document"
+            | "submit_requirements"
+            | "propose_test_points"
+            | "generate_plan"
+            | "validate_feature"
+    );
+    if is_project_scoped_tool && !app.agent_matches_active_project(agent_idx) {
+        let bound = app.agent_dir(agent_idx).display();
+        let active = app.project.root_dir.display();
+        anyhow::bail!(
+            "Tool '{name}' operates on the active project ({active}), but this conversation is bound to {bound}. Switch back to that workspace/project to run project-scoped Teshi tools."
+        );
+    }
     if matches!(
         name,
         "get_feature_content"

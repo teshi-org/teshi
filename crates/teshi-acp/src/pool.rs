@@ -1047,6 +1047,50 @@ impl AcpConnectionPool {
         guard.shutdown_tasks.is_empty()
     }
 
+    /// Shut down every pooled connection whose working directory matches `matches_cwd`
+    /// and wait for those child processes to exit so the directory can be removed cleanly.
+    pub fn shutdown_matching_cwd(&self, matches_cwd: impl Fn(&Path) -> bool) {
+        let entries = {
+            let Ok(mut guard) = self.inner.state.lock() else {
+                return;
+            };
+            let matching_keys: Vec<AcpConnectionKey> = guard
+                .entries
+                .keys()
+                .filter(|key| matches_cwd(&key.cwd))
+                .cloned()
+                .collect();
+            let mut drained = Vec::new();
+            for key in matching_keys {
+                if let Some(list) = guard.entries.remove(&key) {
+                    for entry in list {
+                        entry.invalidated.store(true, Ordering::SeqCst);
+                        drained.push(entry);
+                    }
+                }
+            }
+            drained
+        };
+        if entries.is_empty() {
+            return;
+        }
+        self.block_on(async {
+            if let Ok(handle) = self.inner.runtime_handle() {
+                let mut tasks = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    tasks.push(spawn_entry_shutdown(&handle, entry));
+                }
+                for task in tasks {
+                    let _ = task.await;
+                }
+            } else {
+                for entry in entries {
+                    let _ = entry.client.shutdown_shared().await;
+                }
+            }
+        });
+    }
+
     /// Shut down all pooled connections and in-flight prewarm/acquire tasks and wait for completion.
     pub async fn shutdown_all(&self) {
         let (entries, prewarms, acquires, tasks) = {

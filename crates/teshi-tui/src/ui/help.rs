@@ -565,6 +565,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `j/k` / `↑/↓` | 上下滚动对话记录 |
 | `Ctrl+U` / `Ctrl+D` | 半页向上 / 向下滚动 |
 | `h` / `Ctrl+W h` | 焦点移至左侧会话列表 |
+| `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
@@ -597,7 +598,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 
 ## 常用斜杠命令
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/workspace` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
         (3, EffectiveUiLocale::En) => {
@@ -613,6 +614,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `j/k` / `↑/↓` | Scroll transcript vertically |
 | `Ctrl+U` / `Ctrl+D` | Half-page scroll up / down |
 | `h` / `Ctrl+W h` | Move focus to the Chats sidebar |
+| `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces or `+N more` |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
 | `a` / `x` | New conversation / close current |
@@ -645,7 +647,7 @@ When an ACP agent asks for permission:
 
 ## Popular Slash Commands
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/workspace` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
         (4, EffectiveUiLocale::ZhCn) => {
@@ -853,7 +855,8 @@ Teshi 所有核心工作流均可完全通过鼠标完成，悬停任意可交�
 
 ## 点击与双击
 
-- **顶栏标签、工作区与项目芯片**：点击标签切换视图；点击右上 `工作区` 芯片管理工作区，点击 `项目：` 芯片切换项目。
+- **顶栏标签与工作区芯片**：点击标签切换视图；点击右上 `工作区` / `工作区：<名称>` 芯片管理与切换工作区。
+- **输入框目录选取**：AI 输入框上边框左侧展示当前对话目录，点击可轻量选择工作区成员或任意本地目录（不影响已有聊天记录）。
 - **目录树**：在 Explore 和 Requirements 中，**单击目录即可展开/折叠**。
 - **双击快捷操作**：
   - 双击 Explore 场景行 → 进入源码编辑
@@ -877,7 +880,8 @@ Every major Teshi workflow works smoothly with the mouse, with live hover tintin
 
 ## Click & Double-Click
 
-- **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` chip to manage workspaces and `Project:` to switch projects.
+- **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` / `Workspace: <name>` chip to manage and switch workspaces.
+- **Composer directory picker**: The left side of the AI composer's top border shows the active directory; click it to pick a workspace member or any local folder without losing chat history.
 - **Folder trees**: Single-clicking a folder in both Explore and Requirements toggles expand/collapse immediately.
 - **Double-click actions**:
   - Double-click an Explore scenario → open Feature source editor

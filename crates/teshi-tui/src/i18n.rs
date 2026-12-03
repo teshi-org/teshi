@@ -100,7 +100,6 @@ fn en(key: &str) -> Option<&'static str> {
         "footer.models" => " Models",
         "footer.save" => " Save",
         "footer.save_key" => " Save",
-        "footer.project" => " Project: {name} ",
         "topbar.workspace" => " Workspaces ",
         "topbar.workspace_named" => " Workspace: {name} ",
         "footer.explore.focus" => " Focus [Tab/←→] ",
@@ -330,6 +329,7 @@ fn en(key: &str) -> Option<&'static str> {
         "command.project" => "Open or switch the active project",
         "command.worktree" => "Create a git worktree and work in it from this chat",
         "command.workspace" => "Inspect and switch workspaces",
+        "command.dir" => "Pick a working directory for this chat",
         "command.approval" => "Agent approval settings (/approval local for Teshi policy)",
         "command.agent" => "Select session Agent (Native or installed ACP)",
         "command.acp" => "Manage installed ACP Agents",
@@ -538,6 +538,19 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "workspace.panel.archive_member.confirm" => "Remove [Enter/y]",
         "workspace.sidebar.unspecified" => "Unspecified",
+        // ── Lightweight directory picker ───────────────────
+        "dir.picker.title" => " Working directory ",
+        "dir.picker.empty" => "No directories found",
+        "dir.picker.member_tag" => "member",
+        "dir.picker.unassigned_hint" => "No directory (shared across workspaces)",
+        "dir.picker.open_btn" => "Select [↵]",
+        "dir.picker.input_btn" => "Path [o]",
+        "dir.picker.input_title" => " Enter directory path ",
+        "dir.picker.input_field" => "Directory",
+        "dir.picker.input_notes" => "Ctrl+U clear · Ctrl+W delete word · Enter select · Esc back",
+        "dir.picker.input_confirm" => "Use [Enter]",
+        "dir.picker.error.empty" => "Directory path cannot be empty",
+        "dir.picker.error.invalid" => "Directory unavailable: {error}",
         "project.switch.to" => "Switch to {path}",
         // ── Requirements tree and editor ────────────────────
         "req.scope.all" => "All projects",
@@ -657,11 +670,13 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.settle.key" => "✓ Settle [s]",
         "chat.reopen" => " Reopen",
         "chat.reopen.key" => "↺ Reopen [s]",
-        "chat.sidebar.search" => "Search…",
+        "chat.sidebar.search" => "Filter chats…",
         "chat.sidebar.working" => "Working",
         "chat.sidebar.settled" => "Settled",
         "chat.sidebar.done" => "✓ Done",
         "chat.sidebar.no_matches" => "No matching sessions",
+        "chat.sidebar.show_more" => "▾ +{count} more",
+        "chat.sidebar.show_less" => "▴ Show less",
         "chat.send" => " Send",
         "chat.send.key" => " Send [Enter]",
         "chat.focus" => " Focus",
@@ -675,11 +690,9 @@ fn en(key: &str) -> Option<&'static str> {
         "mode.chats" => "[CHATS] ",
         "chat.hint.chats_normal" => "Esc then j/k scroll",
         "chat.hint.chats_browse" => {
-            "j/k chat · Enter open · s settle · / search · z settled · l back"
+            "j/k move · h/l/Space fold · Enter open · s settle · / search · z settled"
         }
-        "chat.hint.chats_search" => {
-            "Type to search all sessions · ↑↓ select · Enter open · Esc clear"
-        }
+        "chat.hint.chats_search" => "Type to filter chats · ↑↓ select · Enter open · Esc clear",
         "chat.hint.normal_sidebar" => {
             "h chats · j/k/l/Arrows scroll · g/G ends · Ctrl+D/U half · [/] chat"
         }
@@ -1007,6 +1020,16 @@ fn en(key: &str) -> Option<&'static str> {
         "status.workspace_refs_missing" => "Workspace reference directories are missing: {paths}",
         "status.workspace_primary_member_missing" => {
             "Workspace {name} primary directory is missing: {path}"
+        }
+        "status.dir_picker_hint" => "Directory: ↑/↓ select · Enter use · o enter path · Esc close",
+        "status.dir_picker_closed" => "Closed directory picker",
+        "status.dir_selected" => "Working directory set to {path}",
+        "status.dir_selected_new_chat" => "Started new chat in {path}",
+        "status.dir_selected_unassigned" => {
+            "Conversation set to Unspecified (shared across workspaces)"
+        }
+        "status.dir_selected_unassigned_new_chat" => {
+            "Started new Unspecified chat (shared across workspaces)"
         }
         "status.workspace_member_missing" => "Workspace {name} member directory is missing: {path}",
         "status.explore_details_hidden" => "Run Details collapsed",
@@ -1439,7 +1462,6 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "footer.models" => " 模型",
         "footer.save" => " 保存",
         "footer.save_key" => " 保存",
-        "footer.project" => " 项目：{name} ",
         "topbar.workspace" => " 工作区 ",
         "topbar.workspace_named" => " 工作区：{name} ",
         "footer.explore.focus" => " 焦点 [Tab/←→] ",
@@ -1669,6 +1691,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "command.project" => "打开或切换当前项目",
         "command.worktree" => "创建 git worktree 并在其中对话",
         "command.workspace" => "查看并切换工作区",
+        "command.dir" => "为当前对话选择工作目录",
         "command.approval" => "Agent 审批设置（/approval local 使用 Teshi 策略）",
         "command.agent" => "选择会话 Agent（Native 或已安装的 ACP）",
         "command.acp" => "管理已安装的 ACP Agent",
@@ -1866,6 +1889,19 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "workspace.panel.archive_member.confirm" => "移除 [Enter/y]",
         "workspace.sidebar.unspecified" => "未指定",
+        // ── Lightweight directory picker ───────────────────
+        "dir.picker.title" => " 选择工作目录 ",
+        "dir.picker.empty" => "暂无可用目录",
+        "dir.picker.member_tag" => "成员",
+        "dir.picker.unassigned_hint" => "不绑定目录（跨工作区共享）",
+        "dir.picker.open_btn" => "选用 [↵]",
+        "dir.picker.input_btn" => "输入路径 [o]",
+        "dir.picker.input_title" => " 输入本地目录路径 ",
+        "dir.picker.input_field" => "目录",
+        "dir.picker.input_notes" => "Ctrl+U 清空 · Ctrl+W 删词 · Enter 选用 · Esc 返回",
+        "dir.picker.input_confirm" => "使用 [Enter]",
+        "dir.picker.error.empty" => "目录路径不能为空",
+        "dir.picker.error.invalid" => "目录不可用：{error}",
         "project.switch.to" => "切换到 {path}",
         // ── Requirements tree and editor ────────────────────
         "req.scope.all" => "全部项目",
@@ -1974,11 +2010,13 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.settle.key" => "✓ 收尾 [s]",
         "chat.reopen" => " 恢复",
         "chat.reopen.key" => "↺ 恢复 [s]",
-        "chat.sidebar.search" => "搜索…",
+        "chat.sidebar.search" => "筛选会话列表…",
         "chat.sidebar.working" => "运行中",
         "chat.sidebar.settled" => "已收尾",
         "chat.sidebar.done" => "✓ 已完成",
         "chat.sidebar.no_matches" => "无匹配会话",
+        "chat.sidebar.show_more" => "▾ 还有 {count} 条",
+        "chat.sidebar.show_less" => "▴ 收起",
         "chat.send" => " 发送",
         "chat.send.key" => " 发送 [Enter]",
         "chat.focus" => " 聚焦",
@@ -1991,8 +2029,10 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.chats_chip.key" => " 会话 [Ctrl+g]",
         "mode.chats" => "[会话] ",
         "chat.hint.chats_normal" => "Esc 后 j/k 滚动",
-        "chat.hint.chats_browse" => "j/k 会话 · Enter 打开 · s 收尾 · / 搜索 · z 已收尾 · l 返回",
-        "chat.hint.chats_search" => "输入搜索全局会话 · ↑↓ 选择 · Enter 打开 · Esc 清除",
+        "chat.hint.chats_browse" => {
+            "j/k 移动 · h/l/Space 折叠 · Enter 打开 · s 收尾 · / 搜索 · z 已收尾"
+        }
+        "chat.hint.chats_search" => "输入筛选会话 · ↑↓ 选择 · Enter 打开 · Esc 清除",
         "chat.hint.normal_sidebar" => {
             "h 会话 · j/k/l/方向键 滚动 · g/G 到首尾 · Ctrl+D/U 半页 · [/] 会话"
         }
@@ -2277,6 +2317,12 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.workspace_ref_is_context_only" => "参考目录只给 Agent 当上下文，请打开一个成员",
         "status.workspace_refs_missing" => "工作区参考目录缺失：{paths}",
         "status.workspace_primary_member_missing" => "工作区 {name} 的主目录缺失：{path}",
+        "status.dir_picker_hint" => "目录：↑/↓ 选择 · Enter 选用 · o 输入路径 · Esc 关闭",
+        "status.dir_picker_closed" => "已关闭目录选择器",
+        "status.dir_selected" => "当前对话工作目录已设为 {path}",
+        "status.dir_selected_new_chat" => "已在新对话中使用目录 {path}",
+        "status.dir_selected_unassigned" => "当前对话已设为未指定目录（跨工作区共享）",
+        "status.dir_selected_unassigned_new_chat" => "已新建未指定目录对话（跨工作区共享）",
         "status.workspace_member_missing" => "工作区 {name} 的成员目录缺失：{path}",
         "status.explore_details_hidden" => "运行详情已收起",
         "status.explore_details_shown" => "运行详情已展开",
@@ -2681,6 +2727,7 @@ pub fn slash_description(name: &str) -> Option<&'static str> {
         "project" => "command.project",
         "worktree" => "command.worktree",
         "workspace" => "command.workspace",
+        "dir" => "command.dir",
         "approval" => "command.approval",
         "agent" => "command.agent",
         "acp" => "command.acp",

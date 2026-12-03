@@ -642,69 +642,232 @@ fn detail_rows_from_resolved(
     rows
 }
 
+/// Maximum conversation cards shown per workspace group before a `+N more` toggle collapses the rest.
+pub const MAX_GROUP_VISIBLE_CARDS: usize = 5;
+
 /// One labeled cluster of conversation indices for the AI sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarGroup {
-    /// Header text. Empty when the caller should omit the header.
+    /// Stable identity for collapse state and header actions.
+    pub key: String,
+    /// Header text shown above the group's conversations.
     pub label: String,
     /// Agent indices in this cluster, in the original relative order.
     pub indices: Vec<usize>,
+    /// Whether this group belongs to the currently active workspace or project.
+    pub is_active_workspace: bool,
+    /// True for the shared group that is not tied to a directory.
+    pub is_unspecified: bool,
+    /// Directory a new conversation in this group should use.
+    ///
+    /// `None` when [`Self::is_unspecified`] is true.
+    pub anchor_dir: Option<PathBuf>,
+    /// Palette slot so neighboring groups use different surfaces.
+    pub tone: u8,
 }
 
-/// Groups `indices` by workspace member.
+/// Collapse identity for a directory-backed sidebar group.
 ///
-/// Conversations whose directory is not a member land in `unspecified`. A
-/// single cluster keeps an empty label so the sidebar stays a flat list.
+/// Directory keys stay distinct from workspace ids so a folder never shares a
+/// header with a registered workspace that happens to use the same text.
+fn directory_group_key(path: &Path) -> String {
+    let normalized = teshi_engine::workspace::require_existing_dir(path)
+        .or_else(|_| teshi_engine::workspace::normalize_literal_path(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    format!("dir:{}", normalized.display())
+}
+
+fn unspecified_group(label: &str) -> SidebarGroup {
+    SidebarGroup {
+        key: "unspecified".to_string(),
+        label: label.to_string(),
+        indices: Vec::new(),
+        is_active_workspace: false,
+        is_unspecified: true,
+        anchor_dir: None,
+        tone: 0,
+    }
+}
+
+fn directory_group(
+    path: PathBuf,
+    label: String,
+    indices: Vec<usize>,
+    is_active_workspace: bool,
+) -> SidebarGroup {
+    SidebarGroup {
+        key: directory_group_key(&path),
+        label,
+        indices,
+        is_active_workspace,
+        is_unspecified: false,
+        anchor_dir: Some(path),
+        tone: 0,
+    }
+}
+
+/// Appends an empty unspecified group when `groups` does not already have one.
+///
+/// The active chat list uses this so a conversation can be started outside
+/// every workspace even when none exist yet.
+pub fn ensure_unspecified_sidebar_group(groups: &mut Vec<SidebarGroup>, unspecified: &str) {
+    if !groups.iter().any(|group| group.is_unspecified) {
+        groups.push(unspecified_group(unspecified));
+    }
+}
+
+/// Groups `indices` with the active workspace (or active project) first,
+/// followed by other registered workspaces aggregated by workspace name,
+/// standalone directories, and globally unassigned conversations.
+///
+/// Headers stay visible for every cluster so workspaces can be told apart.
 #[must_use]
 pub fn group_sidebar_agents(
     indices: &[usize],
     member_dir_of: impl Fn(usize) -> Option<PathBuf>,
+    is_unassigned: impl Fn(usize) -> bool,
     project_root: &Path,
     workspace: Option<&Workspace>,
+    registry: Option<&WorkspaceRegistry>,
     unspecified: &str,
 ) -> Vec<SidebarGroup> {
     if indices.is_empty() {
         return Vec::new();
     }
-    let Some(workspace) = workspace else {
-        return vec![SidebarGroup {
-            label: String::new(),
-            indices: indices.to_vec(),
-        }];
-    };
-
-    let mut buckets: Vec<(String, Vec<usize>)> = workspace
-        .members
-        .iter()
-        .map(|member| (member_label(member), Vec::new()))
-        .collect();
-    let mut unspecified_indices = Vec::new();
-    for &index in indices {
-        let dir = member_dir_of(index).unwrap_or_else(|| project_root.to_path_buf());
-        if let Some(position) = workspace
+    // key, label, anchor path, indices. The anchor is the directory a new
+    // conversation in this cluster should run in.
+    let mut member_buckets: Vec<(String, String, PathBuf, Vec<usize>)> = match workspace {
+        Some(ws) if ws.members.len() == 1 => {
+            let member = &ws.members[0];
+            vec![(
+                format!("ws:{}", ws.id),
+                ws.name.clone(),
+                member.path.clone(),
+                Vec::new(),
+            )]
+        }
+        Some(ws) => ws
             .members
             .iter()
-            .position(|member| path_matches(&dir, &member.path))
+            .map(|member| {
+                (
+                    directory_group_key(&member.path),
+                    member_label(member),
+                    member.path.clone(),
+                    Vec::new(),
+                )
+            })
+            .collect(),
+        None => vec![(
+            directory_group_key(project_root),
+            crate::dir_picker::dir_display_name(project_root),
+            project_root.to_path_buf(),
+            Vec::new(),
+        )],
+    };
+    let mut other_workspace_buckets: Vec<(String, String, PathBuf, Vec<usize>)> = Vec::new();
+    let mut extra_buckets: Vec<(PathBuf, String, Vec<usize>)> = Vec::new();
+    let mut unassigned_indices = Vec::new();
+
+    for &index in indices {
+        if is_unassigned(index) {
+            unassigned_indices.push(index);
+            continue;
+        }
+        let explicit = member_dir_of(index);
+        let dir = explicit.unwrap_or_else(|| project_root.to_path_buf());
+        let in_active = match workspace {
+            Some(ws) => {
+                if let Some(position) = ws
+                    .members
+                    .iter()
+                    .position(|member| path_matches(&dir, &member.path))
+                {
+                    member_buckets[position].3.push(index);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                if path_matches(&dir, project_root) {
+                    member_buckets[0].3.push(index);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if in_active {
+            continue;
+        }
+        if let Some(other_ws) = registry
+            .and_then(|reg| teshi_engine::workspace::workspace_for_path(reg, &dir))
+            .filter(|other_ws| workspace.is_none_or(|active| active.id != other_ws.id))
         {
-            buckets[position].1.push(index);
+            if let Some(bucket) = other_workspace_buckets
+                .iter_mut()
+                .find(|(ws_id, _, _, _)| ws_id == &other_ws.id)
+            {
+                bucket.3.push(index);
+            } else {
+                other_workspace_buckets.push((
+                    other_ws.id.clone(),
+                    other_ws.name.clone(),
+                    dir.clone(),
+                    vec![index],
+                ));
+            }
+        } else if let Some(bucket) = extra_buckets
+            .iter_mut()
+            .find(|(path, _, _)| path_matches(path, &dir))
+        {
+            bucket.2.push(index);
         } else {
-            unspecified_indices.push(index);
+            let label = crate::dir_picker::dir_display_name(&dir);
+            extra_buckets.push((dir, label, vec![index]));
         }
     }
 
-    let mut groups: Vec<SidebarGroup> = buckets
+    let mut groups: Vec<SidebarGroup> = member_buckets
         .into_iter()
-        .filter(|(_, indices)| !indices.is_empty())
-        .map(|(label, indices)| SidebarGroup { label, indices })
+        .filter(|(_, _, _, indices)| !indices.is_empty())
+        .map(|(key, label, anchor, indices)| SidebarGroup {
+            key,
+            label,
+            indices,
+            is_active_workspace: true,
+            is_unspecified: false,
+            anchor_dir: Some(anchor),
+            tone: 0,
+        })
         .collect();
-    if !unspecified_indices.is_empty() {
+    for (id, label, anchor, indices) in other_workspace_buckets {
         groups.push(SidebarGroup {
-            label: unspecified.to_string(),
-            indices: unspecified_indices,
+            key: format!("ws:{id}"),
+            label,
+            indices,
+            is_active_workspace: false,
+            is_unspecified: false,
+            anchor_dir: Some(anchor),
+            tone: 0,
         });
     }
-    if groups.len() == 1 {
-        groups[0].label.clear();
+    for (path, label, indices) in extra_buckets {
+        groups.push(directory_group(path, label, indices, false));
+    }
+    if !unassigned_indices.is_empty() {
+        let mut group = unspecified_group(unspecified);
+        group.indices = unassigned_indices;
+        groups.push(group);
+    }
+    let mut tone = 0u8;
+    for group in &mut groups {
+        if group.is_unspecified {
+            continue;
+        }
+        group.tone = tone;
+        tone = tone.wrapping_add(1);
     }
     groups
 }
@@ -814,19 +977,23 @@ mod tests {
         let groups = group_sidebar_agents(
             &[0, 1, 2],
             |index| dirs[index].clone(),
+            |_| false,
             &alpha,
             Some(&ws),
+            None,
             "Unspecified",
         );
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].label, "alpha");
         assert_eq!(groups[0].indices, vec![1, 2]);
+        assert!(groups[0].is_active_workspace);
         assert_eq!(groups[1].label, "beta");
         assert_eq!(groups[1].indices, vec![0]);
+        assert!(groups[1].is_active_workspace);
     }
 
     #[test]
-    fn group_sidebar_agents_omits_header_for_a_single_cluster() {
+    fn group_sidebar_agents_keeps_header_for_a_single_cluster() {
         let root = tempfile::tempdir().unwrap();
         let alpha = root.path().join("alpha");
         std::fs::create_dir_all(&alpha).unwrap();
@@ -834,26 +1001,170 @@ mod tests {
         let groups = group_sidebar_agents(
             &[0, 1],
             |_| Some(alpha.clone()),
+            |_| false,
             &alpha,
             Some(&ws),
+            None,
             "Unspecified",
         );
         assert_eq!(groups.len(), 1);
-        assert!(groups[0].label.is_empty());
+        assert_eq!(groups[0].label, "demo");
         assert_eq!(groups[0].indices, vec![0, 1]);
+        assert!(groups[0].is_active_workspace);
+        assert!(!groups[0].is_unspecified);
+        assert_eq!(groups[0].anchor_dir.as_deref(), Some(alpha.as_path()));
     }
 
     #[test]
     fn group_sidebar_agents_is_flat_without_a_workspace() {
-        let groups =
-            group_sidebar_agents(&[2, 0], |_| None, Path::new("/tmp"), None, "Unspecified");
-        assert_eq!(
-            groups,
-            vec![SidebarGroup {
-                label: String::new(),
-                indices: vec![2, 0],
-            }]
+        let groups = group_sidebar_agents(
+            &[2, 0],
+            |_| None,
+            |_| false,
+            Path::new("/tmp"),
+            None,
+            None,
+            "Unspecified",
         );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "tmp");
+        assert_eq!(groups[0].indices, vec![2, 0]);
+        assert!(groups[0].is_active_workspace);
+        assert!(!groups[0].is_unspecified);
+        assert_eq!(groups[0].anchor_dir.as_deref(), Some(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn group_sidebar_agents_separates_explicit_dirs_and_unassigned() {
+        let root = tempfile::tempdir().unwrap();
+        let main_dir = root.path().join("main-proj");
+        let extra_dir = root.path().join("other-repo");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+
+        let dirs = [None, Some(extra_dir), None];
+        let unassigned = [false, false, true];
+        let groups = group_sidebar_agents(
+            &[0, 1, 2],
+            |idx| dirs[idx].clone(),
+            |idx| unassigned[idx],
+            &main_dir,
+            None,
+            None,
+            "Unspecified",
+        );
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].label, "main-proj");
+        assert_eq!(groups[0].indices, vec![0]);
+        assert!(groups[0].is_active_workspace);
+        assert_eq!(groups[1].label, "other-repo");
+        assert_eq!(groups[1].indices, vec![1]);
+        assert!(!groups[1].is_active_workspace);
+        assert_eq!(groups[2].label, "Unspecified");
+        assert_eq!(groups[2].indices, vec![2]);
+        assert!(!groups[2].is_active_workspace);
+    }
+
+    #[test]
+    fn group_sidebar_agents_pins_active_workspace_first_and_aggregates_other_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let alpha_dir = root.path().join("repo-alpha");
+        let beta_m1 = root.path().join("repo-beta-1");
+        let beta_m2 = root.path().join("repo-beta-2");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        std::fs::create_dir_all(&beta_m1).unwrap();
+        std::fs::create_dir_all(&beta_m2).unwrap();
+
+        let ws_alpha = workspace(
+            "a",
+            "ws-alpha",
+            None,
+            vec![member("repo-alpha", &alpha_dir)],
+        );
+        let ws_beta = workspace(
+            "b",
+            "ws-beta",
+            None,
+            vec![member("beta-1", &beta_m1), member("beta-2", &beta_m2)],
+        );
+        let registry = WorkspaceRegistry {
+            version: 1,
+            workspaces: vec![ws_alpha.clone(), ws_beta],
+        };
+
+        let dirs = [
+            Some(beta_m1.clone()),
+            Some(alpha_dir.clone()),
+            Some(beta_m2),
+            None,
+        ];
+        let unassigned = [false, false, false, true];
+        let groups = group_sidebar_agents(
+            &[0, 1, 2, 3],
+            |idx| dirs[idx].clone(),
+            |idx| unassigned[idx],
+            &alpha_dir,
+            Some(&ws_alpha),
+            Some(&registry),
+            "Unspecified",
+        );
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].label, "ws-alpha");
+        assert_eq!(groups[0].key, "ws:a");
+        assert_eq!(groups[0].indices, vec![1]);
+        assert!(groups[0].is_active_workspace);
+        assert_eq!(groups[1].label, "ws-beta");
+        assert_eq!(groups[1].indices, vec![0, 2]);
+        assert!(!groups[1].is_active_workspace);
+        assert_eq!(groups[2].label, "Unspecified");
+        assert_eq!(groups[2].indices, vec![3]);
+        assert!(groups[2].is_unspecified);
+        assert!(groups[2].anchor_dir.is_none());
+        assert!(!groups[2].is_active_workspace);
+        assert_eq!(groups[1].key, "ws:b");
+        assert_eq!(groups[1].anchor_dir.as_deref(), Some(beta_m1.as_path()));
+
+        // Switching to ws-beta keeps ws-alpha's single-member key identical (`ws:a`)
+        // so collapse and "+N more" state survive workspace switches.
+        let switched = group_sidebar_agents(
+            &[0, 1, 2, 3],
+            |idx| dirs[idx].clone(),
+            |idx| unassigned[idx],
+            &beta_m1,
+            Some(&registry.workspaces[1]),
+            Some(&registry),
+            "Unspecified",
+        );
+        let alpha_after_switch = switched
+            .iter()
+            .find(|group| group.label == "ws-alpha")
+            .expect("inactive ws-alpha group");
+        assert_eq!(alpha_after_switch.key, groups[0].key);
+    }
+
+    #[test]
+    fn group_sidebar_agents_always_offers_an_empty_unspecified_group() {
+        let root = tempfile::tempdir().unwrap();
+        let alpha = root.path().join("alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        let ws = workspace("w", "demo", None, vec![member("alpha", &alpha)]);
+        let mut groups = group_sidebar_agents(
+            &[0],
+            |_| Some(alpha.clone()),
+            |_| false,
+            &alpha,
+            Some(&ws),
+            None,
+            "Unspecified",
+        );
+        ensure_unspecified_sidebar_group(&mut groups, "Unspecified");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "demo");
+        assert!(!groups[0].is_unspecified);
+        assert_eq!(groups[1].key, "unspecified");
+        assert!(groups[1].indices.is_empty());
+        assert!(groups[1].is_unspecified);
+        assert!(groups[1].anchor_dir.is_none());
     }
 
     #[test]

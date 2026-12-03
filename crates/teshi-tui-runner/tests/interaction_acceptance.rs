@@ -337,7 +337,8 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
     terminal.resize(150, 30).unwrap();
     terminal.key("1").unwrap();
     terminal.expect_text("Scenarios (30)", true, 10000).unwrap();
-    terminal.click_text("Project: project", 10000).unwrap();
+    terminal.write(":project").unwrap();
+    terminal.key("Enter").unwrap();
     terminal.expect_text("Open path", true, 10000).unwrap();
     terminal.scroll_at(2, 6, false, false).unwrap();
     terminal.expect_text("Open path", true, 1000).unwrap();
@@ -356,11 +357,11 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
 fn project_header_pointer_opens_picker_on_explore() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
-    terminal.click_text("Project: project", 10000).unwrap();
-    capture(&terminal, "explore-project-header-click");
-    terminal.expect_text("Open path", true, 1000).unwrap();
+    terminal.click_text("Workspaces", 10000).unwrap();
+    capture(&terminal, "explore-workspace-header-click");
+    terminal.expect_text("New [n]", true, 3000).unwrap();
     terminal.key("Escape").unwrap();
-    terminal.expect_text("Open path", false, 3000).unwrap();
+    terminal.expect_text("New [n]", false, 3000).unwrap();
     fixture.unchanged();
     terminal.key("ctrl+q").unwrap();
     terminal.expect_exit(0, 10000).unwrap();
