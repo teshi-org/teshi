@@ -440,7 +440,7 @@ fn approval_modal_owns_background_pointer_and_its_option_rows() {
     terminal.key("3").unwrap();
     terminal.expect_text("AI Chat", true, 5000).unwrap();
     terminal
-        .expect_text("╭─ pointer-project ▾", true, 5000)
+        .expect_text(" pointer-project ", true, 5000)
         .unwrap();
     focus_composer(&terminal);
     command(&terminal, "/approval");
@@ -470,19 +470,20 @@ fn ai_input_pointer_click_takes_text_focus() {
     let terminal = fixture.launch();
     terminal.key("3").unwrap();
     terminal.expect_text("AI Chat", true, 5000).unwrap();
-    // The sidebar label paints before the composer border; wait for the border
-    // instead of sampling one frame and failing when it has not drawn yet.
+    // The sidebar label paints before the composer toolbar; wait for the
+    // right-aligned directory badge instead of sampling one frame early.
     terminal
-        .expect_text("╭─ pointer-project ▾", true, 5000)
+        .expect_text(" pointer-project ", true, 5000)
         .unwrap();
-    let (col, row) = locate(&terminal, "╭─ pointer-project ▾");
+    let (col, row) = locate(&terminal, " pointer-project ");
+    // The badge sits under the composer; click a couple of rows above it so
+    // the hit lands in the input rather than the picker chip.
+    let click_col = col.saturating_sub(10).max(2);
+    let click_row = row.saturating_sub(2).max(1);
     terminal
         .write(&format!(
             "\x1b[<0;{};{}M\x1b[<0;{};{}m",
-            col + 5,
-            row + 2,
-            col + 5,
-            row + 2
+            click_col, click_row, click_col, click_row
         ))
         .unwrap();
     capture(&terminal, "ai-input-pointer-focus");

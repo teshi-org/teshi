@@ -561,7 +561,7 @@ fn prepare_rewritten_test_points(
     mappings: &[ImportMapping],
     store_id: &RequirementStoreId,
 ) -> Result<Option<TestPointsFile>> {
-    // Must match the file `save_test_points` writes, or a workspace member would
+    // Must match the file `save_test_points` writes, or a workspace directory would
     // rewrite the shared file from a stale per-directory copy.
     let path = crate::workspace::testpoints_path(project_root)?;
     if !path.is_file() {

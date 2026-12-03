@@ -24,8 +24,8 @@ fn get_all_tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "get_workspace_info".into(),
             description: "Describe the Teshi workspace that owns the current agent \
-                          directory: its name, which member directory is active, sibling \
-                          members with their branches, reference directories (available or \
+                          directory: its name, which directory is active, sibling \
+                          directories with their branches, reference directories (available or \
                           MISSING), the shared state directory, and the shared build \
                           directory. Use it before assuming other checkouts exist. Reports \
                           that the directory belongs to no workspace when none is registered."

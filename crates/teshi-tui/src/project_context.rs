@@ -52,17 +52,17 @@ pub enum SwitchOverlay {
 /// One row in the project / workspace picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwitchTarget {
-    /// A registered workspace, opened at its primary member.
+    /// A registered workspace, opened at its primary directory.
     Workspace {
         /// Stable workspace identity.
         workspace_id: String,
         /// Display name.
         name: String,
-        /// Primary member directory.
+        /// Primary directory.
         member_path: PathBuf,
         /// Whether that primary directory is currently missing.
         missing_primary: bool,
-        /// Number of writable members.
+        /// Number of writable directories.
         member_count: usize,
         /// Number of reference directories.
         ref_count: usize,
@@ -130,7 +130,7 @@ impl SwitchTarget {
 }
 
 /// Builds picker rows: workspaces first (current directory, then last used),
-/// then recent standalone directories that are not workspace members.
+/// then recent standalone directories that are not in a workspace.
 #[must_use]
 pub fn collect_switch_targets(
     registry: &WorkspaceRegistry,

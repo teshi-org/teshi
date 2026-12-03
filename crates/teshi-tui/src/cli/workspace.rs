@@ -2,7 +2,7 @@
 //!
 //! The registry lives in the user-level app data directory; these commands
 //! register directories, optionally create a linked git worktree, and apply the
-//! workspace's `workspace.toml` to new members.
+//! workspace's `workspace.toml` to newly added directories.
 
 use std::path::{Path, PathBuf};
 
@@ -71,10 +71,15 @@ fn execute_workspace_command(action: &WorkspaceCommand, root: &Path) -> Result<S
                 return Ok(serde_json::json!({"ok": true, "workspace": workspace}).to_string());
             }
             Ok(format!(
-                "Created workspace {} ({}) with {} member(s)",
+                "Created workspace {} ({}) with {} {}",
                 workspace.name,
                 workspace.id,
-                workspace.members.len()
+                workspace.members.len(),
+                if workspace.members.len() == 1 {
+                    "directory"
+                } else {
+                    "directories"
+                }
             ))
         }
         WorkspaceCommand::Attach {
@@ -178,7 +183,7 @@ fn execute_workspace_command(action: &WorkspaceCommand, root: &Path) -> Result<S
             if report.target_dir_cleared {
                 output.push_str(
                     "\nThe shared build directory was inside the removed worktree; \
-                     members no longer share one",
+                     directories no longer share one",
                 );
             }
             Ok(output)
@@ -229,7 +234,7 @@ fn execute_workspace_command(action: &WorkspaceCommand, root: &Path) -> Result<S
                 return Ok(workspace_envelope(&workspace));
             }
             Ok(format!(
-                "Deleted workspace {} ({}); member directories were kept",
+                "Deleted workspace {} ({}); directories were kept",
                 workspace.name, workspace.id
             ))
         }
@@ -490,9 +495,17 @@ fn reports_json(reports: &[(String, InitReport)]) -> serde_json::Value {
 
 fn render_reports(reports: &[(String, InitReport)]) -> String {
     if reports.is_empty() {
-        return "No additional members to initialize".to_owned();
+        return "No additional directories to initialize".to_owned();
     }
-    let mut lines = vec![format!("Initialized {} member(s):", reports.len())];
+    let mut lines = vec![format!(
+        "Initialized {} {}:",
+        reports.len(),
+        if reports.len() == 1 {
+            "directory"
+        } else {
+            "directories"
+        }
+    )];
     for (member, report) in reports {
         lines.push(format!(
             "  {member}: copied {}, skipped {}, missing {}, setup {}",
@@ -547,10 +560,15 @@ fn render_list(registry: &WorkspaceRegistry, root: &Path) -> String {
                 })
                 .collect();
             let mut line = format!(
-                "{}\t{}\t{} member(s): {}",
+                "{}\t{}\t{} {}: {}",
                 workspace.id,
                 workspace.name,
                 workspace.members.len(),
+                if workspace.members.len() == 1 {
+                    "directory"
+                } else {
+                    "directories"
+                },
                 members.join(", ")
             );
             if !refs.is_empty() {
@@ -1034,10 +1052,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            deleted.contains("member directories were kept"),
-            "{deleted}"
-        );
+        assert!(deleted.contains("directories were kept"), "{deleted}");
         assert!(first.is_dir());
         let listed = json(&run(root.path(), WorkspaceCommand::List { json: true }).unwrap());
         assert!(listed["workspaces"].as_array().unwrap().is_empty());

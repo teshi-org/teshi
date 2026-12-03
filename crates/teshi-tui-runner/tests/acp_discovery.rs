@@ -69,11 +69,9 @@ fn restored_agent_stays_disconnected_until_explicit_startup() {
             rows: 24,
         })
         .unwrap();
-        // With metrics moved above the composer, even a 40-column toolbar has 37
-        // cells (>= 32), so the connected Settings chip stays visible. Use the
-        // dropdown glyph so it matches the connected ACP chip rather than the
-        // always-present footer `Settings [F10]` label while still Loading.
-        let settings = "Settings ▾";
+        // Connected ACP settings is a monochrome gear after the agent chip, not
+        // the footer `Settings [F10]` label and not the old right-side `Settings ▾`.
+        let settings = "⚙";
         terminal.expect_text("sample", true, 10000).unwrap();
         terminal.key("3").unwrap();
         terminal.expect_text("Not connected", true, 5000).unwrap();

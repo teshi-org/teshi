@@ -263,7 +263,9 @@ pub fn attachment_dir(project_root: &Path) -> PathBuf {
 ///
 /// Copied files arrive as a file list; a screenshot or copied picture arrives
 /// as a bitmap, which is saved as PNG into `dir`. Returns an empty list when
-/// the clipboard holds neither.
+/// the clipboard holds neither. On Linux this reads the Wayland clipboard when
+/// `WAYLAND_DISPLAY` is set (via arboard's `wayland-data-control` feature) and
+/// falls back to X11 otherwise, matching where screenshot tools write `image/png`.
 ///
 /// A bitmap's path is returned at once while `cache` writes the PNG in the
 /// background; its chip and the next send wait for that write.

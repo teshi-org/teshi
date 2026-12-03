@@ -53,7 +53,7 @@ Chinese directories use the product's Chinese module names.
 | `Explore/同步/` | `explore/sync/` | external Feature file synchronization |
 | `项目/切换/` | `project/switch/` | project switching and its boundaries |
 | `项目/加载/` | `project/loading/` | project directory loading |
-| `项目/工作区/` | `project/workspace/` | workspace members and resources |
+| `项目/工作区/` | `project/workspace/` | workspace directories and resources |
 | `终端/布局/` | `terminal/layout/` | compact terminal layouts |
 | `终端/标题/` | `terminal/title/` | terminal title policy |
 | `终端/命令行/` | `terminal/command_line/` | the `:` command line |

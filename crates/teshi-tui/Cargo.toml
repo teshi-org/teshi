@@ -12,7 +12,10 @@ publish = false
 teshi-acp.workspace = true
 teshi-update.workspace = true
 anyhow.workspace = true
-arboard = "3"
+# Screenshot tools on Wayland (Hyprland, Sway, KDE) write image/png to the
+# native clipboard. arboard's default Linux backend is X11 only, so paste
+# would report an empty clipboard unless this feature is enabled.
+arboard = { version = "3", features = ["wayland-data-control"] }
 base64.workspace = true
 clap.workspace = true
 crossterm = "=0.28.1"

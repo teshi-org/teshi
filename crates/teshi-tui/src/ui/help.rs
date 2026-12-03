@@ -806,7 +806,7 @@ Left **FE Requirement sidebar** (`b` to toggle) groups test points by requiremen
 | 视图 | 快捷键（所有操作均提供可点击按钮） |
 |---|---|
 | 列表 | `j/k` 选行，`Enter` 打开，`n` 新建，`i` 查看详情，`r` 重命名，`d` 注销，`Esc` 关闭 |
-| 详情 | `Enter` 打开成员，`m` 添加成员，`a` 添加参考目录，`x` 移除成员或参考，`r` 重命名，`d` 注销，`Esc` 返回 |
+| 详情 | `Enter` 打开目录，`m` 添加目录，`a` 添加参考目录，`x` 移除目录或参考，`r` 重命名，`d` 注销，`Esc` 返回 |
 | 表单 | `Tab` / `↑/↓` 切换字段，`Ctrl+U` 清空，`Ctrl+W` 删词，`Ctrl+A`/`Ctrl+E` 首尾，`Enter` 提交，`Esc` 取消 |
 "#
         }
@@ -848,7 +848,7 @@ Open from any tab by clicking the top-bar `Workspaces` / `Workspace: <name>` chi
 | View | Keys (all actions also have clickable buttons) |
 |---|---|
 | Browse | `j/k` move, `Enter` open, `n` new, `i` inspect, `r` rename, `d` delete, `Esc` close |
-| Detail | `Enter` open member, `m` attach member, `a` add ref, `x` remove member/ref, `r` rename, `d` delete, `Esc` back |
+| Detail | `Enter` open directory, `m` attach directory, `a` add ref, `x` remove directory/ref, `r` rename, `d` delete, `Esc` back |
 | Forms | `Tab` / `↑/↓` switch fields, `Ctrl+U` clear, `Ctrl+W` delete word, `Ctrl+A`/`Ctrl+E` home/end, `Enter` save, `Esc` cancel |
 "#
         }
@@ -860,7 +860,7 @@ Teshi 所有核心工作流均可完全通过鼠标完成，悬停任意可交�
 ## 点击与双击
 
 - **顶栏标签与工作区芯片**：点击标签切换视图；点击右上 `工作区` / `工作区：<名称>` 芯片管理与切换工作区。
-- **输入框目录选取**：AI 输入框上边框左侧展示当前对话目录，点击可轻量选择工作区成员或任意本地目录（不影响已有聊天记录）。
+- **输入框目录选取**：AI 输入框下方工具栏右侧展示当前对话目录，点击可轻量选择工作区目录或任意本地目录（不影响已有聊天记录）。
 - **目录树**：在 Explore 和 Requirements 中，**单击目录即可展开/折叠**。
 - **双击快捷操作**：
   - 双击 Explore 场景行 → 进入源码编辑
@@ -885,7 +885,7 @@ Every major Teshi workflow works smoothly with the mouse, with live hover tintin
 ## Click & Double-Click
 
 - **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` / `Workspace: <name>` chip to manage and switch workspaces.
-- **Composer directory picker**: The left side of the AI composer's top border shows the active directory; click it to pick a workspace member or any local folder without losing chat history.
+- **Composer directory picker**: The right side of the AI composer toolbar (below the input) shows the active directory; click it to pick a workspace directory or any local folder without losing chat history.
 - **Folder trees**: Single-clicking a folder in both Explore and Requirements toggles expand/collapse immediately.
 - **Double-click actions**:
   - Double-click an Explore scenario → open Feature source editor

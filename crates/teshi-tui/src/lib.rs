@@ -517,7 +517,7 @@ pub fn run() -> Result<()> {
                         }
                         continue;
                     }
-                    // Rename / create / add-member / add-ref fields must accept
+                    // Rename / create / add-directory / add-ref fields must accept
                     // j/k as text; the overlay keymap otherwise treats them as
                     // list movement. Quit and unsaved-requirement confirmations
                     // always take precedence.

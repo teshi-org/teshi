@@ -13,13 +13,20 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Whether a session directory override is active (env var or test thread-local).
+/// Whether a session directory override is active.
+///
+/// Production honors `TESHI_SESSION_DIR`. Unit tests only count the
+/// thread-local session directory: a process-wide env value is racy under
+/// `cargo test` and can point at the developer's live conversations.
 pub(crate) fn has_session_dir_override() -> bool {
     #[cfg(test)]
-    if TEST_SESSION_DIR_OVERRIDE.with(|slot| slot.borrow().is_some()) {
-        return true;
+    {
+        TEST_SESSION_DIR_OVERRIDE.with(|slot| slot.borrow().is_some())
     }
-    std::env::var_os(SESSION_DIR_ENV).is_some_and(|val| !val.is_empty())
+    #[cfg(not(test))]
+    {
+        std::env::var_os(SESSION_DIR_ENV).is_some_and(|val| !val.is_empty())
+    }
 }
 
 /// A saved AI chat session.
@@ -46,7 +53,7 @@ pub struct Session {
     /// checkpoints and native conversations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
-    /// Workspace member directory the conversation ran in; absent when it ran
+    /// Workspace directory the conversation ran in; absent when it ran
     /// in the project root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_dir: Option<PathBuf>,
@@ -581,6 +588,16 @@ mod tests {
     #[test]
     fn storage_dir_ignores_empty_environment_override() {
         super::with_temp_session_dir(|_| {
+            struct Restore(Option<std::ffi::OsString>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    match self.0.take() {
+                        Some(value) => unsafe { std::env::set_var(super::SESSION_DIR_ENV, value) },
+                        None => unsafe { std::env::remove_var(super::SESSION_DIR_ENV) },
+                    }
+                }
+            }
+            let _restore = Restore(std::env::var_os(super::SESSION_DIR_ENV));
             unsafe { std::env::set_var(super::SESSION_DIR_ENV, "   ") };
             assert_ne!(super::Session::storage_dir(), PathBuf::from("   "));
         });

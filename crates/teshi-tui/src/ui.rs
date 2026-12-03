@@ -10045,7 +10045,7 @@ fn render_dir_picker(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         DirPickerView::List => {
             let selection = app.dir_picker.selection;
             let empty = app.dir_picker.entries.is_empty();
-            let member_tag = crate::i18n::t("dir.picker.member_tag");
+            let worktree_tag = crate::i18n::t("dir.picker.worktree_tag");
             let unassigned_hint = crate::i18n::t("dir.picker.unassigned_hint");
             let rows: Vec<Line<'static>> = app
                 .dir_picker
@@ -10054,11 +10054,7 @@ fn render_dir_picker(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .enumerate()
                 .map(|(index, entry)| {
                     let current_mark = if entry.is_current { " ●" } else { "" };
-                    let kind_tag = if entry.is_member {
-                        format!(" [{member_tag}]")
-                    } else {
-                        String::new()
-                    };
+                    let kind_tag = entry.kind_tag(worktree_tag);
                     let detail = if entry.is_unassigned {
                         unassigned_hint.to_string()
                     } else {
@@ -10164,10 +10160,7 @@ fn detail_row_label(
             missing: is_missing,
         } => {
             let member = &workspace.members[*index];
-            let badge = match &member.branch {
-                Some(branch) => format!("{} @ {branch}", member.name),
-                None => member.name.clone(),
-            };
+            let badge = member.name.clone();
             let current_mark = if teshi_engine::workspace::path_matches(current, &member.path) {
                 " ●"
             } else {

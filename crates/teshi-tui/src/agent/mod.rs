@@ -4027,13 +4027,13 @@ mod pipeline_gate_tests {
             "insert_scenario",
             r#"{
                 "file_path": "zh_workspace.feature",
-                "scenario_name": "切换工作区成员",
+                "scenario_name": "切换工作区目录",
                 "steps": [
-                    "假如 存在成员 <成员>",
-                    "当 切换到 <成员>",
+                    "假如 存在目录 <目录>",
+                    "当 切换到 <目录>",
                     "那么 页眉显示 <期望>"
                 ],
-                "examples_headers": ["成员", "期望"],
+                "examples_headers": ["目录", "期望"],
                 "examples_rows": [
                     ["alpha", "demo/alpha"],
                     ["beta", "demo/beta"]
@@ -4086,7 +4086,7 @@ mod pipeline_gate_tests {
             .unwrap();
         assert!(inspected.contains("Scenarios: 3"));
         assert!(inspected.contains("[0] Scenario: 斜杠命令打开工作区面板"));
-        assert!(inspected.contains("[1] Scenario Outline: 切换工作区成员"));
+        assert!(inspected.contains("[1] Scenario Outline: 切换工作区目录"));
         assert!(inspected.contains("| alpha | demo/alpha |"));
         assert!(inspected.contains("[2] Scenario Outline: 校验表单输入"));
         assert!(inspected.contains("Examples [1]"));

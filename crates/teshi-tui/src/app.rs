@@ -362,7 +362,7 @@ pub struct AgentThread {
     pub last_finish_reason: Option<String>,
     /// User-facing explanation attached to the most recent abnormal ACP stop.
     pub(crate) last_stop_detail: Option<String>,
-    /// Workspace member directory this conversation runs in; `None` means the
+    /// Workspace directory this conversation runs in; `None` means the
     /// open project root. Fixed once the backend process has started, because
     /// an ACP agent's cwd cannot change afterwards.
     pub(crate) member_dir: Option<std::path::PathBuf>,
@@ -1910,6 +1910,9 @@ impl SidebarSearchHit {
     }
 }
 
+/// Sidebar restore is on in the real app. Tests keep it off unless they
+/// opt in with an isolated session directory, so `App::from_file` cannot
+/// load the developer's live conversations.
 fn default_persist_sidebar_state() -> bool {
     !cfg!(test) || crate::session::has_session_dir_override()
 }
@@ -2352,7 +2355,7 @@ pub struct App {
     pub project_switch: crate::project_context::ProjectSwitchState,
     /// Overlay opened by `/workspace`.
     pub workspace_panel: crate::workspace_panel::WorkspacePanelState,
-    /// Lightweight directory picker opened from the composer's top-left border.
+    /// Lightweight directory picker opened from the composer toolbar directory.
     pub dir_picker: crate::dir_picker::DirPickerState,
     /// Background `workspace.toml` member initializations currently running.
     pub(crate) workspace_init_rx: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
@@ -2948,6 +2951,20 @@ impl App {
     /// Start a safe project switch. Preparation is detached from the active
     /// fields; failures leave the current project and its edits untouched.
     pub fn request_project_switch(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.request_project_switch_with(path.as_ref(), false)
+    }
+
+    /// Switch the TUI onto a workspace directory without the project Dirty/Busy
+    /// confirmation cards. Chats already survive the switch; leftover feature
+    /// drafts are saved first when possible.
+    fn request_workspace_switch(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        self.dir_picker.close();
+        self.request_project_switch_with(path.as_ref(), true)
+    }
+
+    /// Resolve `path` and either commit immediately or, for `/project`, show
+    /// the Dirty/Busy cards. Workspace switches pass `skip_confirm`.
+    fn request_project_switch_with(&mut self, path: &Path, skip_confirm: bool) -> Result<()> {
         if !self.project_switch.is_active()
             && matches!(
                 self.project_switch.overlay,
@@ -2960,18 +2977,17 @@ impl App {
             self.set_status_message(self.status.clone());
             return Ok(());
         }
-        let target =
-            match crate::project_context::resolve_project_target(path.as_ref().to_path_buf()) {
-                Ok(identity) => identity,
-                Err(error) => {
-                    self.status = crate::i18n::fill(
-                        crate::i18n::t("status.could_not_resolve_project"),
-                        &[("error", &crate::i18n::arg(&error))],
-                    );
-                    self.set_status_message(self.status.clone());
-                    return Ok(());
-                }
-            };
+        let target = match crate::project_context::resolve_project_target(path.to_path_buf()) {
+            Ok(identity) => identity,
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.could_not_resolve_project"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.set_status_message(self.status.clone());
+                return Ok(());
+            }
+        };
         if !target.root().is_dir() {
             self.status = crate::i18n::fill(
                 crate::i18n::t("status.project_directory_does_not_exist"),
@@ -2988,6 +3004,12 @@ impl App {
                 self.status =
                     crate::i18n::t("status.already_on_that_project_active_work_was_preserved")
                         .to_string();
+            }
+            crate::project_context::SwitchDecision::NeedsConfirmation if skip_confirm => {
+                self.finish_workspace_switch(target)?;
+            }
+            crate::project_context::SwitchDecision::Ready if skip_confirm => {
+                self.finish_workspace_switch(target)?;
             }
             crate::project_context::SwitchDecision::NeedsConfirmation => {
                 let labels = self
@@ -3017,19 +3039,48 @@ impl App {
                 };
             }
             crate::project_context::SwitchDecision::Ready => {
-                self.commit_project_switch(target)?;
+                self.commit_project_switch(target, false)?;
             }
         }
         self.set_status_message(self.status.clone());
         Ok(())
     }
 
-    fn commit_project_switch(&mut self, target: teshi_engine::ProjectIdentity) -> Result<()> {
+    /// Save leftover project drafts when possible, drop project-owned tasks,
+    /// and commit without reopening a confirmation card.
+    fn finish_workspace_switch(&mut self, target: teshi_engine::ProjectIdentity) -> Result<()> {
+        // Unapplied chat proposals belong to the old project context and are
+        // dropped with it; they must not resurrect the confirmation card.
+        if self.pending_agent_changes.is_empty()
+            && let Err(error) = self.save_project_state_for_switch()
+        {
+            self.project_switch.cancel();
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.cannot_save_before_switching"),
+                &[("error", &crate::i18n::arg(&error))],
+            );
+            return Ok(());
+        }
+        self.cancel_project_tasks();
+        self.commit_project_switch(target, true)
+    }
+
+    /// Replace the active project with `target`.
+    ///
+    /// When `ignore_busy` is set, leftover runner/explore/generation state does
+    /// not reopen the Stop-project-tasks card (workspace switches).
+    fn commit_project_switch(
+        &mut self,
+        target: teshi_engine::ProjectIdentity,
+        ignore_busy: bool,
+    ) -> Result<()> {
         // Dirty-state resolution can take time. Recheck project-bound task
         // ownership at the final boundary even if no tasks were busy when the
         // request first began. Chat conversations stay alive across workspace
-        // switches so background turns keep running undisturbed.
-        if self.project_tasks_busy() {
+        // switches so background turns keep running undisturbed. Workspace
+        // switches also skip this gate: leftover generation/explore/runner
+        // state must not reopen the Stop-project-tasks card.
+        if !ignore_busy && self.project_tasks_busy() {
             self.project_switch.overlay = crate::project_context::SwitchOverlay::Busy { target };
             self.status =
                 crate::i18n::t("status.project_owned_tasks_must_stop_before_switching").to_string();
@@ -3905,7 +3956,7 @@ impl App {
         match teshi_engine::workspace::launch_dir(&workspace) {
             Ok(path) => {
                 self.workspace_panel.close();
-                self.request_project_switch(path)
+                self.request_workspace_switch(path)
             }
             Err(error) => {
                 let msg = crate::i18n::fill(
@@ -3945,7 +3996,7 @@ impl App {
                 }
                 let path = workspace.members[index].path.clone();
                 self.workspace_panel.close();
-                self.request_project_switch(path)
+                self.request_workspace_switch(path)
             }
             Some(DetailRow::Reference { .. }) => {
                 self.set_workspace_form_error(
@@ -4041,7 +4092,7 @@ impl App {
         Ok(())
     }
 
-    /// Rebinds any thread pointing at a removed or deleted member directory
+    /// Rebinds any thread pointing at a removed or deleted workspace directory
     /// without dropping conversations belonging to other workspaces.
     fn reconcile_agents_after_workspace_change(&mut self, removed_member_dir: Option<&Path>) {
         if self.agents.is_empty() {
@@ -4172,7 +4223,7 @@ impl App {
                 teshi_engine::workspace::path_matches(cwd, &member.path)
             });
             self.workspace_panel.close();
-            self.request_project_switch(next_dir)?;
+            self.request_workspace_switch(next_dir)?;
             if teshi_engine::workspace::path_matches(&self.project.root_dir, &member.path) {
                 return Ok(());
             }
@@ -4227,7 +4278,7 @@ impl App {
             }
         }
 
-        // Checkpoint sessions before mutating workspace membership.
+        // Checkpoint sessions before mutating workspace directories.
         let _ = self.save_sessions(true);
         if is_linked_worktree {
             // Release idle backends spawned inside the sibling worktree before
@@ -4430,7 +4481,7 @@ impl App {
             self.project_switch.cancel();
             return Ok(());
         };
-        self.commit_project_switch(request.target)
+        self.commit_project_switch(request.target, false)
     }
 
     fn save_project_state_for_switch(&mut self) -> Result<()> {
@@ -6189,7 +6240,7 @@ impl App {
                 }
             };
             // Workspace context travels with the agent process: it explains which
-            // member directory the session works in and what siblings share it.
+            // directory the session works in and what siblings share it.
             let workspace_env = teshi_engine::workspace::agent_env(self.agent_dir(agent_idx));
             let (additional_directories, missing_refs) =
                 teshi_engine::workspace::acp_additional_directories_for(self.agent_dir(agent_idx));
@@ -6418,10 +6469,10 @@ impl App {
             .unwrap_or_else(|| self.agent_registry.default())
     }
 
-    /// Binds the selected agent to the next member of the project's workspace.
+    /// Binds the selected agent to the next directory of the project's workspace.
     ///
-    /// Members cycle in registration order and wrap around. Only the selected
-    /// conversation moves; other agents keep running in their own members, which
+    /// Directories cycle in registration order and wrap around. Only the selected
+    /// conversation moves; other agents keep running in their own directories, which
     /// is what lets several worktrees progress in parallel from one TUI. A
     /// conversation that already has history stays where it is, because its
     /// agent process and transcript are tied to that directory.
@@ -6476,7 +6527,7 @@ impl App {
         // clears the override instead of pinning the path.
         let member = (project_member.as_ref() != Some(&next.path)).then(|| next.path.clone());
         self.bind_agent_member(idx, member);
-        let label = match &next.branch {
+        let label = match self.cached_git_branch(&next.path) {
             Some(branch) => format!("{} @ {branch}", next.name),
             None => next.name.clone(),
         };
@@ -6694,8 +6745,8 @@ impl App {
         &self.project.root_dir
     }
 
-    /// Working directory of one agent conversation: its workspace member, or
-    /// the open project root when it is not bound to a member.
+    /// Working directory of one agent conversation: its workspace directory, or
+    /// the open project root when it is not bound to one.
     pub(crate) fn agent_dir(&self, agent_idx: usize) -> &Path {
         self.agents
             .get(agent_idx)
@@ -7178,10 +7229,7 @@ impl App {
                     .and_then(|reg| teshi_engine::workspace::workspace_for_path(reg, dir))
                 {
                     if let Some(member) = ws.member_for_path(dir) {
-                        match &member.branch {
-                            Some(branch) => format!("{} {} @ {branch}", ws.name, member.name),
-                            None => format!("{} {}", ws.name, member.name),
-                        }
+                        format!("{} {}", ws.name, member.name)
                     } else {
                         ws.name.clone()
                     }
@@ -23890,6 +23938,7 @@ impl App {
             .get(self.selected_agent)
             .is_some_and(|agent| agent.unassigned_dir);
         let project_root = self.project.root_dir.clone();
+        let registry = self.sidebar_workspace_registry();
         let workspace = self.sidebar_workspace();
         let recent = teshi_engine::load_recent_project_entries().unwrap_or_default();
         self.dir_picker.open(
@@ -23897,6 +23946,7 @@ impl App {
             current_unassigned,
             &project_root,
             workspace.as_ref(),
+            registry.as_ref(),
             recent,
         );
         self.status = crate::i18n::t("status.dir_picker_hint").to_string();
@@ -24074,7 +24124,7 @@ impl App {
             Ok(workspace) => match teshi_engine::workspace::launch_dir(workspace) {
                 Ok(path) => {
                     self.workspace_panel.close();
-                    self.request_project_switch(path)
+                    self.request_workspace_switch(path)
                 }
                 Err(error) => {
                     self.status = crate::i18n::fill(
@@ -25788,12 +25838,18 @@ mod tests {
         teshi_engine::initialize_requirement_store(store.path()).unwrap();
         let feature = project.path().join("sample.feature");
         fs::write(&feature, "Feature: Sample\n").unwrap();
-        let app = App::from_file(
+        let mut app = App::from_file(
             &feature,
             crate::config::load_config().unwrap(),
             store.path().to_path_buf(),
         )
         .unwrap();
+        app.persist_sidebar_state = false;
+        if !crate::session::has_session_dir_override() {
+            app.agents = vec![super::AgentThread::new(0, "Agent 1")];
+            app.selected_agent = 0;
+            app.next_agent_id = 1;
+        }
         (app, project, store)
     }
 
@@ -25874,7 +25930,7 @@ mod tests {
                 Err(error) => error,
             };
             assert!(
-                error.to_string().contains("primary member is missing"),
+                error.to_string().contains("primary directory is missing"),
                 "{error}"
             );
         });
@@ -25930,6 +25986,54 @@ mod tests {
                     .root()
             );
             assert!(!app.workspace_panel.is_active());
+        });
+    }
+
+    #[test]
+    fn workspace_switch_skips_dirty_and_busy_confirmation_cards() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project, _store) = slash_test_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "current",
+                std::slice::from_ref(&project.path().to_path_buf()),
+            )
+            .unwrap();
+            let other = tempdir().unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "other",
+                std::slice::from_ref(&other.path().to_path_buf()),
+            )
+            .unwrap();
+
+            app.buffer = EditorBuffer::from_string("Feature: Unsaved\n".to_string());
+            app.buffer_dirty[0] = true;
+            app.dirty = true;
+            app.generation_stage = teshi_agent::pipeline::GenerationStage::Complete;
+            let (_events, rx) = std::sync::mpsc::channel();
+            app.runner_rx = Some(rx);
+            app.open_dir_picker();
+            assert!(app.dir_picker.is_active());
+
+            app.execute_slash_command("workspace other").unwrap();
+
+            assert_eq!(
+                app.project.root_dir,
+                teshi_engine::ProjectIdentity::new(other.path())
+                    .unwrap()
+                    .root()
+            );
+            assert!(matches!(
+                app.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            ));
+            assert!(!app.workspace_panel.is_active());
+            assert!(!app.dir_picker.is_active());
+            assert_eq!(
+                fs::read_to_string(project.path().join("sample.feature")).unwrap(),
+                "Feature: Unsaved\n"
+            );
         });
     }
 
@@ -26229,7 +26333,7 @@ mod tests {
             );
 
             // Closing and switching to AI keeps the top-bar chip clickable while
-            // the composer top-left directory badge opens the lightweight directory picker.
+            // the composer toolbar directory badge opens the lightweight directory picker.
             app.workspace_panel.close();
             app.active_tab = MainTab::Ai;
             render_test_app(&mut app, 120);
@@ -26239,9 +26343,22 @@ mod tests {
                 "workspace chip stays on the top tab bar in AI"
             );
             let dir_rect = action_button_rect(&app, &Action::DirPickerOpen, false);
+            let input_rect = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ChatInput { rect } => Some(*rect),
+                    _ => None,
+                })
+                .expect("composer input");
+            assert_eq!(
+                dir_rect.y,
+                input_rect.y.saturating_add(input_rect.height),
+                "directory badge sits on the toolbar under the composer"
+            );
             assert!(
-                dir_rect.x < 60,
-                "directory badge sits on the left side of the composer top border: {dir_rect:?}"
+                dir_rect.right() >= input_rect.right().saturating_sub(2),
+                "directory badge sits on the right of the composer toolbar: dir={dir_rect:?} input={input_rect:?}"
             );
             click_action_button(&mut app, &Action::DirPickerOpen, false);
             assert!(app.dir_picker.is_active());
@@ -26332,7 +26449,7 @@ mod tests {
             }
             assert!(
                 rendered.contains(&expected),
-                "expected composer border to display `{expected}`, got:\n{rendered}"
+                "expected composer toolbar to display `{expected}`, got:\n{rendered}"
             );
         });
     }
@@ -26379,7 +26496,7 @@ mod tests {
                 1
             );
 
-            // Detail renders clickable buttons on one dense row; click +Member to attach a second dir.
+            // Detail renders clickable buttons on one dense row; click +Dir to attach a second dir.
             render_test_app(&mut app, 120);
             let detail_actions = [
                 Action::OverlayConfirm,
@@ -27074,7 +27191,7 @@ mod tests {
                 app.handle_action(Action::OverlayConfirm).unwrap();
                 assert!(
                     teshi_engine::workspace::path_matches(&app.project.root_dir, &main_repo),
-                    "TUI should switch to surviving primary member before removing active worktree"
+                    "TUI should switch to surviving primary directory before removing active worktree"
                 );
                 assert!(!wt_a.exists(), "clean active worktree should be archived");
             });
@@ -27082,7 +27199,7 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_visible_order_follows_member_grouping() {
+    fn sidebar_visible_order_keeps_workspace_members_in_one_group() {
         with_workspaces_dir(|registry| {
             let (mut app, project_a, _store) = slash_test_app();
             let project_b = tempdir().unwrap();
@@ -27103,9 +27220,21 @@ mod tests {
             app.agents.push(agent1);
             app.agents.push(agent2);
 
+            let indices: Vec<usize> = (0..app.agents.len()).collect();
+            let groups = app.sidebar_agent_groups(&indices, false);
+            assert_eq!(groups.len(), 1, "workspace members share one sidebar group");
+            assert_eq!(groups[0].label, "demo");
+            assert!(groups[0].key.starts_with("ws:"));
+            assert!(groups[0].is_active_workspace);
+            let mut grouped = groups[0].indices.clone();
+            grouped.sort();
+            assert_eq!(grouped, vec![0, 1, 2]);
+
             let order = app.agent_sidebar_visible_order();
-            assert_eq!(order[0], 1, "alpha group should precede beta group");
             assert_eq!(order.len(), 3);
+            let mut sorted = order.clone();
+            sorted.sort();
+            assert_eq!(sorted, vec![0, 1, 2]);
         });
     }
 

@@ -33,8 +33,8 @@ below it; layouts with no vertical neighbor ignore `Ctrl+W j/k` and
 `Ctrl+W Up/Down`.
 
 All five tab labels and the top-right Workspaces chip are clickable; in AI Chat,
-the left side of the composer's top border shows the active directory and opens
-the directory picker (`/dir` / `:dir`). Narrow terminals use
+the right side of the composer toolbar (below the input) shows the active
+directory and opens the directory picker (`/dir` / `:dir`). Narrow terminals use
 Explore, Map, AI, Req, and Points labels. Wheels target the pane beneath the
 pointer; Shift+wheel scrolls horizontally where supported.
 
@@ -522,7 +522,7 @@ cancels/closes. Text forms preserve printable `j/k`.
 | Dialog | Additional keys / behavior |
 |--------|----------------------------|
 | Project picker | Up/Down or j/k, Enter to open, `o/O` to type a path, `w/W` to open Workspace overlay; Esc cancels |
-| Workspace overlay | Browse: Up/Down or j/k (or mouse wheel), Enter opens (or creates when empty), `n` creates, `i` inspects, `r` renames, `d` deletes, Esc closes (all actions also available as clickable buttons); Detail: shows workspace ID/ports/target dir, Enter opens member (hidden on reference rows), `m` attaches member (running `workspace.toml` init in background), `a` adds ref, `x` removes selected member or ref, `r` renames, `d` deletes, Esc returns to Browse; Forms: Tab/Shift+Tab, Up/Down, or clicking a field switches fields, Left/Right/Home/End/Ctrl+A/Ctrl+E/Delete/Ctrl+U/Ctrl+W edit, Enter saves, Esc cancels; Confirmations: Enter/y confirms, Esc/n cancels (openable via `/workspace`, `:workspace`, Project picker `w`, or clicking the global top-bar `Workspaces` / `Workspace: <name>` chip) |
+| Workspace overlay | Browse: Up/Down or j/k (or mouse wheel), Enter opens (or creates when empty), `n` creates, `i` inspects, `r` renames, `d` deletes, Esc closes (all actions also available as clickable buttons); Detail: shows workspace ID/ports/target dir, Enter opens directory (hidden on reference rows), `m` attaches directory (running `workspace.toml` init in background), `a` adds ref, `x` removes selected directory or ref, `r` renames, `d` deletes, Esc returns to Browse; Forms: Tab/Shift+Tab, Up/Down, or clicking a field switches fields, Left/Right/Home/End/Ctrl+A/Ctrl+E/Delete/Ctrl+U/Ctrl+W edit, Enter saves, Esc cancels; Confirmations: Enter/y confirms, Esc/n cancels (openable via `/workspace`, `:workspace`, Project picker `w`, or clicking the global top-bar `Workspaces` / `Workspace: <name>` chip) |
 | Project path | Printable text, including j/k; Backspace deletes; Enter switches; Esc cancels |
 | Dirty project switch | S save-and-switch, D discard-and-switch, Esc cancel |
 | Busy project switch | S stop-and-switch, Esc cancel; timeout leaves current project active |
@@ -584,7 +584,7 @@ with `-R` or Feature buffers are dirty.
 | `/models` | Native model profiles or ACP model settings |
 | `/sessions`, `/sessions legacy` | Project conversations / explicitly unassigned legacy history |
 | `/project`, `/project <directory>` | Project picker / direct project switch |
-| `/workspace`, `/workspace <name|id>` | Workspace overlay / switch to that workspace's primary member |
+| `/workspace`, `/workspace <name|id>` | Workspace overlay / switch to that workspace's primary directory |
 | `/approval` | ACP agent approval settings; native backend approval modes |
 | `/approval local` | Teshi permission-response policy (Manual/Auto/Bypass) |
 | `/agent` | Session agent backend |
