@@ -127,7 +127,14 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .expect_text("Remove reference", true, 10000)
         .unwrap();
     terminal.key("y").unwrap();
-    terminal.expect_text("demo-ws", true, 10000).unwrap();
+    // The top-bar chip always shows "demo-ws", so wait for the removal itself:
+    // the action bar re-lays out ("-Ref [x]" becomes "-Member [x]") and a click
+    // sent earlier can land on the member-removal button.
+    terminal
+        .expect_text("Remove reference", false, 10000)
+        .unwrap();
+    terminal.expect_text("[ref]", false, 10000).unwrap();
+    terminal.expect_text("-Ref [x]", false, 10000).unwrap();
 
     // Rename workspace, close overlay, and confirm top-bar chip displays the new name.
     terminal.click_text("Rename [r]", 10000).unwrap();
