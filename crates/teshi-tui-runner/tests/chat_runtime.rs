@@ -354,9 +354,7 @@ fn unavailable_native_model_does_not_leave_a_running_task() {
         .write(&format!("/project {}", second.display()))
         .unwrap();
     terminal.key("Enter").unwrap();
-    terminal
-        .expect_text("Project: second", true, 10000)
-        .unwrap();
+    terminal.expect_text("second ▾", true, 10000).unwrap();
     capture(&terminal, "native-failure-project-switch");
     terminal.close().unwrap();
 }

@@ -32,7 +32,9 @@ Requirements, `Ctrl+W j/k` moves between the editor and the linked test points
 below it; layouts with no vertical neighbor ignore `Ctrl+W j/k` and
 `Ctrl+W Up/Down`.
 
-All five tab labels and the project header are clickable. Narrow terminals use
+All five tab labels and the top-right Workspaces chip are clickable; in AI Chat,
+the left side of the composer's top border shows the active directory and opens
+the directory picker (`/dir` / `:dir`). Narrow terminals use
 Explore, Map, AI, Req, and Points labels. Wheels target the pane beneath the
 pointer; Shift+wheel scrolls horizontally where supported.
 
@@ -292,8 +294,14 @@ longer switch Agents.
 **Ctrl+W h** (or plain `h`/Left while the chat is in Normal mode) moves focus from
 the chat to the Chats sidebar and **Ctrl+W l** moves back (the chord stops at
 the edges like other pane rows). A focused sidebar shows a highlighted border
-and `j/k` selects the previous/next conversation; `l`, Right, or Esc returns to
-the chat without focusing input, and Enter or `i` returns to the composer.
+and behaves as a collapsible workspace tree (each workspace shows up to 5 chats
+by default with a `+N more` toggle for the rest): `j/k` (Up/Down) moves across
+workspace headers, cards, and `+N more` rows; `Space` collapses or expands the
+focused workspace group (or `+N more`); `h`/Left climbs from a card to its
+workspace header and collapses an open header; `l`/Right expands a collapsed
+header, steps into its first card, or returns focus to the chat from a card;
+`Enter` toggles headers/`+N more` or opens the composer from a card; `i` jumps
+straight to the composer and `Esc` returns to the chat.
 Clicking a conversation focuses the sidebar too.
 
 ### Input
@@ -511,14 +519,15 @@ cancels/closes. Text forms preserve printable `j/k`.
 
 | Dialog | Additional keys / behavior |
 |--------|----------------------------|
-| Project picker | Up/Down or j/k, Enter to open, `o/O` to type a path; Esc cancels |
+| Project picker | Up/Down or j/k, Enter to open, `o/O` to type a path, `w/W` to open Workspace overlay; Esc cancels |
+| Workspace overlay | Browse: Up/Down or j/k (or mouse wheel), Enter opens (or creates when empty), `n` creates, `i` inspects, `r` renames, `d` deletes, Esc closes (all actions also available as clickable buttons); Detail: shows workspace ID/ports/target dir, Enter opens member (hidden on reference rows), `m` attaches member (running `workspace.toml` init in background), `a` adds ref, `x` removes selected member or ref, `r` renames, `d` deletes, Esc returns to Browse; Forms: Tab/Shift+Tab, Up/Down, or clicking a field switches fields, Left/Right/Home/End/Ctrl+A/Ctrl+E/Delete/Ctrl+U/Ctrl+W edit, Enter saves, Esc cancels; Confirmations: Enter/y confirms, Esc/n cancels (openable via `/workspace`, `:workspace`, Project picker `w`, or clicking the global top-bar `Workspaces` / `Workspace: <name>` chip) |
 | Project path | Printable text, including j/k; Backspace deletes; Enter switches; Esc cancels |
 | Dirty project switch | S save-and-switch, D discard-and-switch, Esc cancel |
 | Busy project switch | S stop-and-switch, Esc cancel; timeout leaves current project active |
 | External file changed | Enter/r reload; Esc/k/K keep local |
 | Agent change review | Y accept, N reject, D diff, S change summary; Esc blurs input first, otherwise rejects |
 | Change Summary | List navigation; Enter jumps to the MindMap node |
-| ACP permission | List navigation; Enter submits the highlighted option; Esc rejects |
+| ACP permission | List navigation; Enter submits the highlighted option (this time only); `w` remembers an allow for this workspace or folder; Esc rejects |
 | Quit confirmation | h/l or Left/Right select a button; Enter/q executes it; y/Y always exits; n/N/Esc cancels |
 | Interrupt confirmation | h/l or Left/Right select a button; Enter/y interrupts; n/N/Esc keeps the turn running; the prompt closes by itself when the turn ends |
 | Model/session deletion | Requested with dd, Delete, or the button; Enter/y confirms; Esc/n cancels; background input blocked |
@@ -573,6 +582,7 @@ with `-R` or Feature buffers are dirty.
 | `/models` | Native model profiles or ACP model settings |
 | `/sessions`, `/sessions legacy` | Project conversations / explicitly unassigned legacy history |
 | `/project`, `/project <directory>` | Project picker / direct project switch |
+| `/workspace`, `/workspace <name|id>` | Workspace overlay / switch to that workspace's primary member |
 | `/approval` | ACP agent approval settings; native backend approval modes |
 | `/approval local` | Teshi permission-response policy (Manual/Auto/Bypass) |
 | `/agent` | Session agent backend |

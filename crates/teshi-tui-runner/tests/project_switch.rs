@@ -79,9 +79,7 @@ fn keyboard_project_switch_reloads_project_feature_and_runner_config() {
     let project_b = write_project(root.path(), "project-b", "Project B", "runner-b");
     let terminal = Terminal::launch(launch_config(&binary, &project_a, &store, &app_data)).unwrap();
 
-    terminal
-        .expect_text("Project: project-a", true, 15000)
-        .unwrap();
+    terminal.expect_text("Workspaces", true, 15000).unwrap();
     terminal.expect_text("project-a step", true, 15000).unwrap();
     terminal.key("3").unwrap();
     terminal
@@ -91,9 +89,7 @@ fn keyboard_project_switch_reloads_project_feature_and_runner_config() {
     write_slow(&terminal, &format!("/project {}", project_b.display()));
     terminal.key("Enter").unwrap();
 
-    terminal
-        .expect_text("Project: project-b", true, 15000)
-        .unwrap();
+    terminal.expect_text("project-b ▾", true, 15000).unwrap();
     // The command leaves the input unfocused; Esc here would open the quit
     // prompt instead of returning to the tabs.
     terminal.key("1").unwrap();
@@ -127,9 +123,8 @@ fn project_picker_pointer_and_open_path_switch_projects() {
     .unwrap();
 
     let terminal = Terminal::launch(launch_config(&binary, &project_a, &store, &app_data)).unwrap();
-    terminal
-        .expect_text("Project: project-a", true, 15000)
-        .unwrap();
+    terminal.expect_text("Workspaces", true, 15000).unwrap();
+    terminal.expect_text("project-a step", true, 15000).unwrap();
 
     terminal.key("3").unwrap();
     terminal
@@ -140,11 +135,10 @@ fn project_picker_pointer_and_open_path_switch_projects() {
     terminal.key("Enter").unwrap();
     terminal.expect_text("Open project", true, 10000).unwrap();
     terminal.click_text("project-b", 10000).unwrap();
-    terminal
-        .expect_text("Project: project-b", true, 15000)
-        .unwrap();
+    terminal.expect_text("project-b ▾", true, 15000).unwrap();
 
-    terminal.click_text("Project: project-b", 10000).unwrap();
+    terminal.write(":project").unwrap();
+    terminal.key("Enter").unwrap();
     terminal.expect_text("Open project", true, 10000).unwrap();
     terminal.click_text("[O] Open path", 10000).unwrap();
     terminal
@@ -152,9 +146,7 @@ fn project_picker_pointer_and_open_path_switch_projects() {
         .unwrap();
     write_slow(&terminal, &project_a.to_string_lossy());
     terminal.key("Enter").unwrap();
-    terminal
-        .expect_text("Project: project-a", true, 15000)
-        .unwrap();
+    terminal.expect_text("project-a ▾", true, 15000).unwrap();
     // The command leaves the input unfocused; Esc here would open the quit
     // prompt instead of returning to the tabs.
     terminal.key("1").unwrap();

@@ -523,7 +523,7 @@ fn testpoint_excerpt_and_realized_scenario_rows_select_before_navigation() {
         .expect_screen("resized 3-pane layout", 2000, |screen| {
             screen
                 .lines()
-                .next()
+                .nth(1)
                 .is_some_and(|line| line.chars().count() == 95)
                 && pane_columns(screen).len() >= 2
         })

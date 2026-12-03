@@ -139,6 +139,24 @@ pub(crate) const ERROR_MUTED: Color = Color::Rgb(0xD7, 0x5F, 0x5F);
 /// Gherkin string literals.
 pub(crate) const SYNTAX_STRING: Color = Color::Rgb(0xD7, 0xAF, 0x87);
 
+/// Surface for one chat-sidebar workspace cluster.
+///
+/// Neighboring groups cycle existing tinted fills so each header reads as a
+/// bar. The unspecified group stays on the neutral footer surface and does not
+/// take a slot in that cycle.
+pub(crate) fn sidebar_workspace_bg(tone: u8, unspecified: bool) -> Color {
+    if unspecified {
+        return FOOTER_BG;
+    }
+    const TONES: [Color; 4] = [
+        ACTION_CHIP_PRIMARY_BG,
+        ACTION_CHIP_INFO_BG,
+        ACTION_CHIP_SUCCESS_BG,
+        ACTION_CHIP_WARNING_BG,
+    ];
+    TONES[(tone as usize) % TONES.len()]
+}
+
 /// Rounded panel chrome; callers retain their existing interior geometry.
 pub(crate) fn panel_block<'a>(title: impl Into<Line<'a>>, focused: bool) -> Block<'a> {
     Block::default()
@@ -376,14 +394,6 @@ pub(crate) fn tab_accent(tab: crate::app::MainTab) -> Color {
 /// Surface style for the top navigation bar.
 pub(crate) fn topbar_style() -> Style {
     Style::default().fg(TAB_INACTIVE).bg(TOPBAR_BG)
-}
-
-/// Pill style for the clickable project switcher on the top navigation bar.
-pub(crate) fn project_chip_style() -> Style {
-    Style::default()
-        .fg(INFO)
-        .bg(CHAT_CHIP_BG)
-        .add_modifier(Modifier::BOLD)
 }
 
 /// Key and description spans retaining the supplied punctuation and spacing.

@@ -28,6 +28,8 @@ const DENSE_LABEL_PAD: u16 = 1;
 const MAX_TALL_BUTTONS: usize = 3;
 /// Cells between adjacent buttons.
 const BUTTON_GAP: u16 = 2;
+/// Cells between adjacent compact buttons when many actions share a row.
+const DENSE_BUTTON_GAP: u16 = 1;
 /// Blank cells between the border and the content on each side.
 const PAD_X: u16 = 2;
 /// Padding kept when the terminal is too narrow for the content.
@@ -192,6 +194,16 @@ pub(super) struct FormDialog<'a> {
     pub buttons: Vec<DialogButton<'a>>,
 }
 
+/// Click targets drawn by [`FormDialog::render_targets`].
+pub(super) struct FormTargets {
+    /// Outer card rectangle, used to detect backdrop clicks outside the dialog.
+    pub panel: Rect,
+    /// One rectangle per field row, in order.
+    pub fields: Vec<Rect>,
+    /// One rectangle per button, in order; empty when the button did not fit.
+    pub buttons: Vec<Rect>,
+}
+
 /// Narrowest input bar, so short values still leave room to type.
 const MIN_INPUT_WIDTH: u16 = 36;
 
@@ -199,6 +211,12 @@ impl FormDialog<'_> {
     /// Dims `area`, draws the form centered in it, and returns one rectangle
     /// per button, in order.
     pub(super) fn render(self, frame: &mut Frame<'_>, area: Rect) -> Vec<Rect> {
+        self.render_targets(frame, area).buttons
+    }
+
+    /// Dims `area`, draws the form centered in it, and returns its panel,
+    /// field rows, and button rectangles.
+    pub(super) fn render_targets(self, frame: &mut Frame<'_>, area: Rect) -> FormTargets {
         let label_w = self
             .fields
             .iter()
@@ -224,12 +242,15 @@ impl FormDialog<'_> {
         let panel = overlay::centered(area, width, fixed + plan.rows);
         let content = draw_chrome(frame, area, panel, self.title, false, pad_x);
 
+        let mut fields = Vec::with_capacity(self.fields.len());
         for (row, field) in self.fields.iter().enumerate() {
-            let rect = Rect::new(content.x, content.y + row as u16, content.width, 1);
+            let rect =
+                Rect::new(content.x, content.y + row as u16, content.width, 1).intersection(panel);
             frame.render_widget(
                 Paragraph::new(field_line(field, label_w, content.width)),
-                rect.intersection(panel),
+                rect,
             );
+            fields.push(rect);
         }
         if notes_rows > 0 {
             let notes = Rect::new(
@@ -243,7 +264,12 @@ impl FormDialog<'_> {
                 notes.intersection(panel),
             );
         }
-        draw_buttons(frame, &self.buttons, &plan, content, panel)
+        let buttons = draw_buttons(frame, &self.buttons, &plan, content, panel);
+        FormTargets {
+            panel,
+            fields,
+            buttons,
+        }
     }
 }
 
@@ -297,6 +323,8 @@ fn field_line<'a>(field: &FormField<'a>, label_w: u16, width: u16) -> Line<'a> {
 struct ButtonPlan {
     /// Buttons that cannot share a row are stacked one per row.
     stacked: bool,
+    /// Wrapped dense button rows (`start..end` indices into `buttons`).
+    wrapped: Vec<std::ops::Range<usize>>,
     /// Many buttons use compact labels and one row.
     dense: bool,
     /// Rows of each button when they share one row.
@@ -312,8 +340,22 @@ impl ButtonPlan {
         let dense = buttons.len() > MAX_TALL_BUTTONS;
         let count = buttons.len() as u16;
         if buttons_width(buttons, dense) > content_w {
+            if dense {
+                let wrapped = wrap_dense_buttons(buttons, content_w);
+                if wrapped.len() < buttons.len() {
+                    let rows = wrapped.len() as u16;
+                    return Self {
+                        stacked: false,
+                        wrapped,
+                        dense,
+                        height: 1,
+                        rows,
+                    };
+                }
+            }
             return Self {
                 stacked: true,
+                wrapped: Vec::new(),
                 dense,
                 height: 1,
                 rows: count,
@@ -327,11 +369,32 @@ impl ButtonPlan {
         };
         Self {
             stacked: false,
+            wrapped: Vec::new(),
             dense,
             height,
             rows: if buttons.is_empty() { 0 } else { height },
         }
     }
+}
+
+fn wrap_dense_buttons(buttons: &[DialogButton<'_>], content_w: u16) -> Vec<std::ops::Range<usize>> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < buttons.len() {
+        let mut width = button_width(&buttons[start], true);
+        let mut end = start + 1;
+        while end < buttons.len() {
+            let next = button_width(&buttons[end], true);
+            if width + DENSE_BUTTON_GAP + next > content_w {
+                break;
+            }
+            width += DENSE_BUTTON_GAP + next;
+            end += 1;
+        }
+        rows.push(start..end);
+        start = end;
+    }
+    rows
 }
 
 /// Dialog width and horizontal padding for content `text_w` columns wide.
@@ -408,6 +471,7 @@ fn draw_buttons(
     panel: Rect,
 ) -> Vec<Rect> {
     let y = panel.bottom().saturating_sub(1 + plan.rows);
+    let gap = button_gap(plan.dense);
     if plan.stacked {
         return buttons
             .iter()
@@ -418,6 +482,22 @@ fn draw_buttons(
             })
             .collect();
     }
+    if !plan.wrapped.is_empty() {
+        let mut rects = Vec::with_capacity(buttons.len());
+        for (row_idx, range) in plan.wrapped.iter().enumerate() {
+            let slice = &buttons[range.clone()];
+            let row_w = buttons_width(slice, true);
+            let mut x = content.x + content.width.saturating_sub(row_w) / 2;
+            let row_y = y + row_idx as u16;
+            for button in slice {
+                let width = button_width(button, true).min(content.width);
+                let rect = Rect::new(x, row_y, width, 1);
+                x += width + gap;
+                rects.push(draw_button(frame, button, rect.intersection(panel)));
+            }
+        }
+        return rects;
+    }
     let row_w = buttons_width(buttons, plan.dense);
     let mut x = content.x + content.width.saturating_sub(row_w) / 2;
     buttons
@@ -425,10 +505,14 @@ fn draw_buttons(
         .map(|button| {
             let width = button_width(button, plan.dense);
             let rect = Rect::new(x, y, width, plan.height);
-            x += width + BUTTON_GAP;
+            x += width + gap;
             draw_button(frame, button, rect.intersection(panel))
         })
         .collect()
+}
+
+fn button_gap(dense: bool) -> u16 {
+    if dense { DENSE_BUTTON_GAP } else { BUTTON_GAP }
 }
 
 fn button_width(button: &DialogButton<'_>, dense: bool) -> u16 {
@@ -442,7 +526,7 @@ fn button_width(button: &DialogButton<'_>, dense: bool) -> u16 {
 
 fn buttons_width(buttons: &[DialogButton<'_>], dense: bool) -> u16 {
     let labels: u16 = buttons.iter().map(|b| button_width(b, dense)).sum();
-    labels + BUTTON_GAP * (buttons.len() as u16).saturating_sub(1)
+    labels + button_gap(dense) * (buttons.len() as u16).saturating_sub(1)
 }
 
 /// Draws a solid button. A three-row button draws half-block edges in the

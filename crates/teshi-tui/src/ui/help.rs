@@ -565,6 +565,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `j/k` / `↑/↓` | 上下滚动对话记录 |
 | `Ctrl+U` / `Ctrl+D` | 半页向上 / 向下滚动 |
 | `h` / `Ctrl+W h` | 焦点移至左侧会话列表 |
+| `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
@@ -584,9 +585,20 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Ctrl+O` | 打开全屏草稿编辑器 |
 | `Esc` | 返回浏览模式 |
 
+## ACP 权限提示
+
+当 ACP Agent 请求权限时：
+
+| 快捷键 | 作用 |
+|---|---|
+| `Enter` | 提交当前高亮选项（仅本次） |
+| `w` | 记住允许（当前工作区或文件夹） |
+| `Esc` | 拒绝 |
+| `j/k` / 方向键 | 移动高亮 |
+
 ## 常用斜杠命令
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
         (3, EffectiveUiLocale::En) => {
@@ -602,6 +614,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `j/k` / `↑/↓` | Scroll transcript vertically |
 | `Ctrl+U` / `Ctrl+D` | Half-page scroll up / down |
 | `h` / `Ctrl+W h` | Move focus to the Chats sidebar |
+| `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces or `+N more` |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
 | `a` / `x` | New conversation / close current |
@@ -621,9 +634,20 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `Ctrl+O` | Open fullscreen draft editor |
 | `Esc` | Return to Normal mode |
 
+## ACP Permission Prompt
+
+When an ACP agent asks for permission:
+
+| Key | Action |
+|---|---|
+| `Enter` | Submit the highlighted option (this time only) |
+| `w` | Remember allow for this workspace or folder |
+| `Esc` | Reject |
+| `j/k` / arrows | Move the highlight |
+
 ## Popular Slash Commands
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/project` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
         (4, EffectiveUiLocale::ZhCn) => {
@@ -768,7 +792,18 @@ Left **FE Requirement sidebar** (`b` to toggle) groups test points by requiremen
 | `:set` / `:settings` / `:pref` | 打开应用设置 |
 | `:models` / `:sessions` / `:agent` | 打开模型 / 会话 / Agent 管理面板 |
 | `:project` | 打开项目切换器 |
+| `:workspace` / `:ws` | 打开工作区管理面板（或按名称切换） |
 | `:1`–`:5` 或 `:explore`/`:map`/`:ai`/`:req`/`:tp` | 快速切换对应标签页 |
+
+## 工作区管理面板
+
+点击顶栏右上 `工作区` / `工作区：<名称>` 芯片、在项目切换器中按 `w`，或执行 `:workspace` / `/workspace` 打开：
+
+| 视图 | 快捷键（所有操作均提供可点击按钮） |
+|---|---|
+| 列表 | `j/k` 选行，`Enter` 打开，`n` 新建，`i` 查看详情，`r` 重命名，`d` 注销，`Esc` 关闭 |
+| 详情 | `Enter` 打开成员，`m` 添加成员，`a` 添加参考目录，`x` 移除成员或参考，`r` 重命名，`d` 注销，`Esc` 返回 |
+| 表单 | `Tab` / `↑/↓` 切换字段，`Ctrl+U` 清空，`Ctrl+W` 删词，`Ctrl+A`/`Ctrl+E` 首尾，`Enter` 提交，`Esc` 取消 |
 "#
         }
         (6, EffectiveUiLocale::En) => {
@@ -799,7 +834,18 @@ Press `:` in any Normal/Browse mode to enter an Ex command, and press `Tab` to a
 | `:set` / `:settings` / `:pref` | Open App Settings |
 | `:models` / `:sessions` / `:agent` | Open Models / Sessions / Agent panel |
 | `:project` | Open Project Picker |
+| `:workspace` / `:ws` | Open Workspace overlay (or switch by name) |
 | `:1`–`:5` or `:explore`/`:map`/`:ai`/`:req`/`:tp` | Switch active tab |
+
+## Workspace Overlay
+
+Open from any tab by clicking the top-bar `Workspaces` / `Workspace: <name>` chip, pressing `w` in Project Picker, or running `:workspace` / `/workspace`:
+
+| View | Keys (all actions also have clickable buttons) |
+|---|---|
+| Browse | `j/k` move, `Enter` open, `n` new, `i` inspect, `r` rename, `d` delete, `Esc` close |
+| Detail | `Enter` open member, `m` attach member, `a` add ref, `x` remove member/ref, `r` rename, `d` delete, `Esc` back |
+| Forms | `Tab` / `↑/↓` switch fields, `Ctrl+U` clear, `Ctrl+W` delete word, `Ctrl+A`/`Ctrl+E` home/end, `Enter` save, `Esc` cancel |
 "#
         }
         (7, EffectiveUiLocale::ZhCn) => {
@@ -809,7 +855,8 @@ Teshi 所有核心工作流均可完全通过鼠标完成，悬停任意可交�
 
 ## 点击与双击
 
-- **顶栏标签与项目芯片**：点击标签切换视图；点击右上 `Project:` 芯片切换项目。
+- **顶栏标签与工作区芯片**：点击标签切换视图；点击右上 `工作区` / `工作区：<名称>` 芯片管理与切换工作区。
+- **输入框目录选取**：AI 输入框上边框左侧展示当前对话目录，点击可轻量选择工作区成员或任意本地目录（不影响已有聊天记录）。
 - **目录树**：在 Explore 和 Requirements 中，**单击目录即可展开/折叠**。
 - **双击快捷操作**：
   - 双击 Explore 场景行 → 进入源码编辑
@@ -833,7 +880,8 @@ Every major Teshi workflow works smoothly with the mouse, with live hover tintin
 
 ## Click & Double-Click
 
-- **Top bar**: Click tabs to switch views; click the right-hand `Project:` chip to switch projects.
+- **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` / `Workspace: <name>` chip to manage and switch workspaces.
+- **Composer directory picker**: The left side of the AI composer's top border shows the active directory; click it to pick a workspace member or any local folder without losing chat history.
 - **Folder trees**: Single-clicking a folder in both Explore and Requirements toggles expand/collapse immediately.
 - **Double-click actions**:
   - Double-click an Explore scenario → open Feature source editor

@@ -64,6 +64,15 @@ pub struct AcpBackendConfig {
     pub connection_pool: Option<Arc<teshi_acp::AcpConnectionPool>>,
     /// Pooling concurrency mode used when `connection_pool` is configured.
     pub pool_mode: teshi_acp::AcpPoolMode,
+    /// Extra ACP workspace roots (`session.additionalDirectories`).
+    ///
+    /// Sent on `session/new`, `session/load`, and `session/resume` only when
+    /// the agent advertises the capability. Teshi fills this from workspace
+    /// `reference_dirs`, never from sibling members. Note that the ACP
+    /// `additionalDirectories` protocol field has no read-only flag; whether
+    /// writes are prevented inside these directories depends on the external
+    /// ACP agent and the active permission policy.
+    pub additional_directories: Vec<PathBuf>,
 }
 
 impl AcpBackendConfig {
@@ -83,6 +92,7 @@ impl AcpBackendConfig {
             provider_id: None,
             connection_pool: None,
             pool_mode: teshi_acp::AcpPoolMode::Shared,
+            additional_directories: Vec::new(),
         }
     }
 }
@@ -1266,6 +1276,7 @@ async fn restore_option_preferences(
 /// error state.
 ///
 /// Returns `(session, remote_context_restored)`.
+#[allow(clippy::too_many_arguments)]
 async fn open_or_restore_session<W>(
     client: &AcpClient<W>,
     initialized: &teshi_acp::InitializeResult,
@@ -1274,6 +1285,7 @@ async fn open_or_restore_session<W>(
     restore_session_id: Option<&str>,
     updates_rx: &mut async_mpsc::Receiver<AcpEvent>,
     output: &WorkerOutput,
+    additional_directories: Vec<PathBuf>,
 ) -> Result<(teshi_acp::AcpSession, bool), teshi_acp::AcpError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1282,7 +1294,12 @@ where
         if initialized.supports_resume_session() {
             let mut replay = RestoreReplayAccumulator::default();
             match await_while_draining_updates(
-                client.resume_session_with_mcp(id, cwd.clone(), servers.clone()),
+                client.resume_session_with_mcp_dirs(
+                    id,
+                    cwd.clone(),
+                    servers.clone(),
+                    additional_directories.clone(),
+                ),
                 updates_rx,
                 &mut replay,
             )
@@ -1314,7 +1331,12 @@ where
             // deadlock the JSON-RPC reader waiting for the response.
             let mut replay = RestoreReplayAccumulator::default();
             match await_while_draining_updates(
-                client.load_session_with_mcp(id, cwd.clone(), servers.clone()),
+                client.load_session_with_mcp_dirs(
+                    id,
+                    cwd.clone(),
+                    servers.clone(),
+                    additional_directories.clone(),
+                ),
                 updates_rx,
                 &mut replay,
             )
@@ -1345,7 +1367,9 @@ where
             );
         }
     }
-    let session = client.new_session_with_mcp(cwd, servers).await?;
+    let session = client
+        .new_session_with_mcp_dirs(cwd, servers, additional_directories)
+        .await?;
     Ok((session, false))
 }
 
@@ -1361,6 +1385,7 @@ async fn open_or_restore_session_pooled<W>(
     permission_policy: PermissionPolicy,
     permission_host: Option<Arc<dyn PermissionHost>>,
     output: &WorkerOutput,
+    additional_directories: Vec<PathBuf>,
 ) -> Result<(teshi_acp::AcpSession, bool), teshi_acp::AcpError>
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1378,7 +1403,12 @@ where
             if initialized.supports_resume_session() {
                 let mut replay = RestoreReplayAccumulator::default();
                 match await_while_draining_updates(
-                    client.resume_session_with_mcp(id, cwd.clone(), servers.clone()),
+                    client.resume_session_with_mcp_dirs(
+                        id,
+                        cwd.clone(),
+                        servers.clone(),
+                        additional_directories.clone(),
+                    ),
                     updates_rx,
                     &mut replay,
                 )
@@ -1417,7 +1447,12 @@ where
             if initialized.supports_load_session() {
                 let mut replay = RestoreReplayAccumulator::default();
                 match await_while_draining_updates(
-                    client.load_session_with_mcp(id, cwd.clone(), servers.clone()),
+                    client.load_session_with_mcp_dirs(
+                        id,
+                        cwd.clone(),
+                        servers.clone(),
+                        additional_directories.clone(),
+                    ),
                     updates_rx,
                     &mut replay,
                 )
@@ -1462,12 +1497,13 @@ where
         }
     }
     let session = client
-        .new_session_with_mcp_routed(
+        .new_session_with_mcp_routed_dirs(
             cwd,
             servers,
             updates_tx.clone(),
             permission_policy,
             permission_host,
+            additional_directories,
         )
         .await?;
     Ok((session, false))
@@ -1836,6 +1872,7 @@ async fn run_session_body(
                     permission_policy,
                     permission_host.clone(),
                     &output,
+                    config.additional_directories.clone(),
                 ) => res,
             }
         } else {
@@ -1847,6 +1884,7 @@ async fn run_session_body(
                 restore_session_id.as_deref(),
                 &mut updates_rx,
                 &output,
+                config.additional_directories.clone(),
             )
             .await
         };

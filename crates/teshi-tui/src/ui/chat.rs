@@ -2438,7 +2438,7 @@ fn push_pending_diff(out: &mut Vec<Line<'static>>, app: &App, width: usize, view
 
 /// Appends the pending ACP permission prompt, if the active agent has one.
 /// Mirrors Zed's agent permission panel: a highlighted option list with
-/// Enter to allow and Esc to reject.
+/// Enter to allow once, w to remember, and Esc to reject.
 fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: usize) {
     let Some(prompt) = app.agent().pending_acp_permission.as_ref() else {
         return;
@@ -2446,7 +2446,7 @@ fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: us
     out.push(Line::default());
     out.extend(wrap_line_to_width(
         Line::styled(
-            "  ◆ ACP agent requests permission",
+            crate::i18n::t("chat.permission.inline_title"),
             fg(theme::WARNING).add_modifier(Modifier::BOLD),
         ),
         width,
@@ -2461,7 +2461,7 @@ fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: us
     }
     out.extend(wrap_line_to_width(
         Line::styled(
-            "    Enter: allow · Esc: reject · j/k: move",
+            crate::i18n::t("chat.permission.hint"),
             muted().add_modifier(Modifier::ITALIC),
         ),
         width,
@@ -2540,7 +2540,8 @@ fn render_chat_status(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .unwrap_or_else(|| "Teshi is thinking...".to_string()),
         AiStatus::AwaitingApproval => {
             if app.has_acp_permission_prompt() {
-                "◆ ACP permission requested — Enter to allow, Esc to reject".into()
+                crate::i18n::t("status.acp_agent_requests_permission_enter_to_allow_esc_to_reject")
+                    .to_string()
             } else if matches!(app.generation_stage, GenerationStage::Confirming) {
                 format!(
                     "◆ Changes pending — Press Y to accept, N to reject · {}",
@@ -2626,31 +2627,51 @@ fn composer_text_width(outer_width: u16) -> u16 {
         .max(1)
 }
 
-/// Draws `member @ branch` on the composer's top border.
+/// Draws the selected conversation's working directory on the composer's
+/// top-left border (`member @ branch ▾` or `dir_name ▾`).
 ///
-/// The label is display-only: it tells the user which workspace member this chat
-/// is anchored to without consuming a toolbar slot.
-fn render_workspace_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some((badge, member_count)) = app
-        .workspace_context()
-        .map(|context| (context.badge(), context.member_count))
-    else {
+/// Clicking opens the lightweight directory picker without replacing the
+/// workspace or existing chat history.
+fn render_composer_dir_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if area.width < 10 {
         return;
+    }
+    let is_unassigned = app
+        .agents
+        .get(app.selected_agent)
+        .is_some_and(|agent| agent.unassigned_dir);
+    let raw_name = if is_unassigned {
+        crate::i18n::t("workspace.sidebar.unspecified").to_string()
+    } else {
+        let dir = app.agent_dir(app.selected_agent).to_path_buf();
+        app.workspace_context()
+            .map(|context| context.badge())
+            .unwrap_or_else(|| crate::dir_picker::dir_display_name(&dir))
     };
-    let label = format!(" {badge} ");
-    let width = label.width() as u16;
-    if width + 3 > area.width {
+    let max_inner = usize::from(area.width.saturating_sub(6));
+    let short_name = super::truncate_str(&raw_name, max_inner);
+    if short_name.is_empty() {
+        return;
+    }
+    let label = format!(" {short_name} ▾ ");
+    let width = (label.width() as u16).min(area.width.saturating_sub(4));
+    if width == 0 {
         return;
     }
     let rect = Rect::new(area.x + 2, area.y, width, 1);
-    frame.render_widget(Paragraph::new(label).style(muted()), rect);
-    if member_count > 1 {
-        app.clickable_regions.push(ClickableRegion::ActionButton {
-            rect,
-            action: crate::keymap::Action::WorkspaceNextMember,
-            modal: false,
-        });
+    let mut style = muted();
+    if app
+        .mouse_position
+        .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+    {
+        style = style.bg(theme::HOVER_BG).fg(theme::PRIMARY);
     }
+    app.clickable_regions.push(ClickableRegion::ActionButton {
+        rect,
+        action: crate::keymap::Action::DirPickerOpen,
+        modal: false,
+    });
+    frame.render_widget(Paragraph::new(label).style(style), rect);
 }
 
 fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: bool) {
@@ -2667,11 +2688,12 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    render_workspace_badge(frame, app, area);
     let button_width = composer_button_width(inner.width);
     let text_width = composer_text_width(area.width).min(inner.width.saturating_sub(2));
     let text_x = inner.x + 2.min(inner.width);
     let text_area = Rect::new(text_x, inner.y, text_width, inner.height);
+    // Register `ChatInput` before border chips so reverse-order hit-testing
+    // hits the border buttons instead of focusing the input underneath.
     app.clickable_regions.push(ClickableRegion::ChatInput {
         rect: Rect::new(
             area.x,
@@ -2681,6 +2703,7 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
             area.height,
         ),
     });
+    render_composer_dir_badge(frame, app, area);
     frame.render_widget(
         Paragraph::new("›").style(fg(if active { theme::ACCENT } else { theme::MUTED })),
         Rect::new(inner.x, inner.y, 1, 1),
@@ -4066,7 +4089,7 @@ mod tests {
             .unwrap();
 
         let working_rect = app.ai_sidebar_working_rect.expect("working rect");
-        assert_eq!(working_rect.height, 11);
+        assert_eq!(working_rect.height, 12);
         assert!(
             app.vertical_scrollbars
                 .iter()
@@ -4122,10 +4145,16 @@ mod tests {
         let card_1 = rect_of(&app, 1);
         assert_eq!(card_0.height, 2);
         assert_eq!(card_1.height, 2);
-        // Both rows of the selected card share the unified muted selection background when unfocused.
+        // Both rows of the selected card share the unfocused selection surface on a tinted group.
         let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(card_1.x + 1, card_1.y)].bg, theme::BLOCK_BG);
-        assert_eq!(buffer[(card_1.x + 1, card_1.y + 1)].bg, theme::BLOCK_BG);
+        assert_eq!(
+            buffer[(card_1.x + 1, card_1.y)].bg,
+            theme::SELECTION_INACTIVE_BG
+        );
+        assert_eq!(
+            buffer[(card_1.x + 1, card_1.y + 1)].bg,
+            theme::SELECTION_INACTIVE_BG
+        );
 
         // Clicking row 2 of card 0 selects agent 0.
         app.handle_mouse_event(
@@ -5436,7 +5465,7 @@ mod tests {
         );
         assert_eq!(
             terminal.backend().buffer()[(selected_card.x + 1, selected_card.y)].bg,
-            theme::BLOCK_BG
+            theme::SELECTION_INACTIVE_BG
         );
 
         app.ai_sidebar_focused = true;
@@ -5695,6 +5724,135 @@ mod tests {
         assert!(
             app.ai_sidebar_hover.hovered_card_key.is_none(),
             "keyboard navigation suppresses hover even on redraw until pointer moves"
+        );
+    }
+
+    #[test]
+    fn sidebar_renders_five_card_cap_show_more_toggle_and_header_focus() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_collapsed = false;
+        app.ai_sidebar_visible = true;
+        let now = std::time::SystemTime::now();
+        app.agents[0].title = "Chat 1".into();
+        app.agents[0].last_activity_at = now - std::time::Duration::from_secs(600);
+        for i in 1..7 {
+            let mut thread = crate::app::AgentThread::new(i, &format!("Chat {}", i + 1));
+            thread.last_activity_at = now - std::time::Duration::from_secs(600 - (i as u64) * 10);
+            app.agents.push(thread);
+        }
+        app.selected_agent = 6;
+        app.ai_sidebar_focused = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let draw_frame = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| crate::ui::render(frame, app))
+                .unwrap();
+        };
+        draw_frame(&mut terminal, &mut app);
+        let sidebar = app.ai_sidebar_rect.expect("sidebar rect");
+        let sidebar_text = |buf: &ratatui::buffer::Buffer| -> String {
+            (sidebar.y..sidebar.bottom())
+                .map(|y| {
+                    (sidebar.x..sidebar.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let text = sidebar_text(terminal.backend().buffer());
+        assert!(text.contains("Chat 7"), "{text}");
+        assert!(text.contains("Chat 3"), "{text}");
+        assert!(
+            !text.contains("Chat 2"),
+            "6th card is hidden behind +2 more:\n{text}"
+        );
+        assert!(text.contains("+2 more"), "expected +2 more toggle:\n{text}");
+
+        // Clicking `+2 more` expands all 7 cards and flips the row to `Show less`.
+        let more_btn = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiSidebarToggleGroupMore(key),
+                    ..
+                } => Some((*rect, key.clone())),
+                _ => None,
+            })
+            .expect("show more clickable row");
+        app.handle_action(crate::keymap::Action::AiSidebarToggleGroupMore(more_btn.1))
+            .unwrap();
+        assert!(more_btn.0.width > 0);
+        draw_frame(&mut terminal, &mut app);
+        let expanded_text = sidebar_text(terminal.backend().buffer());
+        assert!(expanded_text.contains("Chat 1"), "{expanded_text}");
+        assert!(expanded_text.contains("Show less"), "{expanded_text}");
+
+        // Climbing to the group header highlights it with the focused rail `▎`
+        // and dims the selected card indicator to `│` so only one row looks focused.
+        app.handle_action(crate::keymap::Action::AiSidebarCollapse)
+            .unwrap();
+        draw_frame(&mut terminal, &mut app);
+        let header_y = sidebar.y;
+        assert_eq!(
+            terminal.backend().buffer()[(sidebar.x, header_y)].symbol(),
+            "▎"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(sidebar.x, header_y)].bg,
+            theme::TAB_ACTIVE_BG
+        );
+        let selected_card = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AgentSelect(index),
+                    ..
+                } if *index == app.selected_agent => Some(*rect),
+                _ => None,
+            })
+            .expect("selected sidebar card");
+        assert_eq!(
+            terminal.backend().buffer()[(selected_card.x, selected_card.y)].symbol(),
+            "│",
+            "selected card must not also show active focus arrow while group header is focused"
+        );
+    }
+
+    #[test]
+    fn long_sidebar_group_header_keeps_space_before_count() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let root = tempfile::tempdir().unwrap();
+        let long_dir = root
+            .path()
+            .join("very-long-workspace-directory-name-exceeding-sidebar");
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_visible = true;
+        app.agents[0].member_dir = Some(long_dir);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        let sidebar = app.ai_sidebar_rect.expect("sidebar rect");
+        let header_row: String = (sidebar.x..sidebar.right())
+            .map(|x| terminal.backend().buffer()[(x, sidebar.y)].symbol())
+            .collect();
+        assert!(
+            header_row.contains("… 1 + "),
+            "truncated group label must leave a space before the count: {header_row:?}"
         );
     }
 }

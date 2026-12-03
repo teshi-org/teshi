@@ -9,7 +9,8 @@ use std::collections::HashSet;
 
 use crate::app::{AgentMutation, AgentPendingChange};
 use crate::cli::browser_endpoint::{read_cdp_endpoint, resolve_browser_project_root};
-use teshi_core::gherkin_lang::StructuralType;
+use teshi_core::gherkin_lang::{GherkinLanguages, StructuralType};
+use unicode_width::UnicodeWidthStr;
 
 // Browser tool helpers
 fn browser_client(project_root: &std::path::Path) -> Result<teshi_engine::BrowserOperations> {
@@ -114,6 +115,34 @@ fn execute_tool_impl(
     tool_call_id: &str,
     agent_idx: usize,
 ) -> Result<String> {
+    let is_project_scoped_tool = matches!(
+        name,
+        "get_project_info"
+            | "highlight_mindmap_nodes"
+            | "apply_mindmap_filter"
+            | "get_feature_content"
+            | "insert_scenario"
+            | "update_step"
+            | "create_feature_file"
+            | "delete_scenario"
+            | "rename_scenario"
+            | "reorder_steps"
+            | "search_features"
+            | "run_tests"
+            | "list_requirement_documents"
+            | "read_requirement_document"
+            | "submit_requirements"
+            | "propose_test_points"
+            | "generate_plan"
+            | "validate_feature"
+    );
+    if is_project_scoped_tool && !app.agent_matches_active_project(agent_idx) {
+        let bound = app.agent_dir(agent_idx).display();
+        let active = app.project.root_dir.display();
+        anyhow::bail!(
+            "Tool '{name}' operates on the active project ({active}), but this conversation is bound to {bound}. Switch back to that workspace/project to run project-scoped Teshi tools."
+        );
+    }
     if matches!(
         name,
         "get_feature_content"
@@ -256,49 +285,12 @@ fn execute_get_workspace_info(app: &crate::app::App, agent_idx: usize) -> Result
             dir.display()
         ));
     };
-    let current = workspace
-        .member_for_path(dir)
-        .map(|member| member.name.as_str())
-        .unwrap_or("(unknown)");
-    let mut lines = vec![
-        format!("Workspace: {} ({})", workspace.name, workspace.id),
-        format!("Current member: {current}"),
-        format!(
-            "Teshi feature tools act on: {}",
-            app.find_project_dir().display()
-        ),
-        format!("State directory: {}", root.join(&workspace.id).display()),
-        format!(
-            "Shared build directory: {}",
-            workspace
-                .target_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "(none)".into())
-        ),
-    ];
-    if let Some(member) = workspace.member_for_path(dir) {
-        lines.push(format!(
-            "Port: {}",
-            u32::from(workspace.port_base) + u32::from(member.slot)
-        ));
-    }
-    lines.push("Members:".to_owned());
-    for member in &workspace.members {
-        lines.push(format!(
-            "- {} @ {} (slot {}, {}){}",
-            member.name,
-            member.branch.as_deref().unwrap_or("detached"),
-            member.slot,
-            member.path.display(),
-            if member.name == current {
-                "  ← current"
-            } else {
-                ""
-            }
-        ));
-    }
-    Ok(lines.join("\n"))
+    Ok(teshi_engine::workspace::format_workspace_info(
+        workspace,
+        dir,
+        app.find_project_dir(),
+        &root,
+    ))
 }
 
 fn execute_get_project_info(app: &crate::app::App) -> Result<String> {
@@ -538,6 +530,186 @@ fn ensure_feature_writing_allowed(app: &crate::app::App, tool_name: &str) -> Res
     Ok(())
 }
 
+struct ExamplesTableInput {
+    tags: Vec<String>,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+fn parse_string_array(value: &serde_json::Value, field: &str) -> Result<Vec<String>> {
+    let arr = value
+        .as_array()
+        .with_context(|| format!("'{field}' must be an array of strings"))?;
+    arr.iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            item.as_str()
+                .map(String::from)
+                .with_context(|| format!("'{field}[{idx}]' must be a string"))
+        })
+        .collect()
+}
+
+fn parse_string_matrix(value: &serde_json::Value, field: &str) -> Result<Vec<Vec<String>>> {
+    let rows = value
+        .as_array()
+        .with_context(|| format!("'{field}' must be an array of row arrays"))?;
+    rows.iter()
+        .enumerate()
+        .map(|(row_idx, row)| parse_string_array(row, &format!("{field}[{row_idx}]")))
+        .collect()
+}
+
+fn validate_examples_cell(cell: &str, location: &str) -> Result<()> {
+    if cell.contains(['|', '\n', '\r']) {
+        anyhow::bail!("{location} must not contain '|', newline, or carriage return");
+    }
+    Ok(())
+}
+
+fn sanitize_examples_cell(cell: &str) -> String {
+    cell.replace("\r\n", "\\n")
+        .replace(['\r', '\n'], "\\n")
+        .replace('|', "\\|")
+}
+
+fn parse_insert_examples(args: &serde_json::Value) -> Result<(bool, Vec<ExamplesTableInput>)> {
+    let is_outline_arg = match args.get("is_outline") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_bool().context("'is_outline' must be a boolean")?),
+    };
+
+    let examples_val = args.get("examples").filter(|v| !v.is_null());
+    let headers_val = args.get("examples_headers").filter(|v| !v.is_null());
+    let rows_val = args.get("examples_rows").filter(|v| !v.is_null());
+
+    if examples_val.is_some() && (headers_val.is_some() || rows_val.is_some()) {
+        anyhow::bail!("provide either 'examples' or 'examples_headers'/'examples_rows', not both");
+    }
+
+    let mut tables = Vec::new();
+    if let Some(val) = examples_val {
+        let arr = val
+            .as_array()
+            .context("'examples' must be an array of table objects")?;
+        for (idx, item) in arr.iter().enumerate() {
+            let obj = item
+                .as_object()
+                .with_context(|| format!("'examples[{idx}]' must be an object"))?;
+            let tags = match obj.get("tags").filter(|v| !v.is_null()) {
+                Some(v) => parse_string_array(v, &format!("examples[{idx}].tags"))?,
+                None => Vec::new(),
+            };
+            let headers = obj
+                .get("headers")
+                .with_context(|| format!("missing 'examples[{idx}].headers'"))
+                .and_then(|v| parse_string_array(v, &format!("examples[{idx}].headers")))?;
+            let rows = match obj.get("rows").filter(|v| !v.is_null()) {
+                Some(v) => parse_string_matrix(v, &format!("examples[{idx}].rows"))?,
+                None => Vec::new(),
+            };
+            tables.push(ExamplesTableInput {
+                tags,
+                headers,
+                rows,
+            });
+        }
+    } else if headers_val.is_some() || rows_val.is_some() {
+        let headers = headers_val
+            .context("'examples_headers' is required when 'examples_rows' is provided")
+            .and_then(|v| parse_string_array(v, "examples_headers"))?;
+        let rows = match rows_val {
+            Some(v) => parse_string_matrix(v, "examples_rows")?,
+            None => Vec::new(),
+        };
+        tables.push(ExamplesTableInput {
+            tags: Vec::new(),
+            headers,
+            rows,
+        });
+    }
+
+    for (idx, table) in tables.iter().enumerate() {
+        if table.headers.is_empty() {
+            anyhow::bail!("Examples table {} requires non-empty headers", idx + 1);
+        }
+        for (col_idx, header) in table.headers.iter().enumerate() {
+            validate_examples_cell(
+                header,
+                &format!("Examples table {} header {}", idx + 1, col_idx + 1),
+            )?;
+        }
+        for (row_idx, row) in table.rows.iter().enumerate() {
+            if row.len() != table.headers.len() {
+                anyhow::bail!(
+                    "Examples table {} row {} has {} cell(s), expected {} to match headers",
+                    idx + 1,
+                    row_idx + 1,
+                    row.len(),
+                    table.headers.len()
+                );
+            }
+            for (col_idx, cell) in row.iter().enumerate() {
+                validate_examples_cell(
+                    cell,
+                    &format!(
+                        "Examples table {} row {} cell {}",
+                        idx + 1,
+                        row_idx + 1,
+                        col_idx + 1
+                    ),
+                )?;
+            }
+        }
+    }
+
+    let has_examples = !tables.is_empty();
+    if is_outline_arg == Some(false) && has_examples {
+        anyhow::bail!("cannot provide Examples when 'is_outline' is false");
+    }
+    let is_outline = is_outline_arg.unwrap_or(has_examples);
+    Ok((is_outline, tables))
+}
+
+fn format_examples_table(headers: &[String], rows: &[Vec<String>]) -> Vec<String> {
+    let headers: Vec<String> = headers.iter().map(|h| sanitize_examples_cell(h)).collect();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(|c| sanitize_examples_cell(c)).collect())
+        .collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.width()).collect();
+    for row in &rows {
+        for (idx, cell) in row.iter().enumerate() {
+            if let Some(w) = widths.get_mut(idx) {
+                *w = (*w).max(cell.width());
+            }
+        }
+    }
+    let format_row = |cells: &[String]| -> String {
+        let mut line = String::from("|");
+        for (idx, cell) in cells.iter().enumerate() {
+            let pad = widths
+                .get(idx)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(cell.width());
+            line.push(' ');
+            line.push_str(cell);
+            for _ in 0..pad {
+                line.push(' ');
+            }
+            line.push_str(" |");
+        }
+        line
+    };
+    let mut out = Vec::with_capacity(1 + rows.len());
+    out.push(format_row(&headers));
+    for row in &rows {
+        out.push(format_row(row));
+    }
+    out
+}
+
 fn execute_insert_scenario(
     app: &mut crate::app::App,
     args_json: &str,
@@ -564,6 +736,10 @@ fn execute_insert_scenario(
         .iter()
         .map(|v| v.as_str().unwrap_or("").to_string())
         .collect();
+    if steps.is_empty() {
+        anyhow::bail!("at least one step is required");
+    }
+    let (is_outline, examples) = parse_insert_examples(&args)?;
     let insert_after_line: Option<usize> = args
         .get("insert_after_line")
         .and_then(|v| v.as_u64())
@@ -590,26 +766,6 @@ fn execute_insert_scenario(
     validate_insert_scenario_traceability(app, file_path, scenario_name, &test_point_ids)?;
     let tags = teshi_core::authoring::merge_scenario_tags(&tags, &test_point_ids);
 
-    // Build the Gherkin text block
-    let mut text_block = String::new();
-    // Leading blank line for separation
-    text_block.push('\n');
-    // Tags (including @teshi-tp:<id> for traceability)
-    if !tags.is_empty() {
-        text_block.push_str("  ");
-        text_block.push_str(&tags.join(" "));
-        text_block.push('\n');
-    }
-    // Scenario header
-    text_block.push_str(&format!("  Scenario: {scenario_name}\n"));
-    // Steps
-    if steps.is_empty() {
-        anyhow::bail!("at least one step is required");
-    }
-    for step in &steps {
-        text_block.push_str(&format!("    {step}\n"));
-    }
-
     // Determine insertion line: use provided value, or default to end of file
     let line = insert_after_line.unwrap_or_else(|| app.line_count_for_file(file_path).unwrap_or(0));
 
@@ -632,6 +788,49 @@ fn execute_insert_scenario(
         )
     })?;
 
+    let old_buffer_snapshot = app
+        .buffers
+        .get(feature_idx)
+        .map_or(String::new(), |b| b.as_string());
+    let lang_code = GherkinLanguages::detect_from_content(&old_buffer_snapshot);
+    let lang = GherkinLanguages::global().get(lang_code);
+    let scenario_kw = if is_outline {
+        lang.primary_structural(StructuralType::ScenarioOutline)
+    } else {
+        lang.primary_structural(StructuralType::Scenario)
+    };
+    let examples_kw = lang.primary_structural(StructuralType::Examples);
+
+    // Build the Gherkin text block
+    let mut text_block = String::new();
+    // Leading blank line for separation
+    text_block.push('\n');
+    // Tags (including @teshi-tp:<id> for traceability)
+    if !tags.is_empty() {
+        text_block.push_str("  ");
+        text_block.push_str(&tags.join(" "));
+        text_block.push('\n');
+    }
+    // Scenario / Scenario Outline header
+    text_block.push_str(&format!("  {scenario_kw} {scenario_name}\n"));
+    // Steps
+    for step in &steps {
+        text_block.push_str(&format!("    {step}\n"));
+    }
+    // Examples tables
+    for table in &examples {
+        text_block.push('\n');
+        if !table.tags.is_empty() {
+            text_block.push_str("    ");
+            text_block.push_str(&table.tags.join(" "));
+            text_block.push('\n');
+        }
+        text_block.push_str(&format!("    {examples_kw}\n"));
+        for row_line in format_examples_table(&table.headers, &table.rows) {
+            text_block.push_str(&format!("      {row_line}\n"));
+        }
+    }
+
     let change = AgentPendingChange {
         description: format!("insert scenario \"{scenario_name}\" in {file_path}"),
         file_path: file_path.to_string(),
@@ -642,10 +841,7 @@ fn execute_insert_scenario(
         scenario_name: scenario_name.to_string(),
         test_point_ids,
         tool_call_id: tool_call_id.to_string(),
-        old_buffer_snapshot: app
-            .buffers
-            .get(feature_idx)
-            .map_or(String::new(), |b| b.as_string()),
+        old_buffer_snapshot,
         agent_idx,
     };
 
@@ -815,6 +1011,241 @@ fn execute_update_step(
 
 // ── create_feature_file ──────────────────────────────────────────────────────
 
+fn normalize_relative_feature_path(path: &std::path::Path, root_dir: &std::path::Path) -> String {
+    let rel = path.strip_prefix(root_dir).unwrap_or(path);
+    let text = rel.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("./").unwrap_or(&text).to_string()
+}
+
+fn infer_language_from_path(file_name: &str) -> Option<String> {
+    let langs = GherkinLanguages::global();
+    let path = std::path::Path::new(file_name);
+    let parent_components: Vec<_> = path
+        .parent()
+        .into_iter()
+        .flat_map(|p| p.components())
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    for segment in parent_components.into_iter().rev() {
+        let normalized = segment.replace('_', "-");
+        if normalized.eq_ignore_ascii_case("en-US") || normalized.eq_ignore_ascii_case("en-GB") {
+            return Some("en".to_string());
+        }
+        // Only treat multi-subtag locale directories (e.g. `zh-CN`, `zh-TW`) as path hints
+        // to avoid false positives from 2-letter folder names like `it/`, `id/`, or `no/`.
+        if normalized.contains('-')
+            && let Some(lang) = langs.resolve(&normalized)
+        {
+            return Some(lang.code.clone());
+        }
+    }
+    None
+}
+
+fn infer_unanimous_language<'a, I>(languages: I) -> Option<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut detected: Option<&str> = None;
+    for lang in languages {
+        let trimmed = lang.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match detected {
+            None => detected = Some(trimmed),
+            Some(prev) if prev == trimmed => {}
+            Some(_) => return None,
+        }
+    }
+    detected.map(String::from)
+}
+
+fn infer_sibling_feature_language(
+    app: &crate::app::App,
+    full_path: &std::path::Path,
+) -> Option<String> {
+    let target_dir = full_path.parent()?;
+    let target_dir_norm = normalize_relative_feature_path(target_dir, &app.project.root_dir);
+    let same_dir_langs: Vec<&str> = app
+        .project
+        .features
+        .iter()
+        .filter(|f| {
+            f.file_path.parent().is_some_and(|p| {
+                normalize_relative_feature_path(p, &app.project.root_dir) == target_dir_norm
+            })
+        })
+        .map(|f| f.language.as_str())
+        .collect();
+    if let Some(lang) = infer_unanimous_language(same_dir_langs) {
+        return Some(lang);
+    }
+
+    if let Some(catalog) = &app.lazy_features {
+        let mut sibling_langs = Vec::new();
+        for path in &catalog.paths {
+            let matches_dir = path.parent().is_some_and(|p| {
+                normalize_relative_feature_path(p, &app.project.root_dir) == target_dir_norm
+            });
+            if matches_dir && let Ok(content) = std::fs::read_to_string(path) {
+                sibling_langs.push(GherkinLanguages::detect_from_content(&content).to_string());
+                if sibling_langs.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if let Some(lang) = infer_unanimous_language(sibling_langs.iter().map(String::as_str)) {
+            return Some(lang);
+        }
+    }
+    None
+}
+
+fn resolve_create_feature_language(
+    app: &crate::app::App,
+    file_name: &str,
+    explicit_language: Option<&str>,
+    background_steps: &[String],
+) -> Result<String> {
+    let langs = GherkinLanguages::global();
+    if let Some(raw) = explicit_language.map(str::trim).filter(|s| !s.is_empty()) {
+        let lang = langs.resolve(raw).with_context(|| {
+            format!("unsupported Gherkin language '{raw}' (examples: 'en', 'zh-CN', 'zh-TW', 'ja', 'fr')")
+        })?;
+        return Ok(lang.code.clone());
+    }
+
+    let rel_target =
+        normalize_relative_feature_path(std::path::Path::new(file_name), &app.project.root_dir);
+    if let Some(plan) = app.pipeline_plan.as_ref()
+        && let Some(planned) = plan.features.iter().find(|f| {
+            normalize_relative_feature_path(
+                std::path::Path::new(&f.file_name),
+                &app.project.root_dir,
+            ) == rel_target
+        })
+        && let Some(raw) = planned
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let lang = langs.resolve(raw).with_context(|| {
+            format!("unsupported Gherkin language '{raw}' in plan for '{file_name}'")
+        })?;
+        return Ok(lang.code.clone());
+    }
+
+    let full_path = app.project.root_dir.join(file_name);
+    let sibling_lang = infer_sibling_feature_language(app, &full_path);
+    let path_lang = infer_language_from_path(file_name);
+    let project_lang =
+        infer_unanimous_language(app.project.features.iter().map(|f| f.language.as_str()));
+
+    if !background_steps.is_empty() {
+        let mut preferred: Vec<String> = Vec::new();
+        for candidate in [&sibling_lang, &path_lang, &project_lang] {
+            if let Some(code) = candidate
+                && !preferred.contains(code)
+            {
+                preferred.push(code.clone());
+            }
+        }
+        let pref_refs: Vec<&str> = preferred.iter().map(String::as_str).collect();
+        if let Some(lang) = langs.infer_from_steps(background_steps, &pref_refs) {
+            return Ok(lang.code.clone());
+        }
+    }
+
+    if let Some(code) = sibling_lang.or(path_lang).or(project_lang)
+        && let Some(lang) = langs.resolve(&code)
+    {
+        return Ok(lang.code.clone());
+    }
+
+    Ok("en".to_string())
+}
+
+/// Validates that `file_name` is a safe relative `.feature` path staying inside
+/// `root_dir`, rejecting absolute paths, traversal segments, empty stems (such
+/// as `.feature`), and symlink escapes through existing ancestor directories.
+pub(crate) fn validate_relative_feature_path(
+    root_dir: &std::path::Path,
+    file_name: &str,
+) -> Result<std::path::PathBuf> {
+    if file_name.is_empty() || file_name.contains('\0') {
+        anyhow::bail!("file_name cannot be empty or contain NUL characters");
+    }
+    if !file_name.ends_with(".feature") {
+        anyhow::bail!("file_name must end with '.feature', got: {file_name}");
+    }
+    if file_name.starts_with('/') || file_name.starts_with('\\') {
+        anyhow::bail!(
+            "file_name must be a relative path inside the project root, got: {file_name}"
+        );
+    }
+    let candidate = std::path::Path::new(file_name);
+    if candidate.is_absolute() {
+        anyhow::bail!(
+            "file_name must be a relative path inside the project root, got: {file_name}"
+        );
+    }
+    let mut clean_rel = std::path::PathBuf::new();
+    let mut last_segment: Option<&std::ffi::OsStr> = None;
+    for component in candidate.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                if part.to_string_lossy().contains('\\') {
+                    anyhow::bail!(
+                        "file_name must use '/' separators without backslashes, got: {file_name}"
+                    );
+                }
+                clean_rel.push(part);
+                last_segment = Some(part);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                anyhow::bail!(
+                    "file_name must be a relative path inside the project root without '..': {file_name}"
+                );
+            }
+        }
+    }
+    let Some(last_name) = last_segment.and_then(|s| s.to_str()) else {
+        anyhow::bail!("file_name must include a valid filename, got: {file_name}");
+    };
+    let stem = last_name.strip_suffix(".feature").unwrap_or("");
+    if stem.trim().is_empty() {
+        anyhow::bail!("file_name must have a non-empty name before '.feature', got: {file_name}");
+    }
+
+    let full_path = root_dir.join(&clean_rel);
+    if let Ok(canonical_root) = std::fs::canonicalize(root_dir) {
+        if std::fs::symlink_metadata(&full_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            anyhow::bail!(
+                "refusing to write through symlink path: {}",
+                full_path.display()
+            );
+        }
+        for ancestor in full_path.ancestors() {
+            if let Ok(canonical_ancestor) = std::fs::canonicalize(ancestor) {
+                if !canonical_ancestor.starts_with(&canonical_root) {
+                    anyhow::bail!("file_name resolves outside the project root: {file_name}");
+                }
+                break;
+            }
+            if std::fs::symlink_metadata(ancestor).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                anyhow::bail!("file_name traverses a broken or disallowed symlink: {file_name}");
+            }
+        }
+    }
+
+    Ok(full_path)
+}
+
 fn execute_create_feature_file(
     app: &mut crate::app::App,
     args_json: &str,
@@ -834,6 +1265,10 @@ fn execute_create_feature_file(
         .get("feature_name")
         .and_then(|v| v.as_str())
         .context("missing 'feature_name'")?;
+    let explicit_language = match args.get("language") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_str().context("'language' must be a string")?),
+    };
     let description: Vec<String> = args
         .get("description")
         .and_then(|v| v.as_array())
@@ -862,31 +1297,33 @@ fn execute_create_feature_file(
         })
         .unwrap_or_default();
 
-    // Validate file name ends with .feature
-    if !file_name.ends_with(".feature") {
-        anyhow::bail!("file_name must end with '.feature', got: {file_name}");
-    }
-
-    // Check for collision
-    let full_path = app.project.root_dir.join(file_name);
-    if full_path.exists() {
+    // Validate relative path and check for collision
+    let full_path = validate_relative_feature_path(&app.project.root_dir, file_name)?;
+    if full_path.exists() || std::fs::symlink_metadata(&full_path).is_ok() {
         anyhow::bail!("file already exists: {}", full_path.display());
     }
 
+    let lang_code =
+        resolve_create_feature_language(app, file_name, explicit_language, &background_steps)?;
+    let lang = GherkinLanguages::global().get(&lang_code);
+    let feature_kw = lang.primary_structural(StructuralType::Feature);
+    let background_kw = lang.primary_structural(StructuralType::Background);
+
     // Build Gherkin content
     let mut content = String::new();
+    content.push_str(&format!("# language: {}\n\n", lang.code));
     if !tags.is_empty() {
         content.push_str(&tags.join(" "));
         content.push('\n');
     }
-    content.push_str(&format!("Feature: {feature_name}\n"));
+    content.push_str(&format!("{feature_kw} {feature_name}\n"));
     if !description.is_empty() {
         for line in &description {
             content.push_str(&format!("  {line}\n"));
         }
     }
     if !background_steps.is_empty() {
-        content.push_str("\n  Background:\n");
+        content.push_str(&format!("\n  {background_kw}\n"));
         for step in &background_steps {
             content.push_str(&format!("    {step}\n"));
         }
@@ -1042,14 +1479,24 @@ fn execute_rename_scenario(
         .with_context(|| format!("scenario \"{scenario_name}\" not found in {file_path}"))?;
 
     let row_0based = scenario.line_number.saturating_sub(1);
+    let old_buffer_snapshot = app.buffers[feature_idx].as_string();
+    let lang_code = GherkinLanguages::detect_from_content(&old_buffer_snapshot);
+    let lang = GherkinLanguages::global().get(lang_code);
     let old_line = app.buffers[feature_idx].line(row_0based);
     let trimmed = old_line.trim_start();
     let leading_len = old_line.len().saturating_sub(trimmed.len());
     let leading_ws = &old_line[..leading_len];
-    let keyword = match scenario.kind {
-        teshi_core::gherkin::ScenarioKind::Scenario => "Scenario:",
-        teshi_core::gherkin::ScenarioKind::ScenarioOutline => "Scenario Outline:",
-    };
+    let keyword = lang
+        .match_structural_prefix(trimmed)
+        .map(|(kw, _)| kw)
+        .unwrap_or_else(|| match scenario.kind {
+            teshi_core::gherkin::ScenarioKind::Scenario => {
+                lang.primary_structural(StructuralType::Scenario)
+            }
+            teshi_core::gherkin::ScenarioKind::ScenarioOutline => {
+                lang.primary_structural(StructuralType::ScenarioOutline)
+            }
+        });
     let new_line = format!("{leading_ws}{keyword} {new_name}");
 
     let change = AgentPendingChange {
@@ -1064,7 +1511,7 @@ fn execute_rename_scenario(
         scenario_name: new_name.to_string(),
         test_point_ids: Vec::new(),
         tool_call_id: tool_call_id.to_string(),
-        old_buffer_snapshot: app.buffers[feature_idx].as_string(),
+        old_buffer_snapshot,
         agent_idx,
     };
 
@@ -1955,11 +2402,19 @@ fn execute_generate_plan(app: &mut crate::app::App, args_json: &str) -> Result<S
     }
 
     for feature in &plan.features {
-        if !feature.file_name.ends_with(".feature") {
-            anyhow::bail!(
-                "file_name must end with '.feature', got: '{}'",
-                feature.file_name
-            );
+        validate_relative_feature_path(&app.project.root_dir, &feature.file_name)?;
+        if let Some(raw) = feature
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            GherkinLanguages::global().resolve(raw).with_context(|| {
+                format!(
+                    "unsupported Gherkin language '{raw}' in plan for '{}'",
+                    feature.file_name
+                )
+            })?;
         }
         if feature.scenarios.is_empty() {
             anyhow::bail!(
@@ -3382,5 +3837,454 @@ mod pipeline_gate_tests {
         );
         let persisted = persisted_test_points(&dir);
         assert_eq!(persisted.test_points[0].scenario_refs, *in_memory);
+    }
+
+    #[test]
+    fn create_feature_file_writes_language_header_and_localized_keywords() {
+        let (mut app, dir) = app_in_temp_project();
+        app.generation_stage = GenerationStage::Writing;
+        app.execute_tool(
+            "create_feature_file",
+            r#"{
+                "file_name": "features/zh-CN/工作区/工作区TUI管理.feature",
+                "feature_name": "工作区 TUI 管理",
+                "language": "zh-CN",
+                "tags": ["@tui"],
+                "description": ["在 AI 聊天标签页管理工作区。"],
+                "background_steps": ["假如 隔离的工作区注册表目录"]
+            }"#,
+            "tc-create-zh",
+            0,
+        )
+        .expect("create localized feature");
+        app.accept_agent_change().expect("accept created file");
+
+        let created_path = dir
+            .path()
+            .join("features/zh-CN/工作区/工作区TUI管理.feature");
+        let content = fs::read_to_string(&created_path).expect("written on disk");
+        assert_eq!(
+            content,
+            "# language: zh-CN\n\n@tui\n功能: 工作区 TUI 管理\n  在 AI 聊天标签页管理工作区。\n\n  背景:\n    假如 隔离的工作区注册表目录\n"
+        );
+
+        let inspected = app
+            .execute_tool(
+                "get_feature_content",
+                r#"{"file_path":"features/zh-CN/工作区/工作区TUI管理.feature"}"#,
+                "tc-get",
+                0,
+            )
+            .expect("get_feature_content");
+        assert!(inspected.contains("Feature: 工作区 TUI 管理 (zh-CN)"));
+        assert!(inspected.contains("Background (line 7):"));
+        assert!(inspected.contains("[Given] 假如 隔离的工作区注册表目录"));
+    }
+
+    #[test]
+    fn create_feature_file_infers_language_from_sibling_path_and_steps_and_rejects_unknown() {
+        let (mut app, dir) = app_in_temp_project();
+        app.generation_stage = GenerationStage::Writing;
+
+        // Unsupported explicit language fails loudly.
+        let err = app
+            .execute_tool(
+                "create_feature_file",
+                r#"{"file_name":"bad.feature","feature_name":"Bad","language":"klingon"}"#,
+                "tc-bad",
+                0,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported Gherkin language"));
+
+        // Infers zh-CN from Chinese background steps even on an English project.
+        app.execute_tool(
+            "create_feature_file",
+            r#"{
+                "file_name": "inferred_steps.feature",
+                "feature_name": "登录",
+                "background_steps": ["假如 存在已注册用户"]
+            }"#,
+            "tc-steps",
+            0,
+        )
+        .expect("infer from steps");
+        match &app.pending_agent_changes[0].mutation {
+            crate::app::AgentMutation::CreateFile { text, .. } => {
+                assert!(text.starts_with("# language: zh-CN\n\n"));
+                assert!(text.contains("功能: 登录\n"));
+                assert!(text.contains("  背景:\n    假如 存在已注册用户\n"));
+            }
+            _ => panic!("expected CreateFile"),
+        }
+        app.reject_agent_change();
+
+        // Infers zh-CN from sibling file in the same directory when background_steps are omitted.
+        let sibling_dir = dir.path().join("nested");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        let sibling_path = sibling_dir.join("sibling.feature");
+        let sibling_content = "# language: zh-CN\n\n功能: 已有功能\n";
+        fs::write(&sibling_path, sibling_content).unwrap();
+        app.project
+            .features
+            .push(teshi_core::gherkin::parse_feature(
+                sibling_content,
+                sibling_path,
+            ));
+        app.buffers
+            .push(crate::editor_buffer::EditorBuffer::from_string(
+                sibling_content.into(),
+            ));
+
+        app.execute_tool(
+            "create_feature_file",
+            r#"{"file_name":"nested/child.feature","feature_name":"子功能"}"#,
+            "tc-sibling",
+            0,
+        )
+        .expect("infer from sibling");
+        match &app.pending_agent_changes[0].mutation {
+            crate::app::AgentMutation::CreateFile { text, .. } => {
+                assert!(text.starts_with("# language: zh-CN\n\n功能: 子功能\n"));
+            }
+            _ => panic!("expected CreateFile"),
+        }
+        app.reject_agent_change();
+
+        // Infers zh-CN from multi-subtag locale path segment when no siblings exist.
+        app.execute_tool(
+            "create_feature_file",
+            r#"{"file_name":"features/zh-CN/新模块/特性.feature","feature_name":"特性"}"#,
+            "tc-path",
+            0,
+        )
+        .expect("infer from path");
+        match &app.pending_agent_changes[0].mutation {
+            crate::app::AgentMutation::CreateFile { text, .. } => {
+                assert!(text.starts_with("# language: zh-CN\n\n功能: 特性\n"));
+            }
+            _ => panic!("expected CreateFile"),
+        }
+        app.reject_agent_change();
+
+        // Defaults to # language: en on English project.
+        app.execute_tool(
+            "create_feature_file",
+            r#"{"file_name":"default_en.feature","feature_name":"English Feature"}"#,
+            "tc-en",
+            0,
+        )
+        .expect("default en");
+        match &app.pending_agent_changes[0].mutation {
+            crate::app::AgentMutation::CreateFile { text, .. } => {
+                assert!(text.starts_with("# language: en\n\nFeature: English Feature\n"));
+            }
+            _ => panic!("expected CreateFile"),
+        }
+    }
+
+    #[test]
+    fn insert_scenario_uses_target_language_and_supports_outlines_with_examples() {
+        let (mut app, _dir) = app_in_temp_project();
+        app.generation_stage = GenerationStage::Writing;
+
+        app.execute_tool(
+            "create_feature_file",
+            r#"{
+                "file_name": "zh_workspace.feature",
+                "feature_name": "工作区管理",
+                "language": "zh-CN",
+                "background_steps": ["假如 隔离的工作区注册表目录"]
+            }"#,
+            "tc-create",
+            0,
+        )
+        .unwrap();
+        app.accept_agent_change().unwrap();
+
+        // Regular scenario uses 场景:
+        app.execute_tool(
+            "insert_scenario",
+            r#"{
+                "file_path": "zh_workspace.feature",
+                "scenario_name": "斜杠命令打开工作区面板",
+                "steps": [
+                    "假如 处于 AI 聊天标签页",
+                    "当 输入斜杠命令 /workspace",
+                    "那么 显示工作区管理面板"
+                ],
+                "tags": ["@tui"]
+            }"#,
+            "tc-normal",
+            0,
+        )
+        .unwrap();
+        app.accept_agent_change().unwrap();
+
+        // Outline using examples_headers + examples_rows infers is_outline and emits 场景大纲: / 例子:
+        app.execute_tool(
+            "insert_scenario",
+            r#"{
+                "file_path": "zh_workspace.feature",
+                "scenario_name": "切换工作区成员",
+                "steps": [
+                    "假如 存在成员 <成员>",
+                    "当 切换到 <成员>",
+                    "那么 页眉显示 <期望>"
+                ],
+                "examples_headers": ["成员", "期望"],
+                "examples_rows": [
+                    ["alpha", "demo/alpha"],
+                    ["beta", "demo/beta"]
+                ]
+            }"#,
+            "tc-outline",
+            0,
+        )
+        .unwrap();
+        app.accept_agent_change().unwrap();
+
+        // Outline using multi-table `examples` with tags
+        app.execute_tool(
+            "insert_scenario",
+            r#"{
+                "file_path": "zh_workspace.feature",
+                "scenario_name": "校验表单输入",
+                "is_outline": true,
+                "steps": [
+                    "假如 打开新建弹窗",
+                    "当 输入名称 <名称>",
+                    "那么 提示 <结果>"
+                ],
+                "examples": [
+                    {
+                        "tags": ["@valid"],
+                        "headers": ["名称", "结果"],
+                        "rows": [["demo", "成功"]]
+                    },
+                    {
+                        "tags": ["@invalid"],
+                        "headers": ["名称", "结果"],
+                        "rows": [["", "名称不能为空"]]
+                    }
+                ]
+            }"#,
+            "tc-multi-ex",
+            0,
+        )
+        .unwrap();
+        app.accept_agent_change().unwrap();
+
+        let inspected = app
+            .execute_tool(
+                "get_feature_content",
+                r#"{"file_path":"zh_workspace.feature"}"#,
+                "tc-inspect",
+                0,
+            )
+            .unwrap();
+        assert!(inspected.contains("Scenarios: 3"));
+        assert!(inspected.contains("[0] Scenario: 斜杠命令打开工作区面板"));
+        assert!(inspected.contains("[1] Scenario Outline: 切换工作区成员"));
+        assert!(inspected.contains("| alpha | demo/alpha |"));
+        assert!(inspected.contains("[2] Scenario Outline: 校验表单输入"));
+        assert!(inspected.contains("Examples [1]"));
+
+        let validation = app
+            .execute_tool(
+                "validate_feature",
+                r#"{"file_path":"zh_workspace.feature"}"#,
+                "tc-val",
+                0,
+            )
+            .unwrap();
+        assert!(
+            validation.contains("No validation issues found"),
+            "unexpected validation output: {validation}"
+        );
+
+        // Rename preserves localized keyword
+        app.execute_tool(
+            "rename_scenario",
+            r#"{
+                "file_path": "zh_workspace.feature",
+                "scenario_name": "斜杠命令打开工作区面板",
+                "new_name": "斜杠命令打开面板"
+            }"#,
+            "tc-rename",
+            0,
+        )
+        .unwrap();
+        match &app.pending_agent_changes[0].mutation {
+            crate::app::AgentMutation::ReplaceLine { new_text, .. } => {
+                assert_eq!(new_text, "  场景: 斜杠命令打开面板");
+            }
+            _ => panic!("expected ReplaceLine"),
+        }
+        app.reject_agent_change();
+
+        // Rejects mismatched row width or is_outline=false with examples
+        let row_err = app
+            .execute_tool(
+                "insert_scenario",
+                r#"{
+                    "file_path": "zh_workspace.feature",
+                    "scenario_name": "坏表格",
+                    "steps": ["假如 <x>"],
+                    "examples_headers": ["a", "b"],
+                    "examples_rows": [["only_one"]]
+                }"#,
+                "tc-bad-row",
+                0,
+            )
+            .unwrap_err();
+        assert!(row_err.to_string().contains("expected 2"));
+
+        let conflict_err = app
+            .execute_tool(
+                "insert_scenario",
+                r#"{
+                    "file_path": "zh_workspace.feature",
+                    "scenario_name": "冲突",
+                    "is_outline": false,
+                    "steps": ["假如 <x>"],
+                    "examples_headers": ["a"],
+                    "examples_rows": [["1"]]
+                }"#,
+                "tc-conflict",
+                0,
+            )
+            .unwrap_err();
+        assert!(conflict_err.to_string().contains("is_outline"));
+
+        // Rejects unescaped table delimiters (`|`) and line breaks (`\n`, `\r`) in headers/cells.
+        let pipe_err = app
+            .execute_tool(
+                "insert_scenario",
+                r#"{
+                    "file_path": "zh_workspace.feature",
+                    "scenario_name": "管道符",
+                    "steps": ["假如 <x>"],
+                    "examples_headers": ["a"],
+                    "examples_rows": [["bad|cell"]]
+                }"#,
+                "tc-pipe",
+                0,
+            )
+            .unwrap_err();
+        assert!(pipe_err.to_string().contains("'|'"));
+
+        let newline_err = app
+            .execute_tool(
+                "insert_scenario",
+                r#"{
+                    "file_path": "zh_workspace.feature",
+                    "scenario_name": "换行符",
+                    "steps": ["假如 <x>"],
+                    "examples_headers": ["bad\nheader"],
+                    "examples_rows": [["1"]]
+                }"#,
+                "tc-newline",
+                0,
+            )
+            .unwrap_err();
+        assert!(newline_err.to_string().contains("newline"));
+
+        let cr_err = app
+            .execute_tool(
+                "insert_scenario",
+                r#"{
+                    "file_path": "zh_workspace.feature",
+                    "scenario_name": "回车符",
+                    "steps": ["假如 <x>"],
+                    "examples_headers": ["a"],
+                    "examples_rows": [["line1\rline2"]]
+                }"#,
+                "tc-cr",
+                0,
+            )
+            .unwrap_err();
+        assert!(cr_err.to_string().contains("carriage return"));
+    }
+
+    #[test]
+    fn create_feature_file_and_plan_reject_traversal_absolute_and_empty_stem_paths() {
+        let (mut app, tmp) = app_in_temp_project();
+        app.generation_stage = GenerationStage::Writing;
+        let bad_paths = [
+            "/tmp/pwn.feature",
+            "../../outside/pwn.feature",
+            "nested/../../outside.feature",
+            ".feature",
+            "sub/.feature",
+            "   .feature",
+        ];
+        for bad in bad_paths {
+            let args = serde_json::json!({
+                "file_name": bad,
+                "feature_name": "Bad"
+            })
+            .to_string();
+            assert!(
+                app.execute_tool("create_feature_file", &args, "tc-bad", 0)
+                    .is_err(),
+                "create_feature_file should reject {bad:?}"
+            );
+
+            // Also verify direct `accept_agent_change` defense-in-depth.
+            app.queue_agent_change(crate::app::AgentPendingChange {
+                description: format!("create {bad}"),
+                file_path: bad.to_string(),
+                mutation: crate::app::AgentMutation::CreateFile {
+                    file_name: bad.to_string(),
+                    text: "Feature: Bad\n".to_string(),
+                },
+                scenario_name: "Bad".to_string(),
+                test_point_ids: Vec::new(),
+                tool_call_id: "tc-direct".to_string(),
+                old_buffer_snapshot: String::new(),
+                agent_idx: 0,
+            });
+            assert!(
+                app.accept_agent_change().is_err(),
+                "accept_agent_change should reject {bad:?}"
+            );
+            app.pending_agent_changes.clear();
+        }
+
+        // `generate_plan` also rejects traversal paths.
+        app.generation_stage = teshi_agent::pipeline::GenerationStage::Gathering;
+        let plan_json = serde_json::json!({
+            "features": [{
+                "file_name": "../escape.feature",
+                "feature_name": "Escape",
+                "scenarios": [{
+                    "name": "Bad",
+                    "steps": ["Given something"]
+                }]
+            }]
+        })
+        .to_string();
+        assert!(
+            app.execute_tool("generate_plan", &plan_json, "tc-plan", 0)
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), tmp.path().join("escape_link")).unwrap();
+            let args = serde_json::json!({
+                "file_name": "escape_link/sub/pwn.feature",
+                "feature_name": "Symlink Escape"
+            })
+            .to_string();
+            assert!(
+                app.execute_tool("create_feature_file", &args, "tc-sym", 0)
+                    .is_err(),
+                "symlink ancestor escaping project root must be rejected"
+            );
+            assert!(!outside.path().join("sub").exists());
+        }
     }
 }

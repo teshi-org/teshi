@@ -1,9 +1,10 @@
 //! Project identity, generation, and switch-transaction state for the TUI.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use teshi_engine::workspace::{self, WorkspaceRegistry};
 use teshi_engine::{ProjectGeneration, ProjectIdentity, ProjectStamp, RecentProjectEntry};
 
 /// A project-scoped object that must be resolved before activation can change.
@@ -48,6 +49,137 @@ pub enum SwitchOverlay {
     Busy { target: ProjectIdentity },
 }
 
+/// One row in the project / workspace picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchTarget {
+    /// A registered workspace, opened at its primary member.
+    Workspace {
+        /// Stable workspace identity.
+        workspace_id: String,
+        /// Display name.
+        name: String,
+        /// Primary member directory.
+        member_path: PathBuf,
+        /// Whether that primary directory is currently missing.
+        missing_primary: bool,
+        /// Number of writable members.
+        member_count: usize,
+        /// Number of reference directories.
+        ref_count: usize,
+        /// RFC 3339 last-used timestamp, when known.
+        last_used_at: Option<String>,
+    },
+    /// A recent directory that does not belong to any workspace.
+    StandaloneDir(RecentProjectEntry),
+}
+
+impl SwitchTarget {
+    /// Title shown in the picker list.
+    #[must_use]
+    pub fn picker_title(&self) -> String {
+        match self {
+            Self::Workspace { name, .. } => name.clone(),
+            Self::StandaloneDir(entry) => entry.display_name.clone(),
+        }
+    }
+
+    /// Secondary path / counts shown next to the title.
+    #[must_use]
+    pub fn picker_detail(&self) -> String {
+        match self {
+            Self::Workspace {
+                member_path,
+                member_count,
+                ref_count,
+                missing_primary,
+                ..
+            } => {
+                let missing = if *missing_primary {
+                    format!("  {}", crate::i18n::t("workspace.panel.missing"))
+                } else {
+                    String::new()
+                };
+                let counts = crate::i18n::fill(
+                    crate::i18n::t("workspace.panel.counts"),
+                    &[
+                        ("members", &member_count.to_string()),
+                        ("refs", &ref_count.to_string()),
+                    ],
+                );
+                format!("{}  {counts}{missing}", member_path.display())
+            }
+            Self::StandaloneDir(entry) => entry.root.clone(),
+        }
+    }
+
+    /// Directory to open, when the primary path is available.
+    #[must_use]
+    pub fn switch_path(&self) -> Option<&Path> {
+        match self {
+            Self::Workspace {
+                member_path,
+                missing_primary,
+                ..
+            } if !*missing_primary && !member_path.as_os_str().is_empty() => {
+                Some(member_path.as_path())
+            }
+            Self::StandaloneDir(entry) => Some(Path::new(&entry.root)),
+            Self::Workspace { .. } => None,
+        }
+    }
+}
+
+/// Builds picker rows: workspaces first (current directory, then last used),
+/// then recent standalone directories that are not workspace members.
+#[must_use]
+pub fn collect_switch_targets(
+    registry: &WorkspaceRegistry,
+    recent: Vec<RecentProjectEntry>,
+    current: &Path,
+) -> Vec<SwitchTarget> {
+    let current_workspace =
+        workspace::workspace_for_path(registry, current).map(|ws| ws.id.clone());
+    let mut workspaces: Vec<(bool, Option<String>, SwitchTarget)> = registry
+        .workspaces
+        .iter()
+        .map(|workspace| {
+            let resolved = workspace::resolve_workspace_paths(workspace);
+            let primary = workspace.members.first();
+            let target = SwitchTarget::Workspace {
+                workspace_id: workspace.id.clone(),
+                name: workspace.name.clone(),
+                member_path: primary
+                    .map(|member| member.path.clone())
+                    .unwrap_or_default(),
+                missing_primary: primary.is_none() || resolved.primary_missing(workspace),
+                member_count: workspace.members.len(),
+                ref_count: workspace.reference_dirs.len(),
+                last_used_at: workspace.last_used_at.clone(),
+            };
+            let is_current = current_workspace.as_deref() == Some(workspace.id.as_str());
+            (is_current, workspace.last_used_at.clone(), target)
+        })
+        .collect();
+    workspaces.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| left.2.picker_title().cmp(&right.2.picker_title()))
+    });
+    let mut targets: Vec<SwitchTarget> = workspaces
+        .into_iter()
+        .map(|(_, _, target)| target)
+        .collect();
+    for entry in recent {
+        if workspace::workspace_for_path(registry, Path::new(&entry.root)).is_some() {
+            continue;
+        }
+        targets.push(SwitchTarget::StandaloneDir(entry));
+    }
+    targets
+}
+
 /// A pending request that has not reached commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingProjectSwitch {
@@ -62,7 +194,7 @@ pub struct ProjectSwitchState {
     pub phase: SwitchPhase,
     pub overlay: SwitchOverlay,
     pub pending: Option<PendingProjectSwitch>,
-    pub recent: Vec<RecentProjectEntry>,
+    pub targets: Vec<SwitchTarget>,
     quiesce_deadline: Option<Instant>,
 }
 
@@ -77,7 +209,7 @@ impl ProjectSwitchState {
             phase: SwitchPhase::Active,
             overlay: SwitchOverlay::None,
             pending: None,
-            recent: Vec::new(),
+            targets: Vec::new(),
             quiesce_deadline: None,
         }
     }
@@ -134,9 +266,19 @@ impl ProjectSwitchState {
         }
     }
 
-    /// Open recent projects and clear any earlier uncommitted request.
+    /// Open recent standalone directories and clear any earlier uncommitted request.
     pub fn begin_picker(&mut self, recent: Vec<RecentProjectEntry>) {
-        self.recent = recent;
+        self.begin_targets(
+            recent
+                .into_iter()
+                .map(SwitchTarget::StandaloneDir)
+                .collect(),
+        );
+    }
+
+    /// Open the combined workspace / standalone picker.
+    pub fn begin_targets(&mut self, targets: Vec<SwitchTarget>) {
+        self.targets = targets;
         self.overlay = SwitchOverlay::Picker { selection: 0 };
         self.phase = SwitchPhase::ResolveTarget;
         self.pending = None;
@@ -191,7 +333,7 @@ impl ProjectSwitchState {
         let SwitchOverlay::Picker { selection } = &mut self.overlay else {
             return;
         };
-        if self.recent.is_empty() {
+        if self.targets.is_empty() {
             *selection = 0;
             return;
         }
@@ -200,18 +342,24 @@ impl ProjectSwitchState {
         } else {
             selection
                 .saturating_add(delta as usize)
-                .min(self.recent.len() - 1)
+                .min(self.targets.len() - 1)
         };
+    }
+
+    /// Highlighted picker row.
+    #[must_use]
+    pub fn picker_selection(&self) -> Option<&SwitchTarget> {
+        let SwitchOverlay::Picker { selection } = self.overlay else {
+            return None;
+        };
+        self.targets.get(selection)
     }
 
     /// Resolve the highlighted recent entry to a project identity.
     pub fn picker_target(&self) -> Option<ProjectIdentity> {
-        let SwitchOverlay::Picker { selection } = self.overlay else {
-            return None;
-        };
-        self.recent
-            .get(selection)
-            .map(|entry| ProjectIdentity::from_root(&entry.root))
+        self.picker_selection()
+            .and_then(SwitchTarget::switch_path)
+            .map(ProjectIdentity::from_root)
     }
 
     /// Cancel the request and preserve the current project and generation.
@@ -559,5 +707,76 @@ mod tests {
             state.pending.as_ref().map(|request| &request.target),
             Some(&target)
         );
+    }
+
+    #[test]
+    fn switch_targets_put_the_current_workspace_first_then_standalone_dirs() {
+        let root = tempdir().unwrap();
+        let registry_root = root.path().join("registry");
+        std::fs::create_dir_all(&registry_root).unwrap();
+        let current = root.path().join("current");
+        let other = root.path().join("other");
+        let standalone = root.path().join("standalone");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&standalone).unwrap();
+
+        teshi_engine::workspace::create_workspace(&registry_root, "other", &[other]).unwrap();
+        teshi_engine::workspace::create_workspace(
+            &registry_root,
+            "current",
+            std::slice::from_ref(&current),
+        )
+        .unwrap();
+        teshi_engine::workspace::touch_last_used(
+            &registry_root,
+            &teshi_engine::workspace::load_registry(&registry_root)
+                .unwrap()
+                .workspaces[0]
+                .id,
+        )
+        .unwrap();
+
+        let registry = teshi_engine::workspace::load_registry(&registry_root).unwrap();
+        let targets = collect_switch_targets(
+            &registry,
+            vec![recent_entry(&standalone), recent_entry(&current)],
+            &current,
+        );
+
+        assert_eq!(targets[0].picker_title(), "current");
+        assert!(matches!(
+            &targets[0],
+            SwitchTarget::Workspace { name, .. } if name == "current"
+        ));
+        assert_eq!(targets[1].picker_title(), "other");
+        assert_eq!(targets.len(), 3);
+        assert!(matches!(targets[2], SwitchTarget::StandaloneDir(_)));
+        assert_eq!(
+            targets[2].picker_title(),
+            standalone.file_name().unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn empty_member_workspace_is_marked_missing_and_has_no_switch_path() {
+        let registry = WorkspaceRegistry {
+            version: teshi_engine::workspace::REGISTRY_VERSION,
+            workspaces: vec![teshi_engine::workspace::Workspace {
+                id: "empty".into(),
+                name: "empty".into(),
+                project_id: None,
+                port_base: teshi_engine::workspace::DEFAULT_PORT_BASE,
+                target_dir: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                last_used_at: None,
+                revision: 0,
+                members: Vec::new(),
+                reference_dirs: Vec::new(),
+            }],
+        };
+        let targets = collect_switch_targets(&registry, Vec::new(), Path::new("/tmp"));
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].switch_path().is_none());
     }
 }

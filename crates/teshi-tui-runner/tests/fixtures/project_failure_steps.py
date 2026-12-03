@@ -103,8 +103,12 @@ class World(TerminalWorld):
         self.op("launch", config=dict(program=program, args=args,
                 cwd=str(self.root), env=env, cols=140, rows=36))
         self.process = True
-        self.expect("Project: project-a")
+        self.expect("Workspaces")
         self.expect("controlled service" if self.dispatch is not None else "project-a step")
+
+    def open_project_picker(self):
+        self.op("write", ":project")
+        self.op("key", "Enter")
 
     def step(self, text, table=None):
         if text == "project B contains a Feature with invalid encoding":
@@ -141,7 +145,6 @@ class World(TerminalWorld):
         if text == "the target read error is visible and A's edit remains available":
             screen = self.expect("Could not prepare project B")
             assert self.read_error_path in screen, screen
-            self.expect("Project: project-a")
             self.expect("project-a step unsaved-marker")
             assert "unsaved-marker" not in (self.project / "sample.feature").read_text()
             self.evidence.append(dict(event="target_read_failed_kept_a", path=self.read_error_path, screen=screen))
@@ -157,7 +160,6 @@ class World(TerminalWorld):
             return
         if text == "project B is active with a recent-history persistence warning":
             screen = self.expect("recent history was not saved")
-            assert "Project: project-b" in screen, screen
             self.expect("project-b step")
             self.evidence.append(dict(event="history_failure_did_not_undo_activation", screen=screen))
             return
@@ -173,7 +175,7 @@ class World(TerminalWorld):
                                                         for p in (self.project, self.other)])), encoding="utf-8")
             return
         if text == "the operator selects the other project's path in the recent picker":
-            self.op("click", "Project: project-a")
+            self.open_project_picker()
             screen = self.expect("other-parent")
             compact = re.sub(r"[\s│┃║]", "", screen)
             assert str(self.project) in compact and str(self.other) in compact, screen
@@ -182,7 +184,7 @@ class World(TerminalWorld):
             return
         if text == "the other project's Feature is active despite the shared name":
             screen = self.expect("project-b step")
-            assert "Project: project-a" in screen and "project-a step" not in screen, screen
+            assert "project-a step" not in screen, screen
             self.evidence.append(dict(event="equal_name_pointer_selected_b", screen=screen))
             return
         if text == "both projects' source files remain unchanged":
@@ -202,7 +204,7 @@ class World(TerminalWorld):
             if os.name == "nt":
                 aliases.append(str(self.project.with_name("PROJECT-A")))
             for alias in aliases:
-                self.op("click", "Project: project-a")
+                self.open_project_picker()
                 self.expect("Open project")
                 self.op("key", "o")
                 self.expect("Open project path")
@@ -238,7 +240,7 @@ class World(TerminalWorld):
             return
         if text == "the operator cancels the failed switch":
             self.op("key", "Escape")
-            self.expect("Project: project-a")
+            self.expect("Project switch canceled")
             return
         if text == "project A still displays its unsaved requirement draft":
             screen = self.expect("body draft-marker")
@@ -249,7 +251,8 @@ class World(TerminalWorld):
             self.restore_persistence()
             return
         if text == "B is active and the requirement draft is saved in the shared store":
-            self.expect("Project: project-b")
+            screen = self.expect("Switched project:")
+            assert "project-b" in screen, screen
             source = (self.requirements / "req.md").read_text(encoding="utf-8")
             assert "body draft-marker" in source, source
             assert not (self.other / "req.md").exists()
@@ -277,7 +280,8 @@ class World(TerminalWorld):
             self.evidence.append(dict(event="point_save_failure_retained", screen=screen))
             return
         if text == "B is active and A's changed test point still requires human review":
-            self.expect("Project: project-b")
+            screen = self.expect("Switched project:")
+            assert "project-b" in screen, screen
             saved = json.loads((self.project / "testpoints/testpoints.json").read_text())
             point = saved["test_points"][0]
             assert point["title"] == "Boundary point界" and point["review_state"] == "proposed", point
@@ -334,7 +338,7 @@ class World(TerminalWorld):
             self.evidence.append(dict(event="human_review_pending", screen=self.screen()))
             return
         if text == "the operator requests project B through the path picker":
-            self.op("click", "Project: project-a")
+            self.open_project_picker()
             self.expect("Open project")
             self.op("key", "o")
             self.expect("Open project path")
@@ -346,13 +350,13 @@ class World(TerminalWorld):
             self.op("key", "Escape")
             return
         if text == "project A retains its unapproved test points":
-            self.expect("Project: project-a")
             self.expect("Valid login")
             assert (self.project / "testpoints/testpoints.json").read_bytes() == self.review_snapshot
             self.evidence.append(dict(event="review_switch_cancelled", screen=self.screen()))
             return
         if text == "project B becomes active without accepting A's review":
-            self.expect("Project: project-b")
+            screen = self.expect("Switched project:")
+            assert "project-b" in screen, screen
             assert (self.project / "testpoints/testpoints.json").read_bytes() == self.review_snapshot
             assert not (self.other / "testpoints/testpoints.json").exists()
             assert not (self.project / "blocked.feature").exists()
@@ -371,12 +375,12 @@ class World(TerminalWorld):
             self.evidence.append(dict(event="permission_pending", screen=self.screen()))
             return
         if text == "the operator clicks the project header behind the permission prompt":
-            self.op("click", "Project: project-a")
+            self.op("click", "Workspaces")
             return
         if text == "the permission prompt retains project A without approving the tool":
             screen = self.expect("Allow once")
-            assert "Open project" not in screen, screen
-            assert "Project: project-a" in screen, screen
+            assert "No workspaces yet" not in screen, screen
+            assert "Workspaces" in screen, screen
             trace = (self.root / "agent-evidence/trace.jsonl").read_text(encoding="utf-8")
             assert '"kind": "permission_decision"' not in trace, trace
             self.evidence.append(dict(event="permission_owns_input", screen=screen))
@@ -395,7 +399,7 @@ class World(TerminalWorld):
             self.evidence.append(dict(event="permission_rejected", decisions=decisions))
             return
         if text == "project B has no stale permission request or old reply":
-            screen = self.expect("Project: project-b")
+            screen = self.expect("project-b ▾")
             assert "Allow once" not in screen and "A_LATE_REPLY" not in screen, screen
             events = [json.loads(line) for line in (self.root / "agent-evidence/trace.jsonl").read_text(encoding="utf-8").splitlines()]
             exits = [event for event in events if event["kind"] == "acp_exit" and event.get("project") == "project-a"]
@@ -439,7 +443,7 @@ class World(TerminalWorld):
             return
         if text == "the save error is visible and project A remains active":
             screen = self.expect("Cannot save before switching")
-            self.expect("Project: project-a")
+            assert "Switched project:" not in screen, screen
             self.evidence.append(dict(event="save_failure", screen=screen))
             return
         if text == "the save destination is restored":
@@ -449,7 +453,8 @@ class World(TerminalWorld):
             self.blocked = None
             return
         if text == "project B becomes active and A's edit is saved":
-            self.expect("Project: project-b")
+            screen = self.expect("Switched project:")
+            assert "project-b" in screen, screen
             saved = (self.project / "sample.feature").read_text(encoding="utf-8")
             assert "project-a step unsaved-marker" in saved, saved
             self.evidence.append(dict(event="saved_before_switch", source=saved))
@@ -476,7 +481,7 @@ class World(TerminalWorld):
             self.op("key", "s")
             return
         if text == "project B becomes active after the old tool stops":
-            self.expect("Project: project-b")
+            self.expect("project-b ▾")
             writes = self.root / "agent-evidence/child-writes.txt"
             before = writes.read_bytes()
             time.sleep(.2)
@@ -507,7 +512,7 @@ class World(TerminalWorld):
             return
         if text == "the stop timeout is visible and project A remains usable":
             screen = self.expect("owned task did not exit within")
-            self.expect("Project: project-a")
+            assert "Switched project:" not in screen, screen
             assert not (self.root / "dispatch-finished").exists()
             self.evidence.append(dict(event="dispatch_timeout_retains_a", screen=screen))
             return
@@ -518,7 +523,8 @@ class World(TerminalWorld):
         if text == "project B becomes active after the dispatch exits":
             if "Stop tasks and switch" in self.screen():
                 self.op("key", "s")
-            self.expect("Project: project-b")
+            screen = self.expect("Switched project:")
+            assert "project-b" in screen, screen
             assert (self.project / "dispatch-writes.txt").read_text(encoding="utf-8") == "A-only\n"
             assert not (self.other / "dispatch-writes.txt").exists()
             self.evidence.append(dict(event="dispatch_completed_before_switch"))
@@ -530,7 +536,7 @@ class World(TerminalWorld):
             path.write_text(json.dumps(dict(paths=[], projects=[])), encoding="utf-8")
             return
         if text == "the operator opens the project picker from the header":
-            self.op("click", "Project: project-a")
+            self.open_project_picker()
             self.expect("Open project")
             return
         if text == "the empty history notice and Open path control are visible":
@@ -547,7 +553,8 @@ class World(TerminalWorld):
             self.op("key", "Enter")
             return
         if text == "project B becomes active through the path picker":
-            self.expect("Project: project-b")
+            screen = self.expect("Switched project:")
+            assert "project-b" in screen, screen
             self.op("key", "1")
             self.expect("project-b step")
             return

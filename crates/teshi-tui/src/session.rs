@@ -7,6 +7,21 @@ use crate::app::AiChatMessage;
 
 const SESSION_DIR_ENV: &str = "TESHI_SESSION_DIR";
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_SESSION_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a session directory override is active (env var or test thread-local).
+pub(crate) fn has_session_dir_override() -> bool {
+    #[cfg(test)]
+    if TEST_SESSION_DIR_OVERRIDE.with(|slot| slot.borrow().is_some()) {
+        return true;
+    }
+    std::env::var_os(SESSION_DIR_ENV).is_some_and(|val| !val.is_empty())
+}
+
 /// A saved AI chat session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -35,6 +50,11 @@ pub struct Session {
     /// in the project root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_dir: Option<PathBuf>,
+    /// Workspace that owned the conversation; absent in legacy sessions and
+    /// when the directory was not registered. A deleted workspace still leaves
+    /// this id on disk so the session can fall back to Unspecified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     /// Unsent drafts survive restart, but are never automatically sent on restore.
     #[serde(default)]
     pub pending_messages: std::collections::VecDeque<String>,
@@ -62,6 +82,9 @@ pub struct Session {
     /// Whether the user marked this conversation as Settled (archived in the sidebar).
     #[serde(default)]
     pub settled: bool,
+    /// Whether this conversation is unassigned (no directory/project; shared across workspaces).
+    #[serde(default)]
+    pub unassigned_dir: bool,
 }
 
 fn completed_answers_compat<'de, D>(deserializer: D) -> Result<Vec<usize>, D::Error>
@@ -121,6 +144,10 @@ impl Session {
 
     /// Directory where session JSON files are stored.
     pub fn storage_dir() -> PathBuf {
+        #[cfg(test)]
+        if let Some(dir) = TEST_SESSION_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            return dir;
+        }
         if let Ok(override_dir) = std::env::var(SESSION_DIR_ENV) {
             let trimmed = override_dir.trim();
             if !trimmed.is_empty() {
@@ -153,12 +180,14 @@ impl Session {
             acp_agent_id: None,
             acp_session_id: None,
             member_dir: None,
+            workspace_id: None,
             pending_messages: Default::default(),
             completed_answers: Vec::new(),
             generated_title: None,
             agent_title: None,
             custom_title: None,
             settled: false,
+            unassigned_dir: false,
         }
     }
 
@@ -222,6 +251,70 @@ pub struct PendingAcpWorkspaceTab {
     pub custom_title: Option<String>,
     #[serde(default)]
     pub settled: bool,
+    #[serde(default)]
+    pub unassigned_dir: bool,
+}
+
+/// Globally shared AI sidebar state persisted across all workspaces and projects.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalSidebarState {
+    #[serde(default)]
+    pub open_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_acp_tabs: Vec<PendingAcpWorkspaceTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_pending_acp_index: Option<usize>,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub settled_expanded: bool,
+    /// Workspace-group keys collapsed in the AI sidebar.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapsed_groups: Vec<String>,
+}
+
+impl GlobalSidebarState {
+    fn file_path() -> PathBuf {
+        Session::storage_dir()
+            .join("workspaces")
+            .join("global-sidebar.json")
+    }
+
+    /// Load globally shared sidebar conversations and flags, if present.
+    pub fn load() -> Option<Self> {
+        let json = std::fs::read_to_string(Self::file_path()).ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    /// Atomically persist globally shared sidebar conversations and flags.
+    pub fn save(&self) -> anyhow::Result<()> {
+        teshi_engine::write_atomic(&Self::file_path(), self)
+    }
+}
+
+/// Legacy global unassigned AI conversations persisted prior to [`GlobalSidebarState`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SidebarUnassignedState {
+    #[serde(default)]
+    pub open_session_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_acp_tabs: Vec<PendingAcpWorkspaceTab>,
+}
+
+impl SidebarUnassignedState {
+    fn file_path() -> PathBuf {
+        Session::storage_dir()
+            .join("workspaces")
+            .join("unassigned.json")
+    }
+
+    /// Load legacy globally shared unassigned sidebar conversations, if present.
+    pub fn load() -> Option<Self> {
+        let json = std::fs::read_to_string(Self::file_path()).ok()?;
+        serde_json::from_str(&json).ok()
+    }
 }
 
 /// Per-project persisted AI sidebar workspace state (open cards, active card, drawer flags).
@@ -247,6 +340,17 @@ pub struct SidebarWorkspaceState {
 }
 
 impl SidebarWorkspaceState {
+    fn workspace_file(workspace_id: &str) -> Option<PathBuf> {
+        if !teshi_engine::workspace::is_safe_workspace_id(workspace_id) {
+            return None;
+        }
+        Some(
+            Session::storage_dir()
+                .join("workspaces")
+                .join(format!("ws-{workspace_id}.json")),
+        )
+    }
+
     fn project_file(project_root: &std::path::Path) -> PathBuf {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -259,37 +363,51 @@ impl SidebarWorkspaceState {
             .join(format!("{:016x}.json", hasher.finish()))
     }
 
+    fn preferred_file(project_root: &std::path::Path) -> PathBuf {
+        teshi_engine::workspace::context(project_root)
+            .and_then(|ctx| Self::workspace_file(&ctx.workspace_id))
+            .unwrap_or_else(|| Self::project_file(project_root))
+    }
+
     /// Load persisted sidebar workspace state for `project_root`, if present and readable.
+    ///
+    /// Members of one workspace share `ws-<id>.json`. Unregistered directories
+    /// keep the historical per-project hash file. A newly registered workspace
+    /// still reads that hash file until the first save writes the shared path.
     pub fn load_for_project(project_root: &std::path::Path) -> Option<Self> {
-        let json = std::fs::read_to_string(Self::project_file(project_root)).ok()?;
-        serde_json::from_str(&json).ok()
+        let preferred = Self::preferred_file(project_root);
+        if let Ok(json) = std::fs::read_to_string(&preferred) {
+            return serde_json::from_str(&json).ok();
+        }
+        let legacy = Self::project_file(project_root);
+        if legacy != preferred {
+            let json = std::fs::read_to_string(legacy).ok()?;
+            return serde_json::from_str(&json).ok();
+        }
+        None
     }
 
     /// Atomically persist sidebar workspace state for `project_root`.
     pub fn save_for_project(project_root: &std::path::Path, state: &Self) -> anyhow::Result<()> {
-        let path = Self::project_file(project_root);
-        teshi_engine::write_atomic(&path, state)
+        teshi_engine::write_atomic(&Self::preferred_file(project_root), state)
     }
 }
 
 #[cfg(test)]
 pub(crate) fn with_temp_session_dir<R>(f: impl FnOnce(&std::path::Path) -> R) -> R {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    struct Restore(Option<std::ffi::OsString>);
+    struct Restore(Option<PathBuf>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => unsafe { std::env::set_var(SESSION_DIR_ENV, value) },
-                None => unsafe { std::env::remove_var(SESSION_DIR_ENV) },
-            }
+            let previous = self.0.take();
+            TEST_SESSION_DIR_OVERRIDE.with(|slot| {
+                *slot.borrow_mut() = previous;
+            });
         }
     }
-    let _guard = ENV_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = tempfile::tempdir().unwrap();
-    let _restore = Restore(std::env::var_os(SESSION_DIR_ENV));
-    unsafe { std::env::set_var(SESSION_DIR_ENV, temp.path()) };
+    let previous =
+        TEST_SESSION_DIR_OVERRIDE.with(|slot| slot.borrow_mut().replace(temp.path().to_path_buf()));
+    let _restore = Restore(previous);
     f(temp.path())
 }
 
@@ -298,6 +416,32 @@ mod tests {
     use std::path::PathBuf;
 
     use tempfile::tempdir;
+
+    #[test]
+    fn global_sidebar_state_round_trips_across_projects() {
+        super::with_temp_session_dir(|_| {
+            assert!(super::GlobalSidebarState::load().is_none());
+            let state = super::GlobalSidebarState {
+                open_session_ids: vec!["alpha-1".into(), "beta-1".into(), "unassigned-1".into()],
+                active_session_id: Some("beta-1".into()),
+                pending_acp_tabs: vec![super::PendingAcpWorkspaceTab {
+                    acp_agent_id: Some("antigravity-acp".into()),
+                    acp_session_id: "remote-1".into(),
+                    member_dir: Some(PathBuf::from("/tmp/alpha")),
+                    agent_title: Some("Draft".into()),
+                    custom_title: None,
+                    settled: false,
+                    unassigned_dir: false,
+                }],
+                active_pending_acp_index: None,
+                sidebar_collapsed: true,
+                settled_expanded: true,
+                collapsed_groups: vec!["ws:beta".into()],
+            };
+            state.save().unwrap();
+            assert_eq!(super::GlobalSidebarState::load(), Some(state));
+        });
+    }
 
     #[test]
     fn sidebar_workspace_state_round_trips_per_project() {
@@ -316,6 +460,7 @@ mod tests {
                     agent_title: Some("Draft".into()),
                     custom_title: None,
                     settled: false,
+                    unassigned_dir: false,
                 }],
                 active_pending_acp_index: Some(0),
                 sidebar_collapsed: false,
@@ -394,6 +539,7 @@ mod tests {
         assert!(session.backend_kind.is_none());
         assert!(session.acp_agent_id.is_none());
         assert!(session.acp_session_id.is_none());
+        assert!(session.workspace_id.is_none());
     }
 
     #[test]
@@ -437,6 +583,17 @@ mod tests {
         super::with_temp_session_dir(|_| {
             unsafe { std::env::set_var(super::SESSION_DIR_ENV, "   ") };
             assert_ne!(super::Session::storage_dir(), PathBuf::from("   "));
+        });
+    }
+
+    #[test]
+    fn workspace_file_rejects_unsafe_workspace_ids() {
+        super::with_temp_session_dir(|_| {
+            assert!(super::SidebarWorkspaceState::workspace_file("ws-1").is_some());
+            assert!(super::SidebarWorkspaceState::workspace_file("").is_none());
+            assert!(super::SidebarWorkspaceState::workspace_file("..").is_none());
+            assert!(super::SidebarWorkspaceState::workspace_file("../escape").is_none());
+            assert!(super::SidebarWorkspaceState::workspace_file("a\\b").is_none());
         });
     }
 }

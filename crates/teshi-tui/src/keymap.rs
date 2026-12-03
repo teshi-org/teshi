@@ -84,14 +84,47 @@ pub struct KeyContext {
     pub has_copyable_selection: bool,
 }
 
+/// Directory binding for a conversation started from a sidebar workspace header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewChatAnchor {
+    /// Run in this directory and keep the chat in that workspace group.
+    Directory(std::path::PathBuf),
+    /// No project directory; the chat stays in the unspecified group.
+    Unspecified,
+}
+
 /// High-level editor command derived from keyboard input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum Action {
     /// Open the session Agent selector from the chat configuration row.
     AiOpenAgentSelector,
+    /// Open the workspace management overlay from the chat border button.
+    WorkspacePanelOpen,
     /// Switch to the next member of the workspace shown on the composer border.
     WorkspaceNextMember,
+    /// Start creating a new workspace inside the workspace overlay.
+    WorkspaceCreateBegin,
+    /// Inspect the selected workspace inside the workspace overlay.
+    WorkspaceInspect,
+    /// Start attaching a member directory inside the workspace detail view.
+    WorkspaceAttachMemberBegin,
+    /// Start archiving the selected member directory inside the workspace detail view.
+    WorkspaceArchiveMemberBegin,
+    /// Start adding a reference directory inside the workspace detail view.
+    WorkspaceAddRefBegin,
+    /// Start removing the selected reference directory inside the workspace detail view.
+    WorkspaceRemoveRefBegin,
+    /// Start renaming the focused workspace inside the workspace overlay.
+    WorkspaceRenameBegin,
+    /// Start unregistering the focused workspace inside the workspace overlay.
+    WorkspaceDeleteBegin,
+    /// Focus one text field row inside a multi-field workspace form dialog.
+    WorkspaceFocusField(usize),
+    /// Open the lightweight directory picker from the composer's top-left border.
+    DirPickerOpen,
+    /// Switch the directory picker into manual path entry mode.
+    DirPickerInputBegin,
     /// Toggle the completed process of a user turn without moving input focus.
     AiToggleTurn(usize),
     /// Toggle one reasoning body; `usize::MAX` identifies live native reasoning.
@@ -487,6 +520,24 @@ pub enum Action {
     AiInterruptDismiss,
     // ── Agent lifecycle ──────────────────────────────
     AgentNew,
+    /// Start a conversation in a specific sidebar workspace group.
+    AgentNewAnchored(NewChatAnchor),
+    /// Collapse or expand one workspace group in the chat sidebar.
+    AiSidebarToggleGroup(String),
+    /// Show all or cap to default count for one workspace group in the chat sidebar.
+    AiSidebarToggleGroupMore(String),
+    /// Move the focused AI sidebar cursor up across workspace headers, cards, and `+N more` rows.
+    AiSidebarPrev,
+    /// Move the focused AI sidebar cursor down across workspace headers, cards, and `+N more` rows.
+    AiSidebarNext,
+    /// Collapse the focused workspace group or climb from a card to its group header.
+    AiSidebarCollapse,
+    /// Expand the focused workspace group, step into its first card, or move focus to the chat.
+    AiSidebarExpand,
+    /// Toggle collapse/expand on the focused sidebar workspace group or `+N more` row.
+    AiSidebarToggleFocus,
+    /// Activate the focused sidebar row (toggle group/`+N more`, or focus composer on a card).
+    AiSidebarActivate,
     AgentClose,
     AgentToggleSettle,
     AgentNext,
@@ -501,8 +552,6 @@ pub enum Action {
     AiSidebarToggleWorking,
     /// Collapse or expand the Settled shelf in the AI sidebar.
     AiSidebarToggleSettled,
-    /// Open a saved global session (from any project) by its session ID.
-    AiSidebarOpenGlobalSession(String),
     // ── Slash command suggestion popup ───────────────
     AiSlashPrev,
     AiSlashNext,
@@ -524,6 +573,8 @@ pub enum Action {
     AcpPermissionDown,
     /// Allow the highlighted ACP permission option.
     AcpPermissionConfirm,
+    /// Persist an allow for this workspace or folder, then send it.
+    AcpPermissionRemember,
     /// Reject the ACP permission request.
     AcpPermissionReject,
     /// Highlight a permission choice without approving the pending request.
@@ -738,7 +789,7 @@ impl Action {
                 return action;
             }
         }
-        if context.project_switch_active {
+        if context.project_switch_active && !context.quit_pending_confirm {
             return match (event.code, event.modifiers) {
                 (KeyCode::Esc, _) => Some(Self::ClearInputState),
                 (KeyCode::Enter, _) => Some(Self::OverlayConfirm),
@@ -989,8 +1040,8 @@ impl Action {
         }
 
         // ACP permission prompt intercepts list navigation and the decision.
-        // Mirrors Zed's agent permission panel: move, Enter to allow the
-        // highlighted option, Esc to reject.
+        // Mirrors Zed's agent permission panel: move, Enter to allow once,
+        // w to remember for this workspace or folder, Esc to reject.
         if context.acp_permission_pending {
             return match (event.code, event.modifiers) {
                 (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
@@ -1000,6 +1051,8 @@ impl Action {
                     Some(Self::AcpPermissionDown)
                 }
                 (KeyCode::Enter, _) => Some(Self::AcpPermissionConfirm),
+                (KeyCode::Char('w'), KeyModifiers::NONE)
+                | (KeyCode::Char('W'), KeyModifiers::SHIFT) => Some(Self::AcpPermissionRemember),
                 (KeyCode::Esc, _) => Some(Self::AcpPermissionReject),
                 _ => None,
             };
@@ -1394,30 +1447,36 @@ impl Action {
             }
         }
 
-        // A focused Chat sidebar is a conversation list: j/k switch threads,
-        // l returns to the transcript, and Enter/i go straight to the composer.
+        // A focused Chat sidebar is a grouped conversation tree: j/k walk
+        // workspace headers, cards, and `+N more` rows; Space toggles the
+        // focused group; h climbs/collapses; l expands/steps in or returns to
+        // the transcript; Enter activates headers/cards; i jumps to composer.
         if context.ai_sidebar_focused
             && !context.ai_input_focused
             && context.active_tab == MainTab::Ai
         {
             return match (event.code, event.modifiers) {
                 (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
-                    Some(Self::AgentPrev)
+                    Some(Self::AiSidebarPrev)
                 }
                 (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
-                    Some(Self::AgentNext)
+                    Some(Self::AiSidebarNext)
                 }
+                (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => {
+                    Some(Self::AiSidebarCollapse)
+                }
+                (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => {
+                    Some(Self::AiSidebarExpand)
+                }
+                (KeyCode::Char(' '), KeyModifiers::NONE) => Some(Self::AiSidebarToggleFocus),
+                (KeyCode::Enter, _) => Some(Self::AiSidebarActivate),
+                (KeyCode::Char('i'), KeyModifiers::NONE) => Some(Self::AiFocusInput),
                 (KeyCode::Char('['), KeyModifiers::NONE) => Some(Self::AgentPrev),
                 (KeyCode::Char(']'), KeyModifiers::NONE) => Some(Self::AgentNext),
-                (KeyCode::Enter, _) | (KeyCode::Char('i'), KeyModifiers::NONE) => {
-                    Some(Self::AiFocusInput)
-                }
                 (KeyCode::Tab, KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
                     Some(Self::AiAttachSuggestedContext)
                 }
-                (KeyCode::Right, _)
-                | (KeyCode::Char('l'), KeyModifiers::NONE)
-                | (KeyCode::Esc, _) => Some(Self::FocusNextColumn),
+                (KeyCode::Esc, _) => Some(Self::FocusNextColumn),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::AgentNew),
                 (KeyCode::Char('x'), KeyModifiers::NONE) => Some(Self::AgentClose),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::AgentToggleSettle),
@@ -2566,28 +2625,24 @@ mod tests {
             ..chat_context(MainTab::Ai, MindMapFocus::Main, false)
         };
         for (key, expected) in [
-            (KeyCode::Down, Action::AgentNext),
-            (KeyCode::Char('j'), Action::AgentNext),
-            (KeyCode::Up, Action::AgentPrev),
-            (KeyCode::Char('k'), Action::AgentPrev),
+            (KeyCode::Down, Action::AiSidebarNext),
+            (KeyCode::Char('j'), Action::AiSidebarNext),
+            (KeyCode::Up, Action::AiSidebarPrev),
+            (KeyCode::Char('k'), Action::AiSidebarPrev),
+            (KeyCode::Left, Action::AiSidebarCollapse),
+            (KeyCode::Char('h'), Action::AiSidebarCollapse),
+            (KeyCode::Right, Action::AiSidebarExpand),
+            (KeyCode::Char('l'), Action::AiSidebarExpand),
+            (KeyCode::Char(' '), Action::AiSidebarToggleFocus),
+            (KeyCode::Enter, Action::AiSidebarActivate),
+            (KeyCode::Char('i'), Action::AiFocusInput),
+            (KeyCode::Esc, Action::FocusNextColumn),
+            (KeyCode::Char('['), Action::AgentPrev),
+            (KeyCode::Char(']'), Action::AgentNext),
         ] {
             assert_eq!(
                 Action::from_key_event(KeyEvent::new(key, KeyModifiers::NONE), context),
-                Some(expected)
-            );
-        }
-        for key in [KeyCode::Enter, KeyCode::Char('i')] {
-            assert_eq!(
-                Action::from_key_event(KeyEvent::new(key, KeyModifiers::NONE), context),
-                Some(Action::AiFocusInput),
-                "{key:?}"
-            );
-        }
-        // l mirrors h: it returns to the transcript without arming the composer.
-        for key in [KeyCode::Char('l'), KeyCode::Right, KeyCode::Esc] {
-            assert_eq!(
-                Action::from_key_event(KeyEvent::new(key, KeyModifiers::NONE), context),
-                Some(Action::FocusNextColumn),
+                Some(expected),
                 "{key:?}"
             );
         }
@@ -3157,6 +3212,11 @@ mod tests {
                 KeyCode::Enter,
                 KeyModifiers::NONE,
                 Action::AcpPermissionConfirm,
+            ),
+            (
+                KeyCode::Char('w'),
+                KeyModifiers::NONE,
+                Action::AcpPermissionRemember,
             ),
             (
                 KeyCode::Esc,

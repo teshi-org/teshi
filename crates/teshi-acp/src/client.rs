@@ -155,6 +155,39 @@ impl InitializeResult {
             .pointer("/sessionCapabilities/delete")
             .is_some_and(Value::is_object)
     }
+
+    /// Whether the agent advertises `sessionCapabilities.additionalDirectories`.
+    pub fn supports_additional_directories(&self) -> bool {
+        self.capabilities
+            .pointer("/sessionCapabilities/additionalDirectories")
+            .is_some_and(Value::is_object)
+    }
+}
+
+/// Roots to send on session lifecycle requests.
+///
+/// Empty unless the agent advertised the capability. `cwd` and duplicate
+/// paths are dropped so the wire list stays a strict extra-root set.
+pub(crate) fn advertised_additional_directories(
+    advertised: bool,
+    cwd: &std::path::Path,
+    dirs: impl IntoIterator<Item = PathBuf>,
+) -> Vec<PathBuf> {
+    if !advertised {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for path in dirs {
+        if path.as_os_str().is_empty()
+            || !path.is_absolute()
+            || path == cwd
+            || out.iter().any(|existing| existing == &path)
+        {
+            continue;
+        }
+        out.push(path);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -792,7 +825,25 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         cwd: PathBuf,
         servers: Vec<crate::McpServer>,
     ) -> AcpResult<AcpSession> {
-        self.new_session_with_mcp_inner(cwd, servers, None).await
+        self.new_session_with_mcp_inner(cwd, servers, None, Vec::new())
+            .await
+    }
+
+    /// Create a session with MCP servers and extra workspace roots.
+    ///
+    /// `additional_directories` is sent only when non-empty and the agent
+    /// advertised `sessionCapabilities.additionalDirectories`.
+    ///
+    /// # Errors
+    /// Returns lifecycle, serialization, transport, or remote session errors.
+    pub async fn new_session_with_mcp_dirs(
+        &self,
+        cwd: PathBuf,
+        servers: Vec<crate::McpServer>,
+        additional_directories: Vec<PathBuf>,
+    ) -> AcpResult<AcpSession> {
+        self.new_session_with_mcp_inner(cwd, servers, None, additional_directories)
+            .await
     }
 
     /// Create a session and atomically register its dedicated event/permission route.
@@ -807,8 +858,32 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         permission_policy: PermissionPolicy,
         permission_host: Option<Arc<dyn PermissionHost>>,
     ) -> AcpResult<AcpSession> {
+        self.new_session_with_mcp_routed_dirs(
+            cwd,
+            servers,
+            events,
+            permission_policy,
+            permission_host,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::new_session_with_mcp_routed`] with extra workspace roots.
+    ///
+    /// # Errors
+    /// Returns lifecycle, serialization, transport, or remote session errors.
+    pub async fn new_session_with_mcp_routed_dirs(
+        &self,
+        cwd: PathBuf,
+        servers: Vec<crate::McpServer>,
+        events: mpsc::Sender<AcpEvent>,
+        permission_policy: PermissionPolicy,
+        permission_host: Option<Arc<dyn PermissionHost>>,
+        additional_directories: Vec<PathBuf>,
+    ) -> AcpResult<AcpSession> {
         let route = SessionRoute::new(events, permission_policy, permission_host);
-        self.new_session_with_mcp_inner(cwd, servers, Some(route))
+        self.new_session_with_mcp_inner(cwd, servers, Some(route), additional_directories)
             .await
     }
 
@@ -817,6 +892,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         cwd: PathBuf,
         servers: Vec<crate::McpServer>,
         route: Option<Arc<SessionRoute>>,
+        additional_directories: Vec<PathBuf>,
     ) -> AcpResult<AcpSession> {
         self.ensure_state(
             &[
@@ -827,7 +903,10 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
             "session/new",
         )
         .await?;
-        let params = serialize_params(NewSessionRequest::new(cwd.clone()).mcp_servers(servers))?;
+        let dirs = self
+            .wire_additional_directories(&cwd, additional_directories)
+            .await;
+        let params = serialize_params(session_new_request(cwd.clone(), servers, dirs))?;
         let _create_guard = self.session_create_lock.lock().await;
         let mut pending_guard = route
             .as_ref()
@@ -1053,6 +1132,21 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         cwd: PathBuf,
         servers: Vec<crate::McpServer>,
     ) -> AcpResult<AcpSession> {
+        self.load_session_with_mcp_dirs(id, cwd, servers, Vec::new())
+            .await
+    }
+
+    /// [`Self::load_session_with_mcp`] with extra workspace roots.
+    ///
+    /// # Errors
+    /// Returns capability, lifecycle, serialization, or remote session errors.
+    pub async fn load_session_with_mcp_dirs(
+        &self,
+        id: &str,
+        cwd: PathBuf,
+        servers: Vec<crate::McpServer>,
+        additional_directories: Vec<PathBuf>,
+    ) -> AcpResult<AcpSession> {
         self.ensure_state(
             &[
                 AcpLifecycle::Initialized,
@@ -1071,9 +1165,17 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         if !init.supports_load_session() {
             return Err(AcpError::CapabilityUnsupported("session/load"));
         }
-        let params = serialize_params(
-            LoadSessionRequest::new(id.to_string(), cwd.clone()).mcp_servers(servers),
-        )?;
+        let dirs = advertised_additional_directories(
+            init.supports_additional_directories(),
+            &cwd,
+            additional_directories,
+        );
+        let params = serialize_params(session_load_request(
+            id.to_string(),
+            cwd.clone(),
+            servers,
+            dirs,
+        ))?;
         let result = self
             .request_with_timeout("session/load", params, self.config.request_timeout)
             .await?;
@@ -1113,6 +1215,21 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         cwd: PathBuf,
         servers: Vec<crate::McpServer>,
     ) -> AcpResult<AcpSession> {
+        self.resume_session_with_mcp_dirs(id, cwd, servers, Vec::new())
+            .await
+    }
+
+    /// [`Self::resume_session_with_mcp`] with extra workspace roots.
+    ///
+    /// # Errors
+    /// Returns capability, lifecycle, serialization, or remote session errors.
+    pub async fn resume_session_with_mcp_dirs(
+        &self,
+        id: &str,
+        cwd: PathBuf,
+        servers: Vec<crate::McpServer>,
+        additional_directories: Vec<PathBuf>,
+    ) -> AcpResult<AcpSession> {
         self.ensure_state(
             &[
                 AcpLifecycle::Initialized,
@@ -1131,9 +1248,17 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         if !init.supports_resume_session() {
             return Err(AcpError::CapabilityUnsupported("session/resume"));
         }
-        let params = serialize_params(
-            ResumeSessionRequest::new(id.to_string(), cwd.clone()).mcp_servers(servers),
-        )?;
+        let dirs = advertised_additional_directories(
+            init.supports_additional_directories(),
+            &cwd,
+            additional_directories,
+        );
+        let params = serialize_params(session_resume_request(
+            id.to_string(),
+            cwd.clone(),
+            servers,
+            dirs,
+        ))?;
         let result = self
             .request_with_timeout("session/resume", params, self.config.request_timeout)
             .await?;
@@ -1728,6 +1853,63 @@ async fn terminate_child(child: &mut Child) {
     let _ = child.wait().await;
 }
 
+impl<W> AcpClient<W> {
+    async fn wire_additional_directories(
+        &self,
+        cwd: &std::path::Path,
+        dirs: Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let advertised = self
+            .initialized
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(InitializeResult::supports_additional_directories);
+        advertised_additional_directories(advertised, cwd, dirs)
+    }
+}
+
+fn session_new_request(
+    cwd: PathBuf,
+    servers: Vec<crate::McpServer>,
+    additional_directories: Vec<PathBuf>,
+) -> NewSessionRequest {
+    let request = NewSessionRequest::new(cwd).mcp_servers(servers);
+    if additional_directories.is_empty() {
+        request
+    } else {
+        request.additional_directories(additional_directories)
+    }
+}
+
+fn session_load_request(
+    id: String,
+    cwd: PathBuf,
+    servers: Vec<crate::McpServer>,
+    additional_directories: Vec<PathBuf>,
+) -> LoadSessionRequest {
+    let request = LoadSessionRequest::new(id, cwd).mcp_servers(servers);
+    if additional_directories.is_empty() {
+        request
+    } else {
+        request.additional_directories(additional_directories)
+    }
+}
+
+fn session_resume_request(
+    id: String,
+    cwd: PathBuf,
+    servers: Vec<crate::McpServer>,
+    additional_directories: Vec<PathBuf>,
+) -> ResumeSessionRequest {
+    let request = ResumeSessionRequest::new(id, cwd).mcp_servers(servers);
+    if additional_directories.is_empty() {
+        request
+    } else {
+        request.additional_directories(additional_directories)
+    }
+}
+
 fn serialize_params<T: Serialize>(params: T) -> AcpResult<Value> {
     serde_json::to_value(params).map_err(|e| AcpError::ProtocolDecode(e.to_string()))
 }
@@ -1976,6 +2158,32 @@ mod tests {
             }))
             .detail
             .is_none()
+        );
+    }
+
+    #[test]
+    fn additional_directories_are_omitted_unless_advertised() {
+        let base = std::env::temp_dir();
+        let cwd = base.join("project");
+        let docs = base.join("docs");
+        let dirs = vec![docs.clone(), cwd.clone(), PathBuf::from("relative/docs")];
+        assert!(advertised_additional_directories(false, &cwd, dirs.clone()).is_empty());
+        assert_eq!(
+            advertised_additional_directories(true, &cwd, dirs),
+            vec![docs.clone()]
+        );
+        assert_eq!(
+            advertised_additional_directories(
+                true,
+                &cwd,
+                vec![
+                    docs.clone(),
+                    docs.clone(),
+                    PathBuf::new(),
+                    PathBuf::from("nested/rel")
+                ]
+            ),
+            vec![docs]
         );
     }
 }
