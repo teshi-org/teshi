@@ -489,14 +489,14 @@ fn en(key: &str) -> Option<&'static str> {
         "workspace.panel.open_short" => "Open [↵]",
         "workspace.panel.new" => "New [n]",
         "workspace.panel.inspect" => "Inspect [i]",
-        "workspace.panel.add_member_btn" => "+Member [m]",
-        "workspace.panel.archive_member_btn" => "-Member [x]",
+        "workspace.panel.add_member_btn" => "+Dir [m]",
+        "workspace.panel.archive_member_btn" => "-Dir [x]",
         "workspace.panel.add_ref_btn" => "+Ref [a]",
         "workspace.panel.remove_ref_btn" => "-Ref [x]",
         "workspace.panel.rename_btn" => "Rename [r]",
         "workspace.panel.delete_btn" => "Delete [d]",
         "workspace.panel.back" => "Back [Esc]",
-        "workspace.panel.counts" => "({members} members, {refs} refs)",
+        "workspace.panel.counts" => "({members} directories, {refs} refs)",
         "workspace.panel.meta" => "ID: {id} · Ports: {ports}",
         "workspace.panel.meta_target" => " · Target: {dir}",
         "workspace.panel.initializing" => "Running workspace.toml initialization…",
@@ -509,7 +509,7 @@ fn en(key: &str) -> Option<&'static str> {
             "Tab/↑↓ switch fields · Ctrl+U clear · Enter create · Esc cancel"
         }
         "workspace.panel.create.confirm" => "Create [Enter]",
-        "workspace.panel.add_member" => " Add member to {name} ",
+        "workspace.panel.add_member" => " Add directory to {name} ",
         "workspace.panel.add_member.dir" => "Directory",
         "workspace.panel.add_member.notes" => "Ctrl+U clear · Enter attach · Esc cancel",
         "workspace.panel.add_member.confirm" => "Add [Enter]",
@@ -525,11 +525,11 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "workspace.panel.add_ref.confirm" => "Add [Enter]",
         "workspace.panel.delete" => " Unregister workspace ",
-        "workspace.panel.delete.body" => "Unregister '{name}'? Member directories stay on disk.",
+        "workspace.panel.delete.body" => "Unregister '{name}'? Directories stay on disk.",
         "workspace.panel.remove_ref" => " Remove reference ",
         "workspace.panel.remove_ref.body" => "Remove reference '{label}'?",
         "workspace.panel.remove_ref.confirm" => "Remove [Enter/y]",
-        "workspace.panel.archive_member" => " Remove member ",
+        "workspace.panel.archive_member" => " Remove directory ",
         "workspace.panel.archive_member.body_plain" => {
             "Remove '{name}' from this workspace? The directory stays on disk."
         }
@@ -541,7 +541,7 @@ fn en(key: &str) -> Option<&'static str> {
         // ── Lightweight directory picker ───────────────────
         "dir.picker.title" => " Working directory ",
         "dir.picker.empty" => "No directories found",
-        "dir.picker.member_tag" => "member",
+        "dir.picker.worktree_tag" => "worktree",
         "dir.picker.unassigned_hint" => "No directory (shared across workspaces)",
         "dir.picker.open_btn" => "Select [↵]",
         "dir.picker.input_btn" => "Path [o]",
@@ -974,7 +974,7 @@ fn en(key: &str) -> Option<&'static str> {
             "Workspace: Enter open · n new · i inspect · r rename · d delete · Esc close"
         }
         "status.workspace_panel_detail_hint" => {
-            "Workspace: Enter open · m add member · a add ref · x remove · r rename · d delete · Esc back"
+            "Workspace: Enter open · m add directory · a add ref · x remove · r rename · d delete · Esc back"
         }
         "status.workspace_registry_unavailable" => "Workspace registry unavailable: {error}",
         "status.workspace_open_failed" => "Cannot open workspace: {error}",
@@ -983,32 +983,30 @@ fn en(key: &str) -> Option<&'static str> {
         "status.workspace_dir_cannot_be_empty" => "Directory path cannot be empty",
         "status.workspace_created" => "Created workspace {name}",
         "status.workspace_create_failed" => "Cannot create workspace: {error}",
-        "status.workspace_member_added" => "Attached workspace member",
-        "status.workspace_member_add_failed" => "Cannot attach member: {error}",
+        "status.workspace_member_added" => "Attached workspace directory",
+        "status.workspace_member_add_failed" => "Cannot attach directory: {error}",
         "status.workspace_member_initializing" => {
-            "Attached member; running workspace.toml initialization…"
+            "Attached directory; running workspace.toml initialization…"
         }
-        "status.workspace_member_init_done" => "Workspace member initialization completed",
+        "status.workspace_member_init_done" => "Workspace directory initialization completed",
         "status.workspace_member_init_failed" => {
-            "Attached member, but workspace.toml init failed: {error}"
+            "Attached directory, but workspace.toml init failed: {error}"
         }
         "status.workspace_archive_last_member" => {
-            "Cannot remove the only member; unregister the workspace instead"
+            "Cannot remove the only directory; unregister the workspace instead"
         }
-        "status.workspace_select_member_to_archive" => "Select a member directory to remove",
-        "status.workspace_member_archived" => "Removed member {name} (directory kept)",
-        "status.workspace_member_archived_worktree" => {
-            "Archived worktree member {name} (branch kept)"
-        }
+        "status.workspace_select_member_to_archive" => "Select a directory to remove",
+        "status.workspace_member_archived" => "Removed directory {name} (kept on disk)",
+        "status.workspace_member_archived_worktree" => "Archived worktree {name} (branch kept)",
         "status.workspace_member_archived_target_cleared" => {
-            "Archived worktree member {name} (branch kept; shared target dir cleared)"
+            "Archived worktree {name} (branch kept; shared target dir cleared)"
         }
-        "status.workspace_member_archive_failed" => "Cannot remove member: {error}",
+        "status.workspace_member_archive_failed" => "Cannot remove directory: {error}",
         "status.workspace_archive_active_worktree_dirty_or_busy" => {
             "Save or discard unsaved changes and stop running tasks before archiving the active worktree"
         }
         "status.workspace_archive_active_worktree_no_fallback" => {
-            "No other available workspace member directory to switch to before archiving this worktree"
+            "No other available workspace directory to switch to before archiving this worktree"
         }
         "status.workspace_archive_member_agent_busy" => {
             "Stop the running conversation in {name} before archiving its worktree"
@@ -1024,7 +1022,7 @@ fn en(key: &str) -> Option<&'static str> {
         "status.workspace_ref_remove_failed" => "Cannot remove reference directory: {error}",
         "status.workspace_ref_path_cannot_be_empty" => "Reference directory path cannot be empty",
         "status.workspace_ref_is_context_only" => {
-            "Reference directories are agent context only; open a member instead"
+            "Reference directories are agent context only; open a workspace directory instead"
         }
         "status.workspace_refs_missing" => "Workspace reference directories are missing: {paths}",
         "status.workspace_primary_member_missing" => {
@@ -1040,7 +1038,7 @@ fn en(key: &str) -> Option<&'static str> {
         "status.dir_selected_unassigned_new_chat" => {
             "Started new Unspecified chat (shared across workspaces)"
         }
-        "status.workspace_member_missing" => "Workspace {name} member directory is missing: {path}",
+        "status.workspace_member_missing" => "Workspace {name} directory is missing: {path}",
         "status.explore_details_hidden" => "Run Details collapsed",
         "status.explore_details_shown" => "Run Details expanded",
         "status.no_run_details_for_selection" => "No run details for selection",
@@ -1403,10 +1401,10 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "status.updated_profile" => "Updated profile: {arg0}",
         "status.view" => "View: {arg0}",
-        "status.workspace_has_a_single_member" => "Workspace {arg0} has a single member",
+        "status.workspace_has_a_single_member" => "Workspace {arg0} has a single directory",
         "status.worktree_not_created" => "Worktree not created: {error}",
         "status.already_works_in_this_member_press_a_for_a_new_agent_in_anot" => {
-            "{arg0} already works in this member; press a for a new agent in another member"
+            "{arg0} already works in this directory; press a for a new agent in another directory"
         }
         "status.belongs_to_no_workspace" => "{arg0} belongs to no workspace",
         "status.is_already_installed_use_agent_to_select_it" => {
@@ -1857,14 +1855,14 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "workspace.panel.open_short" => "打开 [↵]",
         "workspace.panel.new" => "新建 [n]",
         "workspace.panel.inspect" => "查看 [i]",
-        "workspace.panel.add_member_btn" => "+成员 [m]",
-        "workspace.panel.archive_member_btn" => "-成员 [x]",
+        "workspace.panel.add_member_btn" => "+目录 [m]",
+        "workspace.panel.archive_member_btn" => "-目录 [x]",
         "workspace.panel.add_ref_btn" => "+参考 [a]",
         "workspace.panel.remove_ref_btn" => "-参考 [x]",
         "workspace.panel.rename_btn" => "重命名 [r]",
         "workspace.panel.delete_btn" => "注销 [d]",
         "workspace.panel.back" => "返回 [Esc]",
-        "workspace.panel.counts" => "({members} 个成员, {refs} 个参考)",
+        "workspace.panel.counts" => "({members} 个目录, {refs} 个参考)",
         "workspace.panel.meta" => "ID: {id} · 端口段: {ports}",
         "workspace.panel.meta_target" => " · 构建目录: {dir}",
         "workspace.panel.initializing" => "正在后台执行 workspace.toml 初始化…",
@@ -1875,7 +1873,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "workspace.panel.create.dir" => "目录",
         "workspace.panel.create.notes" => "Tab/↑↓ 切换字段 · Ctrl+U 清空 · Enter 创建 · Esc 取消",
         "workspace.panel.create.confirm" => "创建 [Enter]",
-        "workspace.panel.add_member" => " 为 {name} 添加成员 ",
+        "workspace.panel.add_member" => " 为 {name} 添加目录 ",
         "workspace.panel.add_member.dir" => "目录",
         "workspace.panel.add_member.notes" => "Ctrl+U 清空 · Enter 添加 · Esc 取消",
         "workspace.panel.add_member.confirm" => "添加 [Enter]",
@@ -1889,23 +1887,23 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "workspace.panel.add_ref.notes" => "Tab/↑↓ 切换字段 · Ctrl+U 清空 · Enter 添加 · Esc 取消",
         "workspace.panel.add_ref.confirm" => "添加 [Enter]",
         "workspace.panel.delete" => " 注销工作区 ",
-        "workspace.panel.delete.body" => "注销“{name}”？成员目录仍保留在磁盘上。",
+        "workspace.panel.delete.body" => "注销“{name}”？目录仍保留在磁盘上。",
         "workspace.panel.remove_ref" => " 移除参考目录 ",
         "workspace.panel.remove_ref.body" => "移除参考目录“{label}”？",
         "workspace.panel.remove_ref.confirm" => "移除 [Enter/y]",
-        "workspace.panel.archive_member" => " 移除成员 ",
+        "workspace.panel.archive_member" => " 移除目录 ",
         "workspace.panel.archive_member.body_plain" => {
-            "从当前工作区移除成员“{name}”？本地目录会保留，仅取消注册。"
+            "从当前工作区移除“{name}”？本地目录会保留，仅取消注册。"
         }
         "workspace.panel.archive_member.body_worktree" => {
-            "归档 worktree 成员“{name}”？将删除该 worktree 目录，并保留其 git 分支。"
+            "归档 worktree “{name}”？将删除该 worktree 目录，并保留其 git 分支。"
         }
         "workspace.panel.archive_member.confirm" => "移除 [Enter/y]",
         "workspace.sidebar.unspecified" => "未指定",
         // ── Lightweight directory picker ───────────────────
         "dir.picker.title" => " 选择工作目录 ",
         "dir.picker.empty" => "暂无可用目录",
-        "dir.picker.member_tag" => "成员",
+        "dir.picker.worktree_tag" => "工作树",
         "dir.picker.unassigned_hint" => "不绑定目录（跨工作区共享）",
         "dir.picker.open_btn" => "选用 [↵]",
         "dir.picker.input_btn" => "输入路径 [o]",
@@ -2291,7 +2289,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "工作区：Enter 打开 · n 新建 · i 查看 · r 重命名 · d 注销 · Esc 关闭"
         }
         "status.workspace_panel_detail_hint" => {
-            "工作区：Enter 打开 · m 添加成员 · a 添加参考 · x 移除 · r 重命名 · d 注销 · Esc 返回"
+            "工作区：Enter 打开 · m 添加目录 · a 添加参考 · x 移除 · r 重命名 · d 注销 · Esc 返回"
         }
         "status.workspace_registry_unavailable" => "无法读取工作区注册表：{error}",
         "status.workspace_open_failed" => "无法打开工作区：{error}",
@@ -2300,28 +2298,28 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.workspace_dir_cannot_be_empty" => "目录路径不能为空",
         "status.workspace_created" => "已创建工作区 {name}",
         "status.workspace_create_failed" => "无法创建工作区：{error}",
-        "status.workspace_member_added" => "已添加工作区成员",
-        "status.workspace_member_add_failed" => "无法添加工作区成员：{error}",
-        "status.workspace_member_initializing" => "已添加成员，正在后台执行 workspace.toml 初始化…",
-        "status.workspace_member_init_done" => "工作区成员初始化完成",
+        "status.workspace_member_added" => "已添加工作区目录",
+        "status.workspace_member_add_failed" => "无法添加工作区目录：{error}",
+        "status.workspace_member_initializing" => "已添加目录，正在后台执行 workspace.toml 初始化…",
+        "status.workspace_member_init_done" => "工作区目录初始化完成",
         "status.workspace_member_init_failed" => {
-            "已添加成员，但 workspace.toml 初始化失败：{error}"
+            "已添加目录，但 workspace.toml 初始化失败：{error}"
         }
         "status.workspace_archive_last_member" => {
-            "工作区仅剩最后一个成员，无法移除；如需清理请注销工作区"
+            "工作区仅剩最后一个目录，无法移除；如需清理请注销工作区"
         }
-        "status.workspace_select_member_to_archive" => "请先选择要移除的成员目录",
-        "status.workspace_member_archived" => "已移除成员 {name}（目录已保留）",
-        "status.workspace_member_archived_worktree" => "已归档 worktree 成员 {name}（分支已保留）",
+        "status.workspace_select_member_to_archive" => "请先选择要移除的目录",
+        "status.workspace_member_archived" => "已移除目录 {name}（已保留在磁盘上）",
+        "status.workspace_member_archived_worktree" => "已归档 worktree {name}（分支已保留）",
         "status.workspace_member_archived_target_cleared" => {
-            "已归档 worktree 成员 {name}（分支已保留；共享构建目录已清除）"
+            "已归档 worktree {name}（分支已保留；共享构建目录已清除）"
         }
-        "status.workspace_member_archive_failed" => "无法移除成员：{error}",
+        "status.workspace_member_archive_failed" => "无法移除目录：{error}",
         "status.workspace_archive_active_worktree_dirty_or_busy" => {
             "归档当前 worktree 前请先保存或放弃未保存修改，并停止运行中的任务"
         }
         "status.workspace_archive_active_worktree_no_fallback" => {
-            "工作区中没有其他可用的成员目录可切换，无法归档当前 worktree"
+            "工作区中没有其他可用的目录可切换，无法归档当前 worktree"
         }
         "status.workspace_archive_member_agent_busy" => {
             "归档 {name} 的 worktree 前请先停止该目录中运行中的会话"
@@ -2336,7 +2334,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.workspace_ref_removed" => "已移除参考目录",
         "status.workspace_ref_remove_failed" => "无法移除参考目录：{error}",
         "status.workspace_ref_path_cannot_be_empty" => "参考目录路径不能为空",
-        "status.workspace_ref_is_context_only" => "参考目录只给 Agent 当上下文，请打开一个成员",
+        "status.workspace_ref_is_context_only" => {
+            "参考目录只给 Agent 当上下文，请打开一个工作区目录"
+        }
         "status.workspace_refs_missing" => "工作区参考目录缺失：{paths}",
         "status.workspace_primary_member_missing" => "工作区 {name} 的主目录缺失：{path}",
         "status.dir_picker_hint" => "目录：↑/↓ 选择 · Enter 选用 · o 输入路径 · Esc 关闭",
@@ -2345,7 +2345,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.dir_selected_new_chat" => "已在新对话中使用目录 {path}",
         "status.dir_selected_unassigned" => "当前对话已设为未指定目录（跨工作区共享）",
         "status.dir_selected_unassigned_new_chat" => "已新建未指定目录对话（跨工作区共享）",
-        "status.workspace_member_missing" => "工作区 {name} 的成员目录缺失：{path}",
+        "status.workspace_member_missing" => "工作区 {name} 的目录缺失：{path}",
         "status.explore_details_hidden" => "运行详情已收起",
         "status.explore_details_shown" => "运行详情已展开",
         "status.no_run_details_for_selection" => "当前选择没有运行详情",
@@ -2676,10 +2676,10 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "status.updated_profile" => "已更新配置：{arg0}",
         "status.view" => "视图：{arg0}",
-        "status.workspace_has_a_single_member" => "工作区 {arg0} 只有一个成员",
+        "status.workspace_has_a_single_member" => "工作区 {arg0} 只有一个目录",
         "status.worktree_not_created" => "未创建 worktree：{error}",
         "status.already_works_in_this_member_press_a_for_a_new_agent_in_anot" => {
-            "{arg0} 已在此成员中工作；按 a 在其他成员中新建 Agent"
+            "{arg0} 已在此目录中工作；按 a 在其他目录中新建 Agent"
         }
         "status.belongs_to_no_workspace" => "{arg0} 不属于任何工作区",
         "status.is_already_installed_use_agent_to_select_it" => "{arg0} 已安装。使用 /agent 选择。",

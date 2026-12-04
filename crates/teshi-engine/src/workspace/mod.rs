@@ -1,10 +1,10 @@
 //! User-level workspace registry.
 //!
-//! A workspace groups one or more member directories that share requirement
-//! links, test points, and generated state. Membership is keyed by the
+//! A workspace groups one or more directories that share requirement
+//! links, test points, and generated state. Grouping is keyed by the
 //! normalized directory path, so a workspace spans repositories and plain
 //! directories alike; nothing here depends on git metadata or on
-//! `.teshi/project.json` being present in a member.
+//! `.teshi/project.json` being present in a directory.
 
 pub mod config;
 pub mod paths;
@@ -30,15 +30,15 @@ use crate::fs_util::{
 /// Environment override for the user-level workspaces directory.
 pub const WORKSPACES_DIR_ENV: &str = "TESHI_WORKSPACES_DIR";
 
-/// Port base of the first workspace; member ports are `base + slot`.
+/// Port base of the first workspace; directory ports are `base + slot`.
 ///
-/// It sits above `teshi web`'s default port (20253) so no member claims it.
+/// It sits above `teshi web`'s default port (20253) so no directory claims it.
 pub const DEFAULT_PORT_BASE: u16 = 20_300;
 
-/// Ports reserved per workspace; also the maximum number of member slots.
+/// Ports reserved per workspace; also the maximum number of directory slots.
 ///
-/// Each workspace owns `[port_base, port_base + PORT_BLOCK_SIZE)`, so members of
-/// different workspaces never share a port.
+/// Each workspace owns `[port_base, port_base + PORT_BLOCK_SIZE)`, so directories
+/// in different workspaces never share a port.
 pub const PORT_BLOCK_SIZE: u16 = 100;
 
 /// Registry schema version written to [`WorkspaceRegistry::version`].
@@ -72,19 +72,19 @@ impl Default for WorkspaceRegistry {
     }
 }
 
-/// A named group of member directories sharing one project identity.
+/// A named group of directories sharing one project identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     /// Stable workspace identity, independent of name and paths.
     pub id: String,
     /// Display name, unique within the registry.
     pub name: String,
-    /// Requirement-library project identity shared by all members.
+    /// Requirement-library project identity shared by all directories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// Base port; a member listens on `port_base + slot`.
+    /// Base port; a directory listens on `port_base + slot`.
     pub port_base: u16,
-    /// Build directory shared by every member, injected as `CARGO_TARGET_DIR`.
+    /// Build directory shared by every workspace directory, injected as `CARGO_TARGET_DIR`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_dir: Option<PathBuf>,
     /// RFC 3339 creation timestamp.
@@ -96,12 +96,12 @@ pub struct Workspace {
     /// [`touch_last_used`].
     #[serde(default, skip_serializing_if = "revision_is_zero")]
     pub revision: u64,
-    /// Member directories in registration order. The first member is primary.
+    /// Directories in registration order. The first directory is primary.
     pub members: Vec<WorkspaceMember>,
     /// Reference directories (docs, specs, related source) attached as extra
     /// context for agents.
     ///
-    /// They are not members, do not receive `workspace.toml` initialization,
+    /// They are not workspace directories, do not receive `workspace.toml` initialization,
     /// and are not scanned for `.feature` files. They are intended to be
     /// read-only (advised in system prompts), though ACP `additionalDirectories`
     /// has no wire-level read-only enforcement and write boundaries depend on
@@ -139,9 +139,9 @@ impl ReferenceDir {
 }
 
 impl Workspace {
-    /// Finds a member whose registered path is `path`.
+    /// Finds a directory whose registered path is `path`.
     ///
-    /// Missing member directories still match by normalized literal path so a
+    /// Missing directories still match by normalized literal path so a
     /// deleted checkout can be archived or the workspace deleted.
     #[must_use]
     pub fn member_for_path(&self, path: &Path) -> Option<&WorkspaceMember> {
@@ -175,14 +175,14 @@ impl Workspace {
         by_display.next().is_none().then_some(first)
     }
 
-    /// Lowest free slot, so archived members' ports are reused before the
+    /// Lowest free slot, so archived directories' ports are reused before the
     /// block runs out.
     fn next_slot(&self) -> Result<u16> {
         (0..PORT_BLOCK_SIZE)
             .find(|slot| self.members.iter().all(|member| member.slot != *slot))
             .with_context(|| {
                 format!(
-                    "workspace '{}' already has {PORT_BLOCK_SIZE} members",
+                    "workspace '{}' already has {PORT_BLOCK_SIZE} directories",
                     self.name
                 )
             })
@@ -281,8 +281,8 @@ pub fn create_workspace(workspaces_root: &Path, name: &str, dirs: &[PathBuf]) ->
 
 /// Creates a workspace with an explicit shared build directory.
 ///
-/// When the first member is a Cargo project, `target_dir` defaults to
-/// `<first member>/target` so parallel members reuse one dependency build
+/// When the first directory is a Cargo project, `target_dir` defaults to
+/// `<first directory>/target` so parallel directories reuse one dependency build
 /// instead of paying a cold compile each. Other workspaces get no default.
 ///
 /// # Errors
@@ -309,7 +309,7 @@ pub fn create_workspace_with_target(
     for (index, left) in normalized.iter().enumerate() {
         for right in &normalized[index + 1..] {
             if path_matches(left, right) {
-                bail!("duplicate workspace member directory: {}", right.display());
+                bail!("duplicate workspace directory: {}", right.display());
             }
         }
     }
@@ -380,19 +380,19 @@ pub fn attach_member(
 /// Outcome of [`create_worktree_member`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeMember {
-    /// Workspace that owns the new member.
+    /// Workspace that owns the new directory.
     pub workspace: Workspace,
-    /// The new member, with its branch already recorded.
+    /// The new directory, with its branch already recorded.
     pub member: WorkspaceMember,
     /// Whether this call created the workspace because none owned `dir`.
     pub workspace_created: bool,
 }
 
-/// Creates a linked git worktree and registers it as a workspace member.
+/// Creates a linked git worktree and registers it as a workspace directory.
 ///
 /// `dir` may be any directory inside the repository. When no workspace owns
 /// `dir`, a workspace named after it is created with `dir` and the new worktree
-/// as its two members, so a caller that already runs inside a project does not
+/// as its two directories, so a caller that already runs inside a project does not
 /// have to register one first. A registration failure removes the worktree and
 /// its new branch again, leaving the repository as it was.
 ///
@@ -438,7 +438,7 @@ pub fn create_worktree_member(
     };
     let member = workspace
         .member_for_path(&created)
-        .with_context(|| format!("{} was not registered as a member", created.display()))?
+        .with_context(|| format!("{} was not registered as a directory", created.display()))?
         .clone();
     Ok(WorktreeMember {
         workspace,
@@ -483,8 +483,8 @@ fn create_workspace_around(
 
 /// Finds a workspace containing `path`.
 ///
-/// A missing member directory still matches when `path` normalizes to the
-/// stored member path, so a deleted checkout does not hide the workspace.
+/// A missing directory still matches when `path` normalizes to the
+/// stored path, so a deleted checkout does not hide the workspace.
 #[must_use]
 pub fn workspace_for_path<'a>(
     registry: &'a WorkspaceRegistry,
@@ -521,8 +521,8 @@ pub struct ArchiveReport {
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown workspace or member, an attempt to archive the
-/// last member, a dirty worktree or one holding the shared build directory
+/// Returns an error for an unknown workspace or directory, an attempt to archive the
+/// last directory, a dirty worktree or one holding the shared build directory
 /// without `force`, a failed `git worktree remove`, or a failed registry write.
 pub fn archive_member(
     workspaces_root: &Path,
@@ -536,11 +536,11 @@ pub fn archive_member(
         let index = selected_workspace_index(registry, workspace_ref)?;
         let workspace = &mut registry.workspaces[index];
         let member = find_member(workspace, member_ref)
-            .with_context(|| format!("unknown member '{member_ref}'"))?
+            .with_context(|| format!("unknown directory '{member_ref}'"))?
             .clone();
         if workspace.members.len() <= 1 {
             bail!(
-                "workspace '{}' has only one member; archiving it would empty the workspace",
+                "workspace '{}' has only one directory; archiving it would empty the workspace",
                 workspace.name
             );
         }
@@ -548,7 +548,7 @@ pub fn archive_member(
         let linked = worktree::linked_worktree_common_dir(&member.path).is_some();
         // `git status` ignores ignored files, but `git worktree remove` deletes
         // them, so a shared build directory inside the worktree would vanish
-        // for every member without the dirty check noticing.
+        // for every directory without the dirty check noticing.
         let holds_target_dir = linked
             && workspace
                 .target_dir
@@ -937,15 +937,15 @@ pub fn touch_last_used(workspaces_root: &Path, workspace_id: &str) -> Result<()>
 ///
 /// # Errors
 ///
-/// Returns an error when the workspace has no members or the primary member
+/// Returns an error when the workspace has no directories or the primary
 /// directory is missing.
 pub fn launch_dir(workspace: &Workspace) -> Result<PathBuf> {
     let Some(primary) = workspace.members.first() else {
-        bail!("workspace '{}' has no members", workspace.name);
+        bail!("workspace '{}' has no directories", workspace.name);
     };
     if !primary.path.is_dir() {
         bail!(
-            "workspace '{}' primary member is missing: {}",
+            "workspace '{}' primary directory is missing: {}",
             workspace.name,
             primary.path.display()
         );
@@ -994,7 +994,7 @@ pub fn agent_env_at(
     if let Some(target_dir) = &workspace.target_dir {
         let value = target_dir.display().to_string();
         env.insert("TESHI_WORKSPACE_TARGET_DIR".to_owned(), value.clone());
-        // Agents building inside a member reuse one dependency build.
+        // Agents building inside a workspace directory reuse one dependency build.
         env.insert("CARGO_TARGET_DIR".to_owned(), value);
     }
     let members: Vec<serde_json::Value> = workspace
@@ -1043,7 +1043,7 @@ fn reference_dirs_json(workspace: &Workspace) -> serde_json::Value {
 
 /// Extra ACP roots from this workspace's available reference directories.
 ///
-/// Sibling members are never included. Paths equal to `cwd` after
+/// Sibling directories are never included. Paths equal to `cwd` after
 /// canonicalization are dropped, as are exact duplicates. Missing reference
 /// directories are returned separately so session start can warn without
 /// failing.
@@ -1122,7 +1122,7 @@ pub fn format_workspace_info(
     let resolved = resolve_workspace_paths(workspace);
     let mut lines = vec![
         format!("Workspace: {} ({})", workspace.name, workspace.id),
-        format!("Current member: {current}"),
+        format!("Current directory: {current}"),
         format!("Teshi feature tools act on: {}", feature_dir.display()),
         format!(
             "State directory: {}",
@@ -1143,7 +1143,7 @@ pub fn format_workspace_info(
             u32::from(workspace.port_base) + u32::from(member.slot)
         ));
     }
-    lines.push("Members:".to_owned());
+    lines.push("Directories:".to_owned());
     for member in &workspace.members {
         let missing = resolved
             .missing_members
@@ -1192,7 +1192,7 @@ fn format_agent_prompt_summary(workspace: &Workspace, member: &Path) -> String {
     )];
     if let Some(current) = current {
         lines.push(format!(
-            "Current member: {}{}.",
+            "Current directory: {}{}.",
             current.name,
             current
                 .branch
@@ -1203,7 +1203,7 @@ fn format_agent_prompt_summary(workspace: &Workspace, member: &Path) -> String {
     }
     if workspace.reference_dirs.is_empty() {
         lines.push(
-            "No reference directories are attached. Sibling members are listed by get_workspace_info; they are not extra ACP roots."
+            "No reference directories are attached. Sibling directories are listed by get_workspace_info; they are not extra ACP roots."
                 .to_owned(),
         );
     } else {
@@ -1224,7 +1224,7 @@ fn format_agent_prompt_summary(workspace: &Workspace, member: &Path) -> String {
             ));
         }
         lines.push(
-            "Sibling members are not extra ACP roots; use get_workspace_info if you need them."
+            "Sibling directories are not extra ACP roots; use get_workspace_info if you need them."
                 .to_owned(),
         );
     }
@@ -1266,7 +1266,7 @@ pub struct WorkspaceContext {
     pub workspace_name: String,
     /// Workspace identity.
     pub workspace_id: String,
-    /// Member name inside the workspace.
+    /// Directory name inside the workspace.
     pub member_name: String,
     /// Absolute normalized directory path of the member.
     pub member_path: PathBuf,
@@ -1279,7 +1279,7 @@ pub struct WorkspaceContext {
 }
 
 impl WorkspaceContext {
-    /// Compact label such as `main @ dev/x`, or just the member name.
+    /// Compact label such as `main @ dev/x`, or just the directory name.
     #[must_use]
     pub fn badge(&self) -> String {
         match &self.branch {
@@ -1332,8 +1332,8 @@ pub struct WorkspaceProjectIdentity {
 
 /// Resolves the workspace-level requirement identity for `dir`.
 ///
-/// The registry is the source of truth: every member of a workspace reports the
-/// same project id, which is why members no longer need their own
+/// The registry is the source of truth: every directory of a workspace reports the
+/// same project id, which is why directories no longer need their own
 /// `.teshi/project.json`.
 ///
 /// # Errors
@@ -1408,7 +1408,7 @@ pub fn testpoints_path(project_root: &Path) -> Result<PathBuf> {
     })
 }
 
-/// Shared build directory used when none is given: `<first member>/target`,
+/// Shared build directory used when none is given: `<first directory>/target`,
 /// but only for a Cargo project, where `CARGO_TARGET_DIR` means something.
 fn default_target_dir(members: &[PathBuf]) -> Option<PathBuf> {
     members
@@ -1424,7 +1424,7 @@ impl Workspace {
         let base = dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "member".to_owned());
+            .unwrap_or_else(|| "directory".to_owned());
         let mut name = base.clone();
         let mut suffix = 2;
         while self.members.iter().any(|member| member.name == name) {
@@ -1593,7 +1593,7 @@ fn ensure_reference_not_overlapping(workspace: &Workspace, candidate: &Path) -> 
     for member in &workspace.members {
         if paths_overlap(candidate, &member.path) {
             bail!(
-                "{} overlaps member '{}' ({})",
+                "{} overlaps directory '{}' ({})",
                 candidate.display(),
                 member.name,
                 member.path.display()
@@ -2151,7 +2151,7 @@ mod tests {
         create_workspace(root.path(), "demo", std::slice::from_ref(&only)).unwrap();
 
         let error = archive_member(root.path(), Some("demo"), "alpha", false).unwrap_err();
-        assert!(error.to_string().contains("only one member"), "{error}");
+        assert!(error.to_string().contains("only one directory"), "{error}");
     }
 
     #[test]
@@ -2374,7 +2374,7 @@ mod tests {
         assert!(resolved.available_members.is_empty());
         let error = launch_dir(found).unwrap_err();
         assert!(
-            error.to_string().contains("primary member is missing"),
+            error.to_string().contains("primary directory is missing"),
             "{error}"
         );
     }
@@ -2389,7 +2389,7 @@ mod tests {
             create_workspace(root.path(), "demo", std::slice::from_ref(&member)).unwrap();
 
         let error = add_reference_dir(root.path(), Some("demo"), &member, None, None).unwrap_err();
-        assert!(error.to_string().contains("overlaps member"), "{error}");
+        assert!(error.to_string().contains("overlaps directory"), "{error}");
 
         add_reference_dir(root.path(), Some("demo"), &docs, Some("specs"), None).unwrap();
         let error = add_reference_dir(root.path(), Some("demo"), &nested, None, None).unwrap_err();

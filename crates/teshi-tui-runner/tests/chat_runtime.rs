@@ -96,7 +96,7 @@ fn acp_tool_activity_advances_and_completion_is_indicated() {
     let screen = terminal.screen().unwrap();
     let controls = screen
         .lines()
-        .find(|line| line.contains("ACP") && line.contains("Settings"))
+        .find(|line| line.contains("ACP") && line.contains('⚙'))
         .unwrap_or_else(|| {
             panic!("configuration controls must appear in the composer toolbar: {screen}")
         });
@@ -354,7 +354,7 @@ fn unavailable_native_model_does_not_leave_a_running_task() {
         .write(&format!("/project {}", second.display()))
         .unwrap();
     terminal.key("Enter").unwrap();
-    terminal.expect_text("second ▾", true, 10000).unwrap();
+    terminal.expect_text(" second ", true, 10000).unwrap();
     capture(&terminal, "native-failure-project-switch");
     terminal.close().unwrap();
 }

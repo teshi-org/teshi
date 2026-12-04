@@ -1,9 +1,9 @@
 //! Declarative per-workspace initialization.
 //!
-//! `workspace.toml` lives in the workspace state directory (not in any member)
-//! and declares what a new member needs before it can build or run: files copied
-//! from the first member, setup commands, and extra environment for those
-//! commands.
+//! `workspace.toml` lives in the workspace state directory (not in any
+//! workspace directory) and declares what a newly added directory needs before
+//! it can build or run: files copied from the first directory, setup commands,
+//! and extra environment for those commands.
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -20,9 +20,9 @@ const SETUP_STDERR_LINES: usize = 20;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceConfig {
-    /// Paths relative to the first member, copied into every other member.
+    /// Paths relative to the first directory, copied into every other directory.
     pub include: Vec<String>,
-    /// Shell commands run inside a member after copying.
+    /// Shell commands run inside a directory after copying.
     pub setup: Vec<String>,
     /// Extra environment variables for setup commands.
     pub env: BTreeMap<String, String>,
@@ -31,18 +31,18 @@ pub struct WorkspaceConfig {
 /// What [`initialize_member`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitReport {
-    /// Relative paths copied into the member.
+    /// Relative paths copied into the directory.
     pub copied: Vec<String>,
     /// Relative paths skipped because the destination already exists.
     pub skipped: Vec<String>,
-    /// Declared paths missing from the source member.
+    /// Declared paths missing from the source directory.
     pub missing: Vec<String>,
     /// Number of setup commands that ran successfully.
     pub setup_commands: usize,
 }
 
 impl InitReport {
-    /// Whether the member needed no work at all.
+    /// Whether the directory needed no work at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.copied.is_empty() && self.skipped.is_empty() && self.setup_commands == 0
@@ -113,9 +113,9 @@ pub fn ensure_config(workspaces_root: &Path, workspace_id: &str) -> Result<PathB
     Ok(path)
 }
 
-/// Applies `workspace.toml` to one member directory.
+/// Applies `workspace.toml` to one workspace directory.
 ///
-/// `include` entries are copied from `source` (the first member) and existing
+/// `include` entries are copied from `source` (the first directory) and existing
 /// destinations are never overwritten; `setup` commands then run in `member`.
 ///
 /// # Errors
@@ -206,7 +206,7 @@ fn validate_relative(relative: &str) -> Result<PathBuf> {
             Component::ParentDir | Component::RootDir | Component::Prefix(_)
         )
     }) {
-        bail!("include entry must stay inside the member: '{relative}'");
+        bail!("include entry must stay inside the directory: '{relative}'");
     }
     Ok(path.to_path_buf())
 }

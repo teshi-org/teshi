@@ -96,7 +96,7 @@ pub fn store_path() -> Result<PathBuf> {
 
 /// Scope used for ACP permission prompts started from `dir`.
 ///
-/// A registered workspace member becomes [`ApprovalScope::Workspace`]. Any other
+/// A registered workspace directory becomes [`ApprovalScope::Workspace`]. Any other
 /// directory becomes [`ApprovalScope::Workdir`].
 #[must_use]
 pub fn scope_for_dir(dir: &Path) -> ApprovalScope {

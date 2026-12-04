@@ -176,6 +176,30 @@ fn capture(terminal: &Terminal, name: &str) {
         .unwrap();
 }
 
+/// Clicks the composer prompt, skipping the footer breadcrumb `AI › Chat`.
+fn click_composer_prompt(terminal: &Terminal) {
+    let screen = terminal.screen().unwrap();
+    let rows: Vec<&str> = screen.lines().collect();
+    let (row, line) = rows
+        .iter()
+        .enumerate()
+        .take(rows.len().saturating_sub(1))
+        .rev()
+        .find(|(_, line)| line.contains('›'))
+        .unwrap_or_else(|| panic!("composer prompt is absent:\n{screen}"));
+    let index = line.find('›').unwrap();
+    let col = line[..index].chars().count();
+    terminal
+        .write(&format!(
+            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
+            col + 1,
+            row + 1,
+            col + 1,
+            row + 1
+        ))
+        .unwrap();
+}
+
 /// Loading a session blurs the composer so restored history stays passive.
 /// Focus it again before typing, or the keys run chat shortcuts ("a" opens a
 /// new agent).
@@ -440,7 +464,7 @@ fn approval_modal_owns_background_pointer_and_its_option_rows() {
     terminal.key("3").unwrap();
     terminal.expect_text("AI Chat", true, 5000).unwrap();
     terminal
-        .expect_text("╭─ pointer-project ▾", true, 5000)
+        .expect_text(" pointer-project ", true, 5000)
         .unwrap();
     focus_composer(&terminal);
     command(&terminal, "/approval");
@@ -470,21 +494,10 @@ fn ai_input_pointer_click_takes_text_focus() {
     let terminal = fixture.launch();
     terminal.key("3").unwrap();
     terminal.expect_text("AI Chat", true, 5000).unwrap();
-    // The sidebar label paints before the composer border; wait for the border
-    // instead of sampling one frame and failing when it has not drawn yet.
-    terminal
-        .expect_text("╭─ pointer-project ▾", true, 5000)
-        .unwrap();
-    let (col, row) = locate(&terminal, "╭─ pointer-project ▾");
-    terminal
-        .write(&format!(
-            "\x1b[<0;{};{}M\x1b[<0;{};{}m",
-            col + 5,
-            row + 2,
-            col + 5,
-            row + 2
-        ))
-        .unwrap();
+    // Wait for the composer itself. `" pointer-project "` also matches the
+    // sidebar group header, so a click derived from that label lands in Chats.
+    terminal.expect_text("Send ↵", true, 5000).unwrap();
+    click_composer_prompt(&terminal);
     capture(&terminal, "ai-input-pointer-focus");
     terminal.write("POINTER_INPUT_TEXT").unwrap();
     terminal

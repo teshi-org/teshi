@@ -93,15 +93,15 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
     terminal.expect_text("demo-ws", true, 10000).unwrap();
     terminal.expect_text("Ports:", true, 10000).unwrap();
 
-    // Attach second member directory.
-    terminal.click_text("+Member [m]", 10000).unwrap();
+    // Attach a second workspace directory.
+    terminal.click_text("+Dir [m]", 10000).unwrap();
     terminal
-        .expect_text("Add member to demo-ws", true, 10000)
+        .expect_text("Add directory to demo-ws", true, 10000)
         .unwrap();
     write_slow(&terminal, &secondary.to_string_lossy());
     terminal.key("Enter").unwrap();
     terminal
-        .expect_text("Add member to demo-ws", false, 10000)
+        .expect_text("Add directory to demo-ws", false, 10000)
         .unwrap();
     terminal.expect_text("member-b", true, 10000).unwrap();
 
@@ -128,7 +128,7 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .unwrap();
     terminal.key("y").unwrap();
     // The top-bar chip always shows "demo-ws", so wait for the removal itself:
-    // the action bar re-lays out ("-Ref [x]" becomes "-Member [x]") and a click
+    // the action bar re-lays out ("-Ref [x]" becomes "-Dir [x]") and a click
     // sent earlier can land on the member-removal button.
     terminal
         .expect_text("Remove reference", false, 10000)

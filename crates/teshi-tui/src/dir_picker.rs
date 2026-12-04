@@ -1,4 +1,4 @@
-//! Lightweight directory picker opened from the AI composer's top-left border.
+//! Lightweight directory picker opened from the AI composer toolbar directory.
 //!
 //! Selecting a directory changes only the conversation's working directory
 //! (or opens a new conversation in that directory when the active one already
@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use teshi_engine::RecentProjectEntry;
-use teshi_engine::workspace::{Workspace, WorkspaceMember, path_matches, require_existing_dir};
+use teshi_engine::workspace::{
+    Workspace, WorkspaceMember, WorkspaceRegistry, path_matches, require_existing_dir,
+    workspace_for_path, worktree::is_linked_worktree,
+};
 
 use crate::authoring_tab::{CursorMotion, LineInput};
 
@@ -17,7 +20,7 @@ pub enum DirPickerView {
     /// Overlay is hidden.
     #[default]
     Closed,
-    /// Select from workspace members, current directory, or recent directories.
+    /// Select from workspace directories, the current directory, or recent directories.
     List,
     /// Enter any local directory path manually.
     InputPath,
@@ -32,10 +35,32 @@ pub struct DirPickerEntry {
     pub path: PathBuf,
     /// True when this directory is a member of the active workspace.
     pub is_member: bool,
+    /// Registered workspace name when this directory belongs to a workspace.
+    ///
+    /// Worktrees share their parent workspace name; they are not workspaces.
+    pub workspace_name: Option<String>,
+    /// True when this directory is a linked git worktree.
+    pub is_worktree: bool,
     /// True when this row represents an unassigned / project-free conversation.
     pub is_unassigned: bool,
     /// True when this directory matches the selected conversation's directory.
     pub is_current: bool,
+}
+
+impl DirPickerEntry {
+    /// Suffix after the title: workspace name, worktree, or both.
+    ///
+    /// `worktree_label` is the localized word for a linked worktree. A worktree
+    /// is never tagged as a workspace of its own.
+    #[must_use]
+    pub fn kind_tag(&self, worktree_label: &str) -> String {
+        match (self.workspace_name.as_deref(), self.is_worktree) {
+            (Some(name), true) => format!(" [{name} · {worktree_label}]"),
+            (Some(name), false) => format!(" [{name}]"),
+            (None, true) => format!(" [{worktree_label}]"),
+            (None, false) => String::new(),
+        }
+    }
 }
 
 /// Overlay state for the composer directory picker.
@@ -73,19 +98,34 @@ impl DirPickerState {
         current_unassigned: bool,
         project_root: &Path,
         workspace: Option<&Workspace>,
+        registry: Option<&WorkspaceRegistry>,
         recent: Vec<RecentProjectEntry>,
     ) {
         self.form_error = None;
         self.path_input = LineInput::new("");
         self.entries.clear();
 
-        if let Some(ws) = workspace {
+        let listed = match registry {
+            Some(reg) => crate::workspace_panel::sorted_workspaces(
+                &reg.workspaces,
+                workspace.map(|ws| ws.id.as_str()),
+            ),
+            None => workspace.cloned().into_iter().collect(),
+        };
+        for ws in &listed {
+            let is_active = workspace.is_some_and(|current| current.id == ws.id);
             for member in &ws.members {
                 if member.path.is_dir() {
                     self.push_unique(
-                        member_label(member),
-                        member.path.clone(),
-                        true,
+                        DirPickerEntry {
+                            title: directory_label(member),
+                            path: member.path.clone(),
+                            is_member: is_active,
+                            workspace_name: Some(ws.name.clone()),
+                            is_worktree: is_linked_worktree(&member.path),
+                            is_unassigned: false,
+                            is_current: false,
+                        },
                         current_agent_dir,
                         current_unassigned,
                     );
@@ -94,20 +134,22 @@ impl DirPickerState {
         }
 
         if !current_unassigned && current_agent_dir.is_dir() {
-            self.push_unique(
+            self.push_discovered(
                 dir_display_name(current_agent_dir),
                 current_agent_dir.to_path_buf(),
-                false,
+                workspace,
+                registry,
                 current_agent_dir,
                 current_unassigned,
             );
         }
 
         if project_root.is_dir() {
-            self.push_unique(
+            self.push_discovered(
                 dir_display_name(project_root),
                 project_root.to_path_buf(),
-                false,
+                workspace,
+                registry,
                 current_agent_dir,
                 current_unassigned,
             );
@@ -116,10 +158,11 @@ impl DirPickerState {
         for entry in recent {
             let path = PathBuf::from(&entry.root);
             if path.is_dir() {
-                self.push_unique(
+                self.push_discovered(
                     entry.display_name,
                     path,
-                    false,
+                    workspace,
+                    registry,
                     current_agent_dir,
                     current_unassigned,
                 );
@@ -130,6 +173,8 @@ impl DirPickerState {
             title: crate::i18n::t("workspace.sidebar.unspecified").to_string(),
             path: PathBuf::new(),
             is_member: false,
+            workspace_name: None,
+            is_worktree: false,
             is_unassigned: true,
             is_current: current_unassigned,
         });
@@ -142,29 +187,49 @@ impl DirPickerState {
         self.view = DirPickerView::List;
     }
 
-    fn push_unique(
+    fn push_discovered(
         &mut self,
         title: String,
         path: PathBuf,
-        is_member: bool,
+        workspace: Option<&Workspace>,
+        registry: Option<&WorkspaceRegistry>,
+        current_agent_dir: &Path,
+        current_unassigned: bool,
+    ) {
+        let owner = registry
+            .and_then(|reg| workspace_for_path(reg, &path))
+            .or_else(|| workspace.filter(|ws| ws.member_for_path(&path).is_some()));
+        self.push_unique(
+            DirPickerEntry {
+                title,
+                is_member: owner
+                    .is_some_and(|ws| workspace.is_some_and(|current| current.id == ws.id)),
+                workspace_name: owner.map(|ws| ws.name.clone()),
+                is_worktree: is_linked_worktree(&path),
+                is_unassigned: false,
+                is_current: false,
+                path,
+            },
+            current_agent_dir,
+            current_unassigned,
+        );
+    }
+
+    fn push_unique(
+        &mut self,
+        mut entry: DirPickerEntry,
         current_agent_dir: &Path,
         current_unassigned: bool,
     ) {
         if self
             .entries
             .iter()
-            .any(|existing| !existing.is_unassigned && path_matches(&existing.path, &path))
+            .any(|existing| !existing.is_unassigned && path_matches(&existing.path, &entry.path))
         {
             return;
         }
-        let is_current = !current_unassigned && path_matches(&path, current_agent_dir);
-        self.entries.push(DirPickerEntry {
-            title,
-            path,
-            is_member,
-            is_unassigned: false,
-            is_current,
-        });
+        entry.is_current = !current_unassigned && path_matches(&entry.path, current_agent_dir);
+        self.entries.push(entry);
     }
 
     /// Hide the overlay and reset transient drafts.
@@ -281,11 +346,8 @@ pub fn dir_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn member_label(member: &WorkspaceMember) -> String {
-    match &member.branch {
-        Some(branch) => format!("{} @ {branch}", member.name),
-        None => member.name.clone(),
-    }
+fn directory_label(member: &WorkspaceMember) -> String {
+    member.name.clone()
 }
 
 #[cfg(test)]
@@ -320,16 +382,78 @@ mod tests {
         ];
 
         let mut picker = DirPickerState::default();
-        picker.open(&member_b, false, &member_a, Some(&ws), recent);
+        picker.open(&member_b, false, &member_a, Some(&ws), None, recent);
 
         assert_eq!(picker.entries.len(), 4);
         assert!(picker.entries[0].is_member);
+        assert_eq!(picker.entries[0].workspace_name.as_deref(), Some("demo"));
+        assert!(!picker.entries[0].is_worktree);
         assert!(picker.entries[1].is_member);
         assert!(picker.entries[1].is_current);
         assert_eq!(picker.selection, 1);
         assert!(!picker.entries[2].is_member);
         assert_eq!(picker.entries[2].title, "gamma");
+        assert!(picker.entries[2].workspace_name.is_none());
         assert!(picker.entries[3].is_unassigned);
+    }
+
+    #[test]
+    fn open_tags_worktrees_with_workspace_name_not_as_workspaces() {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("enhook-source");
+        let worktree = root
+            .path()
+            .join("enhook-source-worktrees")
+            .join("test-test01");
+        let other = root.path().join("teshi");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: /tmp/fake\n").unwrap();
+
+        let ws_root = root.path().join("ws");
+        let enhook =
+            create_workspace(&ws_root, "enhook", &[primary.clone(), worktree.clone()]).unwrap();
+        create_workspace(&ws_root, "teshi", std::slice::from_ref(&other)).unwrap();
+        let registry = teshi_engine::workspace::load_registry(&ws_root).unwrap();
+
+        let mut picker = DirPickerState::default();
+        picker.open(
+            &primary,
+            false,
+            &primary,
+            Some(&enhook),
+            Some(&registry),
+            Vec::new(),
+        );
+
+        let enhook_primary = picker
+            .entries
+            .iter()
+            .find(|entry| path_matches(&entry.path, &primary))
+            .expect("primary checkout");
+        assert_eq!(enhook_primary.workspace_name.as_deref(), Some("enhook"));
+        assert!(!enhook_primary.is_worktree);
+        assert_eq!(enhook_primary.kind_tag("worktree"), " [enhook]");
+
+        let enhook_worktree = picker
+            .entries
+            .iter()
+            .find(|entry| path_matches(&entry.path, &worktree))
+            .expect("linked worktree");
+        assert_eq!(enhook_worktree.workspace_name.as_deref(), Some("enhook"));
+        assert!(enhook_worktree.is_worktree);
+        assert_eq!(enhook_worktree.kind_tag("worktree"), " [enhook · worktree]");
+
+        let teshi = picker
+            .entries
+            .iter()
+            .find(|entry| path_matches(&entry.path, &other))
+            .expect("other workspace");
+        assert_eq!(teshi.workspace_name.as_deref(), Some("teshi"));
+        assert!(!teshi.is_member);
+        assert!(!teshi.is_worktree);
+        assert_eq!(teshi.kind_tag("worktree"), " [teshi]");
     }
 
     #[test]

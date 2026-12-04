@@ -690,10 +690,10 @@ pub enum WorkspaceCommand {
         /// Display name, unique among workspaces
         #[arg(long)]
         name: String,
-        /// Member directory; repeat for several directories
+        /// Directory to include; repeat for several directories
         #[arg(long = "dir", value_name = "PATH", num_args = 1..)]
         dirs: Vec<PathBuf>,
-        /// Repository to create a linked worktree from; added as the first member
+        /// Repository to create a linked worktree from; added as the first directory
         #[arg(long, value_name = "REPO")]
         from: Option<PathBuf>,
         /// New branch for the worktree created by --from
@@ -705,7 +705,7 @@ pub enum WorkspaceCommand {
         /// Base revision for the worktree created by --from (default: repository HEAD)
         #[arg(long)]
         base: Option<String>,
-        /// Shared build directory for every member (default for Cargo projects: <first member>/target)
+        /// Shared build directory for every workspace directory (default for Cargo projects: <first directory>/target)
         #[arg(long, value_name = "PATH")]
         target_dir: Option<PathBuf>,
         /// Machine-readable JSON envelope
@@ -729,14 +729,14 @@ pub enum WorkspaceCommand {
         /// Base revision for the worktree created by --from (default: repository HEAD)
         #[arg(long)]
         base: Option<String>,
-        /// Skip workspace.toml initialization for the new member
+        /// Skip workspace.toml initialization for the new directory
         #[arg(long)]
         no_init: bool,
         /// Machine-readable JSON envelope
         #[arg(long)]
         json: bool,
     },
-    /// Apply workspace.toml to members (copy declared files, run setup commands)
+    /// Apply workspace.toml to workspace directories (copy declared files, run setup commands)
     Init {
         /// Workspace id or name; optional when exactly one workspace exists
         #[arg(long)]
@@ -745,10 +745,10 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a member; linked git worktrees are deleted, branches are kept
+    /// Remove a directory; linked git worktrees are deleted, branches are kept
     Archive {
-        /// Member name or directory path
-        #[arg(value_name = "MEMBER")]
+        /// Directory name or path
+        #[arg(value_name = "DIRECTORY")]
         member: String,
         /// Workspace id or name; optional when exactly one workspace exists
         #[arg(long)]
@@ -760,7 +760,7 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// List registered workspaces and their members
+    /// List registered workspaces and their directories
     List {
         /// Machine-readable JSON envelope
         #[arg(long)]
@@ -787,7 +787,7 @@ pub enum WorkspaceCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a workspace from the registry without deleting member directories
+    /// Remove a workspace from the registry without deleting the directories
     Delete {
         /// Workspace id, unique prefix, or name
         #[arg(value_name = "WORKSPACE")]

@@ -1225,6 +1225,9 @@ fn chip(frame: &mut Frame<'_>, area: Rect, label: String, target: Target, ui: &m
     ui.regions.push((area, target));
 }
 
+/// Compact monochrome ACP settings affordance shown after the agent chip.
+pub(crate) const SETTINGS_ICON: &str = "⚙";
+
 /// Draw every fitting control, retaining a settings entry for overflow.
 pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let Some(state) = app.agent().backend.acp_controls() else {
@@ -1260,18 +1263,25 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     } else {
         "Not connected".into()
     };
-    let more = if area.width < 32 && status == "Settings" {
+    let settings_as_icon = status == "Settings";
+    let more = if settings_as_icon {
+        String::new()
+    } else if area.width < 32 {
         "⋯".into()
     } else if status.width().saturating_add(4) <= usize::from(area.width) {
         format!("{status} ▾")
     } else {
         status
     };
-    let more_width = (more.width() as u16 + 2).min(if area.width >= 8 {
-        area.width / 2
+    let more_width = if settings_as_icon {
+        0
     } else {
-        area.width
-    });
+        (more.width() as u16 + 2).min(if area.width >= 8 {
+            area.width / 2
+        } else {
+            area.width
+        })
+    };
     let activity_on_left = state.pending
         || (!state.ready
             && !state.auth_required
@@ -1288,45 +1298,59 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if area.height == 0 || area.width == 0 {
         return;
     }
-    chip(
-        frame,
-        Rect::new(
-            if activity_on_left {
-                area.x
-            } else {
-                area.right().saturating_sub(more_width)
-            },
-            area.y,
-            more_width,
-            1,
-        ),
-        more,
-        more_target,
-        ui,
-    );
+    if more_width > 0 {
+        chip(
+            frame,
+            Rect::new(
+                if activity_on_left {
+                    area.x
+                } else {
+                    area.right().saturating_sub(more_width)
+                },
+                area.y,
+                more_width,
+                1,
+            ),
+            more,
+            more_target,
+            ui,
+        );
+    }
     let mut x = if activity_on_left {
         area.x.saturating_add(more_width + 1)
     } else {
         area.x
     };
-    let end = if activity_on_left {
+    let end = if activity_on_left || more_width == 0 {
         area.right()
     } else {
         area.right().saturating_sub(more_width + 1)
     };
-    let controls = std::iter::once((format!("{agent} ▾"), Target::Agent)).chain(
-        state.config.options.iter().map(|o| {
-            (
-                format!("{}: {} ▾", o.name, o.value_label()),
-                Target::Option(o.id.clone()),
-            )
-        }),
-    );
+    let mut controls = vec![(format!("{agent} ▾"), Target::Agent)];
+    if settings_as_icon {
+        controls.push((SETTINGS_ICON.to_string(), Target::Settings));
+    }
+    controls.extend(state.config.options.iter().map(|o| {
+        (
+            format!("{}: {} ▾", o.name, o.value_label()),
+            Target::Option(o.id.clone()),
+        )
+    }));
     let mut rendered_any = false;
+    let icon_reserve = if settings_as_icon {
+        (SETTINGS_ICON.width() as u16).saturating_add(3)
+    } else {
+        0
+    };
     for (mut label, target) in controls {
         let mut width = label.width().saturating_add(2).min(u16::MAX as usize) as u16;
-        if matches!(&target, Target::Agent) && x.saturating_add(width) > end {
-            let available = end.saturating_sub(x);
+        let fit_end = if matches!(&target, Target::Agent) {
+            end.saturating_sub(icon_reserve)
+        } else {
+            end
+        };
+        if matches!(&target, Target::Agent) && x.saturating_add(width) > fit_end {
+            let available = fit_end.saturating_sub(x);
             if available >= 3 {
                 let budget = available.saturating_sub(3) as usize;
                 let mut used = 0;

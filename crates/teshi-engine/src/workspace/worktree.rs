@@ -1,4 +1,4 @@
-//! `git worktree` helpers used when a workspace creates a new member.
+//! `git worktree` helpers used when a workspace adds a new directory.
 //!
 //! Members are not required to be git checkouts; these helpers only serve the
 //! optional `--from` path and best-effort branch reporting.
@@ -88,6 +88,16 @@ pub fn add_worktree(repo: &Path, branch: &str, path: &Path, base: Option<&str>) 
         .with_context(|| format!("resolve created worktree {}", path.display()))
 }
 
+/// True when `dir` is a linked git worktree rather than the main working tree.
+///
+/// Linked worktrees store git metadata in a `.git` *file* that points at the
+/// main repository; the main working tree has a `.git` directory. This is a
+/// cheap filesystem check and does not spawn `git`.
+#[must_use]
+pub fn is_linked_worktree(dir: &Path) -> bool {
+    dir.join(".git").is_file()
+}
+
 /// Common git directory when `dir` is a linked worktree.
 ///
 /// A linked worktree has a `.git` *file* pointing at the main repository; the
@@ -95,7 +105,7 @@ pub fn add_worktree(repo: &Path, branch: &str, path: &Path, base: Option<&str>) 
 /// `git worktree remove`.
 #[must_use]
 pub fn linked_worktree_common_dir(dir: &Path) -> Option<PathBuf> {
-    if !dir.join(".git").is_file() {
+    if !is_linked_worktree(dir) {
         return None;
     }
     let output = Command::new("git")

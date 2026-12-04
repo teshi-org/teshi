@@ -1,7 +1,7 @@
 //! TUI workspace inspector opened by `/workspace`.
 //!
 //! Browse lists every registered workspace. Detail lists that workspace's
-//! members and reference directories so the user can switch, rename, add a
+//! directories and reference directories so the user can switch, rename, add a
 //! reference, or unregister without leaving the AI tab.
 
 use std::collections::HashMap;
@@ -22,11 +22,11 @@ pub enum WorkspacePanelView {
     Closed,
     /// All workspaces, sorted like the project picker.
     Browse,
-    /// Members then reference directories of one workspace.
+    /// Directories then reference directories of one workspace.
     Detail,
     /// Create a new workspace with name and primary directory.
     Create,
-    /// Attach an existing directory as a member of the inspected workspace.
+    /// Attach an existing directory to the inspected workspace.
     AddMember,
     /// Rename the workspace shown in detail, or the browse selection.
     Rename,
@@ -36,14 +36,14 @@ pub enum WorkspacePanelView {
     ConfirmDelete,
     /// Confirm removing the selected reference directory.
     ConfirmRemoveRef,
-    /// Confirm archiving/removing the selected member directory.
+    /// Confirm archiving/removing the selected directory.
     ConfirmArchiveMember,
 }
 
 /// One selectable row on the detail card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailRow {
-    /// A writable member directory.
+    /// A writable workspace directory.
     Member {
         /// Index into [`Workspace::members`].
         index: usize,
@@ -267,7 +267,7 @@ impl WorkspacePanelState {
         self.view = WorkspacePanelView::Create;
     }
 
-    /// Start attaching a member directory to the detail workspace.
+    /// Start attaching a directory to the detail workspace.
     pub fn begin_add_member(&mut self) {
         if self.detail_workspace().is_none() {
             return;
@@ -330,7 +330,7 @@ impl WorkspacePanelState {
         }
     }
 
-    /// Ask before archiving the highlighted member directory.
+    /// Ask before archiving the highlighted directory.
     pub fn begin_archive_member(&mut self) {
         let member = match self.selected_detail_row() {
             Some(DetailRow::Member { index, .. }) => self
@@ -720,7 +720,9 @@ pub fn ensure_unspecified_sidebar_group(groups: &mut Vec<SidebarGroup>, unspecif
 /// followed by other registered workspaces aggregated by workspace name,
 /// standalone directories, and globally unassigned conversations.
 ///
-/// Headers stay visible for every cluster so workspaces can be told apart.
+/// A workspace with several directories or worktrees stays one cluster
+/// whether or not it is current. Headers stay visible so workspaces can
+/// be told apart.
 #[must_use]
 pub fn group_sidebar_agents(
     indices: &[usize],
@@ -735,35 +737,25 @@ pub fn group_sidebar_agents(
         return Vec::new();
     }
     // key, label, anchor path, indices. The anchor is the directory a new
-    // conversation in this cluster should run in.
-    let mut member_buckets: Vec<(String, String, PathBuf, Vec<usize>)> = match workspace {
-        Some(ws) if ws.members.len() == 1 => {
-            let member = &ws.members[0];
-            vec![(
-                format!("ws:{}", ws.id),
-                ws.name.clone(),
-                member.path.clone(),
-                Vec::new(),
-            )]
+    // conversation in this cluster should run in: the open project when it
+    // belongs to the workspace, otherwise the first member.
+    let mut active_bucket: Option<(String, String, PathBuf, Vec<usize>)> = match workspace {
+        Some(ws) => {
+            let anchor = ws
+                .members
+                .iter()
+                .find(|member| path_matches(project_root, &member.path))
+                .or_else(|| ws.members.first())
+                .map(|member| member.path.clone())
+                .unwrap_or_else(|| project_root.to_path_buf());
+            Some((format!("ws:{}", ws.id), ws.name.clone(), anchor, Vec::new()))
         }
-        Some(ws) => ws
-            .members
-            .iter()
-            .map(|member| {
-                (
-                    directory_group_key(&member.path),
-                    member_label(member),
-                    member.path.clone(),
-                    Vec::new(),
-                )
-            })
-            .collect(),
-        None => vec![(
+        None => Some((
             directory_group_key(project_root),
             crate::dir_picker::dir_display_name(project_root),
             project_root.to_path_buf(),
             Vec::new(),
-        )],
+        )),
     };
     let mut other_workspace_buckets: Vec<(String, String, PathBuf, Vec<usize>)> = Vec::new();
     let mut extra_buckets: Vec<(PathBuf, String, Vec<usize>)> = Vec::new();
@@ -777,28 +769,16 @@ pub fn group_sidebar_agents(
         let explicit = member_dir_of(index);
         let dir = explicit.unwrap_or_else(|| project_root.to_path_buf());
         let in_active = match workspace {
-            Some(ws) => {
-                if let Some(position) = ws
-                    .members
-                    .iter()
-                    .position(|member| path_matches(&dir, &member.path))
-                {
-                    member_buckets[position].3.push(index);
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                if path_matches(&dir, project_root) {
-                    member_buckets[0].3.push(index);
-                    true
-                } else {
-                    false
-                }
-            }
+            Some(ws) => ws
+                .members
+                .iter()
+                .any(|member| path_matches(&dir, &member.path)),
+            None => path_matches(&dir, project_root),
         };
         if in_active {
+            if let Some(bucket) = active_bucket.as_mut() {
+                bucket.3.push(index);
+            }
             continue;
         }
         if let Some(other_ws) = registry
@@ -829,10 +809,11 @@ pub fn group_sidebar_agents(
         }
     }
 
-    let mut groups: Vec<SidebarGroup> = member_buckets
-        .into_iter()
-        .filter(|(_, _, _, indices)| !indices.is_empty())
-        .map(|(key, label, anchor, indices)| SidebarGroup {
+    let mut groups: Vec<SidebarGroup> = Vec::new();
+    if let Some((key, label, anchor, indices)) = active_bucket
+        && !indices.is_empty()
+    {
+        groups.push(SidebarGroup {
             key,
             label,
             indices,
@@ -840,8 +821,8 @@ pub fn group_sidebar_agents(
             is_unspecified: false,
             anchor_dir: Some(anchor),
             tone: 0,
-        })
-        .collect();
+        });
+    }
     for (id, label, anchor, indices) in other_workspace_buckets {
         groups.push(SidebarGroup {
             key: format!("ws:{id}"),
@@ -870,13 +851,6 @@ pub fn group_sidebar_agents(
         tone = tone.wrapping_add(1);
     }
     groups
-}
-
-fn member_label(member: &WorkspaceMember) -> String {
-    match &member.branch {
-        Some(branch) => format!("{} @ {branch}", member.name),
-        None => member.name.clone(),
-    }
 }
 
 /// Title shown for a browse row.
@@ -961,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn group_sidebar_agents_follows_member_order_and_unspecified() {
+    fn group_sidebar_agents_keeps_multi_member_workspace_in_one_group() {
         let root = tempfile::tempdir().unwrap();
         let alpha = root.path().join("alpha");
         let beta = root.path().join("beta");
@@ -983,13 +957,12 @@ mod tests {
             None,
             "Unspecified",
         );
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].label, "alpha");
-        assert_eq!(groups[0].indices, vec![1, 2]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "demo");
+        assert_eq!(groups[0].key, "ws:w");
+        assert_eq!(groups[0].indices, vec![0, 1, 2]);
         assert!(groups[0].is_active_workspace);
-        assert_eq!(groups[1].label, "beta");
-        assert_eq!(groups[1].indices, vec![0]);
-        assert!(groups[1].is_active_workspace);
+        assert_eq!(groups[0].anchor_dir.as_deref(), Some(alpha.as_path()));
     }
 
     #[test]
@@ -1124,8 +1097,9 @@ mod tests {
         assert_eq!(groups[1].key, "ws:b");
         assert_eq!(groups[1].anchor_dir.as_deref(), Some(beta_m1.as_path()));
 
-        // Switching to ws-beta keeps ws-alpha's single-member key identical (`ws:a`)
-        // so collapse and "+N more" state survive workspace switches.
+        // Switching to ws-beta keeps both workspace keys identical (`ws:a` /
+        // `ws:b`) so collapse and "+N more" state survive workspace switches,
+        // and ws-beta's two directories stay one cluster.
         let switched = group_sidebar_agents(
             &[0, 1, 2, 3],
             |idx| dirs[idx].clone(),
@@ -1135,11 +1109,19 @@ mod tests {
             Some(&registry),
             "Unspecified",
         );
+        assert_eq!(switched.len(), 3);
+        assert_eq!(switched[0].label, "ws-beta");
+        assert_eq!(switched[0].key, "ws:b");
+        assert_eq!(switched[0].indices, vec![0, 2]);
+        assert!(switched[0].is_active_workspace);
+        assert_eq!(switched[0].anchor_dir.as_deref(), Some(beta_m1.as_path()));
         let alpha_after_switch = switched
             .iter()
             .find(|group| group.label == "ws-alpha")
             .expect("inactive ws-alpha group");
         assert_eq!(alpha_after_switch.key, groups[0].key);
+        assert_eq!(alpha_after_switch.indices, vec![1]);
+        assert!(!alpha_after_switch.is_active_workspace);
     }
 
     #[test]

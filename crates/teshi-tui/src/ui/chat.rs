@@ -1141,14 +1141,25 @@ fn needs_chat_status(app: &App) -> bool {
 }
 
 /// Quiet agent/model/mode controls bar rendered cleanly beneath the composer.
+///
+/// Agent identity stays on the left. The working directory sits on the right,
+/// where the ACP Settings chip used to live.
 fn render_chat_toolbar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
+    let dir_width = composer_dir_badge_width(app, area);
+    let controls_width = area
+        .width
+        .saturating_sub(if dir_width > 0 { dir_width + 1 } else { 0 });
+    let controls = Rect::new(area.x, area.y, controls_width, 1);
     if app.agent().backend.acp_controls().is_some() {
-        crate::acp_controls::render_bar(frame, app, area);
+        crate::acp_controls::render_bar(frame, app, controls);
     } else {
-        render_native_controls(frame, app, area);
+        render_native_controls(frame, app, controls);
+    }
+    if dir_width > 0 {
+        render_composer_dir_badge(frame, app, area);
     }
 }
 
@@ -2885,15 +2896,10 @@ fn format_workspace_badge(
     }
 }
 
-/// Draws the selected conversation's working directory on the composer's
-/// top-left border (`<full-path>(<branch>) ▾`, or a directory name when the
-/// conversation is outside a workspace).
-///
-/// Clicking opens the lightweight directory picker without replacing the
-/// workspace or existing chat history.
-fn render_composer_dir_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    if area.width < 10 {
-        return;
+/// Label drawn on the composer toolbar for the selected conversation directory.
+fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
+    if max_text == 0 {
+        return None;
     }
     let is_unassigned = app
         .agents
@@ -2906,7 +2912,6 @@ fn render_composer_dir_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let raw_name = if is_unassigned {
         crate::i18n::t("workspace.sidebar.unspecified").to_string()
     } else if let Some((member_path, context_branch)) = workspace_label.flatten() {
-        let max_text = area.width.saturating_sub(6);
         let branch = app.cached_git_branch(&member_path).or(context_branch);
         format_workspace_badge(&member_path, branch.as_deref(), max_text)
             .unwrap_or_else(|| crate::dir_picker::dir_display_name(&member_path))
@@ -2914,17 +2919,43 @@ fn render_composer_dir_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let dir = app.agent_dir(app.selected_agent).to_path_buf();
         crate::dir_picker::dir_display_name(&dir)
     };
-    let max_inner = usize::from(area.width.saturating_sub(6));
-    let short_name = super::truncate_str(&raw_name, max_inner);
+    let short_name = super::truncate_str(&raw_name, usize::from(max_text));
     if short_name.is_empty() {
-        return;
+        None
+    } else {
+        Some(format!(" {short_name} "))
     }
-    let label = format!(" {short_name} ▾ ");
-    let width = (label.width() as u16).min(area.width.saturating_sub(4));
+}
+
+/// Columns reserved for the right-aligned directory badge, including padding.
+fn composer_dir_badge_width(app: &mut App, area: Rect) -> u16 {
+    if area.width < 16 {
+        return 0;
+    }
+    let max_text = area.width.saturating_sub(10).min(area.width / 2);
+    composer_dir_badge_text(app, max_text)
+        .map(|label| (label.width() as u16).min(area.width.saturating_sub(8)))
+        .filter(|width| *width > 0)
+        .unwrap_or(0)
+}
+
+/// Draws the selected conversation's working directory on the right of the
+/// composer toolbar (`<full-path>(<branch>)`, or a directory name when the
+/// conversation is outside a workspace).
+///
+/// Clicking opens the lightweight directory picker without replacing the
+/// workspace or existing chat history.
+fn render_composer_dir_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let width = composer_dir_badge_width(app, area);
     if width == 0 {
         return;
     }
-    let rect = Rect::new(area.x + 2, area.y, width, 1);
+    let max_text = area.width.saturating_sub(10).min(area.width / 2);
+    let Some(label) = composer_dir_badge_text(app, max_text) else {
+        return;
+    };
+    let x = area.right().saturating_sub(width).max(area.x);
+    let rect = Rect::new(x, area.y, width, 1);
     let mut style = muted();
     if app
         .mouse_position
@@ -2969,7 +3000,6 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
             area.height,
         ),
     });
-    render_composer_dir_badge(frame, app, area);
     frame.render_widget(
         Paragraph::new("›").style(fg(if active { theme::ACCENT } else { theme::MUTED })),
         Rect::new(inner.x, inner.y, 1, 1),
@@ -4134,11 +4164,17 @@ mod tests {
             store.path().to_path_buf(),
         )
         .unwrap();
-        app.agents[0] = crate::app::AgentThread::new_with_backend(
+        // Replace the whole agent list, not only index 0: a leaked session-dir
+        // override can restore live conversations and leave `selected_agent`
+        // pointing at one of them.
+        app.persist_sidebar_state = false;
+        app.agents = vec![crate::app::AgentThread::new_with_backend(
             0,
             "Native",
             teshi_agent::backend::AgentBackendKind::Native,
-        );
+        )];
+        app.selected_agent = 0;
+        app.next_agent_id = 1;
         (app, project, store)
     }
 

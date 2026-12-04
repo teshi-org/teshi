@@ -103,15 +103,15 @@ pub enum Action {
     AiOpenAgentSelector,
     /// Open the workspace management overlay from the chat border button.
     WorkspacePanelOpen,
-    /// Switch to the next member of the workspace shown on the composer border.
+    /// Switch to the next directory of the workspace shown on the composer border.
     WorkspaceNextMember,
     /// Start creating a new workspace inside the workspace overlay.
     WorkspaceCreateBegin,
     /// Inspect the selected workspace inside the workspace overlay.
     WorkspaceInspect,
-    /// Start attaching a member directory inside the workspace detail view.
+    /// Start attaching a directory inside the workspace detail view.
     WorkspaceAttachMemberBegin,
-    /// Start archiving the selected member directory inside the workspace detail view.
+    /// Start archiving the selected directory inside the workspace detail view.
     WorkspaceArchiveMemberBegin,
     /// Start adding a reference directory inside the workspace detail view.
     WorkspaceAddRefBegin,
@@ -123,7 +123,7 @@ pub enum Action {
     WorkspaceDeleteBegin,
     /// Focus one text field row inside a multi-field workspace form dialog.
     WorkspaceFocusField(usize),
-    /// Open the lightweight directory picker from the composer's top-left border.
+    /// Open the lightweight directory picker from the composer toolbar directory.
     DirPickerOpen,
     /// Switch the directory picker into manual path entry mode.
     DirPickerInputBegin,

@@ -8,13 +8,13 @@
 teshi                    # load the current project's localized features/
 teshi .                  # same Feature loading as teshi
 teshi path/to/project/   # load path/to/project/features/ with the same language rules
-teshi --workspace teshi  # open the TUI from a registered workspace's primary member
+teshi --workspace teshi  # open the TUI from a registered workspace's primary directory
 teshi -R                 # recursively scan the entire current directory
 teshi path/to/project -R # recursively scan the entire selected project
 teshi path/to/file.feature # open a single file directly
 ```
 
-`--workspace <name|id>` is mutually exclusive with `PATH`. The name match is case-insensitive; a unique id prefix also works. If the primary member directory is missing, Teshi prints the workspace name and the missing path and exits.
+`--workspace <name|id>` is mutually exclusive with `PATH`. The name match is case-insensitive; a unique id prefix also works. If the primary directory is missing, Teshi prints the workspace name and the missing path and exits.
 
 Without `-R`, all directory forms prefer the selected project's `features` folder:
 
@@ -267,7 +267,7 @@ Ranges are `START:END` half-open **Unicode scalar** offsets into the target docu
 
 `--json` failures print `{ "code": "...", "error": "..." }` to stdout and exit `1`. Codes: `unknown_test_point`, `unknown_document`, `invalid_range`, `link_not_found`, `ambiguous_link`, `requirement_store_uninitialized`, `testpoints_io`.
 
-When the project directory belongs to a workspace (see below), every member reads and writes one shared file, `<app_data>/workspaces/<workspace-id>/testpoints/testpoints.json`, instead of the per-project path.
+When the project directory belongs to a workspace (see below), every workspace directory reads and writes one shared file, `<app_data>/workspaces/<workspace-id>/testpoints/testpoints.json`, instead of the per-project path.
 
 ### Workspaces (`teshi workspace`)
 
@@ -277,7 +277,7 @@ A workspace groups several directories, such as a repository and its linked git 
 # Group existing directories
 teshi workspace new --name teshi --dir D:/src/teshi --dir D:/src/teshi-wt
 
-# Create a linked worktree on a new branch; the repository becomes the first member
+# Create a linked worktree on a new branch; the repository becomes the first directory
 teshi workspace new --name teshi --from D:/src/teshi --branch dev/x --worktree D:/src/teshi-x
 
 # Add another worktree (or an existing directory) to the workspace
@@ -289,28 +289,28 @@ teshi workspace show             # the workspace owning the current directory
 teshi workspace rename teshi teshi-app
 teshi workspace add-ref ~/docs/specs --label specs
 teshi workspace remove-ref specs
-teshi workspace delete teshi     # unregisters workspace and removes its state dir; member directories stay
-teshi workspace init             # re-apply workspace.toml to every member
+teshi workspace delete teshi     # unregisters workspace and removes its state dir; directories stay
+teshi workspace init             # re-apply workspace.toml to every directory
 teshi workspace archive teshi-y  # removes a linked worktree, keeps its branch
 ```
 
-`list` and `show` mark missing member or reference directories. `add-ref` attaches a reference context directory for agents (advised as read-only in system prompts); it is not a member, is not initialized from `workspace.toml`, and is not scanned for `.feature` files. The same reference directory may be shared by several workspaces. Names `Unspecified` and `未指定` are reserved.
+`list` and `show` mark missing workspace or reference directories. `add-ref` attaches a reference context directory for agents (advised as read-only in system prompts); it is not a workspace directory, is not initialized from `workspace.toml`, and is not scanned for `.feature` files. The same reference directory may be shared by several workspaces. Names `Unspecified` and `未指定` are reserved.
 
-All requests are validated before `--from` creates anything, and a worktree whose registration then fails is removed together with its new branch. `archive` refuses a worktree with uncommitted changes, or one whose state git cannot report, unless `--force` is given. It also refuses a worktree that contains the shared build directory, because removing the worktree deletes it; with `--force` the worktree is removed and the workspace stops sharing a build directory. It never deletes a plain directory and never archives the last member.
+All requests are validated before `--from` creates anything, and a worktree whose registration then fails is removed together with its new branch. `archive` refuses a worktree with uncommitted changes, or one whose state git cannot report, unless `--force` is given. It also refuses a worktree that contains the shared build directory, because removing the worktree deletes it; with `--force` the worktree is removed and the workspace stops sharing a build directory. It never deletes a plain directory and never archives the last directory.
 
-`<workspace-id>/workspace.toml` declares how a new member is prepared. `attach` and `init` apply it; `attach --no-init` skips it:
+`<workspace-id>/workspace.toml` declares how a newly added directory is prepared. `attach` and `init` apply it; `attach --no-init` skips it:
 
 ```toml
-include = ["teshi.toml", ".env.local"]  # copied from the first member; existing files are kept
-setup = ["npm ci"]                       # run inside the member (cmd /C on Windows, sh -c elsewhere)
+include = ["teshi.toml", ".env.local"]  # copied from the first directory; existing files are kept
+setup = ["npm ci"]                       # run inside the directory (cmd /C on Windows, sh -c elsewhere)
 
 [env]
 NODE_ENV = "development"                 # extra environment for setup commands
 ```
 
-Each workspace owns a block of 100 ports starting at 20300 (the next workspace gets 20400, and so on), and each member gets `port_base + slot`. For a Cargo project, `--target-dir` defaults to `<first member>/target`, so members can reuse one dependency build.
+Each workspace owns a block of 100 ports starting at 20300 (the next workspace gets 20400, and so on), and each directory gets `port_base + slot`. For a Cargo project, `--target-dir` defaults to `<first directory>/target`, so workspace directories can reuse one dependency build.
 
-Agents started from a member receive `TESHI_WORKSPACE_ID`, `TESHI_WORKSPACE_NAME`, `TESHI_WORKSPACE_ROOT`, `TESHI_WORKSPACE_STATE_DIR`, `TESHI_WORKSPACE_PORT`, `TESHI_WORKSPACE_MEMBERS` (JSON), `TESHI_WORKSPACE_REF_DIRS` (JSON of `{label, path, available}`), `TESHI_WORKTREE_NAME`, `TESHI_WORKTREE_BRANCH`, and, when a shared build directory is set, `TESHI_WORKSPACE_TARGET_DIR` and `CARGO_TARGET_DIR`. Sibling members are described in `TESHI_WORKSPACE_MEMBERS` and `get_workspace_info`; they are not automatically added as ACP extra directories. Explicit `reference_dirs` are the only extra context directories. Available reference directories are sent as ACP `additionalDirectories` when the agent advertises that capability (note: the ACP wire field does not enforce read-only access, so write boundaries depend on the external ACP agent and permission policy). Missing reference directories warn once in the TUI and do not fail session start. Native and ACP system prompts include a short workspace summary when prompt injection is on. A `CARGO_TARGET_DIR` already set in Teshi's own environment takes precedence. In the TUI AI tab, each agent conversation runs in one workspace member, so several agents can work in different worktrees at the same time from one `teshi` window. The composer border shows the selected agent's `member @ branch`; when the workspace has several members, clicking it moves that agent to the next member. Only a conversation without history can move: press `a` to start a new agent, click the border until it shows the target member, then send the prompt. The Chats sidebar groups conversations by workspace member when more than one member is in use; conversations without a recorded member default to the opened project directory, and chats whose directory is not a current member appear under Unspecified. `/workspace` opens an overlay to inspect members and reference directories, rename or unregister the workspace, and add or remove a reference; `/workspace <name|id>` switches the TUI to that workspace's primary member. Teshi's own feature and requirement tools still act on the project the TUI opened; the member only sets the agent's working directory and `TESHI_WORKSPACE_*` environment, and is restored with the saved session.
+Agents started from a workspace directory receive `TESHI_WORKSPACE_ID`, `TESHI_WORKSPACE_NAME`, `TESHI_WORKSPACE_ROOT`, `TESHI_WORKSPACE_STATE_DIR`, `TESHI_WORKSPACE_PORT`, `TESHI_WORKSPACE_MEMBERS` (JSON list of workspace directories; the variable name is kept), `TESHI_WORKSPACE_REF_DIRS` (JSON of `{label, path, available}`), `TESHI_WORKTREE_NAME`, `TESHI_WORKTREE_BRANCH`, and, when a shared build directory is set, `TESHI_WORKSPACE_TARGET_DIR` and `CARGO_TARGET_DIR`. Sibling directories are described in `TESHI_WORKSPACE_MEMBERS` and `get_workspace_info`; they are not automatically added as ACP extra directories. Explicit `reference_dirs` are the only extra context directories. Available reference directories are sent as ACP `additionalDirectories` when the agent advertises that capability (note: the ACP wire field does not enforce read-only access, so write boundaries depend on the external ACP agent and permission policy). Missing reference directories warn once in the TUI and do not fail session start. Native and ACP system prompts include a short workspace summary when prompt injection is on. A `CARGO_TARGET_DIR` already set in Teshi's own environment takes precedence. In the TUI AI tab, each agent conversation runs in one workspace directory, so several agents can work in different worktrees at the same time from one `teshi` window. The composer border shows the selected agent's directory and git branch; when the workspace has several directories, clicking it moves that agent to the next directory. Only a conversation without history can move: press `a` to start a new agent, click the border until it shows the target directory, then send the prompt. The Chats sidebar groups conversations by workspace: every directory and worktree of the same workspace stays in one cluster whether or not that workspace is current. Conversations without a recorded directory default to the opened project directory, and chats that belong to no workspace appear under Unspecified. `/workspace` opens an overlay to inspect directories and reference directories, rename or unregister the workspace, and add or remove a reference; `/workspace <name|id>` switches the TUI to that workspace's primary directory. Teshi's own feature and requirement tools still act on the project the TUI opened; the workspace directory only sets the agent's working directory and `TESHI_WORKSPACE_*` environment, and is restored with the saved session.
 
 ### Remembered ACP permissions (`teshi approval`)
 

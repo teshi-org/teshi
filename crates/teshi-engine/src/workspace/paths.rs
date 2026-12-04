@@ -1,4 +1,4 @@
-//! Path comparison for workspace members and reference directories.
+//! Path comparison for workspace directories and reference directories.
 //!
 //! Member registration still requires a live directory. After that, a path may
 //! disappear on disk; matching then falls back to a normalized literal so the
@@ -149,7 +149,7 @@ pub fn resolve_workspace_paths(workspace: &Workspace) -> ResolvedWorkspacePaths 
     }
 }
 
-/// First member directory that currently exists.
+/// First workspace directory that currently exists.
 #[must_use]
 pub fn first_available_member(workspace: &Workspace) -> Option<&WorkspaceMember> {
     workspace
