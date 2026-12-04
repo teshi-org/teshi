@@ -8,9 +8,14 @@ from pathlib import Path
 import ci_suite as suite
 
 
+def actions():
+    """CLI verbs plus terminal shard names from the partition specification."""
+    return ["check", "prepare", "backend", "directory", *suite.terminal_shard_names(), "pack", "unpack", "gate"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "prepare", "backend", "directory", "terminal-a", "terminal-b", "pack", "unpack", "gate"])
+    parser.add_argument("action", choices=actions())
     parser.add_argument("--artifacts", type=Path, default=Path(os.environ.get("RUNNER_TEMP", ".teshi/artifacts")) / "teshi-ci")
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--archive", type=Path)
