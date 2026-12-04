@@ -96,7 +96,7 @@ fn acp_tool_activity_advances_and_completion_is_indicated() {
     let screen = terminal.screen().unwrap();
     let controls = screen
         .lines()
-        .find(|line| line.contains("ACP") && line.contains("Settings"))
+        .find(|line| line.contains("ACP") && line.contains('⚙'))
         .unwrap_or_else(|| {
             panic!("configuration controls must appear in the composer toolbar: {screen}")
         });

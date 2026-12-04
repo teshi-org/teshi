@@ -140,7 +140,9 @@ fn project_picker_pointer_and_open_path_switch_projects() {
     terminal.write(":project").unwrap();
     terminal.key("Enter").unwrap();
     terminal.expect_text("Open project", true, 10000).unwrap();
-    terminal.click_text("[O] Open path", 10000).unwrap();
+    // `[O]` is the documented picker chord. Clicking the footer misses on
+    // Windows when a long temp path wraps the recent-project row.
+    terminal.key("o").unwrap();
     terminal
         .expect_text("Open project path", true, 10000)
         .unwrap();
