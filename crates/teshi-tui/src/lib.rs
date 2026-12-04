@@ -56,7 +56,7 @@ pub use version::{VersionInfo, version_display, version_info};
 use std::fmt;
 use std::io;
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::Command;
@@ -388,64 +388,116 @@ pub fn run() -> Result<()> {
     .and_then(|installation| installation.root)
     .map(|root| teshi_update::processes::ExitRequestWatcher::new(&root));
 
+    const ANIMATION_INTERVAL: Duration = Duration::from_millis(100);
+    const HOVER_THROTTLE: Duration = Duration::from_millis(33);
+    const IDLE_AGE_REFRESH: Duration = Duration::from_secs(30);
+
+    let mut needs_redraw = true;
+    let mut hover_dirty = false;
+    let mut last_draw = Instant::now();
+    let mut last_animation_draw = Instant::now();
+
     while !app.should_quit {
-        app.poll_runner_events();
-        app.poll_acp_registry();
-        app.poll_llm_events();
+        let mut polled_change = false;
+        polled_change |= app.poll_runner_events();
+        polled_change |= app.poll_acp_registry();
+        polled_change |= app.poll_llm_events();
         if let Err(error) = app.save_sessions(false) {
             app.status = format!("Failed to save conversations: {error}");
             app.set_status_message(app.status.clone());
+            polled_change = true;
         }
-        app.poll_lazy_features();
-        app.poll_git_status();
-        app.poll_feature_browser_search();
-        app.poll_requirement_search();
-        app.poll_external_feature_changes();
-        app.poll_external_requirement_changes();
-        app.poll_workspace_init();
-        app.poll_status_message_expiry();
+        polled_change |= app.poll_lazy_features();
+        polled_change |= app.poll_git_status();
+        polled_change |= app.poll_feature_browser_search();
+        polled_change |= app.poll_requirement_search();
+        polled_change |= app.poll_external_feature_changes();
+        polled_change |= app.poll_external_requirement_changes();
+        polled_change |= app.poll_workspace_init();
+        polled_change |= app.poll_status_message_expiry();
         if let Some(watcher) = update_exit.as_mut()
             && watcher.poll().is_some()
         {
             app.request_update_exit();
+            polled_change = true;
         }
-        app.screenshot.poll();
-        app.inline_images.poll();
-        app.poll_web_review();
-        if app.screenshot.prepare_frame(&mut terminal)? {
-            app.inline_images.forget_painted();
+        polled_change |= app.screenshot.poll();
+        polled_change |= app.inline_images.poll();
+        polled_change |= app.poll_web_review();
+
+        if polled_change {
+            needs_redraw = true;
         }
-        app.inline_images.begin_frame();
+        let streaming_tiles =
+            app.screenshot.has_pending_tiles() || app.inline_images.has_pending_tiles();
+        if streaming_tiles {
+            needs_redraw = true;
+        }
+        let active_animation = app.has_active_animation();
+        let now = Instant::now();
+        if active_animation && now.duration_since(last_animation_draw) >= ANIMATION_INTERVAL {
+            needs_redraw = true;
+        }
+        if hover_dirty && now.duration_since(last_draw) >= HOVER_THROTTLE {
+            needs_redraw = true;
+        }
+        if now.duration_since(last_draw) >= IDLE_AGE_REFRESH {
+            needs_redraw = true;
+        }
+
         terminal_title.sync(&app);
-        let completed = terminal.draw(|frame| ui::render(frame, &mut app))?;
-        if let Some(path) = &test_frame_path {
-            // A text fragment can precede the final layout in a PTY reader.
-            // Publish only after draw/flush completed and hit regions exist.
-            test_frame::publish(path, &completed)?;
+        if needs_redraw {
+            if app.screenshot.prepare_frame(&mut terminal)? {
+                app.inline_images.forget_painted();
+            }
+            app.inline_images.begin_frame();
+            let inline_plan = {
+                let completed = terminal.draw(|frame| ui::render(frame, &mut app))?;
+                if let Some(path) = &test_frame_path {
+                    // A text fragment can precede the final layout in a PTY reader.
+                    // Publish only after draw/flush completed and hit regions exist.
+                    test_frame::publish(path, &completed)?;
+                }
+                app.inline_images.has_work().then(|| {
+                    app.inline_images
+                        .plan_frame(completed.buffer, app.screenshot.visible)
+                })
+            };
+            if let Some(plan) = inline_plan
+                && plan.has_work()
+            {
+                // Inline repairs go first so the screenshot overlay's pixels end on top.
+                app.inline_images
+                    .flush_frame(terminal.backend_mut(), plan)?;
+            }
+            app.screenshot.finish_frame(&mut terminal)?;
+            let drawn_at = Instant::now();
+            last_draw = drawn_at;
+            if active_animation {
+                last_animation_draw = drawn_at;
+            }
+            needs_redraw = false;
+            hover_dirty = false;
         }
-        let inline_buffer = app
-            .inline_images
-            .has_work()
-            .then(|| completed.buffer.clone());
-        if let Some(buffer) = inline_buffer {
-            // Inline repairs go first so the screenshot overlay's pixels end on top.
-            app.inline_images.finish_frame(
-                terminal.backend_mut(),
-                &buffer,
-                app.screenshot.visible,
-            )?;
-        }
-        app.screenshot.finish_frame(&mut terminal)?;
 
         // Drain bounded input bursts before redrawing the complete chat. A
         // redraw per character makes pasted prompts stall as history grows.
-        // Worker results and bounded pixel batches are only handled between
-        // iterations, so a busy image viewer must not idle for a full tick.
-        let first_wait = if app.screenshot.is_busy() || app.inline_images.is_busy() {
+        // Only active pixel-tile flushing needs 4ms pacing; background decodes
+        // and idle states avoid spinning the UI loop.
+        let streaming_tiles =
+            app.screenshot.has_pending_tiles() || app.inline_images.has_pending_tiles();
+        let first_wait = if streaming_tiles {
             Duration::from_millis(4)
-        } else {
+        } else if hover_dirty {
+            HOVER_THROTTLE
+                .saturating_sub(last_draw.elapsed())
+                .max(Duration::from_millis(1))
+        } else if active_animation || app.has_pending_timers() {
             Duration::from_millis(50)
+        } else {
+            Duration::from_millis(100)
         };
+        let mut pending_mouse_move: Option<(u16, u16, KeyModifiers)> = None;
         for event_index in 0..128 {
             let timeout = if event_index == 0 {
                 first_wait
@@ -459,6 +511,17 @@ pub fn run() -> Result<()> {
                 let _ = write_diagnostic_event(file, &terminal_event);
                 let _ = file.flush();
             }
+            if let Event::Mouse(mouse_event) = &terminal_event
+                && matches!(mouse_event.kind, MouseEventKind::Moved)
+            {
+                pending_mouse_move =
+                    Some((mouse_event.column, mouse_event.row, mouse_event.modifiers));
+                continue;
+            }
+            if let Some((col, row, modifiers)) = pending_mouse_move.take() {
+                app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
+            }
+            needs_redraw = true;
             match terminal_event {
                 Event::Key(key_event) => {
                     if !matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -849,6 +912,13 @@ pub fn run() -> Result<()> {
             }
             if app.should_quit {
                 break;
+            }
+        }
+        if let Some((col, row, modifiers)) = pending_mouse_move {
+            let prev_pos = app.mouse_position;
+            app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
+            if prev_pos != app.mouse_position {
+                hover_dirty = true;
             }
         }
     }
