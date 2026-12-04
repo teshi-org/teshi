@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / ".github/terminal-partitions.json"
 FEATURE = "features/zh-CN/项目/加载/项目目录加载.feature"
 MANIFEST = "crates/teshi-tui-runner/Cargo.toml"
+# CLI actions that cannot also be partition names in terminal-partitions.json.
+RESERVED_ACTIONS = {"check", "prepare", "backend", "directory", "pack", "unpack", "gate"}
 
 spec = importlib.util.spec_from_file_location("ci_command", ROOT / "scripts/run-ci-command.py")
 command_runner = importlib.util.module_from_spec(spec)
@@ -48,11 +50,42 @@ def inventory_digest(inventory):
     return hashlib.sha256(json.dumps(inventory, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def terminal_shard_names(specification=None):
+    """Return configured terminal shard names, validating naming contracts.
+
+    Partition names are read from the specification rather than hard-coded so
+    CI can add balanced shards without updating every caller. Names must start
+    with `terminal-`, stay unique from reserved CLI actions, and own at least
+    one module so empty matrix jobs cannot silently pass.
+    """
+    specification = specification or read(SPEC)
+    names = list(specification["shards"])
+    if not names:
+        raise ValueError("at least one terminal shard is required")
+    for name, targets in specification["shards"].items():
+        if not name.startswith("terminal-"):
+            raise ValueError(f"partition name {name!r} must start with 'terminal-'")
+        if name in RESERVED_ACTIONS:
+            raise ValueError(f"partition name {name!r} is reserved")
+        if not targets:
+            raise ValueError(f"partition {name!r} has no modules")
+    return names
+
+
+def required_shards(specification=None):
+    """Every shard the platform gate requires evidence from."""
+    return ("backend", "directory", *terminal_shard_names(specification))
+
+
+def is_terminal_shard(shard):
+    """Return whether this shard spawns the TUI acceptance binaries."""
+    return shard.startswith("terminal-")
+
+
 def ownership(root=ROOT, specification=None):
     specification = specification or read(root / ".github/terminal-partitions.json")
     shards = specification["shards"]
-    if set(shards) != {"terminal-a", "terminal-b"}:
-        raise ValueError("both terminal shards are required")
+    terminal_shard_names(specification)
     assigned = [target for targets in shards.values() for target in targets]
     modules = {path.stem for path in (root / "crates/teshi-tui-runner/tests").glob("*.rs")}
     if len(assigned) != len(set(assigned)) or set(assigned) != modules:
@@ -152,13 +185,33 @@ def prepare(artifacts):
     plan = subprocess.check_output([str(ROOT / inventory["binaries"]["teshi-directory-feature-runner"]),
                                     "--inventory", FEATURE], cwd=ROOT, timeout=30)
     inventory["directory_plan"] = json.loads(plan)
-    code = command_runner.run(["cargo", "test", "--manifest-path", MANIFEST, "--locked", "--doc", "--", "--list"],
-                              artifacts / "doc-inventory", "doc-inventory", 300)
-    if code:
+    if command_runner.run(["cargo", "test", "--manifest-path", MANIFEST, "--locked", "--doc", "--no-run", "--message-format=json"],
+                          artifacts / "doc-inventory", "doc-inventory", 300):
         raise RuntimeError("Rustdoc inventory failed")
-    inventory["doc_tests"] = [line[:-6] for line in (artifacts / "doc-inventory/output.log").read_text(encoding="utf-8").splitlines() if line.endswith(": test")]
-    paths = {target["executable"] for target in inventory["targets"] if any(test["ignored"] for test in target["tests"])}
+    # Compile doctest binaries during prepare so the backend shard can execute
+    # them from the packed archive without a second cargo invocation.
+    compiled_executables = {target["executable"] for target in inventory["targets"]}
+    inventory["doc_binaries"] = []
+    inventory["doc_tests"] = []
+    for record in cargo_artifacts(artifacts / "doc-inventory/output.log"):
+        if not record.get("profile", {}).get("test") or not record.get("executable"):
+            continue
+        binary = Path(record["executable"])
+        relative = binary.relative_to(ROOT).as_posix()
+        if relative in compiled_executables:
+            continue
+        names = listed_tests(binary)
+        if not names:
+            continue
+        inventory["doc_tests"].extend(names)
+        inventory["doc_binaries"].append(dict(executable=relative, sha256=digest(binary)))
+    if len(inventory["doc_tests"]) != len(set(inventory["doc_tests"])):
+        raise ValueError("duplicate Rustdoc test names")
+    # Backend now runs on a separate runner, so pack every compiled test
+    # binary rather than only ignored acceptance fixtures.
+    paths = {target["executable"] for target in inventory["targets"] if target["tests"]}
     paths.update(inventory["binaries"].values())
+    paths.update(item["executable"] for item in inventory["doc_binaries"])
     inventory["files"] = {path: digest(ROOT / path) for path in sorted(paths)}
     source_paths = {ROOT / FEATURE, ROOT / MANIFEST, ROOT / "crates/teshi-tui-runner/Cargo.lock"}
     source_paths.update((ROOT / "crates/teshi-tui-runner/src").rglob("*.rs"))
@@ -220,7 +273,7 @@ def pin_acceptance_locale(shard):
     terminal shards spawn the TUI; backend unit tests pin their own locale and
     a process-wide override would take precedence over it.
     """
-    if shard in ("terminal-a", "terminal-b"):
+    if is_terminal_shard(shard):
         os.environ["TESHI_LOCALE"] = "en"
 
 
@@ -271,15 +324,20 @@ def execute(inventory, shard, artifacts):
                 execution["errors"].append(str(error))
             write(artifacts / "execution.json", execution)
         if shard == "backend":
-            location = artifacts / "doctests"
-            code = command_runner.run(["cargo", "test", "--manifest-path", MANIFEST, "--locked", "--doc", "--", "--test-threads=1"],
-                                      location, "doctests", 300, serial_libtest=True)
-            execution["doctests"] = read(location / "timings.json")["tests"]
+            observations = []
+            for index, item in enumerate(inventory.get("doc_binaries") or ()):
+                binary = ROOT / item["executable"]
+                if digest(binary) != item["sha256"]:
+                    raise ValueError(f"doctest executable changed: {item['executable']}")
+                location = artifacts / "doctests" / f"bin-{index}"
+                code = command_runner.run([str(binary), "--test-threads=1"], location, f"doc:{index}", 300, serial_libtest=True)
+                observations.extend(read(location / "timings.json")["tests"])
+                if code:
+                    execution["errors"].append(f"Rustdoc tests failed with {code}")
+            execution["doctests"] = observations
             target = dict(id="doc:teshi-tui-runner", tests=[dict(name=name, ignored=False) for name in inventory["doc_tests"]])
             try:
                 assert_observed(target, execution["doctests"], "backend")
-                if code:
-                    raise ValueError("Rustdoc tests failed")
             except ValueError as error:
                 execution["errors"].append(str(error))
         if execution["errors"]:
@@ -384,7 +442,7 @@ def unpack(inventory, archive_path):
 
 def gate(inventory, evidence):
     assert_identity(inventory)
-    for shard in ("backend", "directory", "terminal-a", "terminal-b"):
+    for shard in required_shards():
         execution = read(evidence / shard / "execution.json")
         if execution.get("shard") != shard or execution.get("status") != "passed":
             raise ValueError(f"{shard} did not pass")
@@ -413,6 +471,6 @@ def gate(inventory, evidence):
     return dict(status="passed", **identity(),
         compiled_test_cases=sum(len(target["tests"]) for target in inventory["targets"]),
         required_acceptance_tests=sum(test["ignored"] and not is_manual(target, test["name"]) for target in inventory["targets"] for test in target["tests"]),
-        manual_acceptance=deferred_tests(inventory, "terminal-a") + deferred_tests(inventory, "terminal-b"),
+        manual_acceptance=[item for shard in terminal_shard_names() for item in deferred_tests(inventory, shard)],
         directory_examples=sum(len(case["variants"]) for case in inventory["directory_plan"]),
         directory_steps=sum(len(variant["steps"]) for case in inventory["directory_plan"] for variant in case["variants"]))
