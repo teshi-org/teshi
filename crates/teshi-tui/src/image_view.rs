@@ -481,19 +481,32 @@ impl ScreenshotPanel {
             .collect()
     }
 
+    /// Whether pending pixel tiles still need prompt 4ms loop iterations.
+    pub fn has_pending_tiles(&self) -> bool {
+        self.visible && self.rendered.as_ref().is_some_and(Rendered::is_drawing)
+    }
+
+    /// Whether a background viewport decode is currently running.
+    pub fn has_pending_loading(&self) -> bool {
+        self.visible && self.loading
+    }
+
     /// Whether a background result or pending pixel tiles still need event
     /// loop iterations, so the loop should not idle between them.
+    #[allow(dead_code)]
     pub fn is_busy(&self) -> bool {
-        self.visible && (self.loading || self.rendered.as_ref().is_some_and(Rendered::is_drawing))
+        self.has_pending_loading() || self.has_pending_tiles()
     }
 
     /// Publishes only the current request's completion, without waiting for it.
-    pub fn poll(&mut self) {
+    ///
+    /// Returns `true` when the displayed screenshot state changed.
+    pub fn poll(&mut self) -> bool {
         let Some((generation, result)) = self.worker.as_ref().and_then(Worker::poll) else {
-            return;
+            return false;
         };
         if generation != self.generation || !self.visible {
-            return;
+            return false;
         }
         self.loading = false;
         match result {
@@ -510,6 +523,7 @@ impl ScreenshotPanel {
             }
             Err(error) => self.error = Some(error),
         }
+        true
     }
 
     /// Erases stale terminal pixels when closing, replacing, or resizing a capture.

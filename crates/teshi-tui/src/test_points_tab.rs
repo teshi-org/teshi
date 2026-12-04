@@ -278,11 +278,14 @@ pub struct RequirementExcerpt {
 }
 
 /// 2D sparse character + style + 4-bit junction canvas modeled after `icode`'s diagram canvas.
+///
+/// Wide-character continuation cells store `'\0'` so the grid stays a single
+/// contiguous `Vec<char>` with zero per-cell heap allocations.
 #[derive(Debug, Clone)]
 pub struct TpCanvas {
     pub width: usize,
     pub height: usize,
-    chars: Vec<String>,
+    chars: Vec<char>,
     styles: Vec<Style>,
     dirs: Vec<u8>,
     rounded: Vec<bool>,
@@ -294,7 +297,7 @@ impl TpCanvas {
         Self {
             width,
             height,
-            chars: vec![" ".to_string(); len],
+            chars: vec![' '; len],
             styles: vec![Style::default().fg(theme::FG).bg(default_bg); len],
             dirs: vec![0; len],
             rounded: vec![false; len],
@@ -312,7 +315,7 @@ impl TpCanvas {
     /// Put a single ASCII / 1-column character at `(x, y)` without touching `dirs`.
     pub fn put_char(&mut self, x: usize, y: usize, ch: char, style: Style) {
         if let Some(i) = self.idx(x, y) {
-            self.chars[i] = ch.to_string();
+            self.chars[i] = ch;
             self.styles[i] = style;
             self.dirs[i] = 0;
         }
@@ -323,12 +326,12 @@ impl TpCanvas {
         if let Some(i) = self.idx(x, y) {
             self.dirs[i] |= mask;
             self.rounded[i] |= rounded;
-            self.chars[i] = junction_char(self.dirs[i], self.rounded[i]).to_string();
+            self.chars[i] = junction_char(self.dirs[i], self.rounded[i]);
             self.styles[i] = style;
         }
     }
 
-    /// Place display text starting at `(x, y)` with wide-character continuation cells (`""`).
+    /// Place display text starting at `(x, y)` with wide-character continuation cells (`'\0'`).
     /// Clips strictly to `[x, max_x)`.
     pub fn put_text(&mut self, x: usize, y: usize, text: &str, max_x: usize, style: Style) {
         if y >= self.height {
@@ -337,7 +340,7 @@ impl TpCanvas {
         let limit = max_x.min(self.width);
         let mut col = x;
         for ch in text.chars() {
-            if ch == '\n' || ch == '\r' || ch == '\t' {
+            if ch == '\n' || ch == '\r' || ch == '\t' || ch == '\0' {
                 continue;
             }
             let w = ch.width().unwrap_or(0);
@@ -348,14 +351,14 @@ impl TpCanvas {
                 break;
             }
             if let Some(i) = self.idx(col, y) {
-                self.chars[i] = ch.to_string();
+                self.chars[i] = ch;
                 self.styles[i] = style;
                 self.dirs[i] = 0;
             }
             if w == 2
                 && let Some(cont) = self.idx(col + 1, y)
             {
-                self.chars[cont].clear();
+                self.chars[cont] = '\0';
                 self.styles[cont] = style;
                 self.dirs[cont] = 0;
             }
@@ -398,7 +401,7 @@ impl TpCanvas {
         for ry in y..y + h {
             for rx in x..x + w {
                 if let Some(i) = self.idx(rx, ry) {
-                    self.chars[i] = " ".to_string();
+                    self.chars[i] = ' ';
                     self.styles[i] = fill_style;
                     self.dirs[i] = 0;
                 }
@@ -546,20 +549,20 @@ impl TpCanvas {
             let mut cur_style: Option<Style> = None;
             let mut cur_text = String::new();
 
-            let push_cell = |spans: &mut Vec<Span<'static>>,
+            let push_char = |spans: &mut Vec<Span<'static>>,
                              cur_style: &mut Option<Style>,
                              cur_text: &mut String,
-                             text: &str,
+                             ch: char,
                              style: Style| {
                 if let Some(prev) = *cur_style {
                     if prev == style {
-                        cur_text.push_str(text);
+                        cur_text.push(ch);
                         return;
                     }
                     spans.push(Span::styled(std::mem::take(cur_text), prev));
                 }
                 *cur_style = Some(style);
-                cur_text.push_str(text);
+                cur_text.push(ch);
             };
 
             let end_x = sx + w;
@@ -567,36 +570,41 @@ impl TpCanvas {
             while cx < end_x {
                 if cx >= self.width {
                     let pad = end_x - cx;
-                    push_cell(
-                        &mut spans,
-                        &mut cur_style,
-                        &mut cur_text,
-                        &" ".repeat(pad),
-                        bg_fill,
-                    );
+                    if let Some(prev) = cur_style {
+                        if prev == bg_fill {
+                            cur_text.extend(std::iter::repeat_n(' ', pad));
+                        } else {
+                            spans.push(Span::styled(std::mem::take(&mut cur_text), prev));
+                            cur_style = Some(bg_fill);
+                            cur_text.extend(std::iter::repeat_n(' ', pad));
+                        }
+                    } else {
+                        cur_style = Some(bg_fill);
+                        cur_text.extend(std::iter::repeat_n(' ', pad));
+                    }
                     break;
                 }
                 let idx = row_base + cx;
-                let cell = &self.chars[idx];
+                let cell = self.chars[idx];
                 let mut cell_style = self.styles[idx];
                 if cell_style.bg.is_none() {
                     cell_style = cell_style.bg(default_bg);
                 }
 
-                if cell.is_empty() {
+                if cell == '\0' {
                     // Split wide char entering at the left viewport boundary: paint space.
-                    push_cell(&mut spans, &mut cur_style, &mut cur_text, " ", cell_style);
+                    push_char(&mut spans, &mut cur_style, &mut cur_text, ' ', cell_style);
                     cx += 1;
                     continue;
                 }
-                let cell_w = cell.width();
+                let cell_w = cell.width().unwrap_or(1);
                 if cell_w == 2 && cx + 2 > end_x {
                     // Wide char does not fit at the right viewport boundary: replace with space.
-                    push_cell(&mut spans, &mut cur_style, &mut cur_text, " ", bg_fill);
+                    push_char(&mut spans, &mut cur_style, &mut cur_text, ' ', bg_fill);
                     cx += 1;
                     continue;
                 }
-                push_cell(&mut spans, &mut cur_style, &mut cur_text, cell, cell_style);
+                push_char(&mut spans, &mut cur_style, &mut cur_text, cell, cell_style);
                 cx += cell_w.max(1);
             }
 
@@ -723,6 +731,10 @@ pub struct TestPointsUiState {
     pub last_click: Option<(String, Instant)>,
     undo_stack: Vec<Vec<TestPoint>>,
     redo_stack: Vec<Vec<TestPoint>>,
+    exec_statuses_key: Option<u64>,
+    layout_key: Option<u64>,
+    layout_version: u64,
+    cached_canvas: Option<(u64, TpCanvas)>,
 }
 
 impl Default for TestPointsUiState {
@@ -768,6 +780,10 @@ impl TestPointsUiState {
             last_click: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            exec_statuses_key: None,
+            layout_key: None,
+            layout_version: 0,
+            cached_canvas: None,
         }
     }
 
@@ -786,6 +802,46 @@ impl TestPointsUiState {
         runner_active: bool,
         artifacts: Option<&AuthoringArtifacts>,
     ) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        runner_active.hash(&mut hasher);
+        project.features.len().hash(&mut hasher);
+        for feature in &project.features {
+            feature.file_path.hash(&mut hasher);
+            let count = feature.scenario_count();
+            count.hash(&mut hasher);
+            for si in 0..count {
+                if let Some(sc) = feature.scenario_at(si) {
+                    sc.tags.hash(&mut hasher);
+                }
+            }
+        }
+        // Order-independent hash of `case_status`.
+        let mut status_xor = 0u64;
+        for (pair, st) in case_status {
+            let mut eh = DefaultHasher::new();
+            pair.hash(&mut eh);
+            std::mem::discriminant(st).hash(&mut eh);
+            status_xor ^= eh.finish();
+        }
+        case_status.len().hash(&mut hasher);
+        status_xor.hash(&mut hasher);
+        if let Some(a) = artifacts {
+            a.test_points.test_points.len().hash(&mut hasher);
+            for tp in &a.test_points.test_points {
+                tp.id.hash(&mut hasher);
+                tp.scenario_refs.len().hash(&mut hasher);
+            }
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if self.exec_statuses_key == Some(key) {
+            return;
+        }
+        self.exec_statuses_key = Some(key);
         let mut linked_cases: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (fi, feature) in project.features.iter().enumerate() {
             for si in 0..feature.scenario_count() {
@@ -859,10 +915,66 @@ impl TestPointsUiState {
         artifacts: Option<&AuthoringArtifacts>,
         root_label: &str,
     ) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
         let all_points = artifacts
             .map(|a| a.test_points.test_points.as_slice())
             .unwrap_or(&[]);
         let documents = artifacts.map(|a| a.documents.as_slice()).unwrap_or(&[]);
+
+        let mut hasher = DefaultHasher::new();
+        root_label.hash(&mut hasher);
+        std::mem::discriminant(&self.review_filter).hash(&mut hasher);
+        self.fe_filter.hash(&mut hasher);
+        self.selected_node_id.hash(&mut hasher);
+        self.selected_test_point_id.hash(&mut hasher);
+        std::mem::discriminant(&self.detail_field).hash(&mut hasher);
+        self.editing.hash(&mut hasher);
+        self.field_dirty.hash(&mut hasher);
+        let mut collapsed_xor = 0u64;
+        for dir in &self.collapsed_dirs {
+            let mut dh = DefaultHasher::new();
+            dir.hash(&mut dh);
+            collapsed_xor ^= dh.finish();
+        }
+        self.collapsed_dirs.len().hash(&mut hasher);
+        collapsed_xor.hash(&mut hasher);
+        let mut exec_xor = 0u64;
+        for (id, st) in &self.exec_statuses {
+            let mut eh = DefaultHasher::new();
+            id.hash(&mut eh);
+            std::mem::discriminant(st).hash(&mut eh);
+            exec_xor ^= eh.finish();
+        }
+        self.exec_statuses.len().hash(&mut hasher);
+        exec_xor.hash(&mut hasher);
+        all_points.len().hash(&mut hasher);
+        for tp in all_points {
+            tp.id.hash(&mut hasher);
+            tp.title.hash(&mut hasher);
+            tp.objective.hash(&mut hasher);
+            tp.preconditions.hash(&mut hasher);
+            tp.expected_outcomes.hash(&mut hasher);
+            tp.hierarchy_path.segments().hash(&mut hasher);
+            std::mem::discriminant(&tp.review_state).hash(&mut hasher);
+            tp.requirement_links.len().hash(&mut hasher);
+            for link in &tp.requirement_links {
+                link.document_id.hash(&mut hasher);
+            }
+            tp.scenario_refs.len().hash(&mut hasher);
+        }
+        documents.len().hash(&mut hasher);
+        for doc in documents {
+            doc.meta.id.hash(&mut hasher);
+            doc.meta.title.hash(&mut hasher);
+        }
+        let key = hasher.finish();
+        if self.layout_key == Some(key) {
+            return;
+        }
+        self.layout_key = Some(key);
+        self.layout_version = self.layout_version.wrapping_add(1);
         self.fe_rows = build_fe_rows(all_points, &self.exec_statuses, documents);
         if let Some(selected) = self.fe_filter.as_deref()
             && !self
@@ -1119,6 +1231,7 @@ impl TestPointsUiState {
                 HighlightCategory::GrayedOut
             };
         }
+        self.layout_version = self.layout_version.wrapping_add(1);
     }
 
     pub fn selected_node(&self) -> Option<&PlacedTpNode> {
@@ -1272,6 +1385,36 @@ impl TestPointsUiState {
         let max_sy = self.canvas_height.saturating_sub(vp_h) as i32;
         self.canvas_scroll_x = (self.canvas_scroll_x as i32 + dx).clamp(0, max_sx) as u16;
         self.canvas_scroll_y = (self.canvas_scroll_y as i32 + dy).clamp(0, max_sy) as u16;
+    }
+
+    /// Returns a cached [`TpCanvas`], rebuilding only when layout, hover, inline edit, or background changes.
+    pub fn build_canvas_cached(&mut self, default_bg: Color) -> &TpCanvas {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.layout_version.hash(&mut hasher);
+        self.canvas_width.hash(&mut hasher);
+        self.canvas_height.hash(&mut hasher);
+        self.hovered_node_id.hash(&mut hasher);
+        if let Some(edit) = &self.inline_edit {
+            1u8.hash(&mut hasher);
+            edit.node_id.hash(&mut hasher);
+            edit.buffer.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        format!("{default_bg:?}").hash(&mut hasher);
+        let key = hasher.finish();
+        let miss = self
+            .cached_canvas
+            .as_ref()
+            .is_none_or(|(cached_key, _)| *cached_key != key);
+        if miss {
+            let canvas = self.build_canvas(default_bg);
+            self.cached_canvas = Some((key, canvas));
+        }
+        &self.cached_canvas.as_ref().expect("canvas cached").1
     }
 
     /// Render the current layout and connectors onto a `TpCanvas`.
@@ -2151,14 +2294,18 @@ pub fn build_fe_rows(
         }
     }
 
+    let doc_titles: HashMap<&str, &str> = documents
+        .iter()
+        .map(|d| (d.meta.id.as_str(), d.meta.title.as_str()))
+        .collect();
     let mut rows: Vec<FeRow> = groups
         .into_iter()
         .map(|(document_id, counts)| {
-            let title = documents
-                .iter()
-                .find(|d| d.meta.id == document_id)
-                .map(|d| d.meta.title.clone())
+            let title = doc_titles
+                .get(document_id)
+                .copied()
                 .filter(|title| !title.is_empty())
+                .map(str::to_string)
                 .unwrap_or_else(|| document_id.to_string());
             FeRow {
                 document_id: Some(document_id.to_string()),
@@ -2167,12 +2314,7 @@ pub fn build_fe_rows(
             }
         })
         .collect();
-    rows.sort_by(|a, b| {
-        a.title
-            .to_lowercase()
-            .cmp(&b.title.to_lowercase())
-            .then_with(|| a.document_id.cmp(&b.document_id))
-    });
+    rows.sort_by_cached_key(|row| (row.title.to_lowercase(), row.document_id.clone()));
 
     let mut out = Vec::with_capacity(rows.len() + 1);
     out.push(FeRow {

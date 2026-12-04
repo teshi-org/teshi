@@ -162,7 +162,9 @@ fn dir_exists(path: &Path) -> bool {
     dunce::canonicalize(path).is_ok_and(|canonical| canonical.is_dir())
 }
 
-pub(crate) fn comparable_path(path: &Path) -> PathBuf {
+/// Returns the canonical comparison key used by [`path_matches`].
+#[must_use]
+pub fn comparable_path(path: &Path) -> PathBuf {
     if path.as_os_str().is_empty() {
         return PathBuf::new();
     }

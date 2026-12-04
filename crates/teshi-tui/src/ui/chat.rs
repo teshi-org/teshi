@@ -114,16 +114,43 @@ type CachedActivity = (
         Option<teshi_agent::backend::ToolActivityInfo>,
     )>,
     bool,
+    bool,
     String,
     ChatProjection,
 );
 
+struct CachedMessageEntry {
+    message: AiChatMessage,
+    expanded: bool,
+    show_reasoning: bool,
+    completed: bool,
+    projection: ChatProjection,
+}
+
+struct CachedPartial {
+    selected_agent: usize,
+    width: usize,
+    len: usize,
+    hash: u64,
+    waiting: bool,
+    projection: ChatProjection,
+}
+
 /// Cached immutable message layouts, shared by drawing and pointer projection.
 #[derive(Default)]
 pub(crate) struct ChatLayoutCache {
-    context: (usize, usize, bool, u64, Vec<usize>),
+    context: (
+        usize,
+        usize,
+        bool,
+        bool,
+        Option<(u16, u16)>,
+        std::path::PathBuf,
+    ),
     activities: std::collections::HashMap<usize, CachedActivity>,
-    entries: std::collections::HashMap<usize, (AiChatMessage, ChatProjection)>,
+    entries: std::collections::HashMap<usize, CachedMessageEntry>,
+    partial: Option<CachedPartial>,
+    full: Option<(u64, std::rc::Rc<ChatProjection>)>,
 }
 
 fn line_text(line: &Line<'_>) -> String {
@@ -148,15 +175,13 @@ fn plain_markdown_text(text: &str) -> String {
         .join("\n")
 }
 
-fn find_char_text(haystack: &[char], needle: &str, from: usize) -> Option<(usize, usize)> {
-    let needle: Vec<char> = needle.chars().collect();
+fn find_char_slice(haystack: &[char], needle: &[char], from: usize) -> Option<(usize, usize)> {
     if needle.is_empty() || from > haystack.len() || needle.len() > haystack.len() {
         return None;
     }
     let last = haystack.len().saturating_sub(needle.len());
     (from..=last).find_map(|start| {
-        (haystack[start..start + needle.len()] == needle[..])
-            .then_some((start, start + needle.len()))
+        (haystack[start..start + needle.len()] == *needle).then_some((start, start + needle.len()))
     })
 }
 
@@ -167,7 +192,7 @@ fn find_display_source(
     display_start: usize,
 ) -> Option<(usize, usize, usize)> {
     let display_chars: Vec<char> = display_text.chars().collect();
-    if let Some((start, end)) = find_char_text(block_text, display_text, source_cursor) {
+    if let Some((start, end)) = find_char_slice(block_text, &display_chars, source_cursor) {
         return Some((start, end, display_start));
     }
     let has_display_prefix = display_chars
@@ -186,9 +211,21 @@ fn find_display_source(
     if !has_display_prefix {
         return None;
     }
-    for prefix in 1..display_chars.len() {
-        let candidate: String = display_chars[prefix..].iter().collect();
-        if let Some((start, end)) = find_char_text(block_text, &candidate, source_cursor) {
+    // Fast path: strip leading whitespace directly (e.g. code-block indentation).
+    if let Some(ws_end) = display_chars.iter().position(|ch| !ch.is_whitespace())
+        && ws_end > 0
+        && let Some((start, end)) =
+            find_char_slice(block_text, &display_chars[ws_end..], source_cursor)
+    {
+        return Some((start, end, display_start + ws_end));
+    }
+    // Status badges and icon prefixes are short; bounding the scan prevents
+    // quadratic blowups on wrapped/realigned rows that do not match verbatim.
+    let max_prefix = display_chars.len().min(24);
+    for prefix in 1..max_prefix {
+        if let Some((start, end)) =
+            find_char_slice(block_text, &display_chars[prefix..], source_cursor)
+        {
             return Some((start, end, display_start + prefix));
         }
     }
@@ -347,7 +384,10 @@ fn append_selectable_chunk(
         } else {
             (0, full_text.as_str())
         };
-        let candidate = selectable.trim_end_matches(' ');
+        let candidate = selectable
+            .trim_end_matches(' ')
+            .trim_end_matches(STREAM_CURSOR)
+            .trim_end_matches(' ');
         let source = find_display_source(&source_chars, candidate, source_cursor, display_start)
             .map(|(start, end, display_start)| ChatSourceRange {
                 block: block_key,
@@ -1148,7 +1188,8 @@ fn render_chat_toolbar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
-    let dir_width = composer_dir_badge_width(app, area);
+    let dir_badge = composer_dir_badge_for_area(app, area);
+    let dir_width = dir_badge.as_ref().map_or(0, |(_, width)| *width);
     let controls_width = area
         .width
         .saturating_sub(if dir_width > 0 { dir_width + 1 } else { 0 });
@@ -1158,8 +1199,8 @@ fn render_chat_toolbar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     } else {
         render_native_controls(frame, app, controls);
     }
-    if dir_width > 0 {
-        render_composer_dir_badge(frame, app, area);
+    if let Some((label, width)) = dir_badge {
+        render_composer_dir_badge(frame, app, area, label, width);
     }
 }
 
@@ -1612,9 +1653,145 @@ fn build_chat_lines(
 ) -> Vec<Line<'static>> {
     build_chat_projection(app, width, view_height, placement)
         .lines
-        .into_iter()
+        .iter()
         .map(|line| line.line.clone())
         .collect()
+}
+
+fn hash_str_sample(text: &str, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    let bytes = text.as_bytes();
+    bytes.len().hash(hasher);
+    if bytes.len() <= 96 {
+        bytes.hash(hasher);
+    } else {
+        bytes[..32].hash(hasher);
+        let mid = bytes.len() / 2;
+        bytes[mid - 16..mid + 16].hash(hasher);
+        bytes[bytes.len() - 32..].hash(hasher);
+    }
+}
+
+fn full_projection_key(
+    app: &App,
+    width: usize,
+    view_height: usize,
+    placement: ChatPlacement,
+) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    if app.has_agent_change_prompt() || app.has_acp_permission_prompt() {
+        return None;
+    }
+    let agent = app.agent();
+    let messages = agent.messages();
+    let mut hasher = DefaultHasher::new();
+    app.selected_agent.hash(&mut hasher);
+    width.hash(&mut hasher);
+    view_height.hash(&mut hasher);
+    std::mem::discriminant(&placement).hash(&mut hasher);
+    agent.selection_warning().hash(&mut hasher);
+    if messages.is_empty() {
+        agent.backend.is_connected().hash(&mut hasher);
+        agent.backend_selected.hash(&mut hasher);
+        std::mem::discriminant(&agent.backend_kind()).hash(&mut hasher);
+        crate::llm::is_configured().hash(&mut hasher);
+    }
+    std::mem::discriminant(&agent.status).hash(&mut hasher);
+    agent.activity_details_expanded.hash(&mut hasher);
+    agent.chat.revision.hash(&mut hasher);
+    agent.task_interrupted().hash(&mut hasher);
+    agent.last_finish_reason.hash(&mut hasher);
+    agent.turn_cancelled().hash(&mut hasher);
+    agent.tool_status.hash(&mut hasher);
+    app.inline_images.has_pixels().hash(&mut hasher);
+    app.inline_images.font_size().hash(&mut hasher);
+    app.project.root_dir.hash(&mut hasher);
+    agent.completed_answers.len().hash(&mut hasher);
+    for idx in &agent.completed_answers {
+        idx.hash(&mut hasher);
+    }
+    messages.len().hash(&mut hasher);
+    let mut has_animated_tool = false;
+    let mut has_live_thought = false;
+    let active_status = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval);
+    let last_user = messages
+        .iter()
+        .rposition(|message| message.role == AiRole::User);
+    for (idx, msg) in messages.iter().enumerate() {
+        std::mem::discriminant(&msg.role).hash(&mut hasher);
+        hash_str_sample(&msg.content, &mut hasher);
+        msg.source.hash(&mut hasher);
+        msg.tool_call_id.hash(&mut hasher);
+        if let Some(rc) = &msg.reasoning_content {
+            1u8.hash(&mut hasher);
+            hash_str_sample(rc, &mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        if let Some(calls) = &msg.tool_calls {
+            calls.len().hash(&mut hasher);
+            for call in calls {
+                call.id.hash(&mut hasher);
+                call.name.hash(&mut hasher);
+                call.arguments.len().hash(&mut hasher);
+            }
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        if let Some(activity) = &msg.activity {
+            1u8.hash(&mut hasher);
+            activity.kind.hash(&mut hasher);
+            activity.locations.len().hash(&mut hasher);
+            activity.input.is_some().hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        if active_status
+            && msg.source.as_deref() == Some("acp_activity")
+            && msg.reasoning_content.as_deref() == Some("in_progress")
+            && last_user.is_none_or(|lu| lu < idx + 1)
+        {
+            has_animated_tool = true;
+        }
+        if agent.status == AiStatus::Waiting
+            && msg.source.as_deref() == Some("acp_reasoning")
+            && idx + 1 == messages.len()
+        {
+            has_live_thought = true;
+        }
+    }
+    let partial = agent.partial_response();
+    hash_str_sample(partial, &mut hasher);
+    let partial_reasoning = agent.backend.partial_reasoning();
+    hash_str_sample(partial_reasoning, &mut hasher);
+    if has_animated_tool {
+        tool_spinner_frame().hash(&mut hasher);
+    }
+    if has_live_thought || !partial_reasoning.is_empty() {
+        frame_index(120, 520).hash(&mut hasher);
+    }
+    if agent.status == AiStatus::Waiting
+        && partial.is_empty()
+        && !has_live_thought
+        && !has_animated_tool
+    {
+        let show_waiting = agent
+            .tool_status
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty() && t != "Teshi is thinking...")
+            || agent
+                .chat
+                .last_activity
+                .is_some_and(|time| time.elapsed() >= std::time::Duration::from_millis(350));
+        show_waiting.hash(&mut hasher);
+        if show_waiting {
+            thinking_pulse_frame().hash(&mut hasher);
+        }
+    }
+    Some(hasher.finish())
 }
 
 fn build_chat_projection(
@@ -1622,7 +1799,21 @@ fn build_chat_projection(
     width: usize,
     view_height: usize,
     placement: ChatPlacement,
-) -> ChatProjection {
+) -> std::rc::Rc<ChatProjection> {
+    let full_key = full_projection_key(app, width, view_height, placement);
+    if let Some(key) = full_key {
+        let mut cache = app.chat_layout_cache.borrow_mut();
+        let msg_len = app.agent().messages().len();
+        if cache.entries.len() > msg_len || cache.activities.len() > msg_len {
+            cache.entries.retain(|index, _| *index < msg_len);
+            cache.activities.retain(|index, _| *index < msg_len);
+        }
+        if let Some((cached_key, cached_proj)) = &cache.full
+            && *cached_key == key
+        {
+            return std::rc::Rc::clone(cached_proj);
+        }
+    }
     let mut out: Vec<std::rc::Rc<ChatProjectedLine>> = Vec::new();
     let mut blocks = Vec::new();
     let agent = app.agent();
@@ -1686,12 +1877,14 @@ fn build_chat_projection(
         app.selected_agent,
         width,
         agent.activity_details_expanded,
-        agent.chat.revision,
-        completed.clone(),
+        app.inline_images.has_pixels(),
+        app.inline_images.font_size(),
+        app.project.root_dir.clone(),
     );
     if cache.context != context {
         cache.entries.clear();
         cache.activities.clear();
+        cache.partial = None;
         cache.context = context;
     }
     cache.entries.retain(|index, _| *index < messages.len());
@@ -1773,10 +1966,18 @@ fn build_chat_projection(
                 && group
                     .iter()
                     .any(|message| message.reasoning_content.as_deref() == Some("in_progress"));
+            let group_expanded =
+                agent.activity_details_expanded || agent.chat.groups.contains(&message_index);
             let animation = if animated { tool_spinner_frame() } else { "" };
-            if let Some((previous, previous_active, previous_animation, projection)) =
-                cache.activities.get(&message_index)
+            if let Some((
+                previous,
+                previous_active,
+                previous_expanded,
+                previous_animation,
+                projection,
+            )) = cache.activities.get(&message_index)
                 && *previous_active == active
+                && *previous_expanded == group_expanded
                 && previous_animation == animation
                 && previous.len() == group.len()
                 && previous
@@ -1796,13 +1997,7 @@ fn build_chat_projection(
             let line_start = out.len();
             let block_start = blocks.len();
             let mut chunk = Vec::new();
-            push_activity_group(
-                &mut chunk,
-                &group,
-                width,
-                agent.activity_details_expanded || agent.chat.groups.contains(&message_index),
-                active,
-            );
+            push_activity_group(&mut chunk, &group, width, group_expanded, active);
             let source = group
                 .iter()
                 .map(|message| plain_markdown_text(&message.content))
@@ -1837,6 +2032,7 @@ fn build_chat_projection(
                         })
                         .collect(),
                     active,
+                    group_expanded,
                     animation.to_owned(),
                     ChatProjection {
                         lines: out[line_start..].to_vec(),
@@ -1851,19 +2047,25 @@ fn build_chat_projection(
         let live_thought = agent.status == AiStatus::Waiting
             && msg.source.as_deref() == Some("acp_reasoning")
             && message_index + 1 == messages.len();
-        let cacheable = folded_answer != Some(message_index)
-            && !live_thought
-            && msg.tool_calls.as_ref().is_none_or(|calls| calls.is_empty());
+        let entry_expanded =
+            agent.activity_details_expanded || agent.chat.thoughts.contains(&message_index);
+        let entry_show_reasoning = folded_answer != Some(message_index);
+        let entry_completed = completed.contains(&message_index);
+        let cacheable =
+            !live_thought && msg.tool_calls.as_ref().is_none_or(|calls| calls.is_empty());
         if cacheable
-            && let Some((previous, projection)) = cache.entries.get(&message_index)
-            && previous.role == msg.role
-            && previous.content == msg.content
-            && previous.source == msg.source
-            && previous.reasoning_content == msg.reasoning_content
-            && previous.tool_call_id == msg.tool_call_id
+            && let Some(cached) = cache.entries.get(&message_index)
+            && cached.expanded == entry_expanded
+            && cached.show_reasoning == entry_show_reasoning
+            && cached.completed == entry_completed
+            && cached.message.role == msg.role
+            && cached.message.content == msg.content
+            && cached.message.source == msg.source
+            && cached.message.reasoning_content == msg.reasoning_content
+            && cached.message.tool_call_id == msg.tool_call_id
         {
-            out.extend(projection.lines.iter().cloned());
-            blocks.extend(projection.blocks.iter().cloned());
+            out.extend(cached.projection.lines.iter().cloned());
+            blocks.extend(cached.projection.blocks.iter().cloned());
             message_index += 1;
             continue;
         }
@@ -1881,21 +2083,19 @@ fn build_chat_projection(
                 msg,
                 width,
                 MessageDisplay {
-                    expanded: agent.activity_details_expanded
-                        || agent.chat.thoughts.contains(&message_index),
-                    show_reasoning: folded_answer != Some(message_index),
+                    expanded: entry_expanded,
+                    show_reasoning: entry_show_reasoning,
                     live: live_thought,
-                    completed: completed.contains(&message_index),
+                    completed: entry_completed,
                 },
             ),
         };
-        append_selectable_chunk(
-            &mut out,
-            &mut blocks,
-            chunk,
-            message_index,
-            block_text_for_message(msg, &app.project.root_dir),
-        );
+        let block_text = if live_thought && !entry_expanded {
+            String::new()
+        } else {
+            block_text_for_message(msg, &app.project.root_dir)
+        };
+        append_selectable_chunk(&mut out, &mut blocks, chunk, message_index, block_text);
         for (row, block_index) in copy_rows {
             if let Some(line) = out.get_mut(line_start + row) {
                 std::rc::Rc::make_mut(line).action = Some(crate::keymap::Action::AiCopyCodeBlock {
@@ -1907,7 +2107,7 @@ fn build_chat_projection(
         if msg.role == AiRole::User {
             append_message_images(&mut out, app, &msg.content, width);
         }
-        if folded_answer != Some(message_index)
+        if entry_show_reasoning
             && (msg.source.as_deref() == Some("acp_reasoning")
                 || msg
                     .reasoning_content
@@ -1923,13 +2123,16 @@ fn build_chat_projection(
         if cacheable {
             cache.entries.insert(
                 message_index,
-                (
-                    msg.clone(),
-                    ChatProjection {
+                CachedMessageEntry {
+                    message: msg.clone(),
+                    expanded: entry_expanded,
+                    show_reasoning: entry_show_reasoning,
+                    completed: entry_completed,
+                    projection: ChatProjection {
                         lines: out[line_start..].to_vec(),
                         blocks: blocks[block_start..].to_vec(),
                     },
-                ),
+                },
             );
         } else {
             cache.entries.remove(&message_index);
@@ -1962,37 +2165,64 @@ fn build_chat_projection(
     }
 
     if !agent.partial_response().is_empty() {
-        let mut body = vec![role_header(
-            AiRole::Assistant,
-            Some("agent_progress"),
-            false,
-        )];
-        body.extend(render_markdown_width(
-            agent.partial_response(),
-            rail_body_width(width),
-        ));
-        // The blinking cursor marks an actively running turn. A finished turn
-        // must never leave it at the end of the transcript.
-        if agent.status == AiStatus::Waiting {
-            let cursor = Span::styled(
-                STREAM_CURSOR,
-                fg(theme::ACCENT).add_modifier(Modifier::SLOW_BLINK),
-            );
-            match body.last_mut() {
-                Some(last) => last.spans.push(cursor),
-                None => body.push(Line::from(cursor)),
+        let partial = agent.partial_response();
+        let partial_hash = fingerprint(partial);
+        let is_waiting = agent.status == AiStatus::Waiting;
+        let hit = cache.partial.as_ref().is_some_and(|cached| {
+            cached.selected_agent == app.selected_agent
+                && cached.width == width
+                && cached.len == partial.len()
+                && cached.hash == partial_hash
+                && cached.waiting == is_waiting
+        });
+        if hit && let Some(cached) = cache.partial.as_ref() {
+            out.extend(cached.projection.lines.iter().cloned());
+            blocks.extend(cached.projection.blocks.iter().cloned());
+        } else {
+            let line_start = out.len();
+            let block_start = blocks.len();
+            let mut body = vec![role_header(
+                AiRole::Assistant,
+                Some("agent_progress"),
+                false,
+            )];
+            body.extend(render_markdown_width(partial, rail_body_width(width)));
+            // The blinking cursor marks an actively running turn. A finished turn
+            // must never leave it at the end of the transcript.
+            if is_waiting {
+                let cursor = Span::styled(
+                    STREAM_CURSOR,
+                    fg(theme::ACCENT).add_modifier(Modifier::SLOW_BLINK),
+                );
+                match body.last_mut() {
+                    Some(last) => last.spans.push(cursor),
+                    None => body.push(Line::from(cursor)),
+                }
             }
+            let mut chunk = Vec::new();
+            push_railed(&mut chunk, body, RailKind::Guide, width);
+            append_selectable_chunk(
+                &mut out,
+                &mut blocks,
+                chunk,
+                usize::MAX,
+                plain_markdown_text(partial),
+            );
+            append_blank(&mut out);
+            cache.partial = Some(CachedPartial {
+                selected_agent: app.selected_agent,
+                width,
+                len: partial.len(),
+                hash: partial_hash,
+                waiting: is_waiting,
+                projection: ChatProjection {
+                    lines: out[line_start..].to_vec(),
+                    blocks: blocks[block_start..].to_vec(),
+                },
+            });
         }
-        let mut chunk = Vec::new();
-        push_railed(&mut chunk, body, RailKind::Guide, width);
-        append_selectable_chunk(
-            &mut out,
-            &mut blocks,
-            chunk,
-            usize::MAX,
-            plain_markdown_text(agent.partial_response()),
-        );
-        append_blank(&mut out);
+    } else {
+        cache.partial = None;
     }
 
     let shows_thought = !agent.backend.partial_reasoning().is_empty()
@@ -2056,7 +2286,9 @@ fn build_chat_projection(
         append_blank(&mut out);
     }
     carry_rail_through_gaps(&mut out);
-    ChatProjection { lines: out, blocks }
+    let projection = std::rc::Rc::new(ChatProjection { lines: out, blocks });
+    cache.full = full_key.map(|key| (key, std::rc::Rc::clone(&projection)));
+    projection
 }
 
 fn active_chat_placement(app: &App) -> Option<ChatPlacement> {
@@ -2432,14 +2664,36 @@ fn push_thinking_state(
         heading.push(' ');
     }
     let mut spans = vec![Span::styled(heading, muted())];
-    let phase = frame_index(120, preview.chars().count().max(1) + 8);
-    for (index, ch) in preview.chars().enumerate() {
-        let style = if live && index <= phase && phase - index < 6 {
-            fg(theme::ACCENT)
-        } else {
-            muted()
-        };
-        spans.push(Span::styled(ch.to_string(), style));
+    if !live {
+        if !preview.is_empty() {
+            spans.push(Span::styled(preview, muted()));
+        }
+    } else {
+        let count = preview.chars().count();
+        let phase = frame_index(120, count.max(1) + 8);
+        let mut run = String::new();
+        let mut run_accent: Option<bool> = None;
+        for (index, ch) in preview.chars().enumerate() {
+            let accent = index <= phase && phase - index < 6;
+            if run_accent.is_some_and(|prev| prev != accent) && !run.is_empty() {
+                let style = if run_accent == Some(true) {
+                    fg(theme::ACCENT)
+                } else {
+                    muted()
+                };
+                spans.push(Span::styled(std::mem::take(&mut run), style));
+            }
+            run_accent = Some(accent);
+            run.push(ch);
+        }
+        if !run.is_empty() {
+            let style = if run_accent == Some(true) {
+                fg(theme::ACCENT)
+            } else {
+                muted()
+            };
+            spans.push(Span::styled(run, style));
+        }
     }
     push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
 }
@@ -2927,16 +3181,15 @@ fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
     }
 }
 
-/// Columns reserved for the right-aligned directory badge, including padding.
-fn composer_dir_badge_width(app: &mut App, area: Rect) -> u16 {
+/// Label and reserved columns for the right-aligned directory badge, computed once per frame.
+fn composer_dir_badge_for_area(app: &mut App, area: Rect) -> Option<(String, u16)> {
     if area.width < 16 {
-        return 0;
+        return None;
     }
     let max_text = area.width.saturating_sub(10).min(area.width / 2);
-    composer_dir_badge_text(app, max_text)
-        .map(|label| (label.width() as u16).min(area.width.saturating_sub(8)))
-        .filter(|width| *width > 0)
-        .unwrap_or(0)
+    let label = composer_dir_badge_text(app, max_text)?;
+    let width = (label.width() as u16).min(area.width.saturating_sub(8));
+    (width > 0).then_some((label, width))
 }
 
 /// Draws the selected conversation's working directory on the right of the
@@ -2945,15 +3198,13 @@ fn composer_dir_badge_width(app: &mut App, area: Rect) -> u16 {
 ///
 /// Clicking opens the lightweight directory picker without replacing the
 /// workspace or existing chat history.
-fn render_composer_dir_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let width = composer_dir_badge_width(app, area);
-    if width == 0 {
-        return;
-    }
-    let max_text = area.width.saturating_sub(10).min(area.width / 2);
-    let Some(label) = composer_dir_badge_text(app, max_text) else {
-        return;
-    };
+fn render_composer_dir_badge(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    label: String,
+    width: u16,
+) {
     let x = area.right().saturating_sub(width).max(area.x);
     let rect = Rect::new(x, area.y, width, 1);
     let mut style = muted();
@@ -3007,7 +3258,13 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
     app.composer_text_width = text_width;
     let chips = paste_chips(app);
     let agent = app.agent();
-    let (rows, cursor) = input_rows_with(&agent.input, agent.input.cursor(), text_width, &chips);
+    let wrapped_layout = input_layout(agent.input.text(), text_width);
+    let (rows, cursor) = input_rows_from_layout(
+        agent.input.text(),
+        agent.input.cursor(),
+        &wrapped_layout,
+        &chips,
+    );
     let scroll = cursor.0.saturating_sub(inner.height - 1);
     // Keep an empty composer blank: no placeholder copy or trigger chips.
     // Focus is still visible via the PRIMARY border and the block caret.
@@ -3017,28 +3274,34 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
             .collect::<Vec<_>>(),
     );
     frame.render_widget(Paragraph::new(display), text_area);
-    if text_width > 0 {
+    if text_width > 0
+        && let Some(selection) = agent.input.selection()
+    {
         let layout = crate::composer::layout(agent.input.text(), text_width);
-        if let Some(selection) = agent.input.selection() {
-            paint_composer_selection(frame, text_area, &layout, selection, scroll);
-        }
+        paint_composer_selection(frame, text_area, &layout, selection, scroll);
     }
     app.chat_input_text_rect = Some((text_area, scroll));
     // Registered after the composer region so a click on a placeholder opens
     // the image instead of only focusing the input.
-    for (rect, path) in attachment_hitboxes(app, text_area, scroll) {
+    for (rect, path) in
+        attachment_hitboxes_with_cells(app, text_area, scroll, &wrapped_layout.cells)
+    {
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect,
             action: crate::keymap::Action::OpenImageViewer(path),
             modal: false,
         });
     }
-    for (rect, number) in paste_hitboxes(app, text_area, scroll) {
-        app.clickable_regions.push(ClickableRegion::ActionButton {
-            rect,
-            action: crate::keymap::Action::OpenPastedText(number),
-            modal: false,
-        });
+    if !chips.is_empty() {
+        for (rect, number) in
+            paste_hitboxes_with_cells(app, text_area, scroll, &wrapped_layout.cells)
+        {
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect,
+                action: crate::keymap::Action::OpenPastedText(number),
+                modal: false,
+            });
+        }
     }
     let agent = app.agent();
     if active && text_width > 0 && app.agent_title_rename.is_none() {
@@ -3182,19 +3445,46 @@ fn paint_block_cursor(frame: &mut Frame<'_>, area: Rect, (x, y): (u16, u16), und
 /// Number of visual (wrapped) rows the input text occupies when rendered in a
 /// widget of the given `width` (in columns).
 fn visual_line_count_for_width(input: &str, width: u16) -> u16 {
-    input_rows(input, input.chars().count(), width)
-        .0
-        .len()
-        .min(usize::from(u16::MAX)) as u16
+    if width == 0 {
+        return 1;
+    }
+    let width = usize::from(width);
+    let mut rows: usize = 1;
+    let mut column: usize = 0;
+    for ch in input.chars() {
+        if ch == '\n' {
+            rows += 1;
+            column = 0;
+            continue;
+        }
+        let cells = if ch == '\t' {
+            4 - (column % 4)
+        } else if ch.is_control() {
+            0
+        } else {
+            ch.width().unwrap_or(0)
+        };
+        if cells == 0 {
+            continue;
+        }
+        if column > 0 && column + cells > width {
+            rows += 1;
+            column = 0;
+        }
+        column += cells;
+    }
+    rows.min(usize::from(u16::MAX)) as u16
 }
 
 /// Use the same cell wrapping for text and cursor, including trailing empty lines.
+#[cfg_attr(not(test), allow(dead_code))]
 fn input_rows(input: &str, cursor: usize, width: u16) -> (Vec<Line<'static>>, (u16, u16)) {
     input_rows_with(input, cursor, width, &[])
 }
 
 /// [`input_rows`], with `chips` — char ranges and the style to paint them —
 /// rendered as styled spans inside their rows.
+#[cfg_attr(not(test), allow(dead_code))]
 fn input_rows_with(
     input: &str,
     cursor: usize,
@@ -3202,12 +3492,24 @@ fn input_rows_with(
     chips: &[(std::ops::Range<usize>, Style)],
 ) -> (Vec<Line<'static>>, (u16, u16)) {
     let layout = input_layout(input, width);
+    input_rows_from_layout(input, cursor, &layout, chips)
+}
+
+fn input_rows_from_layout(
+    input: &str,
+    cursor: usize,
+    layout: &InputLayout,
+    chips: &[(std::ops::Range<usize>, Style)],
+) -> (Vec<Line<'static>>, (u16, u16)) {
     let position = layout
         .cells
         .get(cursor)
         .map_or(layout.end, |&(row, column, _)| (row, column));
     if chips.is_empty() {
-        return (layout.rows.into_iter().map(Line::raw).collect(), position);
+        return (
+            layout.rows.iter().cloned().map(Line::raw).collect(),
+            position,
+        );
     }
     // Wrapped rows hold no newline, and a wrap break never splits a char, so
     // the layout's per-char rows rebuild the same rows as styled runs.
@@ -3332,7 +3634,24 @@ fn input_layout(input: &str, width: u16) -> InputLayout {
 ///
 /// `scroll` is the first visible row. A placeholder that wraps gets one
 /// rectangle per row it touches.
+#[cfg(test)]
 fn attachment_hitboxes(app: &App, text_area: Rect, scroll: u16) -> Vec<(Rect, std::path::PathBuf)> {
+    let cells = input_layout(app.agent().input.text(), text_area.width).cells;
+    attachment_hitboxes_with_cells(app, text_area, scroll, &cells)
+}
+
+#[cfg(test)]
+fn paste_hitboxes(app: &App, text_area: Rect, scroll: u16) -> Vec<(Rect, usize)> {
+    let cells = input_layout(app.agent().input.text(), text_area.width).cells;
+    paste_hitboxes_with_cells(app, text_area, scroll, &cells)
+}
+
+fn attachment_hitboxes_with_cells(
+    app: &App,
+    text_area: Rect,
+    scroll: u16,
+    cells: &[(u16, u16, u16)],
+) -> Vec<(Rect, std::path::PathBuf)> {
     let agent = app.agent();
     let attachments = crate::chat_images::draft_attachments(
         &agent.input,
@@ -3342,7 +3661,6 @@ fn attachment_hitboxes(app: &App, text_area: Rect, scroll: u16) -> Vec<(Rect, st
     if attachments.is_empty() {
         return Vec::new();
     }
-    let cells = input_layout(&agent.input, text_area.width).cells;
     let mut hitboxes = Vec::new();
     for mention in attachments {
         if !mention.path.is_file() {
@@ -3380,14 +3698,18 @@ fn attachment_hitboxes(app: &App, text_area: Rect, scroll: u16) -> Vec<(Rect, st
 ///
 /// `scroll` is the first visible row. A label that wraps gets one rectangle
 /// per row it touches, as an image placeholder does.
-fn paste_hitboxes(app: &App, text_area: Rect, scroll: u16) -> Vec<(Rect, usize)> {
+fn paste_hitboxes_with_cells(
+    app: &App,
+    text_area: Rect,
+    scroll: u16,
+    cells: &[(u16, u16, u16)],
+) -> Vec<(Rect, usize)> {
     let agent = app.agent();
     let text = agent.input.text();
     let labels = crate::chat_pastes::placeholders(text, &agent.input_pastes);
     if labels.is_empty() {
         return Vec::new();
     }
-    let cells = input_layout(text, text_area.width).cells;
     let mut hitboxes = Vec::new();
     for (range, number) in labels {
         let start = text[..range.start].chars().count();

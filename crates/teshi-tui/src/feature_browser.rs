@@ -28,6 +28,12 @@ pub(crate) struct FeatureBrowser {
     path_rows: RefCell<HashMap<std::path::PathBuf, usize>>,
 }
 
+impl FeatureBrowser {
+    pub(crate) fn has_pending_search(&self) -> bool {
+        self.pending_search.is_some()
+    }
+}
+
 struct SearchFile {
     path: String,
     searchable: String,
@@ -78,14 +84,16 @@ impl App {
         }
     }
 
-    pub(crate) fn poll_feature_browser_search(&mut self) {
+    pub(crate) fn poll_feature_browser_search(&mut self) -> bool {
         if self
             .feature_browser
             .pending_search
             .is_some_and(|at| at.elapsed() >= SEARCH_DEBOUNCE)
         {
             self.commit_feature_browser_search();
+            return true;
         }
+        false
     }
 
     pub(crate) fn paste_feature_browser_search(&mut self, text: &str) {

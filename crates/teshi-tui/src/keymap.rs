@@ -101,7 +101,7 @@ pub enum NewChatAnchor {
 pub enum Action {
     /// Open the session Agent selector from the chat configuration row.
     AiOpenAgentSelector,
-    /// Open the workspace management overlay from the chat border button.
+    /// Open the workspace management overlay (`Alt+W`, top-bar chip, `/workspace`).
     WorkspacePanelOpen,
     /// Switch to the next directory of the workspace shown on the composer border.
     WorkspaceNextMember,
@@ -1399,6 +1399,11 @@ impl Action {
         // from any tab or input mode (whenever no modal dialog is open).
         if matches!(event.code, KeyCode::Char('n' | 'N')) && event.modifiers == KeyModifiers::ALT {
             return Some(Self::AgentNextCompleted);
+        }
+        // Global workspace overlay: same entry as the top-bar chip / `/workspace`.
+        // Active modals return earlier, so they keep ownership of input.
+        if matches!(event.code, KeyCode::Char('w' | 'W')) && event.modifiers == KeyModifiers::ALT {
+            return Some(Self::WorkspacePanelOpen);
         }
         if !text_input {
             // A blurred chat owns j/k/g/G for transcript scrolling; global
@@ -5025,6 +5030,43 @@ mod tests {
                 Some(Action::AgentNextCompleted)
             );
         }
+
+        // Alt+W opens the workspace overlay from the same global contexts.
+        for context in [
+            KeyContext {
+                active_tab: MainTab::Explore,
+                ..requirements_tree_context()
+            },
+            KeyContext {
+                active_tab: MainTab::Ai,
+                ai_input_focused: true,
+                ..requirements_tree_context()
+            },
+            KeyContext {
+                active_tab: MainTab::Requirements,
+                requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Insert,
+                ..requirements_tree_context()
+            },
+        ] {
+            assert_eq!(
+                Action::from_key_event(
+                    KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
+                    context
+                ),
+                Some(Action::WorkspacePanelOpen)
+            );
+        }
+        // Active project/workspace overlays keep ownership; Alt+W must not steal.
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
+                KeyContext {
+                    project_switch_active: true,
+                    ..requirements_tree_context()
+                }
+            ),
+            None
+        );
 
         // Plain `n` works in AI Normal mode and AI Sidebar mode, without stealing composer typing.
         let ai_normal = KeyContext {

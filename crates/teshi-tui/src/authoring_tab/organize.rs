@@ -795,7 +795,14 @@ impl AuthoringUiState {
             return None;
         };
         let project = self.current_project().ok()?;
-        let org = self.organization.clone().unwrap_or_default();
+        let default_org;
+        let org = match self.organization.as_ref() {
+            Some(existing) => existing,
+            None => {
+                default_org = RequirementOrganization::default();
+                &default_org
+            }
+        };
         let result = parse_requirement_condition(condition.text())
             .map(|q| org.condition_with_folder_ids(&q))
             .and_then(|q| org.check_condition(&q).map(|()| q))
@@ -981,22 +988,50 @@ impl AuthoringUiState {
     }
 
     /// Refreshes collection changes made by another CLI or UI without replacing dirty Markdown.
-    pub fn poll_organization_changes(&mut self) {
+    ///
+    /// Returns `true` if organization state or errors changed.
+    pub fn poll_organization_changes(&mut self) -> bool {
         let RequirementProjectFilter::Project(project) = &self.project_filter else {
-            return;
+            return false;
         };
         if project.is_empty() {
-            return;
+            return false;
         }
         let org_error = self
             .project_identity_error
             .as_deref()
             .is_some_and(|e| e.starts_with("Requirement organization:"));
+        let org_path = self
+            .requirements_root
+            .join("views")
+            .join(format!("{project}.json"));
+        let file_sig = std::fs::metadata(&org_path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        if !org_error
+            && self.organization.is_some()
+            && self
+                .org_signature
+                .as_ref()
+                .is_some_and(|(p, sig)| p == project && *sig == file_sig)
+        {
+            return false;
+        }
         match load_requirement_organization(&self.requirements_root, project) {
-            Ok(org) if org_error || self.organization.as_ref() != Some(&org) => self.rebuild_tree(),
-            Ok(_) => {}
+            Ok(org) => {
+                self.org_signature = Some((project.clone(), file_sig));
+                if org_error || self.organization.as_ref() != Some(&org) {
+                    self.rebuild_tree();
+                    true
+                } else {
+                    false
+                }
+            }
             Err(error) => {
-                self.project_identity_error = Some(format!("Requirement organization: {error}"))
+                let msg = format!("Requirement organization: {error}");
+                let changed = self.project_identity_error.as_deref() != Some(msg.as_str());
+                self.project_identity_error = Some(msg);
+                changed
             }
         }
     }
