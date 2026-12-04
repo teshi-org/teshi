@@ -4,12 +4,16 @@
 //! directories and reference directories so the user can switch, rename, add a
 //! reference, or unregister without leaving the AI tab.
 
-use std::collections::HashMap;
+#[cfg(not(test))]
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::time::{Duration, Instant};
 
 use teshi_engine::workspace::{
     ReferenceDir, ResolvedWorkspacePaths, Workspace, WorkspaceMember, WorkspaceRegistry,
-    path_matches, resolve_workspace_paths,
+    comparable_path, path_matches, resolve_workspace_paths,
 };
 
 use crate::authoring_tab::{CursorMotion, LineInput};
@@ -666,15 +670,134 @@ pub struct SidebarGroup {
     pub tone: u8,
 }
 
+#[cfg(not(windows))]
+type MatchKey = PathBuf;
+#[cfg(windows)]
+type MatchKey = String;
+
+fn to_match_key(comparable: &Path) -> MatchKey {
+    #[cfg(not(windows))]
+    {
+        comparable.to_path_buf()
+    }
+    #[cfg(windows)]
+    {
+        comparable.to_string_lossy().to_ascii_lowercase()
+    }
+}
+
+struct PathLookupCache {
+    local_comparable: HashMap<PathBuf, PathBuf>,
+    local_dir_keys: HashMap<PathBuf, String>,
+}
+
+impl PathLookupCache {
+    fn new() -> Self {
+        Self {
+            local_comparable: HashMap::new(),
+            local_dir_keys: HashMap::new(),
+        }
+    }
+
+    fn comparable(&mut self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.local_comparable.get(path) {
+            return cached.clone();
+        }
+        let resolved = cached_comparable_path(path);
+        self.local_comparable
+            .insert(path.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn match_key(&mut self, path: &Path) -> Option<MatchKey> {
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let resolved = self.comparable(path);
+        (!resolved.as_os_str().is_empty()).then(|| to_match_key(&resolved))
+    }
+
+    fn directory_group_key(&mut self, path: &Path) -> String {
+        if let Some(cached) = self.local_dir_keys.get(path) {
+            return cached.clone();
+        }
+        let key = cached_directory_group_key(path);
+        self.local_dir_keys.insert(path.to_path_buf(), key.clone());
+        key
+    }
+}
+
+#[cfg(not(test))]
+const PATH_CACHE_TTL: Duration = Duration::from_millis(500);
+#[cfg(not(test))]
+const PATH_CACHE_MAX_ENTRIES: usize = 512;
+
+#[cfg(not(test))]
+thread_local! {
+    static COMPARABLE_PATH_CACHE: RefCell<HashMap<PathBuf, (Instant, PathBuf)>> =
+        RefCell::new(HashMap::new());
+    static DIR_GROUP_KEY_CACHE: RefCell<HashMap<PathBuf, (Instant, String)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_comparable_path(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        comparable_path(path)
+    }
+    #[cfg(not(test))]
+    {
+        let now = Instant::now();
+        COMPARABLE_PATH_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if let Some((at, resolved)) = map.get(path)
+                && now.duration_since(*at) < PATH_CACHE_TTL
+            {
+                return resolved.clone();
+            }
+            let resolved = comparable_path(path);
+            if map.len() >= PATH_CACHE_MAX_ENTRIES {
+                map.retain(|_, (at, _)| now.duration_since(*at) < PATH_CACHE_TTL);
+            }
+            map.insert(path.to_path_buf(), (now, resolved.clone()));
+            resolved
+        })
+    }
+}
+
 /// Collapse identity for a directory-backed sidebar group.
 ///
 /// Directory keys stay distinct from workspace ids so a folder never shares a
 /// header with a registered workspace that happens to use the same text.
-fn directory_group_key(path: &Path) -> String {
-    let normalized = teshi_engine::workspace::require_existing_dir(path)
-        .or_else(|_| teshi_engine::workspace::normalize_literal_path(path))
-        .unwrap_or_else(|_| path.to_path_buf());
-    format!("dir:{}", normalized.display())
+fn cached_directory_group_key(path: &Path) -> String {
+    let compute = || {
+        let normalized = teshi_engine::workspace::require_existing_dir(path)
+            .or_else(|_| teshi_engine::workspace::normalize_literal_path(path))
+            .unwrap_or_else(|_| path.to_path_buf());
+        format!("dir:{}", normalized.display())
+    };
+    #[cfg(test)]
+    {
+        compute()
+    }
+    #[cfg(not(test))]
+    {
+        let now = Instant::now();
+        DIR_GROUP_KEY_CACHE.with(|cache| {
+            let mut map = cache.borrow_mut();
+            if let Some((at, key)) = map.get(path)
+                && now.duration_since(*at) < PATH_CACHE_TTL
+            {
+                return key.clone();
+            }
+            let key = compute();
+            if map.len() >= PATH_CACHE_MAX_ENTRIES {
+                map.retain(|_, (at, _)| now.duration_since(*at) < PATH_CACHE_TTL);
+            }
+            map.insert(path.to_path_buf(), (now, key.clone()));
+            key
+        })
+    }
 }
 
 fn unspecified_group(label: &str) -> SidebarGroup {
@@ -690,13 +813,14 @@ fn unspecified_group(label: &str) -> SidebarGroup {
 }
 
 fn directory_group(
+    key: String,
     path: PathBuf,
     label: String,
     indices: Vec<usize>,
     is_active_workspace: bool,
 ) -> SidebarGroup {
     SidebarGroup {
-        key: directory_group_key(&path),
+        key,
         label,
         indices,
         is_active_workspace,
@@ -736,6 +860,33 @@ pub fn group_sidebar_agents(
     if indices.is_empty() {
         return Vec::new();
     }
+    let mut path_cache = PathLookupCache::new();
+    let project_key = path_cache.match_key(project_root);
+
+    let mut active_member_keys: HashSet<MatchKey> = HashSet::new();
+    if let Some(ws) = workspace {
+        for member in &ws.members {
+            if let Some(key) = path_cache.match_key(&member.path) {
+                active_member_keys.insert(key);
+            }
+        }
+    }
+
+    // Map each non-active workspace member's canonical key to the first matching workspace.
+    let mut other_ws_by_member: HashMap<MatchKey, &Workspace> = HashMap::new();
+    if let Some(reg) = registry {
+        for ws in &reg.workspaces {
+            if workspace.is_some_and(|active| active.id == ws.id) {
+                continue;
+            }
+            for member in &ws.members {
+                if let Some(key) = path_cache.match_key(&member.path) {
+                    other_ws_by_member.entry(key).or_insert(ws);
+                }
+            }
+        }
+    }
+
     // key, label, anchor path, indices. The anchor is the directory a new
     // conversation in this cluster should run in: the open project when it
     // belongs to the workspace, otherwise the first member.
@@ -744,21 +895,25 @@ pub fn group_sidebar_agents(
             let anchor = ws
                 .members
                 .iter()
-                .find(|member| path_matches(project_root, &member.path))
+                .find(|member| {
+                    project_key.is_some() && path_cache.match_key(&member.path) == project_key
+                })
                 .or_else(|| ws.members.first())
                 .map(|member| member.path.clone())
                 .unwrap_or_else(|| project_root.to_path_buf());
             Some((format!("ws:{}", ws.id), ws.name.clone(), anchor, Vec::new()))
         }
         None => Some((
-            directory_group_key(project_root),
+            path_cache.directory_group_key(project_root),
             crate::dir_picker::dir_display_name(project_root),
             project_root.to_path_buf(),
             Vec::new(),
         )),
     };
     let mut other_workspace_buckets: Vec<(String, String, PathBuf, Vec<usize>)> = Vec::new();
+    let mut other_ws_bucket_idx: HashMap<&str, usize> = HashMap::new();
     let mut extra_buckets: Vec<(PathBuf, String, Vec<usize>)> = Vec::new();
+    let mut extra_bucket_idx: HashMap<MatchKey, usize> = HashMap::new();
     let mut unassigned_indices = Vec::new();
 
     for &index in indices {
@@ -768,12 +923,11 @@ pub fn group_sidebar_agents(
         }
         let explicit = member_dir_of(index);
         let dir = explicit.unwrap_or_else(|| project_root.to_path_buf());
-        let in_active = match workspace {
-            Some(ws) => ws
-                .members
-                .iter()
-                .any(|member| path_matches(&dir, &member.path)),
-            None => path_matches(&dir, project_root),
+        let dir_key = path_cache.match_key(&dir);
+        let in_active = match (&workspace, &dir_key) {
+            (Some(_), Some(key)) => active_member_keys.contains(key),
+            (None, Some(key)) => project_key.as_ref() == Some(key),
+            _ => false,
         };
         if in_active {
             if let Some(bucket) = active_bucket.as_mut() {
@@ -781,16 +935,15 @@ pub fn group_sidebar_agents(
             }
             continue;
         }
-        if let Some(other_ws) = registry
-            .and_then(|reg| teshi_engine::workspace::workspace_for_path(reg, &dir))
-            .filter(|other_ws| workspace.is_none_or(|active| active.id != other_ws.id))
+        if let Some(other_ws) = dir_key
+            .as_ref()
+            .and_then(|key| other_ws_by_member.get(key).copied())
         {
-            if let Some(bucket) = other_workspace_buckets
-                .iter_mut()
-                .find(|(ws_id, _, _, _)| ws_id == &other_ws.id)
-            {
-                bucket.3.push(index);
+            if let Some(&bucket_i) = other_ws_bucket_idx.get(other_ws.id.as_str()) {
+                other_workspace_buckets[bucket_i].3.push(index);
             } else {
+                let bucket_i = other_workspace_buckets.len();
+                other_ws_bucket_idx.insert(other_ws.id.as_str(), bucket_i);
                 other_workspace_buckets.push((
                     other_ws.id.clone(),
                     other_ws.name.clone(),
@@ -798,11 +951,15 @@ pub fn group_sidebar_agents(
                     vec![index],
                 ));
             }
-        } else if let Some(bucket) = extra_buckets
-            .iter_mut()
-            .find(|(path, _, _)| path_matches(path, &dir))
-        {
-            bucket.2.push(index);
+        } else if let Some(key) = dir_key {
+            if let Some(&bucket_i) = extra_bucket_idx.get(&key) {
+                extra_buckets[bucket_i].2.push(index);
+            } else {
+                let bucket_i = extra_buckets.len();
+                extra_bucket_idx.insert(key, bucket_i);
+                let label = crate::dir_picker::dir_display_name(&dir);
+                extra_buckets.push((dir, label, vec![index]));
+            }
         } else {
             let label = crate::dir_picker::dir_display_name(&dir);
             extra_buckets.push((dir, label, vec![index]));
@@ -835,7 +992,8 @@ pub fn group_sidebar_agents(
         });
     }
     for (path, label, indices) in extra_buckets {
-        groups.push(directory_group(path, label, indices, false));
+        let key = path_cache.directory_group_key(&path);
+        groups.push(directory_group(key, path, label, indices, false));
     }
     if !unassigned_indices.is_empty() {
         let mut group = unspecified_group(unspecified);
