@@ -1,12 +1,20 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ropey::Rope;
 
 use teshi_core::gherkin_lang::GherkinLanguage;
 use teshi_core::gherkin_lang::GherkinLanguages;
 
+fn next_buffer_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 pub struct EditorBuffer {
     rope: Rope,
     lang_code: String,
+    version: u64,
 }
 
 impl EditorBuffer {
@@ -15,6 +23,7 @@ impl EditorBuffer {
         Self {
             rope: Rope::from_str(&content),
             lang_code: code,
+            version: next_buffer_version(),
         }
     }
 
@@ -27,7 +36,13 @@ impl EditorBuffer {
         Self {
             rope: Rope::from_str(&content),
             lang_code,
+            version: next_buffer_version(),
         }
+    }
+
+    /// Monotonically increasing version that changes on every buffer creation or mutation.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn language(&self) -> &GherkinLanguage {
@@ -62,8 +77,33 @@ impl EditorBuffer {
         line
     }
 
+    /// Borrows `row` without allocation when it lies within a single rope chunk.
+    pub fn line_cow(&self, row: usize) -> std::borrow::Cow<'_, str> {
+        if row >= self.line_count() {
+            return std::borrow::Cow::Borrowed("");
+        }
+        if let Some(text) = self.rope.line(row).as_str() {
+            let trimmed = text.strip_suffix('\n').unwrap_or(text);
+            let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+            std::borrow::Cow::Borrowed(trimmed)
+        } else {
+            std::borrow::Cow::Owned(self.line(row))
+        }
+    }
+
     pub fn line_len_chars(&self, row: usize) -> usize {
-        self.line(row).chars().count()
+        if row >= self.line_count() {
+            return 0;
+        }
+        let slice = self.rope.line(row);
+        let mut len = slice.len_chars();
+        if len > 0 && slice.char(len - 1) == '\n' {
+            len -= 1;
+        }
+        if len > 0 && slice.char(len - 1) == '\r' {
+            len -= 1;
+        }
+        len
     }
 
     pub fn clamp_col(&self, row: usize, col: usize) -> usize {
@@ -89,16 +129,19 @@ impl EditorBuffer {
             new_content.to_string()
         };
         self.rope.insert(start, &insert);
+        self.version = next_buffer_version();
     }
 
     pub fn insert_char(&mut self, row: usize, col: usize, ch: char) {
         let idx = self.line_col_to_char_idx(row, col);
         self.rope.insert_char(idx, ch);
+        self.version = next_buffer_version();
     }
 
     pub fn insert_str(&mut self, row: usize, col: usize, text: &str) {
         let idx = self.line_col_to_char_idx(row, col);
         self.rope.insert(idx, text);
+        self.version = next_buffer_version();
     }
 
     pub fn backspace(&mut self, row: usize, col: usize) -> (usize, usize, bool) {
@@ -109,6 +152,7 @@ impl EditorBuffer {
         if col > 0 {
             let idx = self.line_col_to_char_idx(row, col);
             self.rope.remove(idx - 1..idx);
+            self.version = next_buffer_version();
             return (row, col - 1, true);
         }
 
@@ -116,6 +160,7 @@ impl EditorBuffer {
         let prev_row = row - 1;
         let prev_col = self.line_len_chars(prev_row);
         self.rope.remove(current_line_start - 1..current_line_start);
+        self.version = next_buffer_version();
         (prev_row, prev_col, true)
     }
 
@@ -123,6 +168,7 @@ impl EditorBuffer {
         let idx = self.line_col_to_char_idx(row, col);
         if idx < self.rope.len_chars() {
             self.rope.remove(idx..idx + 1);
+            self.version = next_buffer_version();
             return true;
         }
         false
@@ -150,6 +196,9 @@ impl EditorBuffer {
         if !replacement.is_empty() {
             self.rope.insert(lo, replacement);
         }
+        if lo != hi || !replacement.is_empty() {
+            self.version = next_buffer_version();
+        }
         removed
     }
 
@@ -170,6 +219,7 @@ impl EditorBuffer {
             return false;
         }
         self.rope.remove(start..end);
+        self.version = next_buffer_version();
         true
     }
 
@@ -180,6 +230,7 @@ impl EditorBuffer {
     pub fn insert_line(&mut self, after_row: usize, text: &str) {
         if self.rope.len_chars() == 0 {
             self.rope.insert(0, text);
+            self.version = next_buffer_version();
             return;
         }
         let line_count = self.rope.len_lines();
@@ -198,6 +249,7 @@ impl EditorBuffer {
             format!("{text}\n")
         };
         self.rope.insert(insert_pos, &fragment);
+        self.version = next_buffer_version();
     }
 
     fn line_col_to_char_idx(&self, row: usize, col: usize) -> usize {
