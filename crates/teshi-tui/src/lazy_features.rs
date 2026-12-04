@@ -126,33 +126,44 @@ impl LazyFeatures {
     }
 
     /// Applies a completed catalog without replacing it on a failed scan.
-    pub(crate) fn poll_catalog(&mut self) {
+    ///
+    /// Returns `true` if catalog readiness, paths, or error state changed.
+    pub(crate) fn poll_catalog(&mut self) -> bool {
         if let Some(rx) = &self.catalog_rx {
             match rx.try_recv() {
                 Ok(Ok(paths)) => {
+                    let was_ready = self.ready;
+                    let had_error = self.scan_error.is_some();
                     self.ready = true;
-                    if paths != self.paths {
+                    let paths_changed = paths != self.paths;
+                    if paths_changed {
                         self.paths = paths;
                         self.revision += 1;
                     }
                     self.last_scan = Instant::now();
                     self.catalog_rx = None;
                     self.scan_error = None;
+                    !was_ready || paths_changed || had_error
                 }
                 Ok(Err(error)) => {
                     self.scan_error = Some(error);
                     self.last_scan = Instant::now();
                     self.catalog_rx = None;
+                    true
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.scan_error = Some("Feature catalog worker disconnected".into());
                     self.last_scan = Instant::now();
                     self.catalog_rx = None;
+                    true
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => false,
             }
         } else if self.refresh_requested || self.last_scan.elapsed() >= Duration::from_secs(5) {
             self.scan();
+            false
+        } else {
+            false
         }
     }
 
@@ -340,7 +351,15 @@ fn discover_bounded(
             stack.pop();
             continue;
         };
-        let path = entry.map_err(|e| e.to_string())?.path();
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some(".git" | "target" | "node_modules" | ".teshi")
+        ) {
+            continue;
+        }
+        let path = entry.path();
         let metadata = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         if metadata.is_dir() && recursive {
             let identity = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;

@@ -65,7 +65,7 @@ pub enum RequirementsEditorMode {
 pub struct RequirementPreview {
     /// Relative image paths resolve against the document's folder.
     document_id: Option<String>,
-    body: String,
+    buffer_version: u64,
     width: usize,
     image_rows: u16,
     /// Display rows, already wrapped to the pane width.
@@ -300,6 +300,8 @@ fn push_preview_markdown(
     );
 }
 
+type OrgFileSignature = (Option<SystemTime>, u64);
+
 /// UI state for requirement documents and linked test points.
 pub struct AuthoringUiState {
     pub artifacts: Option<AuthoringArtifacts>,
@@ -312,6 +314,8 @@ pub struct AuthoringUiState {
     pub show_completed: bool,
     /// Last loaded project organization; external edits are detected against it.
     organization: Option<teshi_engine::organization::RequirementOrganization>,
+    /// Cached `(project_id, Option<(mtime, len)>)` of the organization JSON file.
+    pub(super) org_signature: Option<(String, Option<OrgFileSignature>)>,
     /// Fingerprint of the shared requirement index at the last successful load.
     store_signature: Option<(SystemTime, u64)>,
     /// Throttles background checks of the shared requirement store.
@@ -344,9 +348,15 @@ pub struct AuthoringUiState {
     pub scroll_row: usize,
     /// Display rows mapped to document row and character range, including an end cursor cell.
     pub editor_display_rows: Vec<(usize, usize, usize)>,
+    /// Buffer version used to build `editor_display_rows`.
+    editor_wrap_buffer_version: u64,
     /// First visible row of the rendered preview.
     pub preview_scroll: usize,
     preview: RequirementPreview,
+    /// Cached parsed frontmatter keyed by `document_id -> (revision, frontmatter)`.
+    frontmatter_cache: std::cell::RefCell<
+        HashMap<String, (teshi_core::authoring::DocumentRevision, DocumentFrontmatter)>,
+    >,
     /// Width used by the most recent editor wrap map.
     pub editor_wrap_width: usize,
     /// Horizontal offsets for the tree, editor, and linked test points. The tree
@@ -391,33 +401,60 @@ pub struct AuthoringUiState {
 }
 
 impl AuthoringUiState {
-    fn document_frontmatter(&self, doc_id: &str) -> DocumentFrontmatter {
-        self.artifacts
-            .as_ref()
-            .and_then(|a| a.documents.iter().find(|doc| doc.meta.id == doc_id))
-            .and_then(|doc| parse_markdown_frontmatter(&doc.body).frontmatter)
-            .unwrap_or_default()
+    fn sync_frontmatter_cache(&self) {
+        let mut cache = self.frontmatter_cache.borrow_mut();
+        let Some(artifacts) = self.artifacts.as_ref() else {
+            cache.clear();
+            return;
+        };
+        if cache.len() > artifacts.documents.len().saturating_mul(2) + 16 {
+            let live: std::collections::HashSet<&str> = artifacts
+                .documents
+                .iter()
+                .map(|doc| doc.meta.id.as_str())
+                .collect();
+            cache.retain(|id, _| live.contains(id.as_str()));
+        }
+        for doc in &artifacts.documents {
+            let hit = cache
+                .get(&doc.meta.id)
+                .is_some_and(|(rev, _)| rev == &doc.meta.revision);
+            if !hit {
+                let fm = parse_markdown_frontmatter(&doc.body)
+                    .frontmatter
+                    .unwrap_or_default();
+                cache.insert(doc.meta.id.clone(), (doc.meta.revision.clone(), fm));
+            }
+        }
     }
 
     pub(super) fn document_issue_kinds(&self) -> HashMap<String, IssueKind> {
         let Some(artifacts) = self.artifacts.as_ref() else {
             return HashMap::new();
         };
+        self.sync_frontmatter_cache();
+        let cache = self.frontmatter_cache.borrow();
         artifacts
             .documents
             .iter()
             .map(|doc| {
-                let kind = parse_markdown_frontmatter(&doc.body)
-                    .frontmatter
-                    .map_or(IssueKind::Feat, |fm| fm.kind());
+                let kind = cache
+                    .get(&doc.meta.id)
+                    .map_or(IssueKind::Feat, |(_, fm)| fm.kind());
                 (doc.meta.id.clone(), kind)
             })
             .collect()
     }
 
     fn matches_issue_filter(&self, doc_id: &str) -> bool {
-        self.issue_filter
-            .matches(&self.document_frontmatter(doc_id))
+        if self.issue_filter == IssueListFilter::All {
+            return true;
+        }
+        self.sync_frontmatter_cache();
+        let cache = self.frontmatter_cache.borrow();
+        let default_fm = DocumentFrontmatter::default();
+        let fm = cache.get(doc_id).map_or(&default_fm, |(_, fm)| fm);
+        self.issue_filter.matches(fm)
     }
 
     /// Cycles the frontmatter-based Issues filter (`Open` → `All` → `Bug`) and rebuilds the tree.
@@ -433,9 +470,22 @@ impl AuthoringUiState {
             .as_ref()
             .map(|a| a.index.clone())
             .unwrap_or_default();
-        index.documents.retain(|doc| {
-            doc.matches_project_filter(&self.project_filter) && self.matches_issue_filter(&doc.id)
-        });
+        if self.issue_filter != IssueListFilter::All {
+            self.sync_frontmatter_cache();
+            let cache = self.frontmatter_cache.borrow();
+            let default_fm = DocumentFrontmatter::default();
+            index.documents.retain(|doc| {
+                if !doc.matches_project_filter(&self.project_filter) {
+                    return false;
+                }
+                let fm = cache.get(&doc.id).map_or(&default_fm, |(_, fm)| fm);
+                self.issue_filter.matches(fm)
+            });
+        } else {
+            index
+                .documents
+                .retain(|doc| doc.matches_project_filter(&self.project_filter));
+        }
         let query = self.applied_search_query.trim().to_lowercase();
         if !query.is_empty() {
             index
@@ -555,9 +605,17 @@ impl AuthoringUiState {
 
     /// Rebuilds soft-wrap coordinates without changing the document or its source ranges.
     pub fn wrap_editor_rows(&mut self, width: usize) {
-        self.editor_display_rows.clear();
         let width = width.max(1);
+        let version = self.buffer.version();
+        if self.editor_wrap_width == width
+            && self.editor_wrap_buffer_version == version
+            && !self.editor_display_rows.is_empty()
+        {
+            return;
+        }
+        self.editor_display_rows.clear();
         self.editor_wrap_width = width;
+        self.editor_wrap_buffer_version = version;
         for row in 0..self.buffer.line_count() {
             let text = self.buffer.line(row);
             let mut start = 0;
@@ -580,20 +638,21 @@ impl AuthoringUiState {
 
     /// Renders the buffer as Markdown for the preview pane.
     ///
-    /// The result is reused while the body, `width`, and `image_rows` are
-    /// unchanged, so unsaved edits appear as soon as the preview is shown.
+    /// The result is reused while the buffer version, `width`, and `image_rows`
+    /// are unchanged, so unsaved edits appear as soon as the preview is shown.
     /// `image_rows` is the height of a pixel image box; `1` draws each image
     /// as a one-row text stand-in for terminals without a pixel protocol.
     pub fn refresh_preview(&mut self, width: usize, image_rows: u16) -> &RequirementPreview {
         let width = width.max(1);
-        let body = self.buffer.as_string();
+        let buffer_version = self.buffer.version();
         if self.preview.width == width
             && self.preview.image_rows == image_rows
             && self.preview.document_id == self.selected_document_id
-            && self.preview.body == body
+            && self.preview.buffer_version == buffer_version
         {
             return &self.preview;
         }
+        let body = self.buffer.as_string();
         let document_dir = self.current_document_dir();
         let mut lines = Vec::new();
         let mut images = HashMap::new();
@@ -628,7 +687,7 @@ impl AuthoringUiState {
         push_preview_markdown(&mut lines, &chunk, width, after_image);
         self.preview = RequirementPreview {
             document_id: self.selected_document_id.clone(),
-            body,
+            buffer_version,
             width,
             image_rows,
             lines,
@@ -998,6 +1057,7 @@ impl AuthoringUiState {
             project_identity_error: None,
             show_completed: false,
             organization: None,
+            org_signature: None,
             store_signature: None,
             last_store_check: None,
             draft_folder: None,
@@ -1019,8 +1079,10 @@ impl AuthoringUiState {
             desired_col: 0,
             scroll_row: 0,
             editor_display_rows: Vec::new(),
+            editor_wrap_buffer_version: 0,
             preview_scroll: 0,
             preview: RequirementPreview::default(),
+            frontmatter_cache: std::cell::RefCell::new(HashMap::new()),
             editor_wrap_width: 0,
             horizontal_scroll: [0; 3],
             rendered_cursor: None,
@@ -1192,6 +1254,12 @@ impl AuthoringUiState {
         Ok(())
     }
 
+    /// Whether the 1-second store check interval has elapsed.
+    pub fn store_check_due(&self) -> bool {
+        self.last_store_check
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+    }
+
     /// Reloads when another Teshi process or the CLI changed the shared store.
     ///
     /// Returns whether a reload happened. A failed read keeps the current
@@ -1228,9 +1296,9 @@ impl AuthoringUiState {
                         == Some(&teshi_core::authoring::RequirementProjectStatus::Planned)
             });
         }
-        let kinds = self.document_issue_kinds();
         let searching = !self.applied_search_query.trim().is_empty();
         if searching {
+            let kinds = self.document_issue_kinds();
             (self.tree_items, self.tree_labels) =
                 build_search_results(&index, &self.iteration_filter, &kinds);
         } else if let Some(project) = project {
@@ -1238,6 +1306,7 @@ impl AuthoringUiState {
             if self.group_mode == RequirementGroupMode::Path {
                 self.rebuild_folders_tree(&project);
             } else {
+                let kinds = self.document_issue_kinds();
                 (self.tree_items, self.tree_labels) = build_requirement_tree_with_kinds(
                     &index,
                     &self.iteration_filter,
@@ -1246,6 +1315,7 @@ impl AuthoringUiState {
                 );
             }
         } else {
+            let kinds = self.document_issue_kinds();
             (self.tree_items, self.tree_labels) = build_requirement_tree_with_kinds(
                 &index,
                 &self.iteration_filter,
@@ -1329,14 +1399,20 @@ impl AuthoringUiState {
         }
     }
 
+    pub(crate) fn has_pending_search(&self) -> bool {
+        self.pending_search.is_some()
+    }
+
     /// Applies a debounced query from the main loop.
-    pub(crate) fn poll_search(&mut self) {
+    pub(crate) fn poll_search(&mut self) -> bool {
         if self
             .pending_search
             .is_some_and(|at| at.elapsed() >= REQUIREMENT_SEARCH_DEBOUNCE)
         {
             self.commit_requirement_search();
+            return true;
         }
+        false
     }
 
     fn select_document_tree_path(&mut self, path: Vec<String>) {
@@ -3232,8 +3308,8 @@ impl App {
         }
     }
 
-    pub(crate) fn poll_requirement_search(&mut self) {
-        self.authoring_ui.poll_search();
+    pub(crate) fn poll_requirement_search(&mut self) -> bool {
+        self.authoring_ui.poll_search()
     }
 }
 

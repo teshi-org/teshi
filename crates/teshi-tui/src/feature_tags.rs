@@ -130,6 +130,18 @@ fn parse_file_tags(path: &Path) -> TagResult {
     }
 }
 
+enum TagWork {
+    Check {
+        path: PathBuf,
+        known: Option<Option<Stamp>>,
+    },
+}
+
+enum TagWorkerReply {
+    Unchanged(PathBuf),
+    Parsed(TagResult),
+}
+
 /// Progressive, cached tag index fed by a single background worker.
 #[derive(Default)]
 pub(crate) struct TagIndex {
@@ -139,10 +151,12 @@ pub(crate) struct TagIndex {
     stamps: HashMap<PathBuf, Option<Stamp>>,
     pool_counts: BTreeMap<String, usize>,
     revision: u64,
-    work_tx: Option<Sender<PathBuf>>,
-    result_rx: Option<Receiver<TagResult>>,
+    work_tx: Option<Sender<TagWork>>,
+    result_rx: Option<Receiver<TagWorkerReply>>,
     pending: HashSet<PathBuf>,
+    rechecking: HashSet<PathBuf>,
     checked: HashSet<PathBuf>,
+    last_lazy_key: Option<(u64, usize)>,
     last_check: Option<Instant>,
 }
 
@@ -153,13 +167,21 @@ impl TagIndex {
         if self.work_tx.is_some() {
             return;
         }
-        let (work_tx, work_rx) = mpsc::channel::<PathBuf>();
-        let (result_tx, result_rx) = mpsc::channel::<TagResult>();
+        let (work_tx, work_rx) = mpsc::channel::<TagWork>();
+        let (result_tx, result_rx) = mpsc::channel::<TagWorkerReply>();
         if std::thread::Builder::new()
             .name("feature-tags".into())
             .spawn(move || {
-                while let Ok(path) = work_rx.recv() {
-                    if result_tx.send(parse_file_tags(&path)).is_err() {
+                while let Ok(work) = work_rx.recv() {
+                    let TagWork::Check { path, known } = work;
+                    let reply = if let Some(stored) = known
+                        && file_stamp(&path) == stored
+                    {
+                        TagWorkerReply::Unchanged(path)
+                    } else {
+                        TagWorkerReply::Parsed(parse_file_tags(&path))
+                    };
+                    if result_tx.send(reply).is_err() {
                         break;
                     }
                 }
@@ -202,59 +224,108 @@ impl TagIndex {
         }
     }
 
-    /// Installs finished results and queues paths whose stamp changed.
-    pub(crate) fn poll(&mut self, paths: &[PathBuf]) {
-        let finished: Vec<TagResult> = self
+    fn drain_results(&mut self) -> bool {
+        let finished: Vec<TagWorkerReply> = self
             .result_rx
             .as_ref()
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default();
-        for result in finished {
-            self.pending.remove(&result.path);
-            self.install(result);
+        let mut changed = false;
+        for reply in finished {
+            match reply {
+                TagWorkerReply::Unchanged(path) => {
+                    self.pending.remove(&path);
+                    self.rechecking.remove(&path);
+                }
+                TagWorkerReply::Parsed(result) => {
+                    self.pending.remove(&result.path);
+                    self.rechecking.remove(&result.path);
+                    self.install(result);
+                    changed = true;
+                }
+            }
         }
+        changed
+    }
+
+    /// Returns whether the index needs to inspect the path list right now.
+    ///
+    /// In lazy-catalog mode, skips cloning or hashing `paths` completely until
+    /// either the catalog revision changes or `CHECK_INTERVAL` elapses.
+    pub(crate) fn poll_paths<'a, I>(
+        &mut self,
+        lazy_key: Option<(u64, usize)>,
+        paths_iter: impl FnOnce() -> I,
+    ) -> bool
+    where
+        I: Iterator<Item = &'a Path>,
+    {
+        let mut changed = self.drain_results();
         let now = Instant::now();
-        let current: HashSet<PathBuf> = paths.iter().cloned().collect();
         let due = self
             .last_check
             .is_none_or(|at| now.duration_since(at) >= Self::CHECK_INTERVAL);
-        if !due && current == self.checked {
-            return;
+        if !due && lazy_key.is_some() && self.last_lazy_key == lazy_key {
+            return changed;
+        }
+        let borrowed: Vec<&'a Path> = paths_iter().collect();
+        let same_set = borrowed.len() == self.checked.len()
+            && borrowed.iter().all(|path| self.checked.contains(*path));
+        if !due && same_set {
+            self.last_lazy_key = lazy_key;
+            return changed;
         }
         self.last_check = Some(now);
-        self.checked = current.clone();
-        let stale: Vec<_> = self
-            .stamps
-            .keys()
-            .filter(|path| !current.contains(*path))
-            .cloned()
-            .collect();
-        for path in stale {
-            self.remove_file(&path);
+        self.last_lazy_key = lazy_key;
+        if !same_set {
+            self.checked = borrowed.iter().map(|path| path.to_path_buf()).collect();
+            let stale: Vec<_> = self
+                .stamps
+                .keys()
+                .filter(|path| !self.checked.contains(*path))
+                .cloned()
+                .collect();
+            for path in stale {
+                self.remove_file(&path);
+                changed = true;
+            }
         }
-        let mut needs = Vec::new();
-        for path in paths {
-            if self.pending.contains(path) {
+        let mut needs: Vec<(PathBuf, Option<Option<Stamp>>, bool)> = Vec::new();
+        for path in borrowed {
+            if self.pending.contains(path) || self.rechecking.contains(path) {
                 continue;
             }
-            let stamp = file_stamp(path);
-            // Queue when unseen or when the on-disk stamp no longer matches.
-            if !self.stamps.get(path).is_some_and(|stored| stored == &stamp) {
-                needs.push(path.clone());
+            if let Some(stored) = self.stamps.get(path) {
+                if due {
+                    needs.push((path.to_path_buf(), Some(*stored), false));
+                }
+            } else {
+                needs.push((path.to_path_buf(), None, true));
             }
         }
         if needs.is_empty() {
-            return;
+            return changed;
         }
         self.start_worker();
         if let Some(tx) = &self.work_tx {
-            for path in needs {
-                if tx.send(path.clone()).is_err() {
+            for (path, known, is_initial) in needs {
+                if tx
+                    .send(TagWork::Check {
+                        path: path.clone(),
+                        known,
+                    })
+                    .is_err()
+                {
                     break;
                 }
-                self.pending.insert(path);
+                if is_initial {
+                    self.pending.insert(path);
+                } else {
+                    self.rechecking.insert(path);
+                }
             }
         }
+        changed
     }
 
     /// Bumped whenever the pool or any file projection changes.
@@ -368,30 +439,29 @@ pub(crate) fn tag_accent(tag: &str) -> Color {
 }
 
 impl App {
-    fn feature_tag_paths(&self) -> Vec<PathBuf> {
-        if let Some(catalog) = &self.lazy_features {
-            catalog.paths.clone()
-        } else {
-            self.project
-                .features
-                .iter()
-                .map(|feature| feature.file_path.clone())
-                .collect()
-        }
-    }
-
     /// Advances the background tag index; called once per event-loop frame.
     ///
     /// When the pool revision changes under an active filter, remaps the
     /// Explore selection so progressive parse results do not leave the cursor
-    /// on a vanished row.
-    pub(crate) fn poll_feature_tags(&mut self) {
-        let paths = self.feature_tag_paths();
+    /// on a vanished row. Returns `true` when the tag index changed.
+    pub(crate) fn poll_feature_tags(&mut self) -> bool {
         let before = self.feature_tags.index.revision();
         let had_filter = self.filter_active();
-        self.feature_tags.index.poll(&paths);
+        if let Some(catalog) = &self.lazy_features {
+            let lazy_key = Some((catalog.revision, catalog.paths.len()));
+            self.feature_tags
+                .index
+                .poll_paths(lazy_key, || catalog.paths.iter().map(PathBuf::as_path));
+        } else {
+            self.feature_tags.index.poll_paths(None, || {
+                self.project
+                    .features
+                    .iter()
+                    .map(|feature| feature.file_path.as_path())
+            });
+        }
         if self.feature_tags.index.revision() == before {
-            return;
+            return false;
         }
         // Drop selections that left the pool once indexing has settled.
         if self.feature_tags.index.is_complete() {
@@ -401,6 +471,7 @@ impl App {
         if had_filter || self.filter_active() {
             self.after_feature_tag_change();
         }
+        true
     }
 
     /// Whether the Explore tag AND-filter currently hides some Features.
