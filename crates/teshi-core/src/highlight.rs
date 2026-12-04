@@ -87,6 +87,45 @@ impl StepHighlightState {
     }
 }
 
+/// Advances `state` across `line` without allocating any spans.
+///
+/// Use this to compute the [`StepHighlightState`] at a viewport's first visible
+/// row without running full highlighting on off-screen lines above it.
+pub fn advance_highlight_state(line: &str, state: &mut StepHighlightState, lang: &GherkinLanguage) {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("\"\"\"") {
+        state.in_doc_string = !state.in_doc_string;
+        return;
+    }
+    if state.in_doc_string
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with('@')
+    {
+        return;
+    }
+    if let Some((_kw, st)) = lang.match_structural_prefix(trimmed) {
+        if matches!(
+            st,
+            StructuralType::Feature
+                | StructuralType::Scenario
+                | StructuralType::ScenarioOutline
+                | StructuralType::Background
+        ) {
+            state.last_major = None;
+        }
+        return;
+    }
+    if let Some((_matched, kw_type)) = lang.match_step_prefix(trimmed) {
+        match kw_type {
+            StepKeywordType::Given => state.last_major = Some(StepMajor::Given),
+            StepKeywordType::When => state.last_major = Some(StepMajor::When),
+            StepKeywordType::Then => state.last_major = Some(StepMajor::Then),
+            StepKeywordType::And | StepKeywordType::But => {}
+        }
+    }
+}
+
 /// Applies Gherkin-oriented highlighting for one buffer line, returning styled spans.
 pub fn highlight_line_spans(
     line: &str,
@@ -123,43 +162,34 @@ pub fn highlight_line_spans(
             .collect();
     }
 
-    if let Some((_kw, st)) = lang.match_structural_prefix(trimmed)
-        && matches!(
+    if let Some((matched, st)) = lang.match_structural_prefix(trimmed) {
+        if matches!(
             st,
             StructuralType::Feature
                 | StructuralType::Scenario
                 | StructuralType::ScenarioOutline
                 | StructuralType::Background
-        )
-    {
-        state.last_major = None;
-    }
-
-    if let Some((matched, _st)) = lang.match_structural_prefix(trimmed) {
-        let leading = leading_whitespace_chars(line);
-        let mut spans = Vec::new();
-        if leading > 0 {
-            spans.push(span(
-                &line.chars().take(leading).collect::<String>(),
-                HighlightKind::Default,
-            ));
+        ) {
+            state.last_major = None;
         }
-        let rest: String = trimmed.chars().skip(matched.chars().count()).collect();
+        let leading_bytes = line.len() - trimmed.len();
+        let mut spans = Vec::with_capacity(3);
+        if leading_bytes > 0 {
+            spans.push(span(&line[..leading_bytes], HighlightKind::Default));
+        }
+        let rest = &trimmed[matched.len()..];
         spans.push(span(matched, HighlightKind::Header));
-        spans.push(span(&rest, HighlightKind::Default));
+        spans.push(span(rest, HighlightKind::Default));
         return spans;
     }
 
     if let Some((matched, kw_type)) = lang.match_step_prefix(trimmed) {
-        let leading = leading_whitespace_chars(line);
-        let mut spans = Vec::new();
-        if leading > 0 {
-            spans.push(span(
-                &line.chars().take(leading).collect::<String>(),
-                HighlightKind::Default,
-            ));
+        let leading_bytes = line.len() - trimmed.len();
+        let mut spans = Vec::with_capacity(3);
+        if leading_bytes > 0 {
+            spans.push(span(&line[..leading_bytes], HighlightKind::Default));
         }
-        let rest: String = trimmed.chars().skip(matched.chars().count()).collect();
+        let rest = &trimmed[matched.len()..];
 
         let kind = match kw_type {
             StepKeywordType::Given => {
@@ -186,26 +216,36 @@ pub fn highlight_line_spans(
         } else {
             format!("{}{}", " ".repeat(pad), matched)
         };
-        spans.push(span(&kw_text, kind));
-        spans.push(span(&rest, HighlightKind::Default));
+        spans.push(HighlightSpan {
+            text: kw_text,
+            kind,
+        });
+        spans.push(span(rest, HighlightKind::Default));
         return spans;
     }
 
     let mut spans = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut plain_start: Option<usize> = None;
+    let mut iter = line.char_indices();
+    while let Some((idx, ch)) = iter.next() {
         if ch == '"' {
-            let mut buf = String::from("\"");
-            for c in chars.by_ref() {
-                buf.push(c);
+            if let Some(start) = plain_start.take() {
+                spans.push(span(&line[start..idx], HighlightKind::Default));
+            }
+            let mut end = line.len();
+            for (c_idx, c) in iter.by_ref() {
                 if c == '"' {
+                    end = c_idx + c.len_utf8();
                     break;
                 }
             }
-            spans.push(span(&buf, HighlightKind::String));
-        } else {
-            spans.push(span(&ch.to_string(), HighlightKind::Default));
+            spans.push(span(&line[idx..end], HighlightKind::String));
+        } else if plain_start.is_none() {
+            plain_start = Some(idx);
         }
+    }
+    if let Some(start) = plain_start {
+        spans.push(span(&line[start..], HighlightKind::Default));
     }
     spans
 }

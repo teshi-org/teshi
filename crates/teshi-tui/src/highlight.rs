@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use teshi_core::gherkin_lang::GherkinLanguage;
 use teshi_core::highlight::{HighlightKind, highlight_line_spans};
 pub use teshi_core::highlight::{
-    StepHighlightState, leading_whitespace_chars, step_keyword_gutter_pad,
+    StepHighlightState, advance_highlight_state, leading_whitespace_chars, step_keyword_gutter_pad,
 };
 // STEP_KEYWORD_COL_WIDTH is only used by alignment tests; re-export under cfg(test) to avoid unused import warnings.
 #[cfg(test)]
