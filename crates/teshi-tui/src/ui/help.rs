@@ -408,6 +408,7 @@ Teshi 终端界面融合了 **GUI 直观点击** 与 **Vim 高效键位**。底�
 | `:` | 打开底部 Ex 命令行（支持 `Tab` 自动补全） |
 | `?` 或 `F1` | 打开 / 关闭本使用指南 |
 | `F10` 或 `Ctrl+Shift+P` | 打开应用设置（语言、AI 提示词开关） |
+| `Alt+W` | 打开工作区管理面板（任意标签页 / 输入中均可；活跃对话框仍优先） |
 | `Ctrl+S` / `s` | 保存当前正在编辑的缓冲区 |
 | `Ctrl+Q` 或 `:q` | 安全退出（有未保存改动时会确认） |
 
@@ -436,6 +437,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `:` | Open Ex command line (supports `Tab` autocomplete) |
 | `?` or `F1` | Open / close this User Guide |
 | `F10` or `Ctrl+Shift+P` | Open App Settings |
+| `Alt+W` | Open the Workspace overlay from any tab or while typing (active modals keep ownership) |
 | `Ctrl+S` / `s` | Save the active editable buffer |
 | `Ctrl+Q` or `:q` | Guarded quit |
 
@@ -569,6 +571,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
 | `n` / `Alt+N` | 快速跳转到下一个已完成的对话（`Alt+N` 全局生效） |
+| `Alt+W` | 打开工作区管理面板（全局生效） |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
 | `s` | 收尾 / 恢复当前会话 |
 | `z` | 展开 / 折叠「已收尾」分组 |
@@ -620,6 +623,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
 | `n` / `Alt+N` | Jump to the next completed conversation (`Alt+N` works globally) |
+| `Alt+W` | Open the Workspace overlay (works globally) |
 | `a` / `x` | New conversation / close current |
 | `s` | Settle / reopen conversation |
 | `z` | Expand / collapse Settled shelf |
@@ -801,7 +805,7 @@ Left **FE Requirement sidebar** (`b` to toggle) groups test points by requiremen
 
 ## 工作区管理面板
 
-点击顶栏右上 `工作区` / `工作区：<名称>` 芯片、在项目切换器中按 `w`，或执行 `:workspace` / `/workspace` 打开：
+按 `Alt+W`、点击顶栏右上 `工作区` / `工作区：<名称>` 芯片、在项目切换器中按 `w`，或执行 `:workspace` / `/workspace` 打开：
 
 | 视图 | 快捷键（所有操作均提供可点击按钮） |
 |---|---|
@@ -843,7 +847,7 @@ Press `:` in any Normal/Browse mode to enter an Ex command, and press `Tab` to a
 
 ## Workspace Overlay
 
-Open from any tab by clicking the top-bar `Workspaces` / `Workspace: <name>` chip, pressing `w` in Project Picker, or running `:workspace` / `/workspace`:
+Open from any tab with `Alt+W`, by clicking the top-bar `Workspaces` / `Workspace: <name>` chip, pressing `w` in Project Picker, or running `:workspace` / `/workspace`:
 
 | View | Keys (all actions also have clickable buttons) |
 |---|---|
@@ -859,7 +863,7 @@ Teshi 所有核心工作流均可完全通过鼠标完成，悬停任意可交�
 
 ## 点击与双击
 
-- **顶栏标签与工作区芯片**：点击标签切换视图；点击右上 `工作区` / `工作区：<名称>` 芯片管理与切换工作区。
+- **顶栏标签与工作区芯片**：点击标签切换视图；点击右上 `工作区` / `工作区：<名称>` 芯片（或按 `Alt+W`）管理与切换工作区。
 - **输入框目录选取**：AI 输入框下方工具栏右侧展示当前对话目录，点击可轻量选择工作区目录或任意本地目录（不影响已有聊天记录）。
 - **目录树**：在 Explore 和 Requirements 中，**单击目录即可展开/折叠**。
 - **双击快捷操作**：
@@ -884,7 +888,7 @@ Every major Teshi workflow works smoothly with the mouse, with live hover tintin
 
 ## Click & Double-Click
 
-- **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` / `Workspace: <name>` chip to manage and switch workspaces.
+- **Top bar**: Click tabs to switch views; click the right-hand `Workspaces` / `Workspace: <name>` chip (or press `Alt+W`) to manage and switch workspaces.
 - **Composer directory picker**: The right side of the AI composer toolbar (below the input) shows the active directory; click it to pick a workspace directory or any local folder without losing chat history.
 - **Folder trees**: Single-clicking a folder in both Explore and Requirements toggles expand/collapse immediately.
 - **Double-click actions**:
