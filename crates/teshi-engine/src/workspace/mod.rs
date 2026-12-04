@@ -12,8 +12,8 @@ pub mod worktree;
 
 pub use config::{InitReport, WorkspaceConfig};
 pub use paths::{
-    expand_user_path, normalize_literal_path, path_matches, paths_overlap, require_existing_dir,
-    resolve_workspace_paths, ResolvedWorkspacePaths,
+    comparable_path, expand_user_path, normalize_literal_path, path_matches, paths_overlap,
+    require_existing_dir, resolve_workspace_paths, ResolvedWorkspacePaths,
 };
 
 use std::collections::HashMap;
