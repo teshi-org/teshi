@@ -6,6 +6,7 @@ pub mod approvals;
 mod authoring;
 pub use authoring::organization;
 mod browser_agent;
+mod chat_images;
 mod daemon;
 mod events;
 mod fs_util;
@@ -89,6 +90,7 @@ pub use browser_agent::{
     BROWSER_BROKER_PROTOCOL_VERSION, DEFAULT_BROWSER_CAPABILITY_GRANT_TTL_SECS,
     DEFAULT_BROWSER_LEASE_TTL_SECS,
 };
+pub use chat_images::{isolated_markdown_image, persist_chat_image, CHAT_IMAGES_DIR};
 pub use daemon::{
     find_project_root, pick_free_port, remove_daemon_manifest, remove_daemon_manifest_if_matches,
     spawn_daemon_background, DaemonManifest, DaemonManifestExt,

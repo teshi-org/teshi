@@ -12,7 +12,7 @@ use std::{
 
 use base64::Engine as _;
 use teshi_acp::{
-    AcpClient, AcpEvent, PromptBlock,
+    AcpClient, AcpEvent, AgentImageChunk, PromptBlock,
     client::AcpClientConfig,
     command::AcpAgentCommand,
     permission::{PermissionDecision, PermissionHost, PermissionPolicy},
@@ -2623,6 +2623,26 @@ fn parse_plan_entries(update: &serde_json::Value) -> Vec<teshi_agent::backend::A
     Vec::new()
 }
 
+/// Persist an inbound ACP image and wrap it as isolated Markdown for the transcript.
+fn agent_image_message_chunk(image: AgentImageChunk) -> Option<String> {
+    let bytes = decode_acp_image_data(&image.data)?;
+    match teshi_engine::persist_chat_image(&image.media_type, &bytes) {
+        Ok(path) => Some(teshi_engine::isolated_markdown_image(&path)),
+        Err(error) => {
+            tracing::warn!(error = %error, "dropping ACP image chunk");
+            None
+        }
+    }
+}
+
+fn decode_acp_image_data(data: &str) -> Option<Vec<u8>> {
+    let compact: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&compact)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+        .ok()
+}
+
 fn forward_update(update: AcpEvent, output: &WorkerOutput, muted: bool) -> bool {
     let failed = matches!(&update, AcpEvent::Error(_));
     if muted && !failed {
@@ -2633,6 +2653,8 @@ fn forward_update(update: AcpEvent, output: &WorkerOutput, muted: bool) -> bool 
     }
     let event = match update {
         AcpEvent::AgentMessageChunk(content) => Some(AgentBackendEvent::MessageChunk { content }),
+        AcpEvent::AgentImageChunk(image) => agent_image_message_chunk(image)
+            .map(|content| AgentBackendEvent::MessageChunk { content }),
         AcpEvent::ToolCall(value) | AcpEvent::ToolCallUpdate(value) => {
             let update = value.get("update").unwrap_or(&value);
             let title = update
@@ -2746,6 +2768,7 @@ impl TurnAttempt {
                 AcpEvent::AgentMessageChunk(content) if !content.trim().is_empty() => {
                     self.record_progress(output);
                 }
+                AcpEvent::AgentImageChunk(_) => self.record_progress(output),
                 AcpEvent::ToolCall(_) | AcpEvent::ToolCallUpdate(_) => self.record_progress(output),
                 _ => {}
             }
@@ -3180,5 +3203,32 @@ mod tests {
         let third_prompt = restored["prompt"].as_str().unwrap();
         assert!(third_prompt.contains("Teshi task instructions:\nYou are a helpful assistant."));
         assert!(third_prompt.contains("user: third turn"));
+    }
+
+    #[test]
+    fn inbound_image_chunk_becomes_isolated_markdown_under_app_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var("TESHI_APP_DATA_DIR").ok();
+        unsafe { std::env::set_var("TESHI_APP_DATA_DIR", dir.path()) };
+        let png = b"\x89PNG\r\n\x1a\nrest-of-file";
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let markup = super::agent_image_message_chunk(AgentImageChunk {
+            media_type: "image/png".into(),
+            data,
+        });
+        match prev {
+            Some(value) => unsafe { std::env::set_var("TESHI_APP_DATA_DIR", value) },
+            None => unsafe { std::env::remove_var("TESHI_APP_DATA_DIR") },
+        }
+        let markup = markup.expect("png chunk persists");
+        assert!(
+            markup.starts_with('\n') && markup.ends_with('\n'),
+            "{markup:?}"
+        );
+        assert!(markup.contains("![image]("), "{markup}");
+        assert!(
+            markup.contains(&format!("{}/chat-images/", dir.path().display())),
+            "image should land under TESHI_APP_DATA_DIR: {markup}"
+        );
     }
 }

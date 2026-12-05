@@ -29,8 +29,8 @@ pub mod session_config;
 pub use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio};
 
 pub use client::{
-    AcpClient, AcpEvent, AcpLifecycle, AcpSession, AuthMethodInfo, ClientInfo, InitializeResult,
-    PromptCompletion, RemoteSessionInfo,
+    AcpClient, AcpEvent, AcpLifecycle, AcpSession, AgentImageChunk, AuthMethodInfo, ClientInfo,
+    InitializeResult, PromptCompletion, RemoteSessionInfo,
 };
 pub use command::{AcpAgentCommand, CursorAcpConfig, EnvironmentRedaction, resolve_executable};
 pub use error::{AcpError, AcpResult};
