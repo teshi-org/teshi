@@ -206,8 +206,18 @@ fn append_unselectable(out: &mut Vec<std::rc::Rc<ChatProjectedLine>>, lines: Vec
     }));
 }
 
-/// Appends a label row per image mentioned in a user message, plus a box of
-/// rows for its pixels when the terminal can draw them.
+/// User turns and assistant replies show inline images; tool and thought
+/// cards keep their text as-is.
+fn shows_transcript_images(msg: &AiChatMessage) -> bool {
+    match msg.role {
+        AiRole::User => true,
+        AiRole::Assistant => matches!(msg.source.as_deref(), None | Some("agent_progress")),
+        AiRole::Tool => false,
+    }
+}
+
+/// Appends a label row per image mentioned in a transcript message, plus a
+/// box of rows for its pixels when the terminal can draw them.
 ///
 /// Clicking the label or the box opens the full-screen viewer, which also
 /// explains a missing pixel protocol and offers the system viewer.
@@ -216,11 +226,20 @@ fn append_message_images(
     app: &App,
     content: &str,
     width: usize,
+    role: AiRole,
 ) {
-    let mentions = crate::chat_images::image_mentions(content, &app.project.root_dir);
+    let mode = match role {
+        AiRole::User => crate::chat_images::TranscriptImageMode::User,
+        _ => crate::chat_images::TranscriptImageMode::Assistant,
+    };
+    let mentions = crate::chat_images::transcript_images(content, &app.project.root_dir, mode);
     let body = rail_body_width(width);
     let font = app.inline_images.font_size();
     let user_bg = Style::default().bg(theme::CHAT_USER_BG);
+    let rail = match role {
+        AiRole::User => RailKind::User,
+        _ => RailKind::Guide,
+    };
     for (index, mention) in mentions.into_iter().enumerate() {
         let exists = mention.path.is_file();
         let name = crate::chat_images::display_name(&mention.path);
@@ -233,20 +252,30 @@ fn append_message_images(
                 fg(theme::WARNING),
             )
         };
-        let label = Line::styled(activity_summary(&label, body as usize), style).style(user_bg);
+        let mut label = Line::styled(activity_summary(&label, body as usize), style);
+        if role == AiRole::User {
+            label = label.style(user_bg);
+        }
         let size = match (exists, font) {
             (true, Some(font)) => image::image_dimensions(&mention.path)
                 .map_or((0, 0), |pixels| image_box(pixels, font, body)),
             _ => (0, 0),
         };
         let box_rows = if size.0 > 0 { size.1 } else { 0 };
+        let placeholder_style = (role == AiRole::User).then_some(user_bg);
         let mut lines = Vec::new();
         push_railed(
             &mut lines,
             std::iter::once(label)
-                .chain((0..box_rows).map(|_| Line::default().style(user_bg)))
+                .chain((0..box_rows).map(|_| {
+                    let line = Line::default();
+                    match placeholder_style {
+                        Some(style) => line.style(style),
+                        None => line,
+                    }
+                }))
                 .collect(),
-            RailKind::User,
+            rail,
             width,
         );
         let path = std::rc::Rc::new(mention.path);
@@ -382,6 +411,11 @@ fn block_text_for_message(msg: &AiChatMessage, base: &std::path::Path) -> String
 fn shown_content<'a>(msg: &'a AiChatMessage, base: &std::path::Path) -> std::borrow::Cow<'a, str> {
     if msg.role == AiRole::User {
         let (shown, images) = crate::chat_images::collapse_mentions(&msg.content, base);
+        if !images.is_empty() {
+            return shown.into();
+        }
+    } else if msg.role == AiRole::Assistant {
+        let (shown, images) = crate::chat_images::collapse_existing_images(&msg.content, base);
         if !images.is_empty() {
             return shown.into();
         }
@@ -1904,8 +1938,8 @@ fn build_chat_projection(
                 });
             }
         }
-        if msg.role == AiRole::User {
-            append_message_images(&mut out, app, &msg.content, width);
+        if shows_transcript_images(msg) {
+            append_message_images(&mut out, app, &msg.content, width, msg.role);
         }
         if folded_answer != Some(message_index)
             && (msg.source.as_deref() == Some("acp_reasoning")
@@ -3647,6 +3681,51 @@ mod tests {
         assert!(crate::app::is_chat_inline_control(
             &crate::keymap::Action::OpenImageViewer(shown)
         ));
+    }
+
+    #[test]
+    fn test_assistant_markdown_and_path_images_open_the_viewer() {
+        let (mut app, project, _store) = activity_test_app();
+        let shown = project.path().join("shown.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&shown)
+            .unwrap();
+        let content = format!(
+            "here ![shot]({})\n```\n@/assets/logo.png\n```\nand @missing.png",
+            shown.display()
+        );
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::Assistant, &content, None));
+
+        let projection = build_chat_projection(&app, 80, 40, ChatPlacement::Tab);
+        let labels: Vec<String> = projection
+            .lines
+            .iter()
+            .filter_map(|row| {
+                let text = line_text(&row.line);
+                text.contains("▣").then_some(text)
+            })
+            .collect();
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        assert!(labels[0].contains("shown.png"), "{labels:?}");
+        assert!(
+            projection.lines.iter().any(|row| {
+                row.action == Some(crate::keymap::Action::OpenImageViewer(shown.clone()))
+            }),
+            "the markdown image opens the viewer"
+        );
+        assert!(
+            labels.iter().all(|label| !label.contains("missing.png")),
+            "a missing assistant path is not drawn as an image: {labels:?}"
+        );
+        assert!(
+            projection
+                .lines
+                .iter()
+                .any(|row| line_text(&row.line).contains("@/assets/logo.png")),
+            "fenced aliases stay in the sample"
+        );
     }
 
     #[test]

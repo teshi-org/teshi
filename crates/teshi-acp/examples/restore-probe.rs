@@ -124,6 +124,13 @@ fn spawn_event_drain() -> mpsc::Sender<AcpEvent> {
                 AcpEvent::AgentMessageChunk(text) => {
                     format!("chunk {:?}", text.chars().take(80).collect::<String>())
                 }
+                AcpEvent::AgentImageChunk(image) => {
+                    format!(
+                        "image {} ({} bytes b64)",
+                        image.media_type,
+                        image.data.len()
+                    )
+                }
                 AcpEvent::ToolCall(_) => "tool_call".into(),
                 AcpEvent::ToolCallUpdate(_) => "tool_call_update".into(),
                 AcpEvent::PermissionRequest(_) => "permission_request".into(),
