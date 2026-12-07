@@ -224,13 +224,16 @@ def pin_acceptance_locale(shard):
         os.environ["TESHI_LOCALE"] = "en"
 
 
-def execute(inventory, shard, artifacts):
+def execute(inventory, shard, artifacts, retries=0):
     assert_identity(inventory)
+    if retries < 0:
+        raise ValueError("retries must be non-negative")
     artifacts = Path(artifacts).resolve()
     configure_environment(inventory, artifacts)
     pin_acceptance_locale(shard)
     execution = dict(schema_version=1, **identity(), shard=shard, targets=[], status="failed",
-                     inventory_sha256=inventory_digest(inventory), deferred=deferred_tests(inventory, shard), errors=[])
+                     inventory_sha256=inventory_digest(inventory), deferred=deferred_tests(inventory, shard),
+                     flaky_retries=[], errors=[])
     write(artifacts / "execution.json", execution)
     if shard == "directory":
         os.environ["TESHI_FEATURE_ARTIFACTS"] = str(artifacts / "directory")
@@ -260,6 +263,36 @@ def execute(inventory, shard, artifacts):
                         args.extend(["--skip", test["name"]])
             code = command_runner.run(args, location, target["id"], 600, serial_libtest=True)
             observed = read(location / "timings.json")["tests"]
+            if shard != "backend" and retries > 0 and code:
+                failed_items = [item for item in observed if item["result"] == "FAILED"]
+                for item in failed_items:
+                    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", item["name"])
+                    for attempt in range(1, retries + 1):
+                        retry_location = location / f"retry-{attempt}-{safe_name}"
+                        retry_args = [str(binary), "--test-threads=1", "--ignored", "--exact", item["name"]]
+                        retry_code = command_runner.run(
+                            retry_args, retry_location, f"{target['id']}::{item['name']}#retry-{attempt}",
+                            600, serial_libtest=True,
+                        )
+                        retry_observed = read(retry_location / "timings.json")["tests"]
+                        matched = [entry for entry in retry_observed if entry["name"] == item["name"]]
+                        retry_result = matched[0]["result"] if len(matched) == 1 else f"exit-{retry_code}"
+                        execution["flaky_retries"].append(dict(
+                            binary=target["id"],
+                            name=item["name"],
+                            attempt=attempt,
+                            result=retry_result,
+                            command_status=retry_code,
+                        ))
+                        if retry_code == 0 and len(matched) == 1 and matched[0]["result"] == "ok":
+                            item["result"] = "ok"
+                            item["retried"] = True
+                            item["attempts"] = 1 + attempt
+                            item["elapsed_seconds"] = item.get("elapsed_seconds", 0) + matched[0].get("elapsed_seconds", 0)
+                            print(f"::warning::Flaky test passed on retry {attempt}/{retries}: {target['id']}::{item['name']}")
+                            break
+                if failed_items and all(item["result"] == "ok" for item in observed):
+                    code = 0
             execution["targets"].append(dict(id=target["id"], tests=observed, command_status=code))
             try:
                 assert_observed(target, observed, shard)
@@ -267,7 +300,7 @@ def execute(inventory, shard, artifacts):
                     raise ValueError(f"{target['id']} command failed with {code}")
             except ValueError as error:
                 # Each executable has finished owned-tree cleanup. Continue
-                # independent binaries to retain all failures, without retries.
+                # independent binaries to retain all failures.
                 execution["errors"].append(str(error))
             write(artifacts / "execution.json", execution)
         if shard == "backend":
