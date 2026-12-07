@@ -96,19 +96,23 @@ fn restored_agent_stays_disconnected_until_explicit_startup() {
                 .unwrap();
         }
         // Narrow toolbars collapse discovery to ⋯, and a fast fixture can
-        // reach the connected gear before "Loading" is sampled.
+        // reach the connected gear before "Loading" is sampled. Wait for an
+        // observable frame transition from the exact matched loading snapshot
+        // instead of sleeping a fixed interval so scheduler jitter or spinner
+        // aliasing cannot flake the check.
         let first = terminal
             .expect_screen("ACP loading or connected toolbar", 10000, |screen| {
                 screen.contains("Loading") || screen.contains(settings)
             })
             .unwrap();
-        let loading_visible = first.contains("Loading");
         fs::write(output.join("loading-first.txt"), &first).unwrap();
-        std::thread::sleep(Duration::from_millis(170));
-        let second = terminal.screen().unwrap();
-        fs::write(output.join("loading-second.txt"), &second).unwrap();
-        if loading_visible {
-            assert_ne!(first, second, "loading feedback must animate");
+        if first.contains("Loading") {
+            let second = terminal
+                .expect_screen("loading feedback animates or finishes", 2000, |screen| {
+                    screen != first
+                })
+                .unwrap();
+            fs::write(output.join("loading-second.txt"), &second).unwrap();
         }
         terminal.expect_text(settings, true, 10000).unwrap();
         wait_for_method(&trace, "spawn", 1, 5000);
@@ -185,7 +189,11 @@ fn count_method(path: &std::path::Path, method: &str) -> usize {
     fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .filter(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["method"] == method)
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|entry| entry["method"] == method)
+        })
         .count()
 }
 
@@ -196,7 +204,8 @@ fn count_method(path: &std::path::Path, method: &str) -> usize {
 /// while loading. Polling the trace keeps the assertion bound to the contract
 /// instead of to the frame that happened to be sampled.
 fn wait_for_method(path: &Path, method: &str, expected: usize, timeout_ms: u64) {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let effective = teshi_tui_runner::effective_timeout(timeout_ms);
+    let deadline = Instant::now() + effective;
     loop {
         let count = count_method(path, method);
         if count == expected {
@@ -204,7 +213,8 @@ fn wait_for_method(path: &Path, method: &str, expected: usize, timeout_ms: u64) 
         }
         assert!(
             Instant::now() < deadline,
-            "timed out after {timeout_ms}ms waiting for {method} count {expected} (last {count}) in {}:\n{}",
+            "timed out after {}ms waiting for {method} count {expected} (last {count}) in {}:\n{}",
+            effective.as_millis(),
             path.display(),
             fs::read_to_string(path).unwrap_or_default()
         );

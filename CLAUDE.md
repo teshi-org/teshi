@@ -106,6 +106,7 @@ Use comments to explain intent and decisions, not obvious syntax.
 - Favor table-driven tests for input/output cases (especially parsing and boundary conditions).
 - Name tests descriptively: `test_<scenario>_<expected_behavior>`.
 - Include both success and failure paths for error-returning code.
+- For new TUI interaction, layout, resize, and animation coverage, default to in-memory `ratatui::backend::TestBackend` unit tests in `crates/teshi-tui` instead of adding real PTY end-to-end tests; keep `crates/teshi-tui-runner/tests/` focused on core smoke paths and real terminal/process boundaries (see `doc/test-strategy.md`).
 - When debugging, run `cargo test -- --nocapture` to see `println!` output (remove or limit later).
 
 ## Rust Documentation (rustdoc) Conventions (`**/*.rs`)
