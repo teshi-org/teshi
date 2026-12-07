@@ -43,6 +43,28 @@ Feature coverage does not replace unit or integration coverage. Conversely,
 unit and contract tests do not prove that a complete user workflow is usable;
 the relevant layers should be kept together for a change.
 
+## TUI testing policy (`TestBackend` first, PTY for smoke)
+
+New TUI interaction, layout, resize, focus, keyboard/pointer routing, and
+animation tests MUST default to in-memory `ratatui::backend::TestBackend` unit
+tests under `crates/teshi-tui/`. In-memory tests run in milliseconds, execute
+deterministically on every platform, and avoid PTY/ConPTY scheduling flakes.
+
+Reserve real PTY tests under `crates/teshi-tui-runner/tests/` strictly for core
+end-to-end smoke paths and real terminal/process boundaries:
+
+- Application launch, exit, and CLI/sidecar replay wiring
+- Raw terminal input/output protocols (VT input, SGR mouse, clipboard/OSC52)
+- Real subprocess lifecycles (ACP agent spawning, runner execution, file saves)
+
+Do not add new layout-variant, resize-matrix, or animation-frame assertions to
+the real PTY suite when `TestBackend` can verify the behavior directly. Any PTY
+assertion wait must assert a steady-state viewport or artifact predicate via
+`Terminal::expect_*` or `teshi_tui_runner::effective_timeout` (which honors
+`CI_EXPECT_TIMEOUT` in CI) rather than fixed `sleep` intervals; for bounded loop
+probes that expect occasional timeouts, use `Terminal::probe_text` (unscaled)
+instead of `expect_text(...).is_ok()`.
+
 ## Local verification
 
 ```text

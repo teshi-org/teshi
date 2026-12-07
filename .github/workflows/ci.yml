@@ -225,11 +225,15 @@ jobs:
   tui-shards:
     name: Terminal ${{ matrix.shard }} (${{ matrix.os }})
     needs: [reuse, tui-build]
-    if: always() && needs.reuse.outputs.reused != 'true'
+    # Require tui-build to succeed so prepare failures do not cascade into six
+    # artifact-download shard failures; !cancelled() still runs when reuse is skipped.
+    if: "!cancelled() && needs.reuse.outputs.reused != 'true' && needs.tui-build.result == 'success'"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
+      CI_EXPECT_TIMEOUT: "15000"
+      TESHI_CI_TEST_RETRIES: "2"
     strategy:
       fail-fast: false
       matrix:

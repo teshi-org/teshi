@@ -282,8 +282,8 @@ fn cancelling_a_turn_keeps_its_followup_available_for_editing() {
     for _ in 0..2 {
         terminal.key("Escape").unwrap();
         if terminal
-            .expect_text("Queued message restored for editing", true, 2000)
-            .is_ok()
+            .probe_text("Queued message restored for editing", true, 2000)
+            .unwrap()
         {
             break;
         }

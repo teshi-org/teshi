@@ -56,6 +56,119 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(result["status"], "failed")
             self.assertTrue(result["errors"])
 
+    def test_terminal_shard_retries_only_failed_tests_and_records_flaky_attempts(self):
+        identity = dict(source_sha="local", platform=sys.platform, partition_sha256="partition")
+        targets = [dict(id="test:fixture", owner="terminal-b", executable="fixture.exe",
+                        sha256="binary", tests=[dict(name="stable", ignored=True), dict(name="flaky", ignored=True)])]
+        inventory = dict(**identity, targets=targets, doc_tests=[])
+        calls = []
+
+        def run(command, artifacts, label, timeout, serial_libtest=False):
+            calls.append((command, label))
+            if "--exact" not in command:
+                suite.write(artifacts / "timings.json", dict(tests=[
+                    dict(name="stable", result="ok", elapsed_seconds=0.5),
+                    dict(name="flaky", result="FAILED", elapsed_seconds=1.0),
+                ]))
+                return 101
+            # Fail retry 1, pass retry 2.
+            passed = label.endswith("#retry-2")
+            suite.write(artifacts / "timings.json", dict(tests=[
+                dict(name="flaky", result="ok" if passed else "FAILED", elapsed_seconds=0.4),
+            ]))
+            return 0 if passed else 101
+
+        with tempfile.TemporaryDirectory() as name, \
+                patch.object(suite, "assert_identity"), \
+                patch.object(suite, "configure_environment"), \
+                patch.object(suite, "identity", return_value=identity), \
+                patch.object(suite, "digest", return_value="binary"), \
+                patch.object(suite.command_runner, "run", side_effect=run):
+            result = suite.execute(inventory, "terminal-b", Path(name), retries=2)
+            self.assertEqual(result["status"], "passed")
+            self.assertEqual(len(calls), 3)
+            self.assertIn("--exact", calls[1][0])
+            self.assertIn("flaky", calls[1][0])
+            self.assertEqual(len(result["flaky_retries"]), 2)
+            self.assertEqual([r["result"] for r in result["flaky_retries"]], ["FAILED", "ok"])
+            self.assertEqual(result["targets"][0]["command_status"], 0)
+            flaky_entry = next(t for t in result["targets"][0]["tests"] if t["name"] == "flaky")
+            self.assertEqual(flaky_entry["result"], "ok")
+            self.assertEqual(flaky_entry["attempts"], 3)
+
+    def test_persistent_failure_still_fails_after_exhausting_retries(self):
+        identity = dict(source_sha="local", platform=sys.platform, partition_sha256="partition")
+        targets = [dict(id="test:fixture", owner="terminal-b", executable="fixture.exe",
+                        sha256="binary", tests=[dict(name="broken", ignored=True)])]
+        inventory = dict(**identity, targets=targets, doc_tests=[])
+
+        def run(command, artifacts, label, timeout, serial_libtest=False):
+            suite.write(artifacts / "timings.json", dict(tests=[dict(name="broken", result="FAILED", elapsed_seconds=0.2)]))
+            return 101
+
+        with tempfile.TemporaryDirectory() as name, \
+                patch.object(suite, "assert_identity"), \
+                patch.object(suite, "configure_environment"), \
+                patch.object(suite, "identity", return_value=identity), \
+                patch.object(suite, "digest", return_value="binary"), \
+                patch.object(suite.command_runner, "run", side_effect=run):
+            with self.assertRaises(RuntimeError):
+                suite.execute(inventory, "terminal-b", Path(name), retries=2)
+            result = suite.read(Path(name) / "execution.json")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(len(result["flaky_retries"]), 2)
+            self.assertEqual(result["targets"][0]["command_status"], 101)
+
+    def test_abnormal_binary_exit_is_not_masked_by_retry_pass(self):
+        identity = dict(source_sha="local", platform=sys.platform, partition_sha256="partition")
+        targets = [dict(id="test:fixture", owner="terminal-b", executable="fixture.exe",
+                        sha256="binary", tests=[dict(name="flaky", ignored=True)])]
+        inventory = dict(**identity, targets=targets, doc_tests=[])
+
+        def run(command, artifacts, label, timeout, serial_libtest=False):
+            if label == "test:fixture":
+                suite.write(artifacts / "timings.json", dict(tests=[dict(name="flaky", result="FAILED", elapsed_seconds=0.2)]))
+                return -6
+            suite.write(artifacts / "timings.json", dict(tests=[dict(name="flaky", result="ok", elapsed_seconds=0.2)]))
+            return 0
+
+        with tempfile.TemporaryDirectory() as name, \
+                patch.object(suite, "assert_identity"), \
+                patch.object(suite, "configure_environment"), \
+                patch.object(suite, "identity", return_value=identity), \
+                patch.object(suite, "digest", return_value="binary"), \
+                patch.object(suite.command_runner, "run", side_effect=run):
+            with self.assertRaises(RuntimeError):
+                suite.execute(inventory, "terminal-b", Path(name), retries=1)
+            result = suite.read(Path(name) / "execution.json")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["targets"][0]["command_status"], -6)
+
+    def test_backend_shard_never_retries_even_when_retries_configured(self):
+        identity = dict(source_sha="local", platform=sys.platform, partition_sha256="partition")
+        targets = [dict(id="test:unit", owner=None, executable="unit.exe",
+                        sha256="binary", tests=[dict(name="unit_case", ignored=False)])]
+        inventory = dict(**identity, targets=targets, doc_tests=[])
+        calls = []
+
+        def run(command, artifacts, label, timeout, serial_libtest=False):
+            calls.append(label)
+            if label == "doctests":
+                suite.write(artifacts / "timings.json", dict(tests=[]))
+                return 0
+            suite.write(artifacts / "timings.json", dict(tests=[dict(name="unit_case", result="FAILED")]))
+            return 101
+
+        with tempfile.TemporaryDirectory() as name, \
+                patch.object(suite, "assert_identity"), \
+                patch.object(suite, "configure_environment"), \
+                patch.object(suite, "identity", return_value=identity), \
+                patch.object(suite, "digest", return_value="binary"), \
+                patch.object(suite.command_runner, "run", side_effect=run):
+            with self.assertRaises(RuntimeError):
+                suite.execute(inventory, "backend", Path(name), retries=2)
+            self.assertEqual(calls, ["test:unit", "doctests"])
+
     def test_current_modules_have_exactly_one_owner(self):
         self.assertEqual(len(suite.ownership()), len(list((suite.ROOT / "crates/teshi-tui-runner/tests").glob("*.rs"))))
 

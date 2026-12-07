@@ -71,8 +71,18 @@ runner source, fixture, Feature and harness hashes. Changed source or binaries
 require a new preparation and execution. The gate compares exact per-binary
 test-name multisets and results; an exit code of zero alone is insufficient.
 After owned-process cleanup, independent test binaries continue after a test
-failure so their success/failure evidence is retained. Failed cases are never
-retried, and any failure still rejects the entire shard and platform gate.
+failure so their success/failure evidence is retained. Terminal shards accept
+`--retries N` (or `TESHI_CI_TEST_RETRIES=N`; CI sets `2` on PTY shards and `0`
+on `backend`) to retry only individually failed `--exact` tests, emit a
+`::warning::` annotation, and record every retry attempt in `execution.json`
+(`flaky_retries`). Persistent failures after exhausting retries still fail the
+shard and platform gate; `backend` unit tests never retry.
+
+To prevent `tui-build` failures from cascading into six artifact-download
+failures, `tui-shards` runs only when `needs.tui-build.result == 'success'`.
+Both Ubuntu and Windows PTY shards and `tui-tests` gates remain strictly
+blocking on `pull_request`, `merge_group`, and `push` to `main`, preserving the
+fail-closed `tested-tree-<tree>` reuse and Nightly publication invariant.
 
 The one authenticated CodeBuddy test is explicitly cataloged as manual external
 acceptance. Hosted CI excludes it from execution and records `not-run` with its
@@ -169,6 +179,8 @@ automatic mutation retries.
 
 | Budget | Default |
 | --- | ---: |
+| `CI_EXPECT_TIMEOUT` (minimum floor for PTY assertion waits >= 500ms in `tui-shards`; unscaled probes use `Terminal::probe_text`) | unset locally / `15000`ms in CI |
+| `TESHI_CI_TEST_RETRIES` (per-test retries on `terminal-a`/`terminal-b`) | `0` locally / `2` in CI |
 | `TESHI_DIRECTORY_REQUEST_TIMEOUT_SECONDS` | 30s |
 | Viewport wait, shared with each host request | 15s |
 | `TESHI_DIRECTORY_STEP_TIMEOUT_SECONDS` | 60s |

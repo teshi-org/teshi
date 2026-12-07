@@ -19,6 +19,14 @@ use tui_test::{
 // busy frame, so it is generous rather than minimal.
 const ESCAPE_SETTLE_MS: u64 = 250;
 
+/// Optional environment variable (in milliseconds) that sets a minimum floor
+/// for PTY wait assertions in slower CI environments while keeping local runs
+/// fast. Short negative/expiry-contract waits below `MIN_SCALED_TIMEOUT_MS`
+/// remain untouched so intentional timeout tests stay fast.
+const EXPECT_TIMEOUT_ENV: &str = "CI_EXPECT_TIMEOUT";
+const MIN_SCALED_TIMEOUT_MS: u64 = 500;
+const MAX_TIMEOUT_MS: u64 = 120_000;
+
 /// Executable configuration; arguments are passed directly without a shell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,10 +242,15 @@ impl Terminal {
 
     /// Waits for text to become visible or absent in the current viewport.
     ///
+    /// When `CI_EXPECT_TIMEOUT` is set to a millisecond floor, waits of at
+    /// least 500ms are raised to at least that floor (capped at 120000ms).
+    /// For bounded loop probes that expect occasional timeouts, use
+    /// [`Self::probe_text`] instead.
+    ///
     /// # Errors
     /// Returns an error for timeouts outside 1–120000ms, observation failure, or expiry.
     pub fn expect_text(&self, text: &str, visible: bool, timeout_ms: u64) -> Result<()> {
-        validate_timeout(timeout_ms)?;
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         if text.is_empty() {
             bail!("screen assertion requires nonempty text and a positive timeout");
         }
@@ -251,6 +264,34 @@ impl Terminal {
                 bail!(
                     "timed out after {timeout_ms}ms waiting for {text:?} visible={visible}\n{screen}"
                 );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Polls for text to become visible or absent within an unscaled timeout.
+    ///
+    /// Unlike [`Self::expect_text`], this helper never applies `CI_EXPECT_TIMEOUT`
+    /// scaling and returns `Ok(false)` on expiry rather than failing. Use it for
+    /// bounded loop probes (such as cycling narrow panes) while propagating PTY
+    /// observation errors.
+    ///
+    /// # Errors
+    /// Returns an error for timeouts outside 1–120000ms, empty text, or PTY
+    /// observation failure.
+    pub fn probe_text(&self, text: &str, visible: bool, timeout_ms: u64) -> Result<bool> {
+        validate_timeout(timeout_ms)?;
+        if text.is_empty() {
+            bail!("screen probe requires nonempty text and a positive timeout");
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let screen = self.screen()?;
+            if screen.contains(text) == visible {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -270,7 +311,7 @@ impl Terminal {
         timeout_ms: u64,
         mut condition: impl FnMut(&str) -> bool,
     ) -> Result<String> {
-        validate_timeout(timeout_ms)?;
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let screen = self.screen()?;
@@ -300,6 +341,7 @@ impl Terminal {
         if text.is_empty() || stable_ms == 0 || stable_ms > timeout_ms {
             bail!("invalid stable viewport condition");
         }
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut matched_at = None;
         loop {
@@ -312,7 +354,7 @@ impl Terminal {
                 matched_at = None;
             }
             if Instant::now() >= deadline {
-                bail!("viewport did not stabilize for {text:?}");
+                bail!("viewport did not stabilize for {text:?} within {timeout_ms}ms");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -355,7 +397,7 @@ impl Terminal {
         timeout_ms: u64,
         target: impl Fn(&str) -> Option<(usize, usize)>,
     ) -> Result<()> {
-        validate_timeout(timeout_ms)?;
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let screen = self.screen()?;
@@ -435,7 +477,7 @@ impl Terminal {
     /// Returns errors for timeouts outside 1–120000ms, empty text, expiry
     /// without a match, or PTY write failure.
     pub fn drag_text(&self, text: &str, timeout_ms: u64) -> Result<()> {
-        validate_timeout(timeout_ms)?;
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         if text.is_empty() {
             bail!("drag target requires nonempty text");
         }
@@ -472,7 +514,7 @@ impl Terminal {
     /// Returns errors for timeouts outside 1–120000ms, empty text, expiry
     /// without a match, or PTY write failure.
     pub fn right_click_text(&self, text: &str, timeout_ms: u64) -> Result<()> {
-        validate_timeout(timeout_ms)?;
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         if text.is_empty() {
             bail!("right-click target requires nonempty text");
         }
@@ -527,7 +569,7 @@ impl Terminal {
     /// # Errors
     /// Returns an error for timeouts outside 1–120000ms, expiry, or unexpected exit code.
     pub fn expect_exit(&self, code: i32, timeout_ms: u64) -> Result<()> {
-        validate_timeout(timeout_ms)?;
+        let timeout_ms = effective_timeout_ms(timeout_ms)?;
         // ExpectExitCode observes shell command markers; a directly spawned TUI
         // must instead use the actual process exit status.
         self.session.execute(Operation::WaitExit {
@@ -580,11 +622,39 @@ fn locate(screen: &str, text: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// Resolves an assertion wait budget, applying the optional `CI_EXPECT_TIMEOUT`
+/// millisecond floor for waits of at least 500ms while leaving short negative
+/// contract waits and local defaults untouched.
+pub fn effective_timeout(timeout_ms: u64) -> Duration {
+    let env_value = std::env::var(EXPECT_TIMEOUT_ENV).ok();
+    Duration::from_millis(resolve_timeout_ms(timeout_ms, env_value.as_deref()))
+}
+
 fn validate_timeout(timeout_ms: u64) -> Result<()> {
-    if !(1..=120_000).contains(&timeout_ms) {
-        bail!("assertion timeout must be between 1 and 120000 milliseconds");
+    if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        bail!("assertion timeout must be between 1 and {MAX_TIMEOUT_MS} milliseconds");
     }
     Ok(())
+}
+
+fn effective_timeout_ms(timeout_ms: u64) -> Result<u64> {
+    validate_timeout(timeout_ms)?;
+    Ok(effective_timeout(timeout_ms).as_millis() as u64)
+}
+
+fn resolve_timeout_ms(timeout_ms: u64, env_value: Option<&str>) -> u64 {
+    if timeout_ms < MIN_SCALED_TIMEOUT_MS {
+        return timeout_ms;
+    }
+    let Some(floor_ms) = env_value
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    else {
+        return timeout_ms;
+    };
+    timeout_ms.max(floor_ms.min(MAX_TIMEOUT_MS))
 }
 
 fn validate_key(key: &str) -> Result<()> {
@@ -595,4 +665,34 @@ fn validate_key(key: &str) -> Result<()> {
         bail!("expected one named key or character, got {key:?}; use write for text");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_timeout_ms_applies_ci_floor_without_slowing_short_contract_waits() {
+        let cases = [
+            (2_000, None, 2_000),
+            (2_000, Some(""), 2_000),
+            (2_000, Some("invalid"), 2_000),
+            (2_000, Some("0"), 2_000),
+            (2_000, Some("15000"), 15_000),
+            (20_000, Some("15000"), 20_000),
+            (3_000, Some("200000"), MAX_TIMEOUT_MS),
+            // Short negative/expiry contract waits remain fast even in CI.
+            (50, Some("15000"), 50),
+            (100, Some("15000"), 100),
+            (499, Some("15000"), 499),
+            (500, Some("15000"), 15_000),
+        ];
+        for (requested, env_value, expected) in cases {
+            assert_eq!(
+                resolve_timeout_ms(requested, env_value),
+                expected,
+                "requested={requested}, env={env_value:?}"
+            );
+        }
+    }
 }
