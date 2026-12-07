@@ -80,9 +80,9 @@ shard and platform gate; `backend` unit tests never retry.
 
 To prevent `tui-build` failures from cascading into six artifact-download
 failures, `tui-shards` runs only when `needs.tui-build.result == 'success'`.
-While Windows ConPTY flakes are being retired, Windows `tui-shards` and
-`tui-tests` run with `continue-on-error: true` on `pull_request` events only,
-and remain strictly blocking on `merge_group` and `push` to `main`.
+Both Ubuntu and Windows PTY shards and `tui-tests` gates remain strictly
+blocking on `pull_request`, `merge_group`, and `push` to `main`, preserving the
+fail-closed `tested-tree-<tree>` reuse and Nightly publication invariant.
 
 The one authenticated CodeBuddy test is explicitly cataloged as manual external
 acceptance. Hosted CI excludes it from execution and records `not-run` with its
@@ -179,7 +179,7 @@ automatic mutation retries.
 
 | Budget | Default |
 | --- | ---: |
-| `CI_EXPECT_TIMEOUT` (minimum floor for PTY waits >= 500ms in `tui-shards`) | unset locally / `15000`ms in CI |
+| `CI_EXPECT_TIMEOUT` (minimum floor for PTY assertion waits >= 500ms in `tui-shards`; unscaled probes use `Terminal::probe_text`) | unset locally / `15000`ms in CI |
 | `TESHI_CI_TEST_RETRIES` (per-test retries on `terminal-a`/`terminal-b`) | `0` locally / `2` in CI |
 | `TESHI_DIRECTORY_REQUEST_TIMEOUT_SECONDS` | 30s |
 | Viewport wait, shared with each host request | 15s |

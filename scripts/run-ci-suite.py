@@ -14,7 +14,7 @@ def main():
     parser.add_argument("--artifacts", type=Path, default=Path(os.environ.get("RUNNER_TEMP", ".teshi/artifacts")) / "teshi-ci")
     parser.add_argument("--inventory", type=Path)
     parser.add_argument("--archive", type=Path)
-    parser.add_argument("--retries", type=int, default=int(os.environ.get("TESHI_CI_TEST_RETRIES", "0")))
+    parser.add_argument("--retries", type=int, default=int(os.environ.get("TESHI_CI_TEST_RETRIES") or "0"))
     args = parser.parse_args()
     if args.action == "check":
         print(f"All {len(suite.ownership())} test modules belong to exactly one terminal shard.")

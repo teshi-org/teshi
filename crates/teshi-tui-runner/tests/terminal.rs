@@ -157,6 +157,19 @@ fn timeout_contains_current_screen_and_drop_closes_session() {
     assert!(terminal.expect_text("", true, 50).is_err());
     assert!(terminal.expect_exit(0, 0).is_err());
     assert!(terminal.expect_text("ready", true, u64::MAX).is_err());
+    assert!(terminal.probe_text("fixture-ready", true, 50).unwrap());
+    assert!(!terminal.probe_text("never-rendered", true, 50).unwrap());
+    assert!(terminal.probe_text("never-rendered", false, 50).unwrap());
+    assert!(!terminal.probe_text("fixture-ready", false, 50).unwrap());
+    let probe_started = std::time::Instant::now();
+    assert!(!terminal.probe_text("never-rendered", true, 500).unwrap());
+    assert!(
+        probe_started.elapsed() < std::time::Duration::from_secs(5),
+        "probe_text must stay unscaled even under CI_EXPECT_TIMEOUT"
+    );
+    assert!(terminal.probe_text("", true, 50).is_err());
+    assert!(terminal.probe_text("ready", true, 0).is_err());
+    assert!(terminal.probe_text("ready", true, u64::MAX).is_err());
     assert!(terminal.key("not-a-real-key").is_err());
     drop(terminal);
     assert_terminated(&probe);

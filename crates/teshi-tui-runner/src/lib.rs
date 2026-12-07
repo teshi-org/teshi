@@ -244,6 +244,8 @@ impl Terminal {
     ///
     /// When `CI_EXPECT_TIMEOUT` is set to a millisecond floor, waits of at
     /// least 500ms are raised to at least that floor (capped at 120000ms).
+    /// For bounded loop probes that expect occasional timeouts, use
+    /// [`Self::probe_text`] instead.
     ///
     /// # Errors
     /// Returns an error for timeouts outside 1–120000ms, observation failure, or expiry.
@@ -262,6 +264,34 @@ impl Terminal {
                 bail!(
                     "timed out after {timeout_ms}ms waiting for {text:?} visible={visible}\n{screen}"
                 );
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Polls for text to become visible or absent within an unscaled timeout.
+    ///
+    /// Unlike [`Self::expect_text`], this helper never applies `CI_EXPECT_TIMEOUT`
+    /// scaling and returns `Ok(false)` on expiry rather than failing. Use it for
+    /// bounded loop probes (such as cycling narrow panes) while propagating PTY
+    /// observation errors.
+    ///
+    /// # Errors
+    /// Returns an error for timeouts outside 1–120000ms, empty text, or PTY
+    /// observation failure.
+    pub fn probe_text(&self, text: &str, visible: bool, timeout_ms: u64) -> Result<bool> {
+        validate_timeout(timeout_ms)?;
+        if text.is_empty() {
+            bail!("screen probe requires nonempty text and a positive timeout");
+        }
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let screen = self.screen()?;
+            if screen.contains(text) == visible {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(10));
         }

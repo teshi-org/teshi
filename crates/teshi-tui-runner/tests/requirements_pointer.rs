@@ -167,7 +167,7 @@ impl Fixture {
         for _ in 0..3 {
             // A focus change repaints asynchronously, so poll the tree title
             // instead of sampling one frame after a fixed settle.
-            if terminal.expect_text("╭Current project", true, 500).is_ok() {
+            if terminal.probe_text("╭Current project", true, 500).unwrap() {
                 return;
             }
             self.focus(terminal, false);
@@ -222,7 +222,7 @@ impl Fixture {
         // asynchronously: poll the text per pane instead of sampling one frame
         // per step, so a slow render cannot leave the walk a pane behind.
         for _ in 0..3 {
-            if terminal.expect_text(text, true, 1000).is_ok() {
+            if terminal.probe_text(text, true, 1000).unwrap() {
                 return;
             }
             self.focus(terminal, true);

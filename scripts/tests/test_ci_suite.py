@@ -119,6 +119,31 @@ class PartitionTests(unittest.TestCase):
             self.assertEqual(len(result["flaky_retries"]), 2)
             self.assertEqual(result["targets"][0]["command_status"], 101)
 
+    def test_abnormal_binary_exit_is_not_masked_by_retry_pass(self):
+        identity = dict(source_sha="local", platform=sys.platform, partition_sha256="partition")
+        targets = [dict(id="test:fixture", owner="terminal-b", executable="fixture.exe",
+                        sha256="binary", tests=[dict(name="flaky", ignored=True)])]
+        inventory = dict(**identity, targets=targets, doc_tests=[])
+
+        def run(command, artifacts, label, timeout, serial_libtest=False):
+            if label == "test:fixture":
+                suite.write(artifacts / "timings.json", dict(tests=[dict(name="flaky", result="FAILED", elapsed_seconds=0.2)]))
+                return -6
+            suite.write(artifacts / "timings.json", dict(tests=[dict(name="flaky", result="ok", elapsed_seconds=0.2)]))
+            return 0
+
+        with tempfile.TemporaryDirectory() as name, \
+                patch.object(suite, "assert_identity"), \
+                patch.object(suite, "configure_environment"), \
+                patch.object(suite, "identity", return_value=identity), \
+                patch.object(suite, "digest", return_value="binary"), \
+                patch.object(suite.command_runner, "run", side_effect=run):
+            with self.assertRaises(RuntimeError):
+                suite.execute(inventory, "terminal-b", Path(name), retries=1)
+            result = suite.read(Path(name) / "execution.json")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["targets"][0]["command_status"], -6)
+
     def test_backend_shard_never_retries_even_when_retries_configured(self):
         identity = dict(source_sha="local", platform=sys.platform, partition_sha256="partition")
         targets = [dict(id="test:unit", owner=None, executable="unit.exe",

@@ -291,7 +291,7 @@ def execute(inventory, shard, artifacts, retries=0):
                             item["elapsed_seconds"] = item.get("elapsed_seconds", 0) + matched[0].get("elapsed_seconds", 0)
                             print(f"::warning::Flaky test passed on retry {attempt}/{retries}: {target['id']}::{item['name']}")
                             break
-                if failed_items and all(item["result"] == "ok" for item in observed):
+                if code == 101 and failed_items and all(item["result"] == "ok" for item in observed):
                     code = 0
             execution["targets"].append(dict(id=target["id"], tests=observed, command_status=code))
             try:
