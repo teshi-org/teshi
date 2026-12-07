@@ -107,6 +107,13 @@ async fn main() -> ExitCode {
                 AcpEvent::AgentMessageChunk(t) => {
                     format!("chunk {:?}", t.chars().take(60).collect::<String>())
                 }
+                AcpEvent::AgentImageChunk(image) => {
+                    format!(
+                        "image {} ({} bytes b64)",
+                        image.media_type,
+                        image.data.len()
+                    )
+                }
                 AcpEvent::ToolCall(_) => "tool_call".into(),
                 AcpEvent::ToolCallUpdate(_) => "tool_call_update".into(),
                 AcpEvent::PermissionRequest(_) => "permission_request".into(),

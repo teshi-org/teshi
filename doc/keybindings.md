@@ -363,7 +363,11 @@ project. Backspace removes a placeholder as a whole. The agent receives the imag
 without their placeholders or paths. Images are sent only to ACP agents that
 accept them; otherwise the send is blocked and the draft stays. Sent images
 appear in the transcript under the message, as wide as the message and up to 16
-rows tall; click an image, its `▣` row, or a draft's `[Image #N]` placeholder to
+rows tall. Assistant replies render the same pixel rows for local `@path`
+mentions and for Markdown `![alt](path)` that resolve to an existing file;
+fenced code is left as text. ACP image chunks are saved under the app data
+directory and inserted as Markdown so a copied transcript still opens the file.
+Click an image, its `▣` row, or a draft's `[Image #N]` placeholder to
 open it in the full-screen viewer (see `doc/tui-image-viewer.md`).
 
 Drag over chat text to select it; Ctrl+Shift+C or right-click copies the displayed
