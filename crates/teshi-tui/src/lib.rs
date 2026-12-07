@@ -388,7 +388,9 @@ pub fn run() -> Result<()> {
     .and_then(|installation| installation.root)
     .map(|root| teshi_update::processes::ExitRequestWatcher::new(&root));
 
-    const ANIMATION_INTERVAL: Duration = Duration::from_millis(100);
+    // Match the active-animation 50ms poll cadence so 100-120ms spinners tick
+    // without beating/aliasing against the redraw interval.
+    const ANIMATION_INTERVAL: Duration = Duration::from_millis(50);
     const HOVER_THROTTLE: Duration = Duration::from_millis(33);
     const IDLE_AGE_REFRESH: Duration = Duration::from_secs(30);
 
@@ -396,6 +398,7 @@ pub fn run() -> Result<()> {
     let mut hover_dirty = false;
     let mut last_draw = Instant::now();
     let mut last_animation_draw = Instant::now();
+    let mut last_terminal_size = terminal.size().ok();
 
     while !app.should_quit {
         let mut polled_change = false;
@@ -426,6 +429,15 @@ pub fn run() -> Result<()> {
         polled_change |= app.poll_web_review();
 
         if polled_change {
+            needs_redraw = true;
+        }
+        // Windows ConPTY VT input (ReadConsoleW) does not emit resize escape
+        // sequences on buffer resize, so skipping idle redraws would miss a
+        // window resize until the next input event unless we check terminal size.
+        if let Ok(current_size) = terminal.size()
+            && last_terminal_size != Some(current_size)
+        {
+            last_terminal_size = Some(current_size);
             needs_redraw = true;
         }
         let streaming_tiles =

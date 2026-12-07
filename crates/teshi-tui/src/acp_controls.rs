@@ -361,6 +361,60 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(content.contains("◐ Loading"), "{content}");
+        assert!(
+            app.has_active_animation(),
+            "ACP discovery spinner must keep the event loop animating until ready"
+        );
+        app.agent_mut().acp_controls_ui.discovery_error = Some("failed".into());
+        assert!(
+            !app.has_active_animation(),
+            "errored ACP discovery should stop periodic animation redraws"
+        );
+    }
+
+    #[test]
+    fn refresh_acp_controls_reports_async_readiness_transition() {
+        let (mut app, _project, _store) = configured_app(false);
+        assert!(
+            !app.has_active_animation(),
+            "passive disconnected ACP thread must stay idle"
+        );
+        // Prime initial snapshot observation.
+        let _ = app.refresh_acp_controls();
+        assert!(
+            !app.refresh_acp_controls(),
+            "unchanged ACP snapshot should not force idle redraws"
+        );
+        app.connect_acp_on_input_focus();
+        assert!(
+            app.agent().acp_controls_ui.discovery_started,
+            "focusing chat input must start ACP discovery"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_change = false;
+        while !app
+            .agent()
+            .backend
+            .acp_controls()
+            .is_some_and(|state| state.ready)
+        {
+            assert!(Instant::now() < deadline, "ACP discovery timed out");
+            saw_change |= app.refresh_acp_controls();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        saw_change |= app.refresh_acp_controls();
+        assert!(
+            saw_change,
+            "reaching ACP ready state must trigger a polled redraw"
+        );
+        assert!(
+            !app.has_active_animation(),
+            "ready ACP thread should stop animating"
+        );
+        assert!(
+            !app.refresh_acp_controls(),
+            "steady ready ACP state should not force repeated redraws"
+        );
     }
 
     #[test]
@@ -664,6 +718,30 @@ struct Picker {
     error: Option<String>,
 }
 
+/// Snapshot of ACP control fields that affect rendered chrome when changed asynchronously.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedControls {
+    revision: u64,
+    ready: bool,
+    pending: bool,
+    auth_required: bool,
+    error: Option<String>,
+    policy: Option<teshi_acp::PermissionPolicy>,
+}
+
+impl ObservedControls {
+    fn from_state(state: &teshi_agent_runtime::AcpControls) -> Self {
+        Self {
+            revision: state.revision,
+            ready: state.ready,
+            pending: state.pending,
+            auth_required: state.auth_required,
+            error: state.error.clone(),
+            policy: state.policy,
+        }
+    }
+}
+
 /// UI state belongs to its conversation, preventing cross-session picker replies.
 #[derive(Debug, Default)]
 pub(crate) struct ControlsUi {
@@ -673,6 +751,7 @@ pub(crate) struct ControlsUi {
     animation_started: Option<std::time::Instant>,
     discovery_error: Option<String>,
     awaiting_auth_recovery: bool,
+    last_observed: Option<ObservedControls>,
 }
 
 impl ControlsUi {
@@ -682,6 +761,19 @@ impl ControlsUi {
         self.animation_started = Some(std::time::Instant::now());
         self.discovery_error = None;
         self.awaiting_auth_recovery = false;
+    }
+
+    /// Whether the ACP status bar or settings picker is currently rendering a loading spinner.
+    pub(crate) fn is_animating(&self, state: Option<&teshi_agent_runtime::AcpControls>) -> bool {
+        let Some(state) = state else {
+            return false;
+        };
+        state.pending
+            || (!state.ready
+                && !state.auth_required
+                && state.error.is_none()
+                && self.discovery_error.is_none()
+                && self.discovery_started)
     }
 
     /// Whether settings own text/paste input ahead of the underlying chat.
@@ -703,10 +795,17 @@ impl App {
         }
     }
 
-    pub(crate) fn refresh_acp_controls(&mut self) {
+    pub(crate) fn refresh_acp_controls(&mut self) -> bool {
+        let mut changed = false;
         // Track whether this thread entered an auth-required gate so only real
         // auth recovery clears AiStatus::Error and sets the auth-ready banner.
-        if let Some(state) = self.agent().backend.acp_controls() {
+        let state = self.agent().backend.acp_controls();
+        let observed = state.as_ref().map(ObservedControls::from_state);
+        if self.agent().acp_controls_ui.last_observed != observed {
+            self.agent_mut().acp_controls_ui.last_observed = observed;
+            changed = true;
+        }
+        if let Some(state) = state {
             if state.auth_required {
                 self.agent_mut().acp_controls_ui.awaiting_auth_recovery = true;
             } else if state.ready && state.error.is_none() {
@@ -716,6 +815,7 @@ impl App {
                         self.agent_mut().status = crate::app::AiStatus::Idle;
                         self.agent_mut().acp_controls_ui.discovery_error = None;
                         self.status = "ACP agent authenticated and ready".into();
+                        changed = true;
                     }
                 }
                 if self
@@ -726,11 +826,13 @@ impl App {
                     .is_some_and(|p| matches!(p.scope, PickerScope::Auth))
                 {
                     self.agent_mut().acp_controls_ui.picker = None;
+                    changed = true;
                 }
             }
         }
         // Polling updates an existing picker; displaying chat never connects it.
         self.refresh_acp_approval_picker();
+        changed
     }
 
     pub(crate) fn effective_approval_mode(&self) -> teshi_agent::approval::ApprovalMode {

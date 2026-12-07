@@ -4739,10 +4739,12 @@ impl App {
 
     /// Whether any visible spinner or live timer animation requires periodic redraws.
     pub fn has_active_animation(&self) -> bool {
-        self.agents
-            .iter()
-            .any(|agent| matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval))
-            || self.features_loading()
+        self.agents.iter().any(|agent| {
+            matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
+                || agent
+                    .acp_controls_ui
+                    .is_animating(agent.backend.acp_controls().as_ref())
+        }) || self.features_loading()
             || self.runner_rx.is_some()
             || !self.workspace_init_rx.is_empty()
             || self.acp_registry_rx.is_some()
@@ -8839,7 +8841,7 @@ impl App {
             }
         }
         use teshi_agent::backend::AgentBackendEvent;
-        self.refresh_acp_controls();
+        changed |= self.refresh_acp_controls();
         self.sync_acp_policy();
         for i in 0..self.agents.len() {
             if self.poll_acp_host_tools(i) {
