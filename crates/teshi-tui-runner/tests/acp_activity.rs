@@ -170,10 +170,17 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
     terminal.key("3").unwrap();
     // Sidebar workspace restore reopens the unfinished conversation; fall back
     // to /resume only when the blank welcome state is still showing.
-    if terminal
-        .expect_text("Welcome to AI Chat!", true, 3000)
-        .is_ok()
-    {
+    let chat_screen = terminal
+        .expect_screen(
+            "chat tab welcome or recovered conversation",
+            15000,
+            |screen| {
+                screen.contains("Welcome to AI Chat!")
+                    || screen.contains("I will inspect the project")
+            },
+        )
+        .unwrap();
+    if chat_screen.contains("Welcome to AI Chat!") {
         terminal.key("Enter").unwrap();
         terminal.write("/resume").unwrap();
         terminal.key("Enter").unwrap();

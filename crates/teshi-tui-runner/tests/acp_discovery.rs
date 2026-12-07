@@ -97,8 +97,12 @@ fn restored_agent_stays_disconnected_until_explicit_startup() {
         }
         // Narrow toolbars collapse discovery to ⋯, and a fast fixture can
         // reach the connected gear before "Loading" is sampled.
-        let loading_visible = terminal.expect_text("Loading", true, 1500).is_ok();
-        let first = terminal.screen().unwrap();
+        let first = terminal
+            .expect_screen("ACP loading or connected toolbar", 10000, |screen| {
+                screen.contains("Loading") || screen.contains(settings)
+            })
+            .unwrap();
+        let loading_visible = first.contains("Loading");
         fs::write(output.join("loading-first.txt"), &first).unwrap();
         std::thread::sleep(Duration::from_millis(170));
         let second = terminal.screen().unwrap();

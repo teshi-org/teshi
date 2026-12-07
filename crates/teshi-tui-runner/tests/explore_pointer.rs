@@ -6,7 +6,7 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-use teshi_tui_runner::{Launch, Terminal};
+use teshi_tui_runner::{Launch, Terminal, effective_timeout};
 
 const SOURCE: &str = "Feature: Pointer runs\n  Scenario: Alpha\n    Given ALPHA_SENTINEL\n  Scenario: Beta\n    Given BETA_SENTINEL\n";
 struct Fixture {
@@ -158,14 +158,14 @@ fn explore_run_and_detail_pointer_use_the_selected_scenario_at_normal_and_narrow
             // so the scenario column has to be focused before it is clickable.
             // The project load can still reset focus to Features, and Tab from
             // Steps clamps; alternate Tab/Shift+Tab until Scenarios paints.
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + effective_timeout(10_000);
             loop {
                 terminal.key("Tab").unwrap();
-                if terminal.expect_text("Alpha", true, 500).is_ok() {
+                if terminal.probe_text("Alpha", true, 500).unwrap() {
                     break;
                 }
                 terminal.key("Shift+Tab").unwrap();
-                if terminal.expect_text("Alpha", true, 500).is_ok() {
+                if terminal.probe_text("Alpha", true, 500).unwrap() {
                     break;
                 }
                 assert!(

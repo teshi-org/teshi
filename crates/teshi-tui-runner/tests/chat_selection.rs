@@ -564,12 +564,11 @@ impl ChatCase {
         terminal.key("3").unwrap();
         // Blank workspaces show the welcome empty state; a restored sidebar
         // workspace already reopens the prior conversation.
-        if terminal
-            .expect_text("Welcome to AI Chat!", true, 3000)
-            .is_err()
-        {
-            terminal.expect_text("╭ Chats", true, 15000).unwrap();
-        }
+        terminal
+            .expect_screen("chat tab welcome or restored workspace", 15000, |screen| {
+                screen.contains("Welcome to AI Chat!") || screen.contains("╭ Chats")
+            })
+            .unwrap();
         terminal.key("Enter").unwrap();
         terminal
     }
