@@ -25,23 +25,15 @@ fn trace_event(path: &std::path::Path, event: serde_json::Value) {
 }
 
 fn expect_wrapped_marker(terminal: &Terminal, marker: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let visible = terminal
-            .screen()
-            .unwrap()
-            .chars()
-            .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
-            .collect::<String>();
-        if visible.contains(marker) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "missing rendered marker {marker}: {visible}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    terminal
+        .expect_screen(&format!("rendered marker {marker}"), 10_000, |screen| {
+            let visible: String = screen
+                .chars()
+                .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
+                .collect();
+            visible.contains(marker)
+        })
+        .unwrap();
 }
 
 struct Fixture {
@@ -178,7 +170,7 @@ impl Fixture {
     /// "Model" picker reuse footer words, so a first-match click would land on
     /// them instead of the command.
     fn click_footer(&self, terminal: &Terminal, label: &str, name: &str) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + teshi_tui_runner::effective_timeout(2_000);
         let (row, col) = loop {
             let screen = terminal.screen().unwrap();
             let (row, footer) = screen.lines().enumerate().last().unwrap();
@@ -530,9 +522,12 @@ fn footer_and_threads(narrow: bool) {
             .unwrap();
         terminal.key("Escape").unwrap();
         terminal.key("a").unwrap();
+        terminal
+            .expect_text("POINTER_REPLY_COMPLETE", false, 5000)
+            .unwrap();
         terminal.write("THREAD_SECOND").unwrap();
         fixture.click(&terminal, "Send", "send-second");
-        std::thread::sleep(Duration::from_millis(800));
+        expect_wrapped_marker(&terminal, "POINTER_REPLY_COMPLETE");
         terminal.key("Escape").unwrap();
         terminal.key("[").unwrap();
         terminal.key("]").unwrap();
@@ -663,23 +658,7 @@ fn permission(narrow: bool, allow: bool) {
         "decision",
     );
     if allow {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let visible = terminal
-                .screen()
-                .unwrap()
-                .chars()
-                .filter(|character| character.is_ascii_alphanumeric() || *character == '_')
-                .collect::<String>();
-            if visible.contains("PERMISSION_AFTER_allow_always") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "wrong rendered permission choice: {visible}"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        expect_wrapped_marker(&terminal, "PERMISSION_AFTER_allow_always");
     } else {
         terminal
             .expect_text("ACP permission requested", false, 5000)
@@ -752,12 +731,18 @@ fn pending_change(narrow: bool, accept: bool, inspect_diff: bool) {
         // The Summary view leaves MindMap in its normal navigation mode,
         // whose documented save key is `s`.
         terminal.key("s").unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            fs::read_to_string(&fixture.source)
-                .unwrap()
-                .contains("Given POINTER_ACCEPTED_STEP")
-        );
+        let deadline = Instant::now() + teshi_tui_runner::effective_timeout(3_000);
+        loop {
+            let content = fs::read_to_string(&fixture.source).unwrap_or_default();
+            if content.contains("Given POINTER_ACCEPTED_STEP") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "saved feature missing accepted step:\n{content}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     } else {
         assert_eq!(fs::read_to_string(&fixture.source).unwrap(), ORIGINAL);
     }

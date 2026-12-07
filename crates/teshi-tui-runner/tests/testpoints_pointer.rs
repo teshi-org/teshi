@@ -169,7 +169,7 @@ impl Fixture {
     }
 
     fn records(&self) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(1);
+        let deadline = Instant::now() + teshi_tui_runner::effective_timeout(1_000);
         loop {
             if let Ok(bytes) = fs::read(&self.points)
                 && let Ok(records) = serde_json::from_slice(&bytes)
@@ -206,7 +206,7 @@ impl Fixture {
     }
 
     fn wait(&self, terminal: &Terminal, label: &str, mut condition: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + teshi_tui_runner::effective_timeout(3_000);
         while !condition() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -636,7 +636,14 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
     let terminal = fixture.launch();
     terminal.resize(55, 16).unwrap();
     terminal
-        .expect_text("Test Points MindMap", true, 3000)
+        .expect_screen("narrow 55x16 Test Points MindMap layout", 3000, |screen| {
+            screen.contains("Points [5]")
+                && !screen.contains("Test Points [5]")
+                && screen.contains("Test Points MindMap")
+                && ["+Child", "+Sib", "Edit", "Del"]
+                    .iter()
+                    .all(|control| screen.contains(control))
+        })
         .unwrap();
     fixture.capture(&terminal, "narrow");
     let screen = terminal.screen().unwrap();
@@ -683,6 +690,13 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
         fixture.point(inspected_idx)["objective"] == expected_objective
     });
     terminal.resize(150, 30).unwrap();
+    terminal
+        .expect_screen("wide 150x30 Test Points layout", 3000, |screen| {
+            screen.contains("Test Points [5]")
+                && screen.contains("Test Points MindMap")
+                && screen.contains("Inspector")
+        })
+        .unwrap();
     fixture.capture(&terminal, "resized-normal");
     let before = fixture.records();
     let canvas_before = pane(&terminal.screen().unwrap(), 0, 90);
