@@ -4790,18 +4790,22 @@ mod tests {
             );
         }
 
-        // Selecting the unread card clears its completion label back to compact age.
+        // Selecting the card must not clear the completion mark (doc-5): the
+        // green finished label survives selection.
         app.handle_action(crate::keymap::Action::AgentSelect(1))
             .unwrap();
-        assert!(!app.agents[1].unseen_completion);
+        assert!(app.agents[1].unseen_completion);
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
-        let active_after = rect_of(&app, 1).expect("active card after read");
+        let active_after = rect_of(&app, 1).expect("active card after select");
         let active_after_top: String = (active_after.x..active_after.right())
             .map(|x| terminal.backend().buffer()[(x, active_after.y)].symbol())
             .collect();
-        assert!(active_after_top.contains("2h"), "{active_after_top}");
+        assert!(
+            active_after_top.contains("Done") || active_after_top.contains("已完成"),
+            "the completion label survives selection: {active_after_top}"
+        );
 
         // Expanding the Settled drawer reveals the 2-line muted Settled card with ACP name.
         app.handle_action(crate::keymap::Action::AiSidebarToggleSettled)

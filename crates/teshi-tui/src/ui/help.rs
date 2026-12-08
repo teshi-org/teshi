@@ -570,7 +570,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
-| `n` / `Alt+N` | 快速跳转到下一个已完成的对话（`Alt+N` 全局生效） |
+| `n` / `Alt+N` | 快速跳转到下一个需关注的会话（已完成 → 待确认 → 运行中；`Alt+N` 全局生效） |
 | `Alt+W` | 打开工作区管理面板（全局生效） |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
 | `s` | 收尾 / 恢复当前会话 |
@@ -622,7 +622,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces or `+N more` |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
-| `n` / `Alt+N` | Jump to the next completed conversation (`Alt+N` works globally) |
+| `n` / `Alt+N` | Jump to the next conversation needing attention (done → awaiting → running; `Alt+N` works globally) |
 | `Alt+W` | Open the Workspace overlay (works globally) |
 | `a` / `x` | New conversation / close current |
 | `s` | Settle / reopen conversation |

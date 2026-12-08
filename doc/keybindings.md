@@ -286,7 +286,7 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | `gg/G`, Home/End | History top/bottom |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Scroll history |
 | Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing |
-| `n` / Alt+N | Jump to the next completed unread conversation (`Alt+N` works from any tab or while typing) |
+| `n` / Alt+N | Jump to the next conversation needing attention — unread completion (✓), then awaiting approval, then running (`Alt+N` works from any tab or while typing) |
 | Alt+W | Open the Workspace overlay (`Alt+W` works from any tab or while typing; same as the top-bar Workspaces chip) |
 | `i` / Enter | Focus input |
 | `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
