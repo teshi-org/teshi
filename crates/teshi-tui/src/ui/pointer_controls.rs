@@ -1227,10 +1227,7 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
             } else {
                 let sections = app.agent_sidebar_sections();
                 let sidebar_registry = app.sidebar_workspace_registry();
-                let sidebar_workspace = sidebar_registry.as_ref().and_then(|registry| {
-                    teshi_engine::workspace::workspace_for_path(registry, &app.project.root_dir)
-                        .cloned()
-                });
+                let sidebar_workspace = app.sidebar_workspace();
                 let total_h = body_area.height;
                 let (active_rows, active_selected) = grouped_section_rows(
                     app,
@@ -1238,7 +1235,7 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                     &sections.active,
                     false,
                     sidebar_workspace.as_ref(),
-                    sidebar_registry.as_ref(),
+                    sidebar_registry.as_deref(),
                     true,
                 );
                 // Keep at least the unspecified header when every open chat is
@@ -1260,7 +1257,7 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                             &sections.settled,
                             true,
                             sidebar_workspace.as_ref(),
-                            sidebar_registry.as_ref(),
+                            sidebar_registry.as_deref(),
                             false,
                         ))
                     } else {
@@ -1293,7 +1290,7 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                         &sections.working,
                         false,
                         sidebar_workspace.as_ref(),
-                        sidebar_registry.as_ref(),
+                        sidebar_registry.as_deref(),
                         false,
                     ))
                 } else {

@@ -395,6 +395,7 @@ pub struct AgentThread {
     saved_session: Option<crate::session::Session>,
     pub(crate) pending_acp_session_id: Option<String>,
     last_session_snapshot: String,
+    last_session_hash: Option<u64>,
     last_session_save: Option<std::time::Instant>,
 }
 
@@ -531,26 +532,28 @@ impl AgentThread {
     }
 
     /// Poll the automatic title without blocking and adopt a finished one.
-    pub(crate) fn poll_title_job(&mut self) {
+    pub(crate) fn poll_title_job(&mut self) -> bool {
         let Some(mut job) = self.title_job.take() else {
-            return;
+            return false;
         };
         match job.poll() {
             crate::chat_title::PollResult::Pending => {
                 self.title_job = Some(job);
+                false
             }
             crate::chat_title::PollResult::Done(title) => {
                 // A blank result means the model produced nothing usable; the
                 // incumbent title stays instead of being cleared.
                 if title.is_empty() || self.generated_title.as_deref() == Some(title.as_str()) {
-                    return;
+                    return false;
                 }
                 self.generated_title = Some(title);
                 self.refresh_display_title();
+                true
             }
             // Title generation is a side call: a failure leaves the fallback
             // label in place and must not surface as a chat error.
-            crate::chat_title::PollResult::Failed => {}
+            crate::chat_title::PollResult::Failed => false,
         }
     }
 
@@ -681,6 +684,7 @@ impl AgentThread {
             saved_session: None,
             pending_acp_session_id: None,
             last_session_snapshot: String::new(),
+            last_session_hash: None,
             last_session_save: None,
         }
     }
@@ -800,6 +804,15 @@ impl AgentThread {
                     teshi_engine::workspace::workspace_for_path(&registry, project).cloned()
                 }),
         };
+        let quick_hash = self.session_checkpoint_hash(
+            project,
+            model.as_deref(),
+            acp_session_id.as_deref(),
+            resolved_workspace.as_ref(),
+        );
+        if !self.last_session_snapshot.is_empty() && self.last_session_hash == Some(quick_hash) {
+            return Ok(());
+        }
         let mut messages = self.messages().to_vec();
         if !self.partial_response().is_empty() || !self.backend.partial_reasoning().is_empty() {
             messages.push(AiChatMessage {
@@ -874,6 +887,7 @@ impl AgentThread {
             &self.settled,
         ))?;
         if snapshot == self.last_session_snapshot {
+            self.last_session_hash = Some(quick_hash);
             return Ok(());
         }
         let mut session = self
@@ -910,7 +924,113 @@ impl AgentThread {
         self.saved_session = Some(session);
         self.pending_acp_session_id = None;
         self.last_session_snapshot = snapshot;
+        self.last_session_hash = Some(quick_hash);
         Ok(())
+    }
+
+    fn session_checkpoint_hash(
+        &self,
+        project: &Path,
+        model: Option<&str>,
+        acp_session_id: Option<&str>,
+        resolved_workspace: Option<&teshi_engine::workspace::Workspace>,
+    ) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn hash_json_value(value: &serde_json::Value, hasher: &mut impl Hasher) {
+            match value {
+                serde_json::Value::Null => 0u8.hash(hasher),
+                serde_json::Value::Bool(b) => {
+                    1u8.hash(hasher);
+                    b.hash(hasher);
+                }
+                serde_json::Value::Number(n) => {
+                    2u8.hash(hasher);
+                    n.to_string().hash(hasher);
+                }
+                serde_json::Value::String(s) => {
+                    3u8.hash(hasher);
+                    s.hash(hasher);
+                }
+                serde_json::Value::Array(items) => {
+                    4u8.hash(hasher);
+                    items.len().hash(hasher);
+                    for item in items {
+                        hash_json_value(item, hasher);
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    5u8.hash(hasher);
+                    map.len().hash(hasher);
+                    for (k, v) in map {
+                        k.hash(hasher);
+                        hash_json_value(v, hasher);
+                    }
+                }
+            }
+        }
+
+        let mut hasher = DefaultHasher::new();
+        let messages = self.messages();
+        messages.len().hash(&mut hasher);
+        for msg in messages {
+            std::mem::discriminant(&msg.role).hash(&mut hasher);
+            msg.content.hash(&mut hasher);
+            msg.tool_call_id.hash(&mut hasher);
+            msg.reasoning_content.hash(&mut hasher);
+            msg.source.hash(&mut hasher);
+            if let Some(calls) = &msg.tool_calls {
+                calls.len().hash(&mut hasher);
+                for call in calls {
+                    call.id.hash(&mut hasher);
+                    call.name.hash(&mut hasher);
+                    call.arguments.hash(&mut hasher);
+                }
+            } else {
+                0u8.hash(&mut hasher);
+            }
+            if let Some(activity) = &msg.activity {
+                1u8.hash(&mut hasher);
+                activity.kind.hash(&mut hasher);
+                activity.locations.hash(&mut hasher);
+                if let Some(input) = &activity.input {
+                    hash_json_value(input, &mut hasher);
+                } else {
+                    0u8.hash(&mut hasher);
+                }
+            } else {
+                0u8.hash(&mut hasher);
+            }
+        }
+        self.partial_response().hash(&mut hasher);
+        self.backend.partial_reasoning().hash(&mut hasher);
+        self.chat.queue.len().hash(&mut hasher);
+        for queued in &self.chat.queue {
+            queued.hash(&mut hasher);
+        }
+        std::mem::discriminant(&self.backend_kind()).hash(&mut hasher);
+        self.selected_acp_id.hash(&mut hasher);
+        acp_session_id.hash(&mut hasher);
+        model.hash(&mut hasher);
+        project.hash(&mut hasher);
+        self.member_dir.hash(&mut hasher);
+        self.unassigned_dir.hash(&mut hasher);
+        if let Some(ws) = resolved_workspace {
+            ws.id.hash(&mut hasher);
+            ws.revision.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        self.completed_answers.len().hash(&mut hasher);
+        for idx in &self.completed_answers {
+            idx.hash(&mut hasher);
+        }
+        self.generated_title.hash(&mut hasher);
+        self.agent_title.hash(&mut hasher);
+        self.custom_title.hash(&mut hasher);
+        self.settled.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Local saved-session ID, which names the session file on disk.
@@ -1753,6 +1873,14 @@ struct WorkspaceContextKey {
     registry_modified: Option<std::time::SystemTime>,
 }
 
+struct CachedSidebarRegistry {
+    key: WorkspaceContextKey,
+    #[cfg_attr(test, allow(dead_code))]
+    checked_at: Instant,
+    registry: Option<std::sync::Arc<teshi_engine::workspace::WorkspaceRegistry>>,
+    active_workspace_idx: Option<usize>,
+}
+
 /// Whether one conversation still owns live work: a turn, a pending approval,
 /// or a backend process that has not finished shutting down.
 fn agent_busy(agent: &AgentThread) -> bool {
@@ -1936,16 +2064,12 @@ pub struct App {
     /// registry version.
     workspace_context: Option<(
         WorkspaceContextKey,
+        Instant,
         Option<teshi_engine::workspace::WorkspaceContext>,
     )>,
     /// Workspace registry cached per directory and registry mtime so rendering
-    /// and navigation do not re-read `index.json`.
-    sidebar_workspace_cache: std::cell::RefCell<
-        Option<(
-            WorkspaceContextKey,
-            Option<teshi_engine::workspace::WorkspaceRegistry>,
-        )>,
-    >,
+    /// and navigation do not re-read `index.json` or re-canonicalize paths.
+    sidebar_workspace_cache: std::cell::RefCell<Option<CachedSidebarRegistry>>,
     /// Last missing-reference warning shown for a workspace, so the same set
     /// is not repeated after every ACP reconnect.
     missing_ref_warning: Option<(String, Vec<String>)>,
@@ -1981,6 +2105,8 @@ pub struct App {
     /// separate from the permissive parsed project so incomplete content can
     /// remain visible and editable while errors are reported beside it.
     pub buffer_diagnostics: Vec<teshi_core::ValidationDiagnostic>,
+    /// `(buffer_version, file_path)` for which `buffer_diagnostics` was computed.
+    buffer_diagnostics_key: Option<(u64, PathBuf)>,
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub desired_col: usize,
@@ -2251,6 +2377,7 @@ pub struct App {
     /// Whether sidebar workspace state (open cards / collapsed flags) persists to disk.
     pub(crate) persist_sidebar_state: bool,
     last_sidebar_workspace_snapshot: String,
+    last_sidebar_save: Option<Instant>,
     pub quit_pending_confirm: bool,
     /// Which button is focused in quit confirm panel: 0 = Yes, 1 = No.
     pub quit_panel_selection: usize,
@@ -3899,16 +4026,18 @@ impl App {
     }
 
     /// Poll background `workspace.toml` member initialization jobs.
-    pub fn poll_workspace_init(&mut self) {
+    pub fn poll_workspace_init(&mut self) -> bool {
         if self.workspace_init_rx.is_empty() {
-            return;
+            return false;
         }
+        let mut changed = false;
         let mut remaining = Vec::with_capacity(self.workspace_init_rx.len());
         for rx in std::mem::take(&mut self.workspace_init_rx) {
             match rx.try_recv() {
                 Ok(Ok(())) => {
                     self.status = crate::i18n::t("status.workspace_member_init_done").to_string();
                     self.set_status_message(self.status.clone());
+                    changed = true;
                 }
                 Ok(Err(error)) => {
                     let msg = crate::i18n::fill(
@@ -3921,12 +4050,16 @@ impl App {
                         self.status = msg.clone();
                     }
                     self.set_status_message(msg);
+                    changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => remaining.push(rx),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    changed = true;
+                }
             }
         }
         self.workspace_init_rx = remaining;
+        changed
     }
 
     fn invalidate_workspace_caches(&mut self) {
@@ -4375,24 +4508,67 @@ impl App {
 
     pub(crate) fn sidebar_workspace_registry(
         &self,
-    ) -> Option<teshi_engine::workspace::WorkspaceRegistry> {
-        let root = teshi_engine::workspace::workspaces_dir(None).ok()?;
+    ) -> Option<std::sync::Arc<teshi_engine::workspace::WorkspaceRegistry>> {
+        self.ensure_sidebar_registry_cached();
+        self.sidebar_workspace_cache
+            .borrow()
+            .as_ref()
+            .and_then(|cached| cached.registry.clone())
+    }
+
+    pub(crate) fn sidebar_workspace(&self) -> Option<teshi_engine::workspace::Workspace> {
+        self.ensure_sidebar_registry_cached();
+        self.sidebar_workspace_cache
+            .borrow()
+            .as_ref()
+            .and_then(|cached| {
+                let registry = cached.registry.as_ref()?;
+                let idx = cached.active_workspace_idx?;
+                registry.workspaces.get(idx).cloned()
+            })
+    }
+
+    fn ensure_sidebar_registry_cached(&self) {
+        {
+            let cache = self.sidebar_workspace_cache.borrow();
+            if let Some(cached) = cache.as_ref()
+                && cached.key.dir == self.project.root_dir
+            {
+                #[cfg(not(test))]
+                if cached.checked_at.elapsed() < Duration::from_millis(250) {
+                    return;
+                }
+            }
+        }
+        let Ok(root) = teshi_engine::workspace::workspaces_dir(None) else {
+            self.sidebar_workspace_cache.borrow_mut().take();
+            return;
+        };
         let key = WorkspaceContextKey {
             dir: self.project.root_dir.clone(),
             registry_modified: teshi_engine::workspace::registry_modified(&root),
         };
+        let now = Instant::now();
         let mut cache = self.sidebar_workspace_cache.borrow_mut();
-        let stale = cache.as_ref().is_none_or(|(cached, _)| cached != &key);
-        if stale {
-            let registry = teshi_engine::workspace::load_registry(&root).ok();
-            *cache = Some((key, registry));
+        if let Some(cached) = cache.as_mut()
+            && cached.key == key
+        {
+            cached.checked_at = now;
+            return;
         }
-        cache.as_ref().and_then(|(_, registry)| registry.clone())
-    }
-
-    pub(crate) fn sidebar_workspace(&self) -> Option<teshi_engine::workspace::Workspace> {
-        let registry = self.sidebar_workspace_registry()?;
-        teshi_engine::workspace::workspace_for_path(&registry, &self.project.root_dir).cloned()
+        let registry = teshi_engine::workspace::load_registry(&root)
+            .ok()
+            .map(std::sync::Arc::new);
+        let active_workspace_idx = registry.as_deref().and_then(|reg| {
+            teshi_engine::workspace::workspace_for_path(reg, &self.project.root_dir)
+                .and_then(|ws| reg.workspaces.iter().position(|w| w.id == ws.id))
+        });
+        *cache = Some(CachedSidebarRegistry {
+            key,
+            checked_at: now,
+            registry,
+            active_workspace_idx,
+        });
     }
 
     fn cancel_project_tasks(&mut self) {
@@ -4405,7 +4581,8 @@ impl App {
     /// Progress or time out the quiesce phase without touching unrelated
     /// processes. A timeout returns control to project A and leaves the owned
     /// task handles available for their normal completion path.
-    pub fn poll_project_switch(&mut self) {
+    pub fn poll_project_switch(&mut self) -> bool {
+        let mut changed = false;
         for agent in &mut self.agents {
             agent.poll_shutdown();
         }
@@ -4416,12 +4593,13 @@ impl App {
             && self.project_switch.accepts(&stamp)
         {
             self.restore_session(session, legacy);
+            changed = true;
         }
         if !matches!(
             self.project_switch.overlay,
             crate::project_context::SwitchOverlay::Busy { .. }
         ) {
-            return;
+            return changed;
         }
         if !self.project_tasks_busy() {
             if let Err(error) = self.advance_project_switch_after_tasks() {
@@ -4432,6 +4610,7 @@ impl App {
                 );
             }
             self.set_status_message(self.status.clone());
+            changed = true;
         } else if self.project_switch.quiesce_timed_out() {
             self.project_switch.cancel();
             self.status = crate::i18n::fill(
@@ -4444,7 +4623,9 @@ impl App {
                 )],
             );
             self.set_status_message(self.status.clone());
+            changed = true;
         }
+        changed
     }
 
     fn advance_project_switch_after_tasks(&mut self) -> Result<()> {
@@ -4537,12 +4718,56 @@ impl App {
     /// A newly created, file-less buffer has no source location yet, so it is
     /// left without diagnostics until it is associated with a Feature file.
     pub fn refresh_buffer_diagnostics(&mut self) {
-        let Some(path) = self.file_path.clone() else {
+        let Some(path) = self.file_path.as_ref() else {
             self.buffer_diagnostics.clear();
+            self.buffer_diagnostics_key = None;
             return;
         };
+        let version = self.buffer.version();
+        if self
+            .buffer_diagnostics_key
+            .as_ref()
+            .is_some_and(|(cached_ver, cached_path)| *cached_ver == version && cached_path == path)
+        {
+            return;
+        }
+        let path = path.clone();
         self.buffer_diagnostics =
             teshi_core::validate_feature_source(&self.buffer.as_string(), &path).diagnostics;
+        self.buffer_diagnostics_key = Some((version, path));
+    }
+
+    /// Whether any visible spinner or live timer animation requires periodic redraws.
+    pub fn has_active_animation(&self) -> bool {
+        self.agents.iter().any(|agent| {
+            matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
+                || agent
+                    .acp_controls_ui
+                    .is_animating(agent.backend.acp_controls().as_ref())
+        }) || self.features_loading()
+            || self.runner_rx.is_some()
+            || !self.workspace_init_rx.is_empty()
+            || self.acp_registry_rx.is_some()
+            || self.acp_install_rx.is_some()
+            || self.remote_sessions_rx.is_some()
+            || !self.remote_session_deletes.is_empty()
+            || self.screenshot.has_pending_loading()
+            || self.inline_images.has_pending_loading()
+            || matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::Busy { .. }
+            )
+    }
+
+    /// Whether short-lived UI debounce or expiry timers are pending.
+    pub fn has_pending_timers(&self) -> bool {
+        self.feature_browser.has_pending_search()
+            || self.authoring_ui.has_pending_search()
+            || self.status_message_deadline.is_some()
+            || self.git_status_rx.is_some()
+            || self.git_status_refresh_requested
+            || self.agents.iter().any(|agent| agent.title_job.is_some())
+            || self.pending_session_restore.is_some()
     }
 
     /// Creates the empty editor fixture used by rendering and keymap tests.
@@ -4778,6 +5003,7 @@ impl App {
             buffer,
             file_path,
             buffer_diagnostics: Vec::new(),
+            buffer_diagnostics_key: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -4926,6 +5152,7 @@ impl App {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
             quit_panel_selection: 0,
@@ -5063,6 +5290,7 @@ impl App {
             buffer: EditorBuffer::from_string(content),
             file_path: Some(path.clone()),
             buffer_diagnostics: Vec::new(),
+            buffer_diagnostics_key: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -5128,6 +5356,7 @@ impl App {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_save: None,
             step_input_active: false,
             step_input_row: 0,
             step_input_min_col: 0,
@@ -5335,6 +5564,7 @@ impl App {
             buffer: EditorBuffer::from_string(String::new()),
             file_path: None,
             buffer_diagnostics: Vec::new(),
+            buffer_diagnostics_key: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -5400,6 +5630,7 @@ impl App {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_save: None,
             step_input_active: false,
             step_input_row: 0,
             step_input_min_col: 0,
@@ -5892,15 +6123,16 @@ impl App {
         })
     }
 
-    pub fn poll_runner_events(&mut self) {
+    pub fn poll_runner_events(&mut self) -> bool {
         let Some(rx) = self.runner_rx.take() else {
-            self.poll_project_switch();
-            return;
+            return self.poll_project_switch();
         };
+        let mut changed = false;
         let mut keep_rx = true;
         loop {
             match rx.try_recv() {
                 Ok(event) => {
+                    changed = true;
                     let end = matches!(
                         event,
                         RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
@@ -5912,6 +6144,7 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    changed = true;
                     keep_rx = false;
                     break;
                 }
@@ -5929,7 +6162,7 @@ impl App {
                 );
             }
         }
-        self.poll_project_switch();
+        changed | self.poll_project_switch()
     }
 
     /// Spawn the LLM worker when the shared profile store or `TESHI_LLM_*` is usable.
@@ -6774,23 +7007,37 @@ impl App {
     pub(crate) fn workspace_context(
         &mut self,
     ) -> Option<&teshi_engine::workspace::WorkspaceContext> {
+        let current_dir = self.agent_dir(self.selected_agent).to_path_buf();
+        #[cfg(not(test))]
+        if let Some((cached_key, checked_at, _)) = self.workspace_context.as_ref()
+            && cached_key.dir == current_dir
+            && checked_at.elapsed() < Duration::from_millis(250)
+        {
+            return self
+                .workspace_context
+                .as_ref()
+                .and_then(|(_, _, context)| context.as_ref());
+        }
         let key = WorkspaceContextKey {
-            dir: self.agent_dir(self.selected_agent).to_path_buf(),
+            dir: current_dir,
             registry_modified: teshi_engine::workspace::workspaces_dir(None)
                 .ok()
                 .and_then(|root| teshi_engine::workspace::registry_modified(&root)),
         };
+        let now = Instant::now();
         let stale = self
             .workspace_context
             .as_ref()
-            .is_none_or(|(cached, _)| cached != &key);
+            .is_none_or(|(cached, _, _)| cached != &key);
         if stale {
             let context = teshi_engine::workspace::context(&key.dir);
-            self.workspace_context = Some((key, context));
+            self.workspace_context = Some((key, now, context));
+        } else if let Some((_, checked_at, _)) = self.workspace_context.as_mut() {
+            *checked_at = now;
         }
         self.workspace_context
             .as_ref()
-            .and_then(|(_, context)| context.as_ref())
+            .and_then(|(_, _, context)| context.as_ref())
     }
 
     /// Partition conversation indices into Active, Working, and Settled shelves.
@@ -6837,9 +7084,7 @@ impl App {
         ensure_unspecified: bool,
     ) -> Vec<crate::workspace_panel::SidebarGroup> {
         let registry = self.sidebar_workspace_registry();
-        let workspace = registry.as_ref().and_then(|reg| {
-            teshi_engine::workspace::workspace_for_path(reg, &self.project.root_dir).cloned()
-        });
+        let workspace = self.sidebar_workspace();
         let mut groups = crate::workspace_panel::group_sidebar_agents(
             indices,
             |idx| {
@@ -6854,7 +7099,7 @@ impl App {
             },
             &self.project.root_dir,
             workspace.as_ref(),
-            registry.as_ref(),
+            registry.as_deref(),
             crate::i18n::t("workspace.sidebar.unspecified"),
         );
         if ensure_unspecified {
@@ -7738,6 +7983,7 @@ impl App {
         if !self.persist_sidebar_state {
             return;
         }
+        self.last_sidebar_save = Some(Instant::now());
         let global = self.current_global_sidebar_state();
         let project_ui = self.current_sidebar_workspace_state();
         let Ok(snapshot) = serde_json::to_string(&(&global, &project_ui)) else {
@@ -8577,7 +8823,8 @@ impl App {
             crate::chat_title::start_job(config, transcript, existing.as_deref());
     }
 
-    pub fn poll_llm_events(&mut self) {
+    pub fn poll_llm_events(&mut self) -> bool {
+        let mut changed = false;
         self.poll_closed_agent_backends();
         for agent in &mut self.agents {
             agent.poll_shutdown();
@@ -8590,16 +8837,26 @@ impl App {
                 agent.task_elapsed = start.elapsed();
             } else if let Some(start) = agent.task_started.take() {
                 agent.task_elapsed = start.elapsed();
+                changed = true;
             }
         }
         use teshi_agent::backend::AgentBackendEvent;
-        self.refresh_acp_controls();
+        changed |= self.refresh_acp_controls();
         self.sync_acp_policy();
         for i in 0..self.agents.len() {
-            self.poll_acp_host_tools(i);
+            if self.poll_acp_host_tools(i) {
+                changed = true;
+            }
             loop {
-                match self.agents[i].backend.try_next_event() {
+                let next_event = match self.agents[i].backend.try_next_event() {
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Ok(Some(AgentBackendEvent::Ignored)) => continue,
+                    other => {
+                        changed = true;
+                        other
+                    }
+                };
+                match next_event {
                     Ok(Some(AgentBackendEvent::Completed {
                         model,
                         input_tokens,
@@ -8932,7 +9189,9 @@ impl App {
                         self.agents[i].chat.last_activity = Some(now);
                         self.agents[i].chat.rate.record(&content, now);
                     }
-                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Ok(Some(AgentBackendEvent::Ignored))
+                    | Ok(None)
+                    | Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         self.agents[i].retain_partial_response();
                         self.agents[i].status = AiStatus::Error;
@@ -8952,6 +9211,7 @@ impl App {
         if let Some(rx) = self.remote_sessions_rx.as_ref() {
             match rx.try_recv() {
                 Ok(remote_sessions) => {
+                    changed = true;
                     if self.session_panel_active && !self.session_panel_legacy {
                         for remote in remote_sessions {
                             let pending_delete =
@@ -8974,6 +9234,7 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    changed = true;
                     self.remote_sessions_rx = None;
                 }
             }
@@ -8982,6 +9243,7 @@ impl App {
         while delete_idx < self.remote_session_deletes.len() {
             match self.remote_session_deletes[delete_idx].rx.try_recv() {
                 Ok(Ok(deleted_id)) => {
+                    changed = true;
                     let pending = self.remote_session_deletes.remove(delete_idx);
                     if pending.is_remote_only {
                         self.status = crate::i18n::fill(
@@ -8992,6 +9254,7 @@ impl App {
                     }
                 }
                 Ok(Err(error)) => {
+                    changed = true;
                     let pending = self.remote_session_deletes.remove(delete_idx);
                     if self.session_panel_active
                         && !self.session_panel_legacy
@@ -9012,6 +9275,7 @@ impl App {
                     delete_idx += 1;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    changed = true;
                     let pending = self.remote_session_deletes.remove(delete_idx);
                     if self.session_panel_active
                         && !self.session_panel_legacy
@@ -9038,7 +9302,9 @@ impl App {
         // A finished automatic title changes the label shown in the panel and
         // the sidebar; the per-tick checkpoint in the run loop persists it.
         for i in 0..self.agents.len() {
-            self.agents[i].poll_title_job();
+            if self.agents[i].poll_title_job() {
+                changed = true;
+            }
         }
         for i in 0..self.agents.len() {
             if self.agents[i].status == AiStatus::Idle
@@ -9056,13 +9322,15 @@ impl App {
                 match self.dispatch_user_message_for_agent(i, message, Vec::new(), false) {
                     Ok(true) => {
                         self.agents[i].chat.queue.pop_front();
+                        changed = true;
                     }
                     Ok(false) => {}
                     Err(error) => {
                         self.status = crate::i18n::fill(
                             crate::i18n::t("status.cannot_send_queued_message"),
                             &[("error", &crate::i18n::arg(&error))],
-                        )
+                        );
+                        changed = true;
                     }
                 }
             }
@@ -9076,7 +9344,9 @@ impl App {
             )
         {
             self.ai_interrupt_confirm = false;
+            changed = true;
         }
+        changed
     }
 
     /// Marks the conversation on screen as read, driven by user input rather
@@ -9102,33 +9372,64 @@ impl App {
     /// # Errors
     /// Returns an error if a conversation checkpoint cannot be written.
     pub fn save_sessions(&mut self, force: bool) -> Result<()> {
-        let root = crate::session::Session::storage_dir();
-        let project = self.project.root_dir.clone();
-        let model = self.active_model_label.clone();
-        let active_workspace = self.sidebar_workspace();
-        let mut first_error: Option<anyhow::Error> = None;
-        for agent in &mut self.agents {
-            if !force
-                && agent
+        let now = std::time::Instant::now();
+        let any_agent_due = force
+            || self.agents.iter().any(|agent| {
+                let interval = if agent.status == AiStatus::Waiting {
+                    std::time::Duration::from_secs(3)
+                } else {
+                    std::time::Duration::from_secs(1)
+                };
+                agent
                     .last_session_save
-                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
-            {
-                continue;
-            }
-            let result = agent.save_session_to_with_workspace(
-                &root,
-                &project,
-                model.clone(),
-                Some(active_workspace.as_ref()),
-            );
-            agent.last_session_save = Some(std::time::Instant::now());
-            if let Err(error) = result
-                && first_error.is_none()
-            {
-                first_error = Some(error);
+                    .is_none_or(|at| now.duration_since(at) >= interval)
+            });
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut any_saved = false;
+        if any_agent_due {
+            let root = crate::session::Session::storage_dir();
+            let project = self.project.root_dir.clone();
+            let model = self.active_model_label.clone();
+            let active_workspace = self.sidebar_workspace();
+            for agent in &mut self.agents {
+                let interval = if agent.status == AiStatus::Waiting {
+                    std::time::Duration::from_secs(3)
+                } else {
+                    std::time::Duration::from_secs(1)
+                };
+                if !force
+                    && agent
+                        .last_session_save
+                        .is_some_and(|at| now.duration_since(at) < interval)
+                {
+                    continue;
+                }
+                let prev_hash = agent.last_session_hash;
+                let result = agent.save_session_to_with_workspace(
+                    &root,
+                    &project,
+                    model.clone(),
+                    Some(active_workspace.as_ref()),
+                );
+                agent.last_session_save = Some(now);
+                if agent.last_session_hash != prev_hash {
+                    any_saved = true;
+                }
+                if let Err(error) = result
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
             }
         }
-        self.save_sidebar_workspace(force);
+        let sidebar_due = force
+            || any_saved
+            || self
+                .last_sidebar_save
+                .is_none_or(|at| now.duration_since(at) >= std::time::Duration::from_secs(1));
+        if sidebar_due {
+            self.save_sidebar_workspace(force);
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -9165,8 +9466,10 @@ impl App {
         self.poll_closed_agent_backends();
     }
 
-    fn poll_acp_host_tools(&mut self, agent_idx: usize) {
+    fn poll_acp_host_tools(&mut self, agent_idx: usize) -> bool {
+        let mut handled = false;
         while let Some(request) = self.agents[agent_idx].backend.host_tool_request() {
+            handled = true;
             if !request.is_pending() {
                 continue;
             }
@@ -9239,6 +9542,7 @@ impl App {
                 request.respond(result);
             }
         }
+        handled
     }
 
     fn send_backend_followup(&mut self, agent_idx: usize, allow_tools: bool) {
@@ -10617,16 +10921,18 @@ impl App {
     }
 
     /// Polls the directory catalog and installs only the selected Feature's AST.
-    pub(crate) fn poll_lazy_features(&mut self) {
-        self.poll_feature_tags();
+    pub(crate) fn poll_lazy_features(&mut self) -> bool {
+        let mut changed = self.poll_feature_tags();
         let busy = self.dirty
             || self.buffer_dirty.iter().any(|dirty| *dirty)
             || self.runner_rx.is_some()
             || !self.pending_agent_changes.is_empty();
         let Some(state) = self.lazy_features.as_mut() else {
-            return;
+            return changed;
         };
-        state.poll_catalog();
+        if state.poll_catalog() {
+            changed = true;
+        }
         // A launch still shows the first Feature as eager loading did, but only
         // that file is read and parsed. Never replace edits or pending work.
         if !busy
@@ -10635,16 +10941,21 @@ impl App {
             && let Some(first) = state.paths.first().filter(|path| path.exists()).cloned()
         {
             state.select(first);
+            changed = true;
         }
         let content = state.poll_content();
         if let Some(error) = state.error.as_ref().or(state.scan_error.as_ref()) {
-            self.status = crate::i18n::fill(
+            let msg = crate::i18n::fill(
                 crate::i18n::t("status.feature_loading_failed"),
                 &[("error", &crate::i18n::arg(&error))],
             );
+            if self.status != msg {
+                self.status = msg;
+                changed = true;
+            }
         }
         let Some((feature, source, modified, len)) = content else {
-            return;
+            return changed;
         };
         // A user may start editing or running the old selection while IO is in flight.
         if self.dirty
@@ -10656,7 +10967,7 @@ impl App {
                 "status.feature_load_deferred_save_edits_and_finish_pending_work_the",
             )
             .into();
-            return;
+            return true;
         }
         self.install_lazy_feature(feature, source);
         // Preserve the revision actually read. Recapturing it during installation
@@ -10665,6 +10976,7 @@ impl App {
             modified: Some(modified),
             len,
         })];
+        true
     }
 
     fn install_lazy_feature(&mut self, feature: gherkin::BddFeature, source: String) {
@@ -10730,7 +11042,10 @@ impl App {
 
     /// Polls external Feature discovery and disk changes.
     /// Refreshes the shared requirement library when another process changed it.
-    pub fn poll_external_requirement_changes(&mut self) {
+    pub fn poll_external_requirement_changes(&mut self) -> bool {
+        if !self.authoring_ui.store_check_due() {
+            return false;
+        }
         let before = self
             .authoring_ui
             .current_document_meta()
@@ -10749,33 +11064,35 @@ impl App {
                         crate::i18n::t("status.requirement_library_refreshed").to_string()
                     };
                 self.set_status_message(self.status.clone());
+                true
             }
-            Ok(false) => {}
+            Ok(false) => false,
             Err(error) => {
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.requirement_library_refresh_failed"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
                 self.set_status_message(self.status.clone());
+                true
             }
         }
     }
 
-    pub fn poll_external_feature_changes(&mut self) {
+    pub fn poll_external_feature_changes(&mut self) -> bool {
         if self.last_external_check.elapsed() < Duration::from_millis(1000) {
-            return;
+            return false;
         }
         self.last_external_check = Instant::now();
         // Requirement folders are a project-scoped view of their own file, unrelated to the
         // Feature buffer the prompt asks about, so they keep syncing while it is open.
-        self.authoring_ui.poll_organization_changes();
+        let mut changed = self.authoring_ui.poll_organization_changes();
         if self.external_change_prompt.is_some() {
-            return;
+            return changed;
         }
 
         // Index-based runner events and pending agent edits must retain their targets.
         if self.runner_rx.is_some() || !self.pending_agent_changes.is_empty() {
-            return;
+            return changed;
         }
         if self.lazy_features.is_none()
             && (self.feature_discovery_root.is_some()
@@ -10791,7 +11108,7 @@ impl App {
                 let Some(result) =
                     worker.poll_excluding(discovery_root, recursive, &self.project.features)
                 else {
-                    return;
+                    return changed;
                 };
                 result
             } else if self.feature_discovery_root.is_some() && !discovery_root.exists() {
@@ -10832,11 +11149,13 @@ impl App {
                                 self.status = crate::i18n::fill(
                                     crate::i18n::t("status.feature_discovery_failed"),
                                     &[("error", &crate::i18n::arg(&error))],
-                                )
+                                );
+                                changed = true;
                             }
                         }
                     }
                     if added {
+                        changed = true;
                         // Async startup begins without an editor buffer; initialize it just as
                         // synchronous loading does, while preserving an existing unsaved buffer.
                         if self.active_buffer_idx.is_none() && !self.dirty {
@@ -10852,7 +11171,7 @@ impl App {
                 Err(error) => {
                     self.status = format!("Feature refresh incomplete; retained project: {error}");
                     self.set_status_message(self.status.clone());
-                    return;
+                    return true;
                 }
             }
         }
@@ -10864,6 +11183,7 @@ impl App {
             if current_stamp == known_stamp {
                 continue;
             }
+            changed = true;
 
             if self.buffer_dirty.get(idx).copied().unwrap_or(false) {
                 // A write the app performed itself leaves the buffer equal to the
@@ -10903,6 +11223,7 @@ impl App {
             }
             self.quit_pending_confirm = false;
         }
+        changed
     }
 
     fn remove_external_feature(&mut self, idx: usize) {
@@ -10965,13 +11286,15 @@ impl App {
     }
 
     /// Clear the temporary status message if its 3-second lifespan has elapsed.
-    pub fn poll_status_message_expiry(&mut self) {
+    pub fn poll_status_message_expiry(&mut self) -> bool {
         if let Some(deadline) = self.status_message_deadline
             && Instant::now() >= deadline
         {
             self.status_message = None;
             self.status_message_deadline = None;
+            return true;
         }
+        false
     }
 
     /// Set a temporary status message that auto-clears after 3 seconds.
@@ -11291,11 +11614,12 @@ impl App {
 
     /// Applies the latest completed background Git projection without blocking
     /// the TUI event loop.
-    pub fn poll_git_status(&mut self) {
+    pub fn poll_git_status(&mut self) -> bool {
         let Some(rx) = self.git_status_rx.take() else {
             self.maybe_start_git_status_refresh();
-            return;
+            return false;
         };
+        let mut changed = false;
         let mut keep_rx = true;
         let mut result = None;
         loop {
@@ -11315,6 +11639,7 @@ impl App {
                 self.git_status = refresh.model;
                 self.git_status_refresh_requested = false;
                 self.normalize_explore_selection();
+                changed = true;
             } else {
                 // A mutation happened while this worker was running. Keep the
                 // stale model out of the UI, then refresh from the newest
@@ -11327,6 +11652,7 @@ impl App {
         } else {
             self.maybe_start_git_status_refresh();
         }
+        changed
     }
 
     fn maybe_start_git_status_refresh(&mut self) {
@@ -14066,9 +14392,9 @@ impl App {
     }
 
     /// Completes a background Web review launch and opens its address.
-    pub(crate) fn poll_web_review(&mut self) {
+    pub(crate) fn poll_web_review(&mut self) -> bool {
         let Some(result) = self.web_review.poll() else {
-            return;
+            return false;
         };
         match result {
             Ok(launch) => self.finish_web_review(launch),
@@ -14078,6 +14404,7 @@ impl App {
                 self.publish_web_review_notice();
             }
         }
+        true
     }
 
     fn finish_web_review(&mut self, launch: crate::web_review::ReviewLaunch) {
@@ -23262,10 +23589,12 @@ impl App {
         });
     }
 
-    pub fn poll_acp_registry(&mut self) {
+    pub fn poll_acp_registry(&mut self) -> bool {
+        let mut changed = false;
         if let Some(rx) = &self.acp_install_rx {
             match rx.try_recv() {
                 Ok(Ok(installed)) => {
+                    changed = true;
                     self.acp_install_rx = None;
                     self.status = crate::i18n::fill(
                         crate::i18n::t("status.installed_use_agent_to_select_it"),
@@ -23278,6 +23607,7 @@ impl App {
                     }
                 }
                 Ok(Err(error)) => {
+                    changed = true;
                     self.acp_install_rx = None;
                     self.status = crate::i18n::fill(
                         crate::i18n::t("status.acp_install_failed"),
@@ -23285,6 +23615,7 @@ impl App {
                     );
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    changed = true;
                     self.acp_install_rx = None;
                     self.status = crate::i18n::t("status.acp_install_failed_worker_stopped").into();
                 }
@@ -23292,10 +23623,11 @@ impl App {
             }
         }
         let Some(rx) = &self.acp_registry_rx else {
-            return;
+            return changed;
         };
         match rx.try_recv() {
             Ok(Ok(agents)) => {
+                changed = true;
                 self.acp_registry_rx = None;
                 if self.agent_profile_panel_active
                     && self.agent_panel_mode == AgentPanelMode::Registry
@@ -23306,6 +23638,7 @@ impl App {
                 }
             }
             Ok(Err(error)) => {
+                changed = true;
                 self.acp_registry_rx = None;
                 if self.agent_profile_panel_active
                     && self.agent_panel_mode == AgentPanelMode::Registry
@@ -23318,6 +23651,7 @@ impl App {
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                changed = true;
                 self.acp_registry_rx = None;
                 if self.agent_profile_panel_active
                     && self.agent_panel_mode == AgentPanelMode::Registry
@@ -23330,6 +23664,7 @@ impl App {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
+        changed
     }
 
     fn select_backend(&mut self, installed: Option<crate::acp_agents::InstalledAgent>) {
@@ -23946,7 +24281,7 @@ impl App {
             current_unassigned,
             &project_root,
             workspace.as_ref(),
-            registry.as_ref(),
+            registry.as_deref(),
             recent,
         );
         self.status = crate::i18n::t("status.dir_picker_hint").to_string();
@@ -24181,6 +24516,7 @@ impl App {
         self.cancel_agent_turn();
         self.agent_mut().saved_session = None;
         self.agent_mut().last_session_snapshot.clear();
+        self.agent_mut().last_session_hash = None;
         self.agent_mut().messages_mut().clear();
         self.agent_mut().chat = Default::default();
         self.agent_mut().partial_response_mut().clear();
@@ -35342,6 +35678,7 @@ mod tests {
             buffer: EditorBuffer::from_string(content.to_string()),
             file_path: Some(PathBuf::from("test.feature")),
             buffer_diagnostics: Vec::new(),
+            buffer_diagnostics_key: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -35489,6 +35826,7 @@ mod tests {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
             quit_panel_selection: 0,
@@ -35617,6 +35955,7 @@ Feature: B
             buffer: EditorBuffer::from_string(String::new()),
             file_path: None,
             buffer_diagnostics: Vec::new(),
+            buffer_diagnostics_key: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -35764,6 +36103,7 @@ Feature: B
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
             quit_panel_selection: 0,

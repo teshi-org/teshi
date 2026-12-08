@@ -966,9 +966,11 @@ struct Job {
 /// Saving a pasted bitmap and compressing a screenshot each take hundreds of
 /// milliseconds, so both run in the background as soon as the image is
 /// attached; only a send that arrives before they finish waits for them.
+type CachedAttachmentInfo = (std::time::Instant, Option<Stamp>, Result<ImageInfo, String>);
+
 #[derive(Default)]
 pub struct AttachmentCache {
-    info: HashMap<PathBuf, (Option<Stamp>, Result<ImageInfo, String>)>,
+    info: HashMap<PathBuf, CachedAttachmentInfo>,
     prepared: HashMap<PathBuf, (Stamp, PreparedImage)>,
     jobs: HashMap<PathBuf, Job>,
 }
@@ -983,10 +985,18 @@ impl AttachmentCache {
         if let Some(size) = self.jobs.get(path).and_then(|job| job.saving) {
             return Ok(ImageInfo { size, bytes: None });
         }
+        let now = std::time::Instant::now();
+        #[cfg(not(test))]
+        if let Some((checked_at, _, result)) = self.info.get(path)
+            && now.duration_since(*checked_at) < std::time::Duration::from_millis(500)
+        {
+            return result.clone();
+        }
         let current = stamp(path);
-        if let Some((cached, result)) = self.info.get(path)
+        if let Some((checked_at, cached, result)) = self.info.get_mut(path)
             && *cached == current
         {
+            *checked_at = now;
             return result.clone();
         }
         if self.info.len() >= CACHE_LIMIT {
@@ -994,7 +1004,7 @@ impl AttachmentCache {
         }
         let result = image_info(path).map_err(|error| format!("{error:#}"));
         self.info
-            .insert(path.to_path_buf(), (current, result.clone()));
+            .insert(path.to_path_buf(), (now, current, result.clone()));
         if let (Ok(_), Some(current)) = (&result, current) {
             self.warm(path, current);
         }
@@ -1063,6 +1073,7 @@ impl AttachmentCache {
                 self.info.insert(
                     path.to_path_buf(),
                     (
+                        std::time::Instant::now(),
                         None,
                         Err(format!("Cannot save the clipboard image: {error}")),
                     ),
@@ -1107,8 +1118,10 @@ impl AttachmentCache {
             }
             JobEvent::Saved(Err(reason)) => {
                 self.jobs.remove(path);
-                self.info
-                    .insert(path.to_path_buf(), (stamp(path), Err(reason)));
+                self.info.insert(
+                    path.to_path_buf(),
+                    (std::time::Instant::now(), stamp(path), Err(reason)),
+                );
             }
             JobEvent::Prepared(result) => {
                 let started = self.jobs.remove(path).and_then(|job| job.stamp);

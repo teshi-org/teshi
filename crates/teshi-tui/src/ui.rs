@@ -5,7 +5,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Tabs};
-use tui_tree_widget::{Tree, TreeItem, TreeState};
+use tui_tree_widget::Tree;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{
@@ -4404,8 +4404,8 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         if row >= buffer.line_count() {
             break;
         }
-        let line = buffer.line(row);
-        let _ = highlight_line_with_state(&line, &mut step_state, buffer.language());
+        let line = buffer.line_cow(row);
+        crate::highlight::advance_highlight_state(&line, &mut step_state, buffer.language());
     }
     for visible_idx in scroll_idx..scroll_idx.saturating_add(visible_lines) {
         let Some(&row) = visible_rows.get(visible_idx) else {
@@ -8026,12 +8026,19 @@ fn render_requirements_tree(
         max_rows: viewport.height as usize,
     };
     let wrapped = wrap.items(&ui.tree_items, &mut Vec::new());
-    let heights: Vec<usize> = ui
+    let selected_id = ui.tree_state.selected();
+    let flattened_meta: Vec<(usize, bool)> = ui
         .tree_state
         .flatten(&wrapped)
         .iter()
-        .map(|node| node.item.height())
+        .map(|node| {
+            (
+                node.item.height(),
+                node.identifier.as_slice() == selected_id,
+            )
+        })
         .collect();
+    let heights: Vec<usize> = flattened_meta.iter().map(|&(h, _)| h).collect();
     // Tree offsets count items, not rows: the furthest offset is the first item
     // from which every remaining row fits, so the scroll extent is that offset
     // plus one viewport.
@@ -8041,7 +8048,12 @@ fn render_requirements_tree(
         .expect("requirement tree")
         .highlight_style(theme::selected_row(focused));
     frame.render_stateful_widget(tree, viewport, &mut ui.tree_state);
-    draw_requirement_entry_bars(frame.buffer_mut(), viewport, &wrapped, &ui.tree_state);
+    draw_requirement_entry_bars(
+        frame.buffer_mut(),
+        viewport,
+        &flattened_meta,
+        ui.tree_state.get_offset(),
+    );
     {
         let offset = ui.tree_state.get_offset();
         let bottom = viewport.y + viewport.height;
@@ -8116,18 +8128,14 @@ fn render_requirements_tree(
 fn draw_requirement_entry_bars(
     buf: &mut Buffer,
     viewport: Rect,
-    wrapped: &[TreeItem<'_, String>],
-    tree_state: &TreeState<String>,
+    flattened_meta: &[(usize, bool)],
+    offset: usize,
 ) {
-    let offset = tree_state.get_offset();
-    let flattened = tree_state.flatten(wrapped);
-    let selected = tree_state.selected();
     let bar_style = Style::default().fg(theme::MUTED);
     let selected_bar_style = Style::default().fg(theme::ACCENT);
     let bottom = viewport.y + viewport.height;
     let mut y = viewport.y;
-    for node in flattened.iter().skip(offset) {
-        let height = node.item.height();
+    for &(height, is_selected) in flattened_meta.iter().skip(offset) {
         if y >= bottom {
             break;
         }
@@ -8135,7 +8143,7 @@ fn draw_requirement_entry_bars(
         let drawn = entry_bottom.saturating_sub(y);
         let complete = drawn as usize == height;
         if height > 1 {
-            let style = if node.identifier.as_slice() == selected {
+            let style = if is_selected {
                 selected_bar_style
             } else {
                 bar_style
@@ -8453,6 +8461,26 @@ fn render_requirements_editor(
         .as_ref()
         .map(|id| ui.highlight_ranges_for_test_point(id))
         .unwrap_or_default();
+    let resolved_highlights: Vec<((usize, usize), (usize, usize))> = if highlight_ranges.is_empty()
+    {
+        Vec::new()
+    } else {
+        let body = buffer.as_string();
+        highlight_ranges
+            .iter()
+            .filter_map(|range| {
+                let raw_range =
+                    teshi_core::authoring::body_range_to_raw_range(body.as_str(), *range);
+                let start_lc = teshi_core::authoring::char_position_to_line_col(
+                    body.as_str(),
+                    raw_range.start,
+                )?;
+                let end_lc =
+                    teshi_core::authoring::char_position_to_line_col(body.as_str(), raw_range.end)?;
+                Some((start_lc, end_lc))
+            })
+            .collect()
+    };
 
     let mut lines = Vec::with_capacity(visible_lines);
     for &(row, start, end) in ui
@@ -8464,14 +8492,23 @@ fn render_requirements_editor(
         let line_text = buffer.line(row);
         let mut styled = Line::from(line_text.clone());
 
-        for range in &highlight_ranges {
-            styled = apply_char_range_highlight(
-                styled,
-                range,
-                buffer,
-                row,
-                Style::default().fg(theme::PRIMARY),
-            );
+        if !resolved_highlights.is_empty() {
+            let line_len = line_text.chars().count();
+            for &((start_line, start_col), (end_line, end_col)) in &resolved_highlights {
+                if row < start_line || row > end_line {
+                    continue;
+                }
+                let lo = if row == start_line { start_col } else { 0 };
+                let hi = if row == end_line { end_col } else { line_len };
+                if lo < hi {
+                    styled = apply_col_range_highlight(
+                        styled,
+                        lo,
+                        hi,
+                        Style::default().fg(theme::PRIMARY),
+                    );
+                }
+            }
         }
 
         if let (Some(anchor), Some(end)) = (ui.selection_anchor, ui.selection_end) {
@@ -8704,34 +8741,6 @@ fn apply_col_range_highlight(
     patch: Style,
 ) -> Line<'static> {
     apply_patch_to_char_range(line, lo_col..hi_col, patch)
-}
-
-fn apply_char_range_highlight(
-    line: Line<'static>,
-    range: &teshi_core::authoring::TextRange,
-    buffer: &crate::editor_buffer::EditorBuffer,
-    row: usize,
-    patch: Style,
-) -> Line<'static> {
-    let body = buffer.as_string();
-    let raw_range = teshi_core::authoring::body_range_to_raw_range(body.as_str(), *range);
-    let start_lc = teshi_core::authoring::char_position_to_line_col(body.as_str(), raw_range.start);
-    let end_lc = teshi_core::authoring::char_position_to_line_col(body.as_str(), raw_range.end);
-    if let (Some((start_line, start_col)), Some((end_line, end_col))) = (start_lc, end_lc) {
-        if row < start_line || row > end_line {
-            return line;
-        }
-        let lo = if row == start_line { start_col } else { 0 };
-        let hi = if row == end_line {
-            end_col
-        } else {
-            buffer.line(row).chars().count()
-        };
-        if lo < hi {
-            return apply_col_range_highlight(line, lo, hi, patch);
-        }
-    }
-    line
 }
 
 fn render_requirements_linked(
@@ -11034,10 +11043,11 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
             .canvas_scroll_y
             .min(ui.canvas_height.saturating_sub(canvas_area.height));
 
-        let canvas = ui.build_canvas(theme::SCREEN_BG);
-        let lines = canvas.to_ratatui_lines(
-            ui.canvas_scroll_x,
-            ui.canvas_scroll_y,
+        let scroll_x = ui.canvas_scroll_x;
+        let scroll_y = ui.canvas_scroll_y;
+        let lines = ui.build_canvas_cached(theme::SCREEN_BG).to_ratatui_lines(
+            scroll_x,
+            scroll_y,
             canvas_area.width,
             canvas_area.height,
             theme::SCREEN_BG,
