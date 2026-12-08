@@ -1372,7 +1372,17 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
                         );
                         cursor_y += working_cards_h;
                     }
-                    cursor_y += working_gap_h;
+                    if working_gap_h > 0 && settled_total_h > 0 {
+                        // Hairline separator between the Working shelf and the
+                        // Settled drawer, matching the Active-list divider above.
+                        let gap_rect = Rect::new(body_area.x, cursor_y, body_area.width, 1);
+                        let rule = "─".repeat(body_area.width as usize);
+                        frame.render_widget(
+                            Paragraph::new(Line::styled(rule, Style::default().fg(theme::BORDER))),
+                            gap_rect,
+                        );
+                        cursor_y += working_gap_h;
+                    }
                 }
 
                 // Very bottom: Settled drawer (collapsed by default).

@@ -699,13 +699,13 @@ fn en(key: &str) -> Option<&'static str> {
         "mode.chats" => "[CHATS] ",
         "chat.hint.chats_normal" => "Esc then j/k scroll",
         "chat.hint.chats_browse" => {
-            "j/k move · h/l/Space fold · Enter open · n done · s settle · / search · z settled"
+            "j/k move · h/l/Space fold · Enter open · n attention · s settle · / search · z settled"
         }
         "chat.hint.chats_search" => "Type to filter chats · ↑↓ select · Enter open · Esc clear",
         "chat.hint.normal_sidebar" => {
             "h chats · j/k/l/Arrows scroll · g/G ends · Ctrl+D/U half · [/] chat"
         }
-        "chat.hint.normal" => "hjkl/Arrows scroll · g/G ends · [/] chat · n/Alt+N done",
+        "chat.hint.normal" => "hjkl/Arrows scroll · g/G ends · [/] chat · n/Alt+N attention",
         "chat.pending.title" => " Pending Agent Change ",
         "chat.permission.title" => " ACP permission requested ",
         "chat.change.accept" => " Accept",
@@ -1389,9 +1389,11 @@ fn en(key: &str) -> Option<&'static str> {
         "status.switched_to_agent" => "Switched to agent: {arg0}",
         "status.switched_to_model" => "Switched to model: {arg0}",
         "status.switched_to" => "Switched to {arg0}",
-        "status.jumped_to_completed_chat" => "Jumped to completed chat: {arg0}",
-        "status.jumped_to_completed_chat_more" => "Jumped to completed chat: {arg0} ({more} more)",
-        "status.no_completed_chat_waiting" => "No unread completed conversations",
+        "status.jumped_to_attention_chat" => "Jumped to conversation needing attention: {arg0}",
+        "status.jumped_to_attention_chat_more" => {
+            "Jumped to conversation needing attention: {arg0} ({more} more)"
+        }
+        "status.no_attention_chat_waiting" => "No conversations need attention",
         "status.unknown_auth_subcommand_try_auth_auth_add_auth_status_auth_r" => {
             "Unknown auth subcommand: '{arg0}'. Try: auth, auth add, auth status, auth remove <provider>"
         }
@@ -2050,13 +2052,13 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "mode.chats" => "[会话] ",
         "chat.hint.chats_normal" => "Esc 后 j/k 滚动",
         "chat.hint.chats_browse" => {
-            "j/k 移动 · h/l/Space 折叠 · Enter 打开 · n 已完成 · s 收尾 · / 搜索 · z 已收尾"
+            "j/k 移动 · h/l/Space 折叠 · Enter 打开 · n 需关注 · s 收尾 · / 搜索 · z 已收尾"
         }
         "chat.hint.chats_search" => "输入筛选会话 · ↑↓ 选择 · Enter 打开 · Esc 清除",
         "chat.hint.normal_sidebar" => {
             "h 会话 · j/k/l/方向键 滚动 · g/G 到首尾 · Ctrl+D/U 半页 · [/] 会话"
         }
-        "chat.hint.normal" => "hjkl/方向键 滚动 · g/G 到首尾 · [/] 会话 · n/Alt+N 已完成",
+        "chat.hint.normal" => "hjkl/方向键 滚动 · g/G 到首尾 · [/] 会话 · n/Alt+N 需关注",
         "chat.pending.title" => " 待确认的 Agent 变更 ",
         "chat.permission.title" => " ACP 请求权限 ",
         "chat.change.accept" => " 接受",
@@ -2664,9 +2666,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.switched_to_agent" => "已切换到 Agent：{arg0}",
         "status.switched_to_model" => "已切换到模型：{arg0}",
         "status.switched_to" => "已切换到 {arg0}",
-        "status.jumped_to_completed_chat" => "已跳转到已完成对话：{arg0}",
-        "status.jumped_to_completed_chat_more" => "已跳转到已完成对话：{arg0}（还有 {more} 个）",
-        "status.no_completed_chat_waiting" => "暂无已完成的未读对话",
+        "status.jumped_to_attention_chat" => "已跳转到需关注会话：{arg0}",
+        "status.jumped_to_attention_chat_more" => "已跳转到需关注会话：{arg0}（还有 {more} 个）",
+        "status.no_attention_chat_waiting" => "暂无需要关注的会话",
         "status.unknown_auth_subcommand_try_auth_auth_add_auth_status_auth_r" => {
             "未知 auth 子命令：“{arg0}”。可尝试：auth、auth add、auth status、auth remove <provider>"
         }

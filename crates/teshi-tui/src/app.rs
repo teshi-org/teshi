@@ -7229,9 +7229,8 @@ impl App {
             return;
         }
         self.selected_agent = idx;
-        if self.active_tab == MainTab::Ai {
-            self.agents[idx].unseen_completion = false;
-        }
+        // Selecting a conversation never clears its ✓ completion mark (doc-5);
+        // only a new turn or closing the conversation does.
         self.ai_sidebar_follow_selection = true;
         self.save_sidebar_workspace(false);
         self.status = crate::i18n::fill(
@@ -7338,43 +7337,53 @@ impl App {
         order
     }
 
-    /// Jump to the next conversation with an unread completed answer (`✓ Done`).
-    ///
-    /// Cycles in sidebar order starting after the active conversation so
-    /// repeated presses visit every completed conversation, switches to the AI
-    /// tab when triggered from another tab, clears the target's unread mark,
-    /// and resets its scroll to the newly completed response.
-    ///
-    /// The conversation whose transcript is already on screen is not a target.
-    /// Pressing the shortcut there must not yank a reader back to the bottom
-    /// when no other unread answer is waiting. From any other tab the selected
-    /// conversation still counts, because that transcript is not visible.
-    fn jump_to_next_completed_agent(&mut self) {
+    /// Cycle through the sessions that need attention: unread completions
+    /// first, then sessions awaiting approval, then running sessions. Each
+    /// press lands on the next target after the current session (sidebar
+    /// display order within a tier, wrapping around, skipping the conversation
+    /// on screen). The ✓ mark is never cleared by jumping, selecting, scrolling
+    /// or key presses — only a new turn or closing the conversation clears it.
+    fn jump_to_next_attention_agent(&mut self) {
         let mut order = self.agent_sidebar_visible_order();
         for idx in 0..self.agents.len() {
             if !order.contains(&idx) {
                 order.push(idx);
             }
         }
-        if order.is_empty() {
-            self.status = crate::i18n::t("status.no_completed_chat_waiting").to_string();
+        // Priority tiers, each kept in sidebar display order: ✓ completions,
+        // awaiting approval, running. Idle sessions without a mark are not
+        // targets; settled sessions with a mark still are.
+        let mut sequence: Vec<usize> = Vec::new();
+        for tier in 0..3 {
+            sequence.extend(order.iter().copied().filter(|&idx| {
+                let agent = &self.agents[idx];
+                match tier {
+                    0 => agent.unseen_completion,
+                    1 => !agent.unseen_completion && agent.is_awaiting_approval(),
+                    _ => {
+                        agent.is_working()
+                            && !agent.unseen_completion
+                            && !agent.is_awaiting_approval()
+                    }
+                }
+            }));
+        }
+        if sequence.is_empty() {
+            self.status = crate::i18n::t("status.no_attention_chat_waiting").to_string();
             self.set_status_message(self.status.clone());
             return;
         }
         let transcript_visible = self.active_tab == MainTab::Ai
             || (self.active_tab == MainTab::MindMap && self.mindmap_focus == MindMapFocus::AiPanel);
-        let start = order
+        let start = sequence
             .iter()
             .position(|&idx| idx == self.selected_agent)
-            .map_or(0, |pos| (pos + 1) % order.len());
-        let target = (0..order.len())
-            .map(|offset| order[(start + offset) % order.len()])
-            .find(|&idx| {
-                self.agents[idx].unseen_completion
-                    && !(transcript_visible && idx == self.selected_agent)
-            });
+            .map_or(0, |pos| (pos + 1) % sequence.len());
+        let target = (0..sequence.len())
+            .map(|offset| sequence[(start + offset) % sequence.len()])
+            .find(|&idx| !(transcript_visible && idx == self.selected_agent));
         let Some(target) = target else {
-            self.status = crate::i18n::t("status.no_completed_chat_waiting").to_string();
+            self.status = crate::i18n::t("status.no_attention_chat_waiting").to_string();
             self.set_status_message(self.status.clone());
             return;
         };
@@ -7383,7 +7392,8 @@ impl App {
         self.clear_chat_selection();
         self.reset_mention_popup();
         self.selected_agent = target;
-        self.agents[target].unseen_completion = false;
+        // The completion mark survives the jump (doc-5); it is only cleared
+        // when this conversation starts a new turn or is closed.
         self.agents[target].reset_scroll();
         if self.agents[target].settled {
             self.ai_sidebar_settled_expanded = true;
@@ -7397,12 +7407,18 @@ impl App {
         let remaining = self
             .agents
             .iter()
-            .filter(|agent| agent.unseen_completion)
+            .enumerate()
+            .filter(|(idx, agent)| {
+                *idx != target
+                    && (agent.unseen_completion
+                        || agent.is_awaiting_approval()
+                        || agent.is_working())
+            })
             .count();
         let title = self.agent().title.clone();
         self.status = if remaining > 0 {
             crate::i18n::fill(
-                crate::i18n::t("status.jumped_to_completed_chat_more"),
+                crate::i18n::t("status.jumped_to_attention_chat_more"),
                 &[
                     ("arg0", &crate::i18n::arg(&title)),
                     ("more", &crate::i18n::arg(&remaining)),
@@ -7410,7 +7426,7 @@ impl App {
             )
         } else {
             crate::i18n::fill(
-                crate::i18n::t("status.jumped_to_completed_chat"),
+                crate::i18n::t("status.jumped_to_attention_chat"),
                 &[("arg0", &crate::i18n::arg(&title))],
             )
         };
@@ -9347,24 +9363,6 @@ impl App {
             changed = true;
         }
         changed
-    }
-
-    /// Marks the conversation on screen as read, driven by user input rather
-    /// than by what is merely painted.
-    ///
-    /// A turn that lands in the chat the user is already watching still leaves
-    /// a green dot: the answer can arrive while their eyes are elsewhere, so
-    /// only an actual key press or click while the conversation is displayed
-    /// clears the mark.
-    pub fn acknowledge_visible_conversation(&mut self) {
-        let visible = self.active_tab == MainTab::Ai
-            || (self.active_tab == MainTab::MindMap && self.mindmap_ai_panel_visible);
-        if !visible {
-            return;
-        }
-        if let Some(agent) = self.agents.get_mut(self.selected_agent) {
-            agent.unseen_completion = false;
-        }
     }
 
     /// Persist all conversations periodically, or immediately before leaving one.
@@ -18032,7 +18030,7 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AgentNextCompleted => {
-                self.jump_to_next_completed_agent();
+                self.jump_to_next_attention_agent();
                 self.quit_pending_confirm = false;
             }
             Action::AgentSelect(index) => {
@@ -18042,9 +18040,7 @@ impl App {
                     self.selected_agent = index;
                     self.expand_sidebar_group_for_agent(index);
                     self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(index));
-                    if self.active_tab == MainTab::Ai {
-                        self.agents[index].unseen_completion = false;
-                    }
+                    // Selecting never clears the ✓ completion mark (doc-5).
                     if self.agents[index].settled {
                         self.ai_sidebar_settled_expanded = true;
                     }
@@ -27952,7 +27948,7 @@ mod tests {
     }
 
     #[test]
-    fn jump_to_next_completed_agent_cycles_unread_done_chats_across_tabs() {
+    fn jump_cycles_attention_targets_and_keeps_completion_marks() {
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0] = AgentThread::new_with_backend(
             0,
@@ -27972,13 +27968,13 @@ mod tests {
         app.active_tab = MainTab::Explore;
         app.selected_agent = 0;
 
-        // Nothing completed yet: stays on Explore and reports a quiet status.
+        // Nothing needs attention yet: stays on Explore with a quiet status.
         app.handle_action(Action::AgentNextCompleted).unwrap();
         assert_eq!(app.active_tab, MainTab::Explore);
         assert_eq!(app.selected_agent, 0);
         assert_eq!(
             app.status,
-            crate::i18n::t("status.no_completed_chat_waiting")
+            crate::i18n::t("status.no_attention_chat_waiting")
         );
 
         // Two background chats finish while on Explore.
@@ -27987,33 +27983,41 @@ mod tests {
         app.agents[1].scroll_anchor_top = Some(4);
         app.agents[2].unseen_completion = true;
 
-        // First jump switches to AI tab, selects a completed chat, clears its
-        // unread mark, resets its scroll to bottom, and notes 1 more waiting.
+        // First jump switches to the AI tab, lands on a finished chat and
+        // resets its scroll, but keeps the ✓ mark (doc-5) and notes 1 more
+        // waiting.
         app.handle_action(Action::AgentNextCompleted).unwrap();
         assert_eq!(app.active_tab, MainTab::Ai);
         let first_target = app.selected_agent;
         assert!(first_target == 1 || first_target == 2);
-        assert!(!app.agents[first_target].unseen_completion);
+        assert!(
+            app.agents[first_target].unseen_completion,
+            "the jump must not clear the completion mark"
+        );
         assert_eq!(app.agents[first_target].scroll_offset, 0);
         assert_eq!(app.agents[first_target].scroll_anchor_top, None);
         assert!(app.status.contains('1'));
 
-        // Second jump moves to the remaining completed chat and clears its mark.
+        // Second jump reaches the remaining finished chat; its mark survives.
         app.handle_action(Action::AgentNextCompleted).unwrap();
         let second_target = app.selected_agent;
         assert_ne!(second_target, first_target);
         assert!(second_target == 1 || second_target == 2);
-        assert!(!app.agents[second_target].unseen_completion);
+        assert!(app.agents[second_target].unseen_completion);
 
-        // Third jump reports none waiting and leaves selection unchanged.
+        // Third jump cycles back to the first target instead of reporting none.
         app.handle_action(Action::AgentNextCompleted).unwrap();
-        assert_eq!(app.selected_agent, second_target);
-        assert_eq!(
-            app.status,
-            crate::i18n::t("status.no_completed_chat_waiting")
-        );
+        assert_eq!(app.selected_agent, first_target);
 
-        // Already reading the only unread transcript: stay put and keep the scroll anchor.
+        // Reading a finished conversation never clears its mark.
+        app.handle_action(Action::AgentSelect(second_target))
+            .unwrap();
+        assert!(app.agents[second_target].unseen_completion);
+
+        // The only marked conversation is the one on screen: stay put and keep
+        // the scroll anchor.
+        app.agents[first_target].unseen_completion = false;
+        app.agents[second_target].unseen_completion = false;
         app.selected_agent = 0;
         app.agents[0].unseen_completion = true;
         app.agents[0].scroll_offset = 9;
@@ -28026,17 +28030,28 @@ mod tests {
         assert_eq!(app.agents[0].scroll_anchor_top, Some(3));
         assert_eq!(
             app.status,
-            crate::i18n::t("status.no_completed_chat_waiting")
+            crate::i18n::t("status.no_attention_chat_waiting")
         );
 
-        // From another tab the same unread conversation is a real jump target.
+        // From another tab the same marked conversation is a real jump target.
         app.active_tab = MainTab::Explore;
         app.handle_action(Action::AgentNextCompleted).unwrap();
         assert_eq!(app.active_tab, MainTab::Ai);
         assert_eq!(app.selected_agent, 0);
-        assert!(!app.agents[0].unseen_completion);
+        assert!(app.agents[0].unseen_completion);
         assert_eq!(app.agents[0].scroll_offset, 0);
         assert_eq!(app.agents[0].scroll_anchor_top, None);
+
+        // Awaiting and running sessions join the cycle below the ✓ tier.
+        app.agents[0].unseen_completion = false;
+        app.agents[1].status = AiStatus::AwaitingApproval;
+        app.agents[2].status = AiStatus::Waiting;
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1, "awaiting approval outranks running");
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 2);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1, "the cycle wraps without the ✓ tier");
     }
 
     #[test]
@@ -28116,7 +28131,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_answer_stays_unread_until_the_user_acts_on_it() {
+    fn a_finished_answer_stays_marked_until_a_new_turn_or_close() {
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0] = AgentThread::new_with_backend(
             0,
@@ -28138,45 +28153,21 @@ mod tests {
         app.poll_llm_events();
         assert!(app.agents[0].unseen_completion);
 
-        // Input while that conversation is displayed clears only its own mark.
-        app.acknowledge_visible_conversation();
+        // Selecting or browsing conversations never clears the mark (doc-5);
+        // the ✓ survives until that conversation itself changes state.
+        app.handle_action(Action::AgentSelect(1)).unwrap();
+        assert!(app.agents[1].unseen_completion);
+        app.handle_action(Action::AgentSelect(0)).unwrap();
+        assert!(app.agents[0].unseen_completion);
+
+        // A new turn on that conversation is what clears its mark.
+        app.agents[0].status = AiStatus::Waiting;
+        app.poll_llm_events();
         assert!(!app.agents[0].unseen_completion);
         assert!(
             app.agents[1].unseen_completion,
-            "another conversation keeps its unread mark"
+            "another conversation keeps its mark"
         );
-
-        // Off the tab there is nothing on screen to acknowledge.
-        app.active_tab = MainTab::Explore;
-        app.acknowledge_visible_conversation();
-        assert!(app.agents[1].unseen_completion);
-
-        // Selecting the second conversation reads it.
-        app.active_tab = MainTab::Ai;
-        app.selected_agent = 1;
-        app.acknowledge_visible_conversation();
-        assert!(!app.agents[1].unseen_completion);
-    }
-
-    #[test]
-    fn the_mindmap_side_panel_reads_the_conversation_it_shows() {
-        let (mut app, _project, _store) = slash_test_app();
-        app.agents[0] = AgentThread::new_with_backend(
-            0,
-            "First",
-            teshi_agent::backend::AgentBackendKind::Native,
-        );
-        app.active_tab = MainTab::MindMap;
-        app.agents[0].unseen_completion = true;
-
-        // A hidden panel shows nothing, so the answer stays unread.
-        app.mindmap_ai_panel_visible = false;
-        app.acknowledge_visible_conversation();
-        assert!(app.agents[0].unseen_completion);
-
-        app.mindmap_ai_panel_visible = true;
-        app.acknowledge_visible_conversation();
-        assert!(!app.agents[0].unseen_completion);
     }
 
     #[test]

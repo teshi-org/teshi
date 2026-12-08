@@ -539,7 +539,6 @@ pub fn run() -> Result<()> {
                     if !matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                         continue;
                     }
-                    app.acknowledge_visible_conversation();
                     // Ctrl+C copies an active selection; otherwise every Esc path
                     // (panels, searches, overlays, mode ladder) must stay reachable
                     // on tablets whose Escape key is unreliable.
@@ -792,9 +791,6 @@ pub fn run() -> Result<()> {
                     }
                 }
                 Event::Mouse(mouse_event) => {
-                    if matches!(mouse_event.kind, MouseEventKind::Down(_)) {
-                        app.acknowledge_visible_conversation();
-                    }
                     app.handle_mouse_event(
                         mouse_event.kind,
                         mouse_event.column,

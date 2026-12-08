@@ -747,7 +747,38 @@ pub enum Action {
 }
 
 impl Action {
+    /// Resolve a key event to an action in the given context.
+    ///
+    /// Uppercase navigation letters `H`/`J`/`K`/`L` that no binding claims
+    /// fall back to their lowercase command: Caps Lock or a stray Shift would
+    /// otherwise turn a Vim navigation keypress into a silent no-op. Uppercase
+    /// keys with an independent binding in the context (`G`, `O`, `I`, `P`,
+    /// `V`, `S`, sibling `J`/`K` in trees, the run-history `H`, …) resolve
+    /// first and never reach the fallback, and text-input contexts bind every
+    /// printable character to an insert action, so typed uppercase letters
+    /// stay text.
     pub fn from_key_event(event: KeyEvent, context: KeyContext) -> Option<Self> {
+        let action = Self::from_key_event_exact(event, context);
+        if action.is_some() {
+            return action;
+        }
+        if let KeyCode::Char(ch @ ('H' | 'J' | 'K' | 'L')) = event.code
+            && (event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT)
+        {
+            return Self::from_key_event_exact(
+                KeyEvent {
+                    code: KeyCode::Char(ch.to_ascii_lowercase()),
+                    modifiers: KeyModifiers::NONE,
+                    kind: event.kind,
+                    state: event.state,
+                },
+                context,
+            );
+        }
+        action
+    }
+
+    fn from_key_event_exact(event: KeyEvent, context: KeyContext) -> Option<Self> {
         // Ctrl+Q is the only control-chord exit and it wins over every mode so
         // the user can always leave. `:q` is the chord-free route that survives
         // hosts which swallow Ctrl+Q. A bare `q` is ordinary input in insert
@@ -2516,6 +2547,86 @@ mod tests {
                 normal
             ),
             Some(Action::TpToggleFullscreen)
+        );
+    }
+
+    #[test]
+    fn unbound_uppercase_navigation_letters_fall_back_to_lowercase() {
+        // Chat browse mode binds lowercase h/j/k/l but leaves H/J/K/L
+        // unbound: Caps Lock or a stray Shift used to be a silent no-op.
+        let context = KeyContext {
+            active_tab: MainTab::Ai,
+            ai_input_focused: false,
+            ai_sidebar_visible: false,
+            ..requirements_tree_context()
+        };
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            assert_eq!(
+                Action::from_key_event(KeyEvent::new(KeyCode::Char('J'), modifiers), context),
+                Some(Action::AiScrollDown),
+                "a Caps-Locked j must still scroll down"
+            );
+            assert_eq!(
+                Action::from_key_event(KeyEvent::new(KeyCode::Char('K'), modifiers), context),
+                Some(Action::AiScrollUp)
+            );
+            assert_eq!(
+                Action::from_key_event(KeyEvent::new(KeyCode::Char('H'), modifiers), context),
+                Some(Action::AiScrollLeft)
+            );
+            assert_eq!(
+                Action::from_key_event(KeyEvent::new(KeyCode::Char('L'), modifiers), context),
+                Some(Action::AiScrollRight)
+            );
+        }
+
+        // G keeps its independent "scroll to bottom" meaning and never falls
+        // back to the `g` chord prefix.
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+                context
+            ),
+            Some(Action::AiScrollBottom)
+        );
+
+        // Modifier combinations other than plain/Shift stay untouched.
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::CONTROL),
+                context
+            ),
+            None
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::ALT),
+                context
+            ),
+            None
+        );
+
+        // Where J/K already have an independent binding (MindMap sibling
+        // navigation) the uppercase command wins over the lowercase fallback.
+        let mindmap = KeyContext {
+            active_tab: MainTab::MindMap,
+            mindmap_focus: MindMapFocus::Main,
+            view_stage: ViewStage::TreeOnly,
+            ..requirements_tree_context()
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE),
+                mindmap
+            ),
+            Some(Action::TreeSiblingNext)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT),
+                mindmap
+            ),
+            Some(Action::TreeSiblingPrev)
         );
     }
 

@@ -537,6 +537,74 @@ mod tests {
     }
 
     #[test]
+    fn settings_affordance_pins_to_the_right_edge_of_the_left_cluster() {
+        let (mut app, _project, _store) = app_with_agent();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.agent().backend.acp_controls().is_some_and(|s| s.ready) {
+            assert!(Instant::now() < deadline);
+            app.poll_llm_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        terminal
+            .draw(|frame| render_bar(frame, &mut app, Rect::new(0, 0, 60, 1)))
+            .unwrap();
+        let regions = app.agent().acp_controls_ui.regions.clone();
+        let agent = regions
+            .iter()
+            .find(|(_, t)| matches!(t, Target::Agent))
+            .map(|(r, _)| *r)
+            .unwrap();
+        let gear = regions
+            .iter()
+            .find(|(_, t)| matches!(t, Target::Settings))
+            .map(|(r, _)| *r)
+            .unwrap();
+        // The settings gear owns the right edge of the left content cluster.
+        assert_eq!(gear.right(), 60);
+        // Agent identity stays leftmost; option chips sit between the two.
+        assert_eq!(agent.x, 0);
+        let mut saw_option = false;
+        for (rect, target) in &regions {
+            if matches!(target, Target::Option(_)) {
+                saw_option = true;
+                assert!(
+                    rect.x > agent.right(),
+                    "option chip must follow the agent chip"
+                );
+                assert!(
+                    rect.right() < gear.x,
+                    "option chip must stay left of the pinned gear"
+                );
+            }
+        }
+        assert!(saw_option, "settings mode exposes option chips");
+
+        // Narrow bar: option chips overflow away, but the gear stays pinned at
+        // the right edge and remains clickable (doc-8 overflow expectation).
+        let mut narrow = Terminal::new(TestBackend::new(20, 24)).unwrap();
+        narrow
+            .draw(|frame| render_bar(frame, &mut app, Rect::new(0, 0, 20, 1)))
+            .unwrap();
+        let gear = app
+            .agent()
+            .acp_controls_ui
+            .regions
+            .iter()
+            .find(|(_, t)| matches!(t, Target::Settings))
+            .map(|(r, _)| *r)
+            .unwrap();
+        assert_eq!(gear.right(), 20);
+        assert!(app.handle_acp_controls_mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            gear.x,
+            gear.y
+        ));
+        let picker = app.agent().acp_controls_ui.picker.as_ref().unwrap();
+        assert!(picker.option.is_none(), "gear opens the settings picker");
+    }
+
+    #[test]
     fn auth_required_chip_and_picker_authenticate_and_recover_idle() {
         let (mut app, _project, _store) = configured_mode(false, "auth_required");
         app.agent_mut().backend.connect_acp().unwrap();
@@ -1327,7 +1395,8 @@ fn chip(frame: &mut Frame<'_>, area: Rect, label: String, target: Target, ui: &m
     ui.regions.push((area, target));
 }
 
-/// Compact monochrome ACP settings affordance shown after the agent chip.
+/// Compact monochrome ACP settings affordance, pinned to the right edge of the
+/// left composer content cluster (doc-8: agent name, option chips, then this).
 pub(crate) const SETTINGS_ICON: &str = "⚙";
 
 /// Draw every fitting control, retaining a settings entry for overflow.
@@ -1375,63 +1444,53 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     } else {
         status
     };
-    let more_width = if settings_as_icon {
-        0
+    // Doc-8: the settings affordance owns the right edge of the left content
+    // cluster (left of the directory badge): the gear when connected, the
+    // status chip (loading / auth / error / not-connected) otherwise. It stays
+    // pinned there — clickable even when every option chip overflowed — and
+    // never reclaims the directory badge's spot at the far right of the row.
+    let (affordance_label, affordance_target, affordance_width) = if settings_as_icon {
+        (
+            SETTINGS_ICON.to_string(),
+            Target::Settings,
+            (SETTINGS_ICON.width() as u16).saturating_add(2),
+        )
     } else {
-        (more.width() as u16 + 2).min(if area.width >= 8 {
+        let width = (more.width() as u16 + 2).min(if area.width >= 8 {
             area.width / 2
         } else {
             area.width
-        })
-    };
-    let activity_on_left = state.pending
-        || (!state.ready
-            && !state.auth_required
-            && state.error.is_none()
-            && app.agent().acp_controls_ui.discovery_error.is_none()
-            && app.agent().acp_controls_ui.discovery_started);
-    let more_target = if state.auth_required && !state.auth_methods.is_empty() {
-        Target::Auth
-    } else {
-        Target::Settings
+        });
+        let target = if state.auth_required && !state.auth_methods.is_empty() {
+            Target::Auth
+        } else {
+            Target::Settings
+        };
+        (more, target, width)
     };
     let ui = &mut app.agent_mut().acp_controls_ui;
     ui.regions.clear();
     if area.height == 0 || area.width == 0 {
         return;
     }
-    if more_width > 0 {
-        chip(
-            frame,
-            Rect::new(
-                if activity_on_left {
-                    area.x
-                } else {
-                    area.right().saturating_sub(more_width)
-                },
-                area.y,
-                more_width,
-                1,
-            ),
-            more,
-            more_target,
-            ui,
-        );
-    }
-    let mut x = if activity_on_left {
-        area.x.saturating_add(more_width + 1)
-    } else {
-        area.x
-    };
-    let end = if activity_on_left || more_width == 0 {
-        area.right()
-    } else {
-        area.right().saturating_sub(more_width + 1)
-    };
+    let affordance_width = affordance_width.min(area.width);
+    chip(
+        frame,
+        Rect::new(
+            area.right().saturating_sub(affordance_width),
+            area.y,
+            affordance_width,
+            1,
+        ),
+        affordance_label,
+        affordance_target,
+        ui,
+    );
+    let mut x = area.x;
+    let end = area
+        .right()
+        .saturating_sub(affordance_width.saturating_add(1));
     let mut controls = vec![(format!("{agent} ▾"), Target::Agent)];
-    if settings_as_icon {
-        controls.push((SETTINGS_ICON.to_string(), Target::Settings));
-    }
     controls.extend(state.config.options.iter().map(|o| {
         (
             format!("{}: {} ▾", o.name, o.value_label()),
@@ -1439,20 +1498,10 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         )
     }));
     let mut rendered_any = false;
-    let icon_reserve = if settings_as_icon {
-        (SETTINGS_ICON.width() as u16).saturating_add(3)
-    } else {
-        0
-    };
     for (mut label, target) in controls {
         let mut width = label.width().saturating_add(2).min(u16::MAX as usize) as u16;
-        let fit_end = if matches!(&target, Target::Agent) {
-            end.saturating_sub(icon_reserve)
-        } else {
-            end
-        };
-        if matches!(&target, Target::Agent) && x.saturating_add(width) > fit_end {
-            let available = fit_end.saturating_sub(x);
+        if matches!(&target, Target::Agent) && x.saturating_add(width) > end {
+            let available = end.saturating_sub(x);
             if available >= 3 {
                 let budget = available.saturating_sub(3) as usize;
                 let mut used = 0;

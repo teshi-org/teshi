@@ -69,8 +69,9 @@ fn restored_agent_stays_disconnected_until_explicit_startup() {
             rows: 24,
         })
         .unwrap();
-        // Connected ACP settings is a monochrome gear after the agent chip, not
-        // the footer `Settings [F10]` label and not the old right-side `Settings ▾`.
+        // Connected ACP settings is a monochrome gear pinned to the right edge
+        // of the left composer content, not the footer `Settings [F10]` label
+        // and not the old right-side `Settings ▾` chip.
         let settings = "⚙";
         terminal.expect_text("sample", true, 10000).unwrap();
         terminal.key("3").unwrap();
