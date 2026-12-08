@@ -39,11 +39,16 @@ sharded measurements rather than these initial weights.
 ## Build, shards and platform gates
 
 1. `tui-build` compiles the CLI, runner tests and Windows VT fixture once. It
-   obtains executable identities from Cargo JSON, lists every compiled test and
-   its ignored status, and runs all non-ignored tests and Rustdoc tests.
-2. Directory replay, terminal A and terminal B run on separate runners. Terminal
-   shards execute prebuilt binaries with one test thread and perform no Cargo
-   compilation or Cargo cache restore/save.
+   obtains executable identities from Cargo JSON, lists every compiled test,
+   its ignored status, and Rustdoc cases (running any non-empty Rustdoc cases
+   while Cargo is available), then packs the compiled binaries. It does not
+   execute unit/integration tests or clippy; those run in parallel after the
+   upload.
+2. Directory replay, backend (non-ignored compiled tests), and the terminal
+   shards (`terminal-self`, `terminal-a`, `terminal-b`, `terminal-c`) run on
+   separate runners. They execute prebuilt binaries with one test thread and
+   perform no Cargo compilation or Cargo cache restore/save. Terminal shard
+   membership is read from `.github/terminal-partitions.json`.
 3. The existing `Terminal interface tests (<platform>)` checks are final gates.
    They run even when dependencies fail, and require successful preparation and
    every shard, exact inventories, complete replay evidence and actual files.
@@ -62,8 +67,12 @@ sharded measurements rather than these initial weights.
 Ownership checks require every integration-test module to occur exactly once.
 Compiled inventories additionally cover platform conditionals, unit-test targets,
 test names and ignored acceptance cases. A newly ignored unit/bin test with no
-owner fails preparation. Non-ignored Rustdoc cases remain in the build job;
-an ignored Rustdoc case cannot silently count as successful execution.
+owner fails preparation. Non-ignored Rustdoc cases are inventoried (and
+executed if present) in `tui-build` while Cargo is available, and verified by
+`backend` and the platform gate without invoking Cargo in `tui-shards`; an
+ignored Rustdoc case cannot silently count as successful execution. Hosted CI sets `CARGO_PROFILE_DEV_DEBUG=line-tables-only`
+for `quality` and `tui-build`, and `CARGO_PROFILE_DEV_DEBUG=0` for the desktop
+compile check, without changing workspace `Cargo.toml` profiles.
 
 Each execution report binds the source SHA, platform, partition digest and full
 compiled-inventory digest. The inventory includes executable hashes and relevant
@@ -180,13 +189,12 @@ automatic mutation retries.
 | Budget | Default |
 | --- | ---: |
 | `CI_EXPECT_TIMEOUT` (minimum floor for PTY assertion waits >= 500ms in `tui-shards`; unscaled probes use `Terminal::probe_text`) | unset locally / `15000`ms in CI |
-| `TESHI_CI_TEST_RETRIES` (per-test retries on `terminal-a`/`terminal-b`) | `0` locally / `2` in CI |
+| `TESHI_CI_TEST_RETRIES` (per-test retries on `terminal-*` shards) | `0` locally / `2` in CI |
 | `TESHI_DIRECTORY_REQUEST_TIMEOUT_SECONDS` | 30s |
 | Viewport wait, shared with each host request | 15s |
 | `TESHI_DIRECTORY_STEP_TIMEOUT_SECONDS` | 60s |
 | `TESHI_DIRECTORY_CASE_TIMEOUT_SECONDS`, per Examples row | 180s |
 | Graceful directory cleanup protocol | 10s total |
-| Supervised backend command / CI step | 540s / 10min |
 | Supervised shard command / CI step | 1200s / 22min |
 
 Step/row deadlines cover host I/O and polling; outer process/CI limits cover

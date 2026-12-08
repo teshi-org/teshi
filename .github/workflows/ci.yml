@@ -69,6 +69,10 @@ jobs:
     needs: reuse
     if: always() && needs.reuse.outputs.reused != 'true'
     runs-on: ubuntu-latest
+    env:
+      # Keep panic file/line info in CI without full debuginfo. Do not change
+      # workspace Cargo.toml; local debugging still uses the default profile.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
       - name: Checkout
@@ -112,6 +116,9 @@ jobs:
 
       - name: Check formatting
         run: cargo fmt --all --check
+
+      - name: Check terminal runner formatting
+        run: cargo fmt --manifest-path crates/teshi-tui-runner/Cargo.toml --check
 
       - name: Compilation check
         run: cargo check --workspace --exclude teshi-web --locked
@@ -163,6 +170,9 @@ jobs:
       - name: Run clippy with warnings denied
         run: cargo clippy --workspace --exclude teshi-web --locked --all-targets --all-features -- -D warnings
 
+      - name: Lint terminal runner
+        run: cargo clippy --manifest-path crates/teshi-tui-runner/Cargo.toml --locked --all-targets -- -D warnings
+
       - name: Build doc
         run: cargo doc --workspace --exclude teshi-web --locked --no-deps --document-private-items
 
@@ -174,6 +184,9 @@ jobs:
     timeout-minutes: 40
     env:
       PYTHONUTF8: "1"
+      # line-tables-only keeps panic locations while shrinking Windows PDBs,
+      # link time, and the terminal-binaries artifact.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     strategy:
       fail-fast: false
       matrix:
@@ -181,16 +194,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
       - name: Restore and save Cargo artifacts once per platform
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
             crates/teshi-tui-runner -> target
-      - name: Check terminal runner formatting
-        run: cargo fmt --manifest-path crates/teshi-tui-runner/Cargo.toml --check
       - name: Check partition ownership
         run: python scripts/run-ci-suite.py check
       - name: Check CI infrastructure
@@ -199,11 +208,6 @@ jobs:
       - name: Compile once and inventory platform tests and Examples
         timeout-minutes: 25
         run: python scripts/run-ci-suite.py prepare --artifacts "${{ runner.temp }}/teshi-ci/build"
-      - name: Run all non-ignored compiled tests and verify their execution
-        timeout-minutes: 10
-        run: python scripts/run-ci-command.py --label backend --timeout-seconds 540 --artifacts "${{ runner.temp }}/teshi-ci/backend/supervisor" -- python scripts/run-ci-suite.py backend --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --artifacts "${{ runner.temp }}/teshi-ci/backend"
-      - name: Lint terminal runner
-        run: cargo clippy --manifest-path crates/teshi-tui-runner/Cargo.toml --locked --all-targets -- -D warnings
       - name: Pack required immutable executables and measure packaging cost
         run: python scripts/run-ci-suite.py pack --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --artifacts "${{ runner.temp }}/teshi-ci/build" --archive "${{ runner.temp }}/terminal-binaries.tar.gz"
       - name: Upload compiled platform binaries
@@ -214,7 +218,7 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
-      - name: Upload platform inventory, backend execution and build timings
+      - name: Upload platform inventory and build timings
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -238,7 +242,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        shard: [directory, terminal-a, terminal-b]
+        shard: [directory, backend, terminal-self, terminal-a, terminal-b, terminal-c]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -252,14 +256,14 @@ jobs:
       - name: Restore and verify exact compiled artifacts
         run: python scripts/run-ci-suite.py unpack --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --archive "${{ runner.temp }}/terminal-binaries.tar.gz" --artifacts "${{ runner.temp }}/teshi-ci/${{ matrix.shard }}"
       - name: Install Linux clipboard display
-        if: runner.os == 'Linux' && matrix.shard != 'directory'
+        if: runner.os == 'Linux' && startsWith(matrix.shard, 'terminal-')
         run: sudo apt-get update && sudo apt-get install -y xvfb xauth
       - name: Run isolated shard (Linux clipboard)
-        if: runner.os == 'Linux' && matrix.shard != 'directory'
+        if: runner.os == 'Linux' && startsWith(matrix.shard, 'terminal-')
         timeout-minutes: 22
         run: python scripts/run-ci-command.py --label shard --timeout-seconds 1200 --artifacts "${{ runner.temp }}/teshi-ci/${{ matrix.shard }}/supervisor" -- xvfb-run -a python scripts/run-ci-suite.py ${{ matrix.shard }} --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --artifacts "${{ runner.temp }}/teshi-ci/${{ matrix.shard }}"
-      - name: Run isolated shard (Windows or directory)
-        if: runner.os == 'Windows' || matrix.shard == 'directory'
+      - name: Run isolated shard (Windows, directory or backend)
+        if: ${{ runner.os == 'Windows' || !startsWith(matrix.shard, 'terminal-') }}
         timeout-minutes: 22
         run: python scripts/run-ci-command.py --label shard --timeout-seconds 1200 --artifacts "${{ runner.temp }}/teshi-ci/${{ matrix.shard }}/supervisor" -- python scripts/run-ci-suite.py ${{ matrix.shard }} --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --artifacts "${{ runner.temp }}/teshi-ci/${{ matrix.shard }}"
       - name: Upload shard execution, timings and all evidence
@@ -303,12 +307,24 @@ jobs:
           path: ${{ runner.temp }}/teshi-ci/directory
       - uses: actions/download-artifact@v4
         with:
+          name: terminal-backend-${{ matrix.os }}
+          path: ${{ runner.temp }}/teshi-ci/backend
+      - uses: actions/download-artifact@v4
+        with:
+          name: terminal-terminal-self-${{ matrix.os }}
+          path: ${{ runner.temp }}/teshi-ci/terminal-self
+      - uses: actions/download-artifact@v4
+        with:
           name: terminal-terminal-a-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/terminal-a
       - uses: actions/download-artifact@v4
         with:
           name: terminal-terminal-b-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/terminal-b
+      - uses: actions/download-artifact@v4
+        with:
+          name: terminal-terminal-c-${{ matrix.os }}
+          path: ${{ runner.temp }}/teshi-ci/terminal-c
       - name: Verify compiled test coverage, Examples and actual capture files
         run: python scripts/run-ci-suite.py gate --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --artifacts "${{ runner.temp }}/teshi-ci"
       - name: Upload the platform coverage gate result
@@ -324,6 +340,9 @@ jobs:
     needs: reuse
     if: always() && needs.reuse.outputs.reused != 'true'
     runs-on: windows-latest
+    env:
+      # Compile-only check: skip debuginfo to cut Windows link time and PDB size.
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Checkout
