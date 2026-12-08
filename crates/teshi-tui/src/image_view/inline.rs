@@ -10,11 +10,11 @@
 //! pixels, so each placement records the cells it was drawn over, and a
 //! placement whose cells changed is drawn again from its first row.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, mpsc};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratatui::Frame;
 use ratatui::backend::Backend;
@@ -30,6 +30,8 @@ use super::viewport::{ViewState, Viewport};
 const MAX_ENTRIES: usize = 48;
 /// Largest source file decoded for an inline preview.
 const MAX_SOURCE_BYTES: u64 = 50 * 1024 * 1024;
+/// How long file metadata is reused before re-statting on the UI thread.
+const META_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// What a panel should show in a reserved image box this frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,17 +100,43 @@ struct Job {
     picker: Picker,
 }
 
+enum JobOutcome {
+    Ready(Prepared),
+    Failed(String),
+    Cancelled,
+}
+
+/// Prepared pixel work extracted from the finished frame buffer so the caller
+/// can drop its borrow on `Terminal` before writing to the backend.
+pub struct InlineFramePlan {
+    repair_cells: Vec<(u16, u16, Cell)>,
+    screen_height: u16,
+    has_work: bool,
+}
+
+impl InlineFramePlan {
+    /// Whether [`InlineImages::flush_frame`] has anything to write.
+    pub fn has_work(&self) -> bool {
+        self.has_work
+    }
+}
+
+type CachedFileMeta = (Instant, Result<(u64, Option<SystemTime>), String>);
+
 /// Inline image placement and pixel output owned by the app.
 #[derive(Default)]
 pub struct InlineImages {
     picker: Option<Picker>,
     entries: HashMap<Key, (Entry, u64)>,
+    meta_cache: HashMap<PathBuf, CachedFileMeta>,
     frame: Vec<Slot>,
+    frame_requested_keys: HashSet<Key>,
+    wanted_keys: Arc<Mutex<HashSet<Key>>>,
     painted: Vec<Painted>,
     frame_number: u64,
     screen: Option<Size>,
     jobs: Option<mpsc::Sender<Job>>,
-    results: Option<mpsc::Receiver<(Key, Result<Prepared, String>)>>,
+    results: Option<mpsc::Receiver<(Key, JobOutcome)>>,
     pending: usize,
 }
 
@@ -132,7 +160,29 @@ impl InlineImages {
     /// Starts a frame; placements from the previous frame are forgotten.
     pub fn begin_frame(&mut self) {
         self.frame.clear();
+        self.frame_requested_keys.clear();
         self.frame_number += 1;
+    }
+
+    fn cached_metadata(&mut self, path: &Path) -> Result<(u64, Option<SystemTime>), String> {
+        let now = Instant::now();
+        if let Some((checked_at, cached)) = self.meta_cache.get(path)
+            && now.duration_since(*checked_at) < META_CACHE_TTL
+        {
+            return cached.clone();
+        }
+        let result = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => Ok((metadata.len(), metadata.modified().ok())),
+            Ok(_) => Err("not a file".into()),
+            Err(_) => Err("file not found".into()),
+        };
+        if self.meta_cache.len() >= MAX_ENTRIES * 2 {
+            self.meta_cache
+                .retain(|_, (checked_at, _)| now.duration_since(*checked_at) < META_CACHE_TTL);
+        }
+        self.meta_cache
+            .insert(path.to_path_buf(), (now, result.clone()));
+        result
     }
 
     /// Place the image at `path`, fitted to a `cols` x `rows` box whose rows
@@ -155,18 +205,18 @@ impl InlineImages {
         if area.is_empty() || cols == 0 || rows == 0 {
             return InlineState::Placeholder;
         }
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => return InlineState::Failed("not a file".into()),
-            Err(_) => return InlineState::Failed("file not found".into()),
+        let (length, modified) = match self.cached_metadata(path) {
+            Ok(info) => info,
+            Err(reason) => return InlineState::Failed(reason),
         };
         let key = Key {
             path: path.to_path_buf(),
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
+            length,
+            modified,
             cols,
             rows,
         };
+        self.frame_requested_keys.insert(key.clone());
         let prepared = match self.entries.get_mut(&key) {
             Some((entry, used)) => {
                 *used = self.frame_number;
@@ -218,15 +268,30 @@ impl InlineImages {
     }
 
     fn submit(&mut self, key: Key, picker: Picker) {
+        if let Ok(mut wanted) = self.wanted_keys.lock() {
+            wanted.insert(key.clone());
+        }
         if self.jobs.is_none() {
             let (jobs, inbox) = mpsc::channel::<Job>();
             let (outbox, results) = mpsc::channel();
+            let wanted = Arc::clone(&self.wanted_keys);
             let spawned = std::thread::Builder::new()
                 .name("teshi-inline-images".into())
                 .spawn(move || {
                     for job in inbox {
-                        let result = prepare(&job).map_err(|error| format!("{error:#}"));
-                        if outbox.send((job.key, result)).is_err() {
+                        let still_wanted = wanted
+                            .lock()
+                            .map(|set| set.contains(&job.key))
+                            .unwrap_or(true);
+                        let outcome = if still_wanted {
+                            match prepare(&job) {
+                                Ok(prepared) => JobOutcome::Ready(prepared),
+                                Err(error) => JobOutcome::Failed(format!("{error:#}")),
+                            }
+                        } else {
+                            JobOutcome::Cancelled
+                        };
+                        if outbox.send((job.key, outcome)).is_err() {
                             return;
                         }
                     }
@@ -256,17 +321,32 @@ impl InlineImages {
     }
 
     /// Collects finished background work without blocking.
-    pub fn poll(&mut self) {
+    ///
+    /// Returns `true` if any completed result changed image readiness.
+    pub fn poll(&mut self) -> bool {
         let Some(results) = &self.results else {
-            return;
+            return false;
         };
-        while let Ok((key, result)) = results.try_recv() {
+        let mut changed = false;
+        while let Ok((key, outcome)) = results.try_recv() {
             self.pending = self.pending.saturating_sub(1);
-            let entry = match result {
-                Ok(prepared) => Entry::Ready(Arc::new(prepared)),
-                Err(reason) => Entry::Failed(reason),
-            };
-            self.entries.insert(key, (entry, self.frame_number));
+            match outcome {
+                JobOutcome::Ready(prepared) => {
+                    self.entries
+                        .insert(key, (Entry::Ready(Arc::new(prepared)), self.frame_number));
+                    changed = true;
+                }
+                JobOutcome::Failed(reason) => {
+                    self.entries
+                        .insert(key, (Entry::Failed(reason), self.frame_number));
+                    changed = true;
+                }
+                JobOutcome::Cancelled => {
+                    if matches!(self.entries.get(&key), Some((Entry::Loading, _))) {
+                        self.entries.remove(&key);
+                    }
+                }
+            }
         }
         if self.entries.len() > MAX_ENTRIES {
             let mut ages: Vec<(u64, Key)> = self
@@ -281,21 +361,30 @@ impl InlineImages {
                 self.entries.remove(&key);
             }
         }
+        changed
+    }
+
+    /// Whether pending pixel tiles still need prompt 4ms loop iterations to finish streaming.
+    pub fn has_pending_tiles(&self) -> bool {
+        self.painted
+            .iter()
+            .any(|painted| painted.next_tile < tile_count(&painted.slot))
+    }
+
+    /// Whether background image decoding jobs are currently in flight.
+    pub fn has_pending_loading(&self) -> bool {
+        self.pending > 0
     }
 
     /// Whether decoding or pixel output still needs prompt loop iterations.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_busy(&self) -> bool {
-        self.pending > 0
-            || self
-                .painted
-                .iter()
-                .any(|painted| painted.next_tile < tile_count(&painted.slot))
+        self.has_pending_loading() || self.has_pending_tiles()
     }
 
-    /// Whether [`Self::finish_frame`] has anything to place or erase, so the
-    /// caller can skip copying the frame buffer.
+    /// Whether [`Self::plan_frame`] has anything to reconcile, place, or erase.
     pub fn has_work(&self) -> bool {
-        !self.frame.is_empty() || !self.painted.is_empty()
+        !self.frame.is_empty() || !self.painted.is_empty() || self.pending > 0
     }
 
     /// Screen cells this frame covers with Sixel or iTerm2 pixels.
@@ -311,20 +400,15 @@ impl InlineImages {
         self.painted.clear();
     }
 
-    /// Reconciles this frame's placements with what is on screen, then writes
-    /// stale-cell repairs and a bounded amount of new pixel output.
-    ///
-    /// `buffer` is the frame just flushed. `suppressed` hides every image, for
-    /// overlays that own the pixel layer.
-    ///
-    /// # Errors
-    /// Returns terminal write errors.
-    pub fn finish_frame<B: Backend + Write>(
-        &mut self,
-        backend: &mut B,
-        buffer: &Buffer,
-        suppressed: bool,
-    ) -> io::Result<()> {
+    /// Reconciles this frame's placements against `buffer` without cloning the
+    /// entire screen buffer, returning the minimal work for [`Self::flush_frame`].
+    pub fn plan_frame(&mut self, buffer: &Buffer, suppressed: bool) -> InlineFramePlan {
+        if self.pending > 0
+            && let Ok(mut wanted) = self.wanted_keys.lock()
+        {
+            wanted.clear();
+            wanted.extend(self.frame_requested_keys.iter().cloned());
+        }
         let screen = buffer.area.as_size();
         if self.screen != Some(screen) {
             // Ratatui clears the screen on resize, so nothing old remains.
@@ -352,11 +436,10 @@ impl InlineImages {
                 kept.push(Painted { slot, next_tile: 0 });
             }
         }
-        if !stale.is_empty() {
+        let repair = if stale.is_empty() {
+            Vec::new()
+        } else {
             let cells = repair_cells(buffer, &stale);
-            backend.write_all(b"\x1b7")?;
-            backend.draw(cells.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
-            backend.write_all(b"\x1b8")?;
             // Placements under any repainted cell must be drawn again. A wide
             // glyph at a repair's edge reaches one column past the stale area.
             for painted in &mut kept {
@@ -368,24 +451,74 @@ impl InlineImages {
                     painted.next_tile = 0;
                 }
             }
+            cells
+        };
+        let has_tiles = kept
+            .iter()
+            .any(|painted| painted.next_tile < tile_count(&painted.slot));
+        let has_work = !repair.is_empty() || has_tiles;
+        self.painted = kept;
+        InlineFramePlan {
+            repair_cells: repair,
+            screen_height: screen.height,
+            has_work,
+        }
+    }
+
+    /// Writes stale-cell repairs and a bounded amount of new pixel output for a
+    /// plan created by [`Self::plan_frame`].
+    ///
+    /// # Errors
+    /// Returns terminal write errors.
+    pub fn flush_frame<B: Backend + Write>(
+        &mut self,
+        backend: &mut B,
+        plan: InlineFramePlan,
+    ) -> io::Result<()> {
+        if !plan.has_work {
+            return Ok(());
+        }
+        let repaired = !plan.repair_cells.is_empty();
+        if repaired {
+            backend.write_all(b"\x1b7")?;
+            backend.draw(plan.repair_cells.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
+            backend.write_all(b"\x1b8")?;
         }
         let mut written = 0;
-        for painted in &mut kept {
+        for painted in &mut self.painted {
             written += write_tiles(
                 backend,
                 painted,
                 pipeline::OUTPUT_BUDGET - written,
-                screen.height,
+                plan.screen_height,
             )?;
             if written >= pipeline::OUTPUT_BUDGET {
                 break;
             }
         }
-        if written > 0 || !stale.is_empty() {
+        if written > 0 || repaired {
             Write::flush(backend)?;
         }
-        self.painted = kept;
         Ok(())
+    }
+
+    /// Reconciles this frame's placements with what is on screen, then writes
+    /// stale-cell repairs and a bounded amount of new pixel output.
+    ///
+    /// `buffer` is the frame just flushed. `suppressed` hides every image, for
+    /// overlays that own the pixel layer.
+    ///
+    /// # Errors
+    /// Returns terminal write errors.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn finish_frame<B: Backend + Write>(
+        &mut self,
+        backend: &mut B,
+        buffer: &Buffer,
+        suppressed: bool,
+    ) -> io::Result<()> {
+        let plan = self.plan_frame(buffer, suppressed);
+        self.flush_frame(backend, plan)
     }
 }
 

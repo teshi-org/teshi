@@ -212,9 +212,31 @@ pub struct PromptCompletion {
     pub detail: Option<String>,
 }
 
+/// An ACP `agent_message_chunk` whose content is an inline image.
+///
+/// `data` is standard base64 of the image bytes. Debug omits the payload.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentImageChunk {
+    /// MIME type from the agent, such as `image/png`.
+    pub media_type: String,
+    /// Standard base64 of the image bytes, without a `data:` prefix.
+    pub data: String,
+}
+
+impl std::fmt::Debug for AgentImageChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentImageChunk")
+            .field("media_type", &self.media_type)
+            .field("base64_len", &self.data.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AcpEvent {
     AgentMessageChunk(String),
+    /// An image content block from `agent_message_chunk`.
+    AgentImageChunk(AgentImageChunk),
     ToolCall(Value),
     ToolCallUpdate(Value),
     PermissionRequest(Value),
@@ -1944,6 +1966,10 @@ fn dispatch_update(route: &SessionRoute, params: Value) {
         route.send_nonblocking(AcpEvent::AgentMessageChunk(text));
         return;
     }
+    if let Some(image) = update_image(update) {
+        route.send_nonblocking(AcpEvent::AgentImageChunk(image));
+        return;
+    }
     if update.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call")
         || params.get("toolCall").is_some()
     {
@@ -2019,12 +2045,51 @@ fn update_text(update: &Value) -> Option<String> {
     if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
         return None;
     }
+    if let Some(content) = chunk_content(update) {
+        if content_type(content) == Some("image") {
+            return None;
+        }
+        if let Some(text) = content.get("text").and_then(Value::as_str) {
+            return Some(text.to_string());
+        }
+    }
     update
-        .pointer("/content/content/text")
-        .or_else(|| update.pointer("/content/text"))
-        .or_else(|| update.get("text"))
+        .get("text")
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+fn update_image(update: &Value) -> Option<AgentImageChunk> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return None;
+    }
+    let content = chunk_content(update)?;
+    if content_type(content) != Some("image") {
+        return None;
+    }
+    let media_type = content
+        .get("mimeType")
+        .or_else(|| content.get("mediaType"))
+        .or_else(|| content.get("media_type"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let data = content
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    Some(AgentImageChunk { media_type, data })
+}
+
+fn chunk_content(update: &Value) -> Option<&Value> {
+    update
+        .pointer("/content/content")
+        .or_else(|| update.get("content"))
+}
+
+fn content_type(content: &Value) -> Option<&str> {
+    content.get("type").and_then(Value::as_str)
 }
 
 /// Maximum characters kept from an agent-supplied stop explanation.

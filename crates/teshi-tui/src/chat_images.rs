@@ -8,6 +8,12 @@
 //! mentions removed, plus one image block per mention. Clipboard bitmaps are
 //! written to a user-level cache first, never into the project.
 //!
+//! Assistant replies show the same pixel rows for local `@path` mentions and
+//! for Markdown `![alt](path)` that resolve to an existing file. Fenced code
+//! is skipped so a path alias in a sample is not treated as an attachment.
+//! Agent-returned ACP image chunks are stored under the app data directory and
+//! written into the transcript as Markdown, so a copy still opens elsewhere.
+//!
 //! Sending follows the same limits as iCode: an image goes as-is when it is a
 //! format model APIs read and at most [`MAX_IMAGE_BYTES`]; anything else is
 //! re-encoded as a JPEG within that size.
@@ -464,6 +470,169 @@ pub fn image_mentions(text: &str, base: &Path) -> Vec<ImageMention> {
     mentions
 }
 
+/// How [`transcript_images`] scans a chat message for files to draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptImageMode {
+    /// User text: `@path` mentions, including files that are missing, plus
+    /// local Markdown images that exist.
+    User,
+    /// Assistant text: `@path` and local Markdown images outside fenced code,
+    /// only when the file exists.
+    Assistant,
+}
+
+/// Image mentions to draw under a transcript message.
+///
+/// User mode keeps the iCode `@path` contract, including a missing-file row.
+/// Assistant mode also accepts `![alt](local_path)`, skips fenced code, and
+/// ignores paths that are not files so a frontend alias is not swallowed.
+pub fn transcript_images(text: &str, base: &Path, mode: TranscriptImageMode) -> Vec<ImageMention> {
+    let skip = match mode {
+        TranscriptImageMode::User => Vec::new(),
+        TranscriptImageMode::Assistant => markdown_fence_ranges(text),
+    };
+    let mut found: Vec<ImageMention> = image_mentions(text, base)
+        .into_iter()
+        .filter(|mention| !range_overlaps(&mention.range, &skip))
+        .filter(|mention| mode == TranscriptImageMode::User || mention.path.is_file())
+        .collect();
+    found.extend(
+        markdown_local_images(text, base, &skip)
+            .into_iter()
+            .filter(|mention| mention.path.is_file()),
+    );
+    found.sort_by_key(|mention| mention.range.start);
+    found.dedup_by(|later, earlier| ranges_overlap(&later.range, &earlier.range));
+    found
+}
+
+/// Draft form of assistant text: existing local images become `[Image #N]`.
+///
+/// Mentions inside fenced code and paths that are not files are left alone.
+pub fn collapse_existing_images(text: &str, base: &Path) -> (String, DraftImages) {
+    let mut images = DraftImages::default();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for mention in transcript_images(text, base, TranscriptImageMode::Assistant) {
+        out.push_str(&text[last..mention.range.start]);
+        out.push_str(&images.attach(mention.path));
+        last = mention.range.end;
+    }
+    out.push_str(&text[last..]);
+    (out, images)
+}
+
+fn range_overlaps(range: &Range<usize>, skip: &[Range<usize>]) -> bool {
+    skip.iter().any(|fence| ranges_overlap(range, fence))
+}
+
+fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
+    left.start < right.end && right.start < left.end
+}
+
+/// Byte ranges of Markdown fenced code, including an unclosed fence to EOF.
+fn markdown_fence_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    let mut open: Option<(usize, char, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let trimmed = line.trim_end_matches(['\n', '\r']);
+        let indent = trimmed
+            .bytes()
+            .take_while(|byte| *byte == b' ')
+            .count()
+            .min(trimmed.len());
+        if indent > 3 {
+            continue;
+        }
+        let body = &trimmed[indent..];
+        let Some(ch) = body.chars().next().filter(|ch| *ch == '`' || *ch == '~') else {
+            continue;
+        };
+        let fence_len = body.chars().take_while(|next| *next == ch).count();
+        if fence_len < 3 {
+            continue;
+        }
+        match open {
+            None => open = Some((line_start, ch, fence_len)),
+            Some((start, open_ch, open_len))
+                if ch == open_ch
+                    && fence_len >= open_len
+                    && body[ch.len_utf8() * fence_len..].trim().is_empty() =>
+            {
+                ranges.push(start..offset);
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some((start, _, _)) = open {
+        ranges.push(start..text.len());
+    }
+    ranges
+}
+
+/// Local `![alt](path)` mentions whose target has an image extension.
+///
+/// Remote `http(s)` and `data:` targets are ignored. Relative paths resolve
+/// against `base`. Existence is not checked here.
+fn markdown_local_images(text: &str, base: &Path, skip: &[Range<usize>]) -> Vec<ImageMention> {
+    let mut mentions = Vec::new();
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find("![") {
+        let start = offset + rel;
+        if range_overlaps(&(start..start + 2), skip) {
+            offset = start + 2;
+            continue;
+        }
+        let after = &text[start + 2..];
+        let Some(alt_end) = after.find("](") else {
+            break;
+        };
+        if after[..alt_end].contains(']') {
+            offset = start + 2;
+            continue;
+        }
+        let body_start = start + 2 + alt_end + 2;
+        let Some(close_rel) = text.get(body_start..).and_then(|rest| rest.find(')')) else {
+            break;
+        };
+        let end = body_start + close_rel + 1;
+        offset = end;
+        let target = markdown_link_target(&text[body_start..body_start + close_rel]);
+        if target.is_empty() || is_remote_markdown_target(target) {
+            continue;
+        }
+        let path = Path::new(target);
+        if !has_image_extension(path) {
+            continue;
+        }
+        mentions.push(ImageMention {
+            range: start..end,
+            path: if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.join(path)
+            },
+        });
+    }
+    mentions
+}
+
+fn markdown_link_target(body: &str) -> &str {
+    let body = body.trim();
+    if let Some(quoted) = body.strip_prefix('<') {
+        return quoted.split('>').next().unwrap_or_default();
+    }
+    body.split_whitespace().next().unwrap_or_default()
+}
+
+fn is_remote_markdown_target(target: &str) -> bool {
+    target.contains("://") || target.starts_with("data:")
+}
+
 /// Draft text standing for the `number`-th image of a draft or message.
 pub fn placeholder(number: usize) -> String {
     format!("[Image #{number}]")
@@ -797,9 +966,11 @@ struct Job {
 /// Saving a pasted bitmap and compressing a screenshot each take hundreds of
 /// milliseconds, so both run in the background as soon as the image is
 /// attached; only a send that arrives before they finish waits for them.
+type CachedAttachmentInfo = (std::time::Instant, Option<Stamp>, Result<ImageInfo, String>);
+
 #[derive(Default)]
 pub struct AttachmentCache {
-    info: HashMap<PathBuf, (Option<Stamp>, Result<ImageInfo, String>)>,
+    info: HashMap<PathBuf, CachedAttachmentInfo>,
     prepared: HashMap<PathBuf, (Stamp, PreparedImage)>,
     jobs: HashMap<PathBuf, Job>,
 }
@@ -814,10 +985,18 @@ impl AttachmentCache {
         if let Some(size) = self.jobs.get(path).and_then(|job| job.saving) {
             return Ok(ImageInfo { size, bytes: None });
         }
+        let now = std::time::Instant::now();
+        #[cfg(not(test))]
+        if let Some((checked_at, _, result)) = self.info.get(path)
+            && now.duration_since(*checked_at) < std::time::Duration::from_millis(500)
+        {
+            return result.clone();
+        }
         let current = stamp(path);
-        if let Some((cached, result)) = self.info.get(path)
+        if let Some((checked_at, cached, result)) = self.info.get_mut(path)
             && *cached == current
         {
+            *checked_at = now;
             return result.clone();
         }
         if self.info.len() >= CACHE_LIMIT {
@@ -825,7 +1004,7 @@ impl AttachmentCache {
         }
         let result = image_info(path).map_err(|error| format!("{error:#}"));
         self.info
-            .insert(path.to_path_buf(), (current, result.clone()));
+            .insert(path.to_path_buf(), (now, current, result.clone()));
         if let (Ok(_), Some(current)) = (&result, current) {
             self.warm(path, current);
         }
@@ -894,6 +1073,7 @@ impl AttachmentCache {
                 self.info.insert(
                     path.to_path_buf(),
                     (
+                        std::time::Instant::now(),
                         None,
                         Err(format!("Cannot save the clipboard image: {error}")),
                     ),
@@ -938,8 +1118,10 @@ impl AttachmentCache {
             }
             JobEvent::Saved(Err(reason)) => {
                 self.jobs.remove(path);
-                self.info
-                    .insert(path.to_path_buf(), (stamp(path), Err(reason)));
+                self.info.insert(
+                    path.to_path_buf(),
+                    (std::time::Instant::now(), stamp(path), Err(reason)),
+                );
             }
             JobEvent::Prepared(result) => {
                 let started = self.jobs.remove(path).and_then(|job| job.stamp);
@@ -1241,5 +1423,59 @@ mod tests {
         let dir = attachment_dir(project.path());
         assert!(!dir.starts_with(project.path()));
         assert_eq!(dir, attachment_dir(project.path()));
+    }
+
+    #[test]
+    fn test_assistant_transcript_images_skip_fences_and_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        write_png(&shot, 2, 2);
+        let missing = dir.path().join("ghost.png");
+        let text = format!(
+            "see @{} and @{}\n```\n@import \"@/assets/logo.png\";\n```\n![ok]({})\n![no](https://x.test/a.png)",
+            shot.display(),
+            missing.display(),
+            shot.display()
+        );
+        let found: Vec<PathBuf> =
+            transcript_images(&text, dir.path(), TranscriptImageMode::Assistant)
+                .into_iter()
+                .map(|mention| mention.path)
+                .collect();
+        assert_eq!(found, [shot.clone(), shot.clone()]);
+        let (shown, images) = collapse_existing_images(&text, dir.path());
+        assert!(shown.contains("[Image #1]"), "{shown}");
+        assert!(shown.contains("[Image #2]"), "{shown}");
+        assert!(shown.contains("@/assets/logo.png"), "{shown}");
+        assert!(
+            shown.contains(&format!("@{}", missing.display())),
+            "missing @path stays text: {shown}"
+        );
+        assert!(!shown.contains("[Image #3]"), "{shown}");
+        assert_eq!(images.path(1), Some(shot.as_path()));
+    }
+
+    #[test]
+    fn test_user_transcript_images_keep_missing_mentions() {
+        let dir = tempfile::tempdir().unwrap();
+        let shot = dir.path().join("shot.png");
+        write_png(&shot, 1, 1);
+        let text = format!(
+            "look @{} and @missing.png ![ok]({})",
+            shot.display(),
+            shot.display()
+        );
+        let found: Vec<String> = transcript_images(&text, dir.path(), TranscriptImageMode::User)
+            .into_iter()
+            .map(|mention| mention.path.file_name().unwrap().to_string_lossy().into())
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "shot.png".to_string(),
+                "missing.png".to_string(),
+                "shot.png".to_string()
+            ]
+        );
     }
 }

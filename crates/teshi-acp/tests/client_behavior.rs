@@ -1014,6 +1014,62 @@ async fn schema_shaped_auth_and_updates_are_handled() {
 }
 
 #[tokio::test]
+async fn agent_image_chunks_are_emitted_as_image_events() {
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, mut sw) = tokio::io::split(server_io);
+    let (events_tx, mut events_rx) = mpsc::channel(16);
+    let mut client = AcpClient::from_io(
+        cr,
+        cw,
+        test_config(),
+        events_tx,
+        PermissionPolicy::Auto,
+        None,
+    );
+
+    let server = tokio::spawn(async move {
+        let mut r = BufReader::new(sr);
+        if let JsonRpcMessage::Request { id, .. } = read_next(&mut r).await.unwrap().unwrap() {
+            write_message(
+                &mut sw,
+                &response(id, json!({"protocolVersion":1,"capabilities":{}})),
+            )
+            .await
+            .unwrap();
+        }
+        write_message(
+            &mut sw,
+            &json!({
+                "jsonrpc":"2.0",
+                "method":"session/update",
+                "params":{
+                    "sessionId":"s1",
+                    "update":{
+                        "sessionUpdate":"agent_message_chunk",
+                        "content":{"type":"image","mimeType":"image/png","data":"AAEC"}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    });
+
+    client.initialize().await.unwrap();
+    let event = events_rx.recv().await.unwrap();
+    assert!(
+        matches!(
+            event,
+            AcpEvent::AgentImageChunk(ref image)
+                if image.media_type == "image/png" && image.data == "AAEC"
+        ),
+        "{event:?}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn process_death_unblocks_pending_initialize() {
     let (client_io, server_io) = tokio::io::duplex(8192);
     drop(server_io);
