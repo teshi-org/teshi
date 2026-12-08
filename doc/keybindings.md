@@ -1,7 +1,10 @@
 # TUI keybindings
 
 Bindings are resolved from the active modal, pane, and input mode. Uppercase
-letters mean Shift+letter. `dd`, `gg`, and `Ctrl+W h` are sequential keys.
+letters mean Shift+letter; navigation `H`/`J`/`K`/`L` without an independent
+binding in the current context falls back to its lowercase command, so Caps
+Lock or a stray Shift never turns navigation into a silent no-op. `dd`, `gg`,
+and `Ctrl+W h` are sequential keys.
 
 ## Modes and common navigation
 
