@@ -247,6 +247,19 @@ class PartitionTests(unittest.TestCase):
                             executable=str(root / f"crates/teshi-tui-runner/target/debug/deps/one{suffix}"),
                         )
                         (artifacts / "output.log").write_text(json.dumps(record) + "\n", encoding="utf-8")
+                    elif label == "vt-build" and os.name == "nt":
+                        # prepare reads the Windows VT fixture artifact from
+                        # vt-build/output.log and hashes its executable.
+                        vt_binary = root / f"target/debug/teshi_tui_fixture{suffix}"
+                        vt_binary.parent.mkdir(parents=True, exist_ok=True)
+                        vt_binary.write_bytes(b"bin")
+                        record = dict(
+                            reason="compiler-artifact",
+                            profile=dict(test=True),
+                            target=dict(name="teshi_tui", kind=["lib"]),
+                            executable=str(vt_binary),
+                        )
+                        (artifacts / "output.log").write_text(json.dumps(record) + "\n", encoding="utf-8")
                     elif label == "doc-inventory":
                         (artifacts / "output.log").write_text(doc_output, encoding="utf-8")
                     elif label == "doctests":
