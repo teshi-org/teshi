@@ -4778,6 +4778,18 @@ mod tests {
             .expect("settled header exists");
         assert_eq!(settled_header_y, 26);
 
+        // A hairline in the Active-divider style separates the Working shelf
+        // from the Settled drawer.
+        {
+            let buffer = terminal.backend().buffer();
+            let has_rule = (working.y + working.height..settled_header_y)
+                .any(|y| (working.x..working.right()).all(|x| buffer[(x, y)].symbol() == "─"));
+            assert!(
+                has_rule,
+                "expected a hairline between the Working shelf and the Settled drawer"
+            );
+        }
+
         // Selecting the unread card clears its completion label back to compact age.
         app.handle_action(crate::keymap::Action::AgentSelect(1))
             .unwrap();
