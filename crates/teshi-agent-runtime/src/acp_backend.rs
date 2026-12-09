@@ -177,6 +177,7 @@ pub struct AcpControls {
 struct WorkerOutput {
     tx: mpsc::Sender<(u64, AgentBackendEvent)>,
     auth_generation: u64,
+    has_session_title: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkerOutput {
@@ -184,6 +185,7 @@ impl WorkerOutput {
         Self {
             tx,
             auth_generation: 0,
+            has_session_title: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -191,7 +193,21 @@ impl WorkerOutput {
         self.auth_generation = generation;
     }
 
+    fn has_session_title(&self) -> bool {
+        self.has_session_title
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reset_session_title(&self) {
+        self.has_session_title
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn send(&self, event: AgentBackendEvent) -> Result<(), ()> {
+        if let AgentBackendEvent::SessionTitle { title } = &event {
+            self.has_session_title
+                .store(title.is_some(), std::sync::atomic::Ordering::Relaxed);
+        }
         self.tx.send((self.auth_generation, event)).map_err(|_| ())
     }
 }
@@ -2119,6 +2135,7 @@ async fn run_session_body(
     }
     let mut shutdown = false;
     let mut worker_submitted_prompt = false;
+    output.reset_session_title();
     let mut exit_rx = client.subscribe_exit();
     loop {
         if *exit_rx.borrow() && !client.is_alive() {
@@ -2266,13 +2283,30 @@ async fn run_session_body(
                                         };
                                         match (transient, result) {
                                             (Some(reason), _) => retry_reason = Some(reason),
-                                            (None, Ok(completion)) => { let _ = output.send(AgentBackendEvent::Completed {
-                                                model: model.clone(),
-                                                input_tokens: None,
-                                                output_tokens: None,
-                                                finish_reason: completion.stop_reason,
-                                                detail: completion.detail,
-                                            }); }
+                                            (None, Ok(completion)) => {
+                                                if !output.has_session_title()
+                                                    && initialized.supports_list_sessions()
+                                                    && let Some(title) =
+                                                        fallback_session_title_from_list(
+                                                            &client,
+                                                            &session,
+                                                        )
+                                                        .await
+                                                {
+                                                    let _ = output.send(
+                                                        AgentBackendEvent::SessionTitle {
+                                                            title: Some(title),
+                                                        },
+                                                    );
+                                                }
+                                                let _ = output.send(AgentBackendEvent::Completed {
+                                                    model: model.clone(),
+                                                    input_tokens: None,
+                                                    output_tokens: None,
+                                                    finish_reason: completion.stop_reason,
+                                                    detail: completion.detail,
+                                                });
+                                            }
                                             (None, Err(error)) => {
                                                 turn_failed = true;
                                                 shutdown = true;
@@ -2641,6 +2675,27 @@ fn decode_acp_image_data(data: &str) -> Option<Vec<u8>> {
         .decode(&compact)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
         .ok()
+}
+
+/// Query `session/list` as a last-resort fallback for the active session's title.
+///
+/// Bounded by a short timeout so a slow or failing server never delays turn completion.
+async fn fallback_session_title_from_list<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    client: &AcpClient<W>,
+    session: &teshi_acp::AcpSession,
+) -> Option<String> {
+    const FALLBACK_TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let sessions = tokio::time::timeout(
+        FALLBACK_TITLE_TIMEOUT,
+        client.list_sessions_for_cwd(Some(session.cwd.clone())),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    sessions
+        .into_iter()
+        .find(|remote| remote.session_id == session.id)
+        .and_then(|remote| remote.title)
 }
 
 fn forward_update(update: AcpEvent, output: &WorkerOutput, muted: bool) -> bool {

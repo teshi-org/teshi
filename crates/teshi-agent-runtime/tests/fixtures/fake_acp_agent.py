@@ -216,6 +216,8 @@ for line in sys.stdin:
                 capabilities["promptCapabilities"] = {"image": True}
             if mode in ("resume_session", "resume_then_prompt"):
                 capabilities["sessionCapabilities"] = {"resume": {}}
+            if mode.startswith("list_title_"):
+                capabilities["sessionCapabilities"] = {"list": {}}
             if mode in ("load_session", "load_then_prompt", "load_missing"):
                 capabilities["loadSession"] = True
             if mode in ("auth_required", "auth_required_exit"):
@@ -321,8 +323,47 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": message["id"], "result": {}})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "fake-session", "update": {
             "sessionUpdate": "current_mode_update", "currentModeId": approval}}})
+    elif method == "session/list":
+        list_calls = globals().get("list_calls", 0) + 1
+        globals()["list_calls"] = list_calls
+        if mode == "list_title_skipped_when_streamed":
+            raise AssertionError("session/list must not be called when stream already set title")
+        if mode == "list_title_error":
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32000, "message": "session/list unavailable"},
+            })
+            continue
+        if mode == "list_title_fallback":
+            if list_calls > 1:
+                raise AssertionError("session/list must not be called again once title is resolved")
+            cwd = message.get("params", {}).get("cwd", "")
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "sessions": [
+                        {"sessionId": "other-session", "cwd": cwd, "title": "Other Session"},
+                        {"sessionId": "fake-session", "cwd": cwd, "title": "  Title from session/list  "},
+                    ]
+                },
+            })
+            continue
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"sessions": []}})
     elif method == "session/prompt":
         prompt_count += 1
+        if mode == "list_title_skipped_when_streamed":
+            send_update("fake-session", {
+                "sessionUpdate": "session_info_update",
+                "title": "Streamed Title",
+            })
+            send_update("fake-session", {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "streamed-ok"},
+            })
+            send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+            continue
         if mode in ("resume_then_prompt", "load_then_prompt", "resume_session", "load_session"):
             assert message["params"]["sessionId"] == "saved-session"
             prompt = message["params"]["prompt"][0]["text"]
