@@ -2147,3 +2147,94 @@ for line in sys.stdin:
     }
     pool.runtime_handle().unwrap().block_on(pool.shutdown_all());
 }
+
+#[test]
+fn session_list_fallback_resolves_missing_title_once() {
+    let mut backend = backend("list_title_fallback");
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "first")], None)
+        .unwrap();
+    let first_events = events_until_terminal(&mut backend);
+    let titles: Vec<Option<String>> = first_events
+        .iter()
+        .filter_map(|e| match e {
+            AgentBackendEvent::SessionTitle { title } => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        vec![Some("Title from session/list".to_string())],
+        "first turn without session_info_update must fall back to session/list title before Completed: {first_events:?}"
+    );
+    assert!(
+        matches!(
+            first_events.last(),
+            Some(AgentBackendEvent::Completed { .. })
+        ),
+        "Completed must be emitted after fallback SessionTitle: {first_events:?}"
+    );
+
+    // Second turn must reuse the resolved title state without calling session/list again.
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "second")], None)
+        .unwrap();
+    let second_events = events_until_terminal(&mut backend);
+    assert!(
+        matches!(
+            second_events.last(),
+            Some(AgentBackendEvent::Completed { .. })
+        ),
+        "second turn must complete cleanly without re-querying session/list: {second_events:?}"
+    );
+    assert!(
+        !second_events
+            .iter()
+            .any(|e| matches!(e, AgentBackendEvent::SessionTitle { .. })),
+        "second turn should not emit duplicate fallback SessionTitle: {second_events:?}"
+    );
+}
+
+#[test]
+fn session_list_fallback_is_skipped_when_stream_provided_title() {
+    let mut backend = backend("list_title_skipped_when_streamed");
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "hello")], None)
+        .unwrap();
+    let events = events_until_terminal(&mut backend);
+    let titles: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentBackendEvent::SessionTitle { title } => Some(title.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(titles, vec![Some("Streamed Title".to_string())]);
+    assert!(matches!(
+        events.last(),
+        Some(AgentBackendEvent::Completed { .. })
+    ));
+}
+
+#[test]
+fn session_list_fallback_failure_does_not_fail_turn() {
+    let mut backend = backend("list_title_error");
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "hello")], None)
+        .unwrap();
+    let events = events_until_terminal(&mut backend);
+    assert!(
+        matches!(events.last(), Some(AgentBackendEvent::Completed { .. })),
+        "session/list error must never fail or block the turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentBackendEvent::SessionTitle { .. })),
+        "failed session/list must not emit a title: {events:?}"
+    );
+}
