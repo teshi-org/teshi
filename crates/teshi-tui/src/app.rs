@@ -396,11 +396,18 @@ pub struct AgentThread {
     pub(crate) pending_acp_session_id: Option<String>,
     last_session_snapshot: String,
     last_session_hash: Option<u64>,
+    last_session_fast_key: Option<u64>,
+    session_dirty_rev: u64,
     last_session_save: Option<std::time::Instant>,
 }
 
 impl AgentThread {
+    fn mark_session_dirty(&mut self) {
+        self.session_dirty_rev = self.session_dirty_rev.wrapping_add(1);
+    }
+
     fn replace_backend(&mut self, kind: teshi_agent::backend::AgentBackendKind) {
+        self.mark_session_dirty();
         self.acp_commands.clear();
         let mut previous = std::mem::replace(
             &mut self.backend,
@@ -685,6 +692,8 @@ impl AgentThread {
             pending_acp_session_id: None,
             last_session_snapshot: String::new(),
             last_session_hash: None,
+            last_session_fast_key: None,
+            session_dirty_rev: 0,
             last_session_save: None,
         }
     }
@@ -759,8 +768,7 @@ impl AgentThread {
     /// uncommitted workspace state.
     pub(crate) fn current_acp_session_id(&self) -> Option<String> {
         self.backend
-            .acp_controls()
-            .and_then(|controls| controls.session_id)
+            .acp_session_id()
             .or_else(|| {
                 self.saved_session
                     .as_ref()
@@ -804,6 +812,15 @@ impl AgentThread {
                     teshi_engine::workspace::workspace_for_path(&registry, project).cloned()
                 }),
         };
+        let fast_key = self.session_fast_key(
+            project,
+            model.as_deref(),
+            acp_session_id.as_deref(),
+            resolved_workspace.as_ref(),
+        );
+        if !self.last_session_snapshot.is_empty() && self.last_session_fast_key == Some(fast_key) {
+            return Ok(());
+        }
         let quick_hash = self.session_checkpoint_hash(
             project,
             model.as_deref(),
@@ -811,6 +828,7 @@ impl AgentThread {
             resolved_workspace.as_ref(),
         );
         if !self.last_session_snapshot.is_empty() && self.last_session_hash == Some(quick_hash) {
+            self.last_session_fast_key = Some(fast_key);
             return Ok(());
         }
         let mut messages = self.messages().to_vec();
@@ -888,6 +906,7 @@ impl AgentThread {
         ))?;
         if snapshot == self.last_session_snapshot {
             self.last_session_hash = Some(quick_hash);
+            self.last_session_fast_key = Some(fast_key);
             return Ok(());
         }
         let mut session = self
@@ -925,7 +944,48 @@ impl AgentThread {
         self.pending_acp_session_id = None;
         self.last_session_snapshot = snapshot;
         self.last_session_hash = Some(quick_hash);
+        self.last_session_fast_key = Some(fast_key);
         Ok(())
+    }
+
+    /// O(1) metadata + mutation-revision fingerprint used to skip full
+    /// message-body hashing for unchanged idle/settled conversations.
+    fn session_fast_key(
+        &self,
+        project: &Path,
+        model: Option<&str>,
+        acp_session_id: Option<&str>,
+        resolved_workspace: Option<&teshi_engine::workspace::Workspace>,
+    ) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.session_dirty_rev.hash(&mut hasher);
+        self.messages().len().hash(&mut hasher);
+        self.partial_response().len().hash(&mut hasher);
+        self.backend.partial_reasoning().len().hash(&mut hasher);
+        self.chat.queue.len().hash(&mut hasher);
+        self.chat.revision.hash(&mut hasher);
+        std::mem::discriminant(&self.backend_kind()).hash(&mut hasher);
+        self.selected_acp_id.hash(&mut hasher);
+        acp_session_id.hash(&mut hasher);
+        model.hash(&mut hasher);
+        project.hash(&mut hasher);
+        self.member_dir.hash(&mut hasher);
+        self.unassigned_dir.hash(&mut hasher);
+        if let Some(ws) = resolved_workspace {
+            ws.id.hash(&mut hasher);
+            ws.revision.hash(&mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
+        self.completed_answers.len().hash(&mut hasher);
+        self.generated_title.hash(&mut hasher);
+        self.agent_title.hash(&mut hasher);
+        self.custom_title.hash(&mut hasher);
+        self.settled.hash(&mut hasher);
+        hasher.finish()
     }
 
     fn session_checkpoint_hash(
@@ -1060,6 +1120,7 @@ impl AgentThread {
     /// Record recent activity for Active/Settled ordering and relative timestamps.
     pub(crate) fn touch_activity(&mut self) {
         self.last_activity_at = SystemTime::now();
+        self.mark_session_dirty();
     }
     /// Whether the last ACP turn ended before normal completion.
     pub fn task_interrupted(&self) -> bool {
@@ -1092,12 +1153,14 @@ impl AgentThread {
         self.backend.messages()
     }
     pub fn messages_mut(&mut self) -> &mut Vec<AiChatMessage> {
+        self.mark_session_dirty();
         self.backend.messages_mut()
     }
     pub fn partial_response(&self) -> &str {
         self.backend.partial_response()
     }
     pub fn partial_response_mut(&mut self) -> &mut String {
+        self.mark_session_dirty();
         self.backend.partial_response_mut()
     }
 }
@@ -2377,6 +2440,7 @@ pub struct App {
     /// Whether sidebar workspace state (open cards / collapsed flags) persists to disk.
     pub(crate) persist_sidebar_state: bool,
     last_sidebar_workspace_snapshot: String,
+    last_sidebar_workspace_hash: Option<u64>,
     last_sidebar_save: Option<Instant>,
     pub quit_pending_confirm: bool,
     /// Which button is focused in quit confirm panel: 0 = Yes, 1 = No.
@@ -4771,9 +4835,7 @@ impl App {
     pub fn has_active_animation(&self) -> bool {
         self.agents.iter().any(|agent| {
             matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
-                || agent
-                    .acp_controls_ui
-                    .is_animating(agent.backend.acp_controls().as_ref())
+                || agent.acp_controls_ui.is_backend_animating(&agent.backend)
         }) || self.features_loading()
             || self.runner_rx.is_some()
             || !self.workspace_init_rx.is_empty()
@@ -5182,6 +5244,7 @@ impl App {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
@@ -5386,6 +5449,7 @@ impl App {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             step_input_active: false,
             step_input_row: 0,
@@ -5660,6 +5724,7 @@ impl App {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             step_input_active: false,
             step_input_row: 0,
@@ -8126,18 +8191,71 @@ impl App {
         }
     }
 
+    fn sidebar_workspace_fast_hash(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.project.root_dir.hash(&mut hasher);
+        self.selected_agent.hash(&mut hasher);
+        self.ai_sidebar_collapsed.hash(&mut hasher);
+        self.ai_sidebar_settled_expanded.hash(&mut hasher);
+        self.explore_details_collapsed.hash(&mut hasher);
+        self.test_points_ui.fe_collapsed.hash(&mut hasher);
+        self.ai_sidebar_collapsed_groups.len().hash(&mut hasher);
+        // Order-independent hash over collapsed group keys.
+        let mut group_xor = 0u64;
+        for group in &self.ai_sidebar_collapsed_groups {
+            let mut h = DefaultHasher::new();
+            group.hash(&mut h);
+            group_xor ^= h.finish();
+        }
+        group_xor.hash(&mut hasher);
+        self.agents.len().hash(&mut hasher);
+        for agent in &self.agents {
+            agent.id.hash(&mut hasher);
+            agent.session_id().hash(&mut hasher);
+            agent.settled.hash(&mut hasher);
+            agent.is_working().hash(&mut hasher);
+            agent.is_awaiting_approval().hash(&mut hasher);
+            agent.last_activity_at.hash(&mut hasher);
+            agent.task_started.is_some().hash(&mut hasher);
+            agent.unassigned_dir.hash(&mut hasher);
+            agent.member_dir.hash(&mut hasher);
+            if agent.session_id().is_none()
+                && agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
+            {
+                agent.selected_acp_id.hash(&mut hasher);
+                agent.current_acp_session_id().hash(&mut hasher);
+                agent.agent_title.hash(&mut hasher);
+                agent.custom_title.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
     /// Persist globally shared open sidebar cards alongside per-project UI drawer flags.
     pub(crate) fn save_sidebar_workspace(&mut self, force: bool) {
         if !self.persist_sidebar_state {
             return;
         }
-        self.last_sidebar_save = Some(Instant::now());
+        let fast_hash = self.sidebar_workspace_fast_hash();
+        if !force
+            && !self.last_sidebar_workspace_snapshot.is_empty()
+            && self.last_sidebar_workspace_hash == Some(fast_hash)
+        {
+            self.last_sidebar_save = Some(Instant::now());
+            return;
+        }
         let global = self.current_global_sidebar_state();
         let project_ui = self.current_sidebar_workspace_state();
         let Ok(snapshot) = serde_json::to_string(&(&global, &project_ui)) else {
+            self.last_sidebar_save = Some(Instant::now());
             return;
         };
         if !force && snapshot == self.last_sidebar_workspace_snapshot {
+            self.last_sidebar_workspace_hash = Some(fast_hash);
+            self.last_sidebar_save = Some(Instant::now());
             return;
         }
         let global_ok = global.save().is_ok();
@@ -8148,7 +8266,9 @@ impl App {
         .is_ok();
         if global_ok && ws_ok {
             self.last_sidebar_workspace_snapshot = snapshot;
+            self.last_sidebar_workspace_hash = Some(fast_hash);
         }
+        self.last_sidebar_save = Some(Instant::now());
     }
 
     /// Restore only per-project/workspace UI collapse flags (Explore, Test Points)
@@ -8168,6 +8288,7 @@ impl App {
     /// Restore globally shared open sidebar cards and per-project UI flags on startup.
     pub(crate) fn restore_sidebar_workspace(&mut self) {
         self.last_sidebar_workspace_snapshot.clear();
+        self.last_sidebar_workspace_hash = None;
         if !self.persist_sidebar_state {
             return;
         }
@@ -8355,6 +8476,7 @@ impl App {
         );
         if let Ok(snapshot) = serde_json::to_string(&snapshot_pair) {
             self.last_sidebar_workspace_snapshot = snapshot;
+            self.last_sidebar_workspace_hash = Some(self.sidebar_workspace_fast_hash());
         }
     }
 
@@ -8381,7 +8503,7 @@ impl App {
         }
         let member_dir = agent.member_dir.clone();
         if let Some(dir) = member_dir {
-            if teshi_engine::workspace::path_matches(&dir, &self.project.root_dir) {
+            if crate::workspace_panel::cached_path_matches(&dir, &self.project.root_dir) {
                 return self.cached_git_branch(&dir);
             }
             if let Ok(rel) = dir.strip_prefix(&self.project.root_dir)
@@ -8403,7 +8525,7 @@ impl App {
             }
             let in_workspace = self
                 .sidebar_workspace()
-                .is_some_and(|ws| ws.member_for_path(&dir).is_some());
+                .is_some_and(|ws| crate::workspace_panel::cached_workspace_has_member(&ws, &dir));
             if in_workspace {
                 if let Some(branch) = self.cached_git_branch(&dir) {
                     return Some(branch);
@@ -9001,6 +9123,7 @@ impl App {
                     Ok(Some(AgentBackendEvent::Ignored)) => continue,
                     other => {
                         changed = true;
+                        self.agents[i].mark_session_dirty();
                         other
                     }
                 };
@@ -9541,7 +9664,9 @@ impl App {
                     model.clone(),
                     Some(active_workspace.as_ref()),
                 );
-                agent.last_session_save = Some(now);
+                // Stamp completion time (not loop-start time) so a slow save
+                // batch can never immediately re-trigger on the very next keystroke.
+                agent.last_session_save = Some(std::time::Instant::now());
                 if agent.last_session_hash != prev_hash {
                     any_saved = true;
                 }
@@ -24645,6 +24770,7 @@ impl App {
         self.agent_mut().saved_session = None;
         self.agent_mut().last_session_snapshot.clear();
         self.agent_mut().last_session_hash = None;
+        self.agent_mut().last_session_fast_key = None;
         self.agent_mut().messages_mut().clear();
         self.agent_mut().chat = Default::default();
         self.agent_mut().partial_response_mut().clear();
@@ -30070,6 +30196,64 @@ mod tests {
             .save_session_to(root.path(), project.path(), None)
             .unwrap();
         assert!(agent.saved_session.is_some());
+    }
+
+    #[test]
+    fn session_checkpoint_fast_key_skips_unchanged_and_persists_mutations() {
+        let root = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let mut agent = AgentThread::new(0, "Perf");
+        agent.messages_mut().push(super::AiChatMessage {
+            role: AiRole::User,
+            content: "Hello".into(),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            source: None,
+            activity: None,
+        });
+        agent
+            .save_session_to(root.path(), project.path(), None)
+            .unwrap();
+        let id = agent.saved_session.as_ref().unwrap().id.clone();
+        let path = root.path().join(format!("{id}.json"));
+        let first_fast_key = agent.last_session_fast_key;
+        assert!(first_fast_key.is_some());
+
+        // Calling again with no changes hits the O(1) fast-key path without rewriting.
+        let before_updated = crate::session::Session::load_from_file(&path)
+            .unwrap()
+            .updated_at;
+        agent
+            .save_session_to(root.path(), project.path(), None)
+            .unwrap();
+        assert_eq!(agent.last_session_fast_key, first_fast_key);
+        assert_eq!(
+            crate::session::Session::load_from_file(&path)
+                .unwrap()
+                .updated_at,
+            before_updated
+        );
+
+        // Mutating message content via messages_mut() bumps session_dirty_rev and persists.
+        agent.messages_mut()[0].content = "Updated".into();
+        agent
+            .save_session_to(root.path(), project.path(), None)
+            .unwrap();
+        assert_ne!(agent.last_session_fast_key, first_fast_key);
+        let reloaded = crate::session::Session::load_from_file(&path).unwrap();
+        assert_eq!(reloaded.messages[0].content, "Updated");
+
+        // Toggling settled persists even without touching messages.
+        agent.settled = true;
+        agent
+            .save_session_to(root.path(), project.path(), None)
+            .unwrap();
+        assert!(
+            crate::session::Session::load_from_file(&path)
+                .unwrap()
+                .settled
+        );
     }
 
     #[test]
@@ -36051,6 +36235,7 @@ mod tests {
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
@@ -36328,6 +36513,7 @@ Feature: B
             ai_sidebar_search_selection: 0,
             persist_sidebar_state: default_persist_sidebar_state(),
             last_sidebar_workspace_snapshot: String::new(),
+            last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
