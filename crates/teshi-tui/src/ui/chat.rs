@@ -6356,9 +6356,12 @@ mod tests {
 
         let (mut app, _project, _store) = activity_test_app();
         app.active_tab = crate::app::MainTab::Ai;
+        // `a` reuses a blank draft; seed each card before starting the next.
         app.agents[0].title = "Session A".into();
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(crate::keymap::Action::AgentNew).unwrap();
         app.agents[1].title = "Session B".into();
+        app.agents[1].input.set_text("draft".to_string());
         app.handle_action(crate::keymap::Action::AgentNew).unwrap();
         app.agents[2].title = "Session C".into();
         app.selected_agent = 0;

@@ -1366,6 +1366,7 @@ fn en(key: &str) -> Option<&'static str> {
         "status.mention_empty_last_fail" => "No failed run recorded yet",
         "status.mention_empty_source" => "No items available in {arg0}",
         "status.resumed_session_from_messages" => "Resumed session from {arg0} messages",
+        "status.reused_blank_agent" => "Reused blank conversation {title}",
         "status.run_complete_passed_failed" => "Run complete: {passed} passed, {failed} failed",
         "status.run_complete_passed_failed_blocked" => {
             "Run complete: {passed} passed, {failed} failed, {blocked} blocked"
@@ -2645,6 +2646,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.mention_empty_last_fail" => "当前暂无失败记录",
         "status.mention_empty_source" => "{arg0} 中暂无可选项",
         "status.resumed_session_from_messages" => "已从 {arg0} 条消息恢复会话",
+        "status.reused_blank_agent" => "已复用空白对话 {title}",
         "status.run_complete_passed_failed" => "运行完成：{passed} 通过，{failed} 失败",
         "status.run_complete_passed_failed_blocked" => {
             "运行完成：{passed} 通过，{failed} 失败，{blocked} 阻塞"
