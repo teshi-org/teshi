@@ -3481,6 +3481,36 @@ impl App {
             && !agent.settled
     }
 
+    /// Whether `agent` is an empty draft that `a` may reuse instead of
+    /// creating yet another blank card.
+    ///
+    /// Unlike [`Self::is_blank_untouched_agent`] this also accepts unassigned
+    /// conversations (the Unspecified sidebar group is reusable too) and adds
+    /// the composer checks: any typed text, attached context capsule, or
+    /// queued work makes the conversation worth keeping, so only truly empty
+    /// drafts are reused. Image and paste labels live inside the composer
+    /// text, while deleted ones stay in the undo slots, so the text check
+    /// does not false-lock a card after a Backspace.
+    ///
+    /// The backend connection state is deliberately ignored: focusing the AI
+    /// input attaches a native LLM worker (or connects ACP) long before any
+    /// content exists, and a live-but-idle connection never holds data.
+    /// [`agent_busy`] plus the empty-state checks above are what make
+    /// reusing the draft lossless.
+    fn is_reusable_blank_draft(agent: &AgentThread) -> bool {
+        !agent_busy(agent)
+            && agent.messages().is_empty()
+            && agent.chat.queue.is_empty()
+            && agent.input.text().trim().is_empty()
+            && agent.attached_contexts.is_empty()
+            && agent.saved_session.is_none()
+            && agent.pending_acp_session_id.is_none()
+            && agent.custom_title.is_none()
+            && agent.agent_title.is_none()
+            && agent.generated_title.is_none()
+            && !agent.settled
+    }
+
     fn agent_belongs_to_active_workspace(
         &self,
         agent_idx: usize,
@@ -6830,7 +6860,10 @@ impl App {
         let movable =
             !agent_busy(agent) && agent.messages().is_empty() && agent.chat.queue.is_empty();
         if !movable {
-            self.handle_action(Action::AgentNew)?;
+            // Always a dedicated new conversation for the fresh worktree
+            // member; reusing a blank draft elsewhere would leave the group
+            // without one and move an unrelated card.
+            self.start_new_agent(None, false);
         }
         let idx = self.selected_agent;
         self.bind_agent_member(idx, Some(created.member.path.clone()));
@@ -6926,6 +6959,105 @@ impl App {
         self.focus_ai_input();
         self.show_selection_warning();
         self.quit_pending_confirm = false;
+    }
+
+    /// Finds a reusable blank draft for a new conversation with
+    /// `member_dir`/`unassigned`.
+    ///
+    /// The selected agent wins when it already qualifies. Otherwise the
+    /// sidebar group the new conversation would land in is searched first (a
+    /// multi-member workspace clusters its members' drafts even when their
+    /// directories differ), then the rest of the Active section for an exact
+    /// directory match. The Active section is sorted newest-first, so the
+    /// newest qualifying draft wins. Drafts of other groups are never
+    /// candidates.
+    fn find_reusable_blank_draft(
+        &self,
+        member_dir: Option<&Path>,
+        unassigned: bool,
+    ) -> Option<usize> {
+        let target = member_dir.unwrap_or(self.project.root_dir.as_path());
+        let belongs_to_target = |idx: usize| {
+            let agent = &self.agents[idx];
+            if unassigned {
+                agent.unassigned_dir
+            } else {
+                !agent.unassigned_dir
+                    && teshi_engine::workspace::path_matches(self.agent_dir(idx), target)
+            }
+        };
+        if self
+            .agents
+            .get(self.selected_agent)
+            .is_some_and(Self::is_reusable_blank_draft)
+            && belongs_to_target(self.selected_agent)
+        {
+            return Some(self.selected_agent);
+        }
+        let sections = self.agent_sidebar_sections();
+        let groups = self.sidebar_agent_groups(&sections.active, true);
+        let group = if unassigned {
+            groups.iter().find(|group| group.is_unspecified)
+        } else {
+            groups.iter().find(|group| {
+                group
+                    .anchor_dir
+                    .as_deref()
+                    .is_some_and(|anchor| teshi_engine::workspace::path_matches(anchor, target))
+            })
+        };
+        if let Some(group) = group
+            && let Some(&idx) = group
+                .indices
+                .iter()
+                .find(|&&idx| Self::is_reusable_blank_draft(&self.agents[idx]))
+        {
+            return Some(idx);
+        }
+        sections
+            .active
+            .iter()
+            .copied()
+            .find(|&idx| belongs_to_target(idx) && Self::is_reusable_blank_draft(&self.agents[idx]))
+    }
+
+    /// Opens a new conversation, reusing an existing blank draft of the target
+    /// sidebar group first.
+    ///
+    /// Pressing `a` on an empty composer would otherwise stack blank cards
+    /// that are never persisted and can only be dismissed one by one. A
+    /// conversation with messages or a typed draft is never reused, so its
+    /// content always survives.
+    fn open_or_reuse_blank_agent(&mut self, member_dir: Option<PathBuf>, unassigned: bool) {
+        if let Some(idx) = self.find_reusable_blank_draft(member_dir.as_deref(), unassigned) {
+            self.clear_chat_selection();
+            self.reset_mention_popup();
+            // A blank reused from another member of the same workspace group
+            // follows the group's anchor directory. The draft holds no
+            // messages, so rebinding it is safe even when a backend worker is
+            // already attached.
+            if !unassigned {
+                let target = member_dir
+                    .clone()
+                    .unwrap_or_else(|| self.project.root_dir.clone());
+                if self.agent_dir(idx) != target.as_path() {
+                    self.bind_agent_member(idx, member_dir);
+                }
+            }
+            self.selected_agent = idx;
+            self.expand_sidebar_group_for_agent(idx);
+            self.ai_sidebar_follow_selection = true;
+            let title = self.agents[idx].title.clone();
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.reused_blank_agent"),
+                &[("title", &crate::i18n::arg(&title))],
+            );
+            self.focus_ai_input();
+            self.show_selection_warning();
+            self.quit_pending_confirm = false;
+            return;
+        }
+        self.start_new_agent(member_dir, unassigned);
     }
 
     /// Reveals the workspace group that contains `idx` after a selection or a
@@ -17769,7 +17901,7 @@ impl App {
             }
             Action::AgentNew => {
                 let (member_dir, unassigned) = self.new_chat_binding_from_selection();
-                self.start_new_agent(member_dir, unassigned);
+                self.open_or_reuse_blank_agent(member_dir, unassigned);
             }
             Action::AgentNewAnchored(anchor) => {
                 let (member_dir, unassigned) = match anchor {
@@ -17782,7 +17914,7 @@ impl App {
                         }
                     }
                 };
-                self.start_new_agent(member_dir, unassigned);
+                self.open_or_reuse_blank_agent(member_dir, unassigned);
             }
             Action::AiSidebarToggleGroup(key) => {
                 if !self.ai_sidebar_collapsed_groups.remove(&key) {
@@ -25708,7 +25840,11 @@ mod tests {
         let (mut app, _project, _store) = requirements_test_app();
         app.active_tab = MainTab::Ai;
         assert_eq!(app.agents[0].title, "Agent 1");
+        // `a` reuses a blank draft, so each card needs content before the
+        // next one may start.
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
+        app.agents[1].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
         assert_eq!(app.agents[1].title, "Agent 2");
         assert_eq!(app.agents[2].title, "Agent 3");
@@ -25717,10 +25853,88 @@ mod tests {
     }
 
     #[test]
+    fn agent_new_reuses_a_blank_draft_instead_of_piling_up_cards() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Ai;
+        // A fresh app starts with one blank conversation; `a` must reuse it
+        // instead of stacking empty cards that never persist.
+        app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(
+            app.agents.len(),
+            1,
+            "a blank draft is reused, not duplicated"
+        );
+        assert_eq!(app.selected_agent, 0);
+        // The reuse status itself is overwritten by the LLM-focus status
+        // (as "Created agent" is on the create path), so assert the lookup
+        // that drives the reuse instead.
+        assert!(app.find_reusable_blank_draft(None, false).is_some());
+        app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(
+            app.agents.len(),
+            1,
+            "repeated `a` still leaves one blank draft"
+        );
+
+        // Typing content makes the card permanent: the next `a` starts a new
+        // agent and keeps the draft intact.
+        app.agents[0]
+            .input
+            .set_text("half-written prompt".to_string());
+        app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(app.agents.len(), 2);
+        assert_eq!(app.selected_agent, 1);
+        assert_eq!(app.agents[0].input.text(), "half-written prompt");
+        assert!(app.agents[0].messages().is_empty());
+
+        // The new card is itself blank, so `a` reuses it now.
+        app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(app.agents.len(), 2);
+        assert_eq!(app.selected_agent, 1);
+    }
+
+    #[test]
+    fn agent_new_reuse_is_scoped_to_the_target_group() {
+        let sibling = tempdir().unwrap();
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        // The project group already holds a blank draft; an anchored new chat
+        // for another directory must not steal it.
+        app.handle_action(Action::AgentNewAnchored(
+            crate::keymap::NewChatAnchor::Directory(sibling.path().to_path_buf()),
+        ))
+        .unwrap();
+        assert_eq!(app.agents.len(), 2);
+        let sibling_agent = app.selected_agent;
+        assert!(teshi_engine::workspace::path_matches(
+            app.agent().member_dir.as_deref().unwrap(),
+            sibling.path(),
+        ));
+
+        // `a` from the blank sibling conversation reuses it, not the project
+        // group's blank draft.
+        app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(app.agents.len(), 2);
+        assert_eq!(app.selected_agent, sibling_agent);
+
+        // An anchored new chat on the project group reuses the project's own
+        // blank draft instead of creating a third card.
+        app.handle_action(Action::AgentNewAnchored(
+            crate::keymap::NewChatAnchor::Directory(app.find_project_dir().to_path_buf()),
+        ))
+        .unwrap();
+        assert_eq!(app.agents.len(), 2);
+        assert_eq!(app.selected_agent, 0);
+    }
+
+    #[test]
     fn test_agent_close_asks_before_closing_the_captured_conversation() {
         let (mut app, _project, _store) = requirements_test_app();
         app.active_tab = MainTab::Ai;
+        // `a` reuses a blank draft, so seed each card before starting the next.
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
+        app.agents[1].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
         assert_eq!(app.agents.len(), 3);
         app.handle_action(Action::AgentSelect(1)).unwrap();
@@ -25772,6 +25986,9 @@ mod tests {
         use teshi_agent_runtime::backend::AcpBackendConfig;
         let (mut app, _project, _store) = slash_test_app();
         app.active_tab = MainTab::Ai;
+        // Keep the first conversation out of the blank-draft reuse path so a
+        // second card exists to close around.
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
@@ -27641,6 +27858,9 @@ mod tests {
             .unwrap();
 
             app.agents[0].member_dir = Some(project_b.path().to_path_buf());
+            // Keep the seed conversation out of blank-draft reuse so `a`
+            // really starts a second card in the beta group.
+            app.agents[0].input.set_text("draft".to_string());
             app.handle_action(Action::AgentNew).unwrap();
             assert!(
                 teshi_engine::workspace::path_matches(
@@ -27664,7 +27884,11 @@ mod tests {
     fn new_agent_inherits_an_unassigned_conversation() {
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0].unassigned_dir = true;
+        // A blank draft would be reused by `a`; seed it so a new unassigned
+        // card is really created and inherits the flag.
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(app.agents.len(), 2);
         assert!(app.agent().unassigned_dir);
         assert!(app.agent().member_dir.is_none());
     }
@@ -27672,6 +27896,8 @@ mod tests {
     #[test]
     fn collapsing_a_sidebar_workspace_hides_its_cards() {
         let (mut app, _project, _store) = slash_test_app();
+        // `a` reuses a blank draft; seed the first card so two exist.
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
         let indices: Vec<usize> = (0..app.agents.len()).collect();
         let key = app
@@ -27824,7 +28050,11 @@ mod tests {
             );
             assert_eq!(app.agent_dir(0), sibling_path.as_path());
 
+            // A blank draft would be reused by `a`; seed the conversation so
+            // the new card really lands in the sibling member.
+            app.agents[0].input.set_text("draft".to_string());
             app.handle_action(Action::AgentNew).unwrap();
+            assert_eq!(app.agents.len(), 2);
             assert_eq!(
                 app.agent().member_dir.as_deref(),
                 Some(sibling_path.as_path()),
@@ -30623,7 +30853,11 @@ mod tests {
             app.agent().backend.kind(),
             teshi_agent::backend::AgentBackendKind::Acp
         );
+        // `a` reuses a blank draft; seed the session so a genuinely new
+        // agent is created and must inherit the ACP selection.
+        app.agents[0].input.set_text("draft".to_string());
         app.handle_action(Action::AgentNew).unwrap();
+        assert_eq!(app.agents.len(), 2);
         assert_eq!(app.agent().selected_acp_id.as_deref(), Some("fixture"));
         let restarted =
             AgentThread::new_with_selection(9, "Restarted", Some(preferences.path().into()));
