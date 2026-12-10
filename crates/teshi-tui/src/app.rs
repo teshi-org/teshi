@@ -17286,19 +17286,31 @@ impl App {
             }
             Action::AiSendChar(ch) => {
                 self.focus_ai_input();
-                self.active_composer_mut().insert_char(ch);
-                if self.composer_editor.is_none() {
-                    self.sync_composer_atoms();
-                    // Activate slash command suggestions when "/" is typed
-                    if self.agent().input.starts_with('/') && !self.slash_suggestion_active {
-                        self.slash_suggestion_active = true;
-                        self.slash_suggestion_selection = 0;
-                    }
-                    if self.slash_suggestion_active {
-                        self.slash_suggestion_selection = 0;
-                        self.reset_mention_popup();
-                    } else {
-                        self.sync_mention_popup();
+                // `#` (or its full-width form) typed on an empty composer opens
+                // the installed ACP agents panel, mirroring `/acp`. Anywhere
+                // else `#` stays literal text.
+                let opens_acp_panel = matches!(ch, '#' | '＃')
+                    && self.composer_editor.is_none()
+                    && self.agent().input.text().is_empty();
+                if opens_acp_panel {
+                    self.open_agent_backend_panel(AgentPanelMode::InstalledAcp);
+                } else {
+                    self.active_composer_mut().insert_char(ch);
+                    if self.composer_editor.is_none() {
+                        self.sync_composer_atoms();
+                        // Activate slash command suggestions when "/" is typed
+                        if self.agent().input.starts_with('/')
+                            && !self.slash_suggestion_active
+                        {
+                            self.slash_suggestion_active = true;
+                            self.slash_suggestion_selection = 0;
+                        }
+                        if self.slash_suggestion_active {
+                            self.slash_suggestion_selection = 0;
+                            self.reset_mention_popup();
+                        } else {
+                            self.sync_mention_popup();
+                        }
                     }
                 }
                 self.quit_pending_confirm = false;
@@ -27814,6 +27826,30 @@ mod tests {
         });
     }
 
+    /// Runs `f` with `TESHI_ACP_STORE_DIR` pointing at a temporary directory,
+    /// restoring the previous value even if `f` panics.
+    fn with_acp_store_dir(f: impl FnOnce(&Path)) {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serialized by ENV_LOCK, which outlives this guard.
+                match self.0.take() {
+                    Some(value) => unsafe { std::env::set_var("TESHI_ACP_STORE_DIR", value) },
+                    None => unsafe { std::env::remove_var("TESHI_ACP_STORE_DIR") },
+                }
+            }
+        }
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempdir().unwrap();
+        let _restore = Restore(std::env::var_os("TESHI_ACP_STORE_DIR"));
+        // SAFETY: serialized by ENV_LOCK; restored by `_restore`.
+        unsafe { std::env::set_var("TESHI_ACP_STORE_DIR", dir.path()) };
+        f(dir.path());
+    }
+
     /// Runs `f` with `TESHI_APP_DATA_DIR` pointing at a temporary directory,
     /// restoring the previous value even if `f` panics.
     fn with_app_data_dir(f: impl FnOnce(&Path)) {
@@ -30715,13 +30751,65 @@ mod tests {
         app.active_tab = MainTab::Ai;
         app.ai_input_focused = true;
 
-        app.agent_mut().input.set_text(String::new());
-        app.handle_action(Action::AiSendChar('＃')).unwrap();
-        assert_eq!(app.agent().input.text(), "#");
-
+        // `！` still normalizes to `!` at the start of an empty draft.
         app.agent_mut().input.set_text(String::new());
         app.handle_action(Action::AiSendChar('！')).unwrap();
         assert_eq!(app.agent().input.text(), "!");
+
+        // A full-width `＃` normalizes to `#` at the caret of a non-empty
+        // draft; on an empty draft it opens the ACP panel instead (see
+        // `hash_on_empty_composer_opens_installed_acp_agents_panel`).
+        app.agent_mut().input.set_text("abc".to_string());
+        app.agent_mut().input.set_cursor(0);
+        app.handle_action(Action::AiSendChar('＃')).unwrap();
+        assert_eq!(app.agent().input.text(), "#abc");
+        assert!(!app.agent_profile_panel_active);
+    }
+
+    #[test]
+    fn hash_on_empty_composer_opens_installed_acp_agents_panel() {
+        with_acp_store_dir(|dir| {
+            let agent = crate::acp_agents::InstalledAgent {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                program: "fixture-acp".into(),
+                args: vec!["acp".into()],
+                env: HashMap::new(),
+                env_from: HashMap::new(),
+            };
+            teshi_acp::profile::upsert(dir, agent).unwrap();
+
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_input_focused = true;
+            app.agent_mut().input.set_text(String::new());
+
+            app.handle_action(Action::AiSendChar('#')).unwrap();
+
+            assert!(app.agent_profile_panel_active);
+            assert_eq!(app.agent_panel_mode, AgentPanelMode::InstalledAcp);
+            assert_eq!(app.installed_acp_agents.len(), 1);
+            // The trigger never lands in the draft.
+            assert_eq!(app.agent().input.text(), "");
+            assert!(app.status.contains("ACP"));
+
+            // The panel closes like `/acp`'s and typing resumes normally.
+            app.handle_action(Action::AgentPanelClose).unwrap();
+            assert!(!app.agent_profile_panel_active);
+        });
+    }
+
+    #[test]
+    fn hash_inside_a_non_empty_draft_stays_literal() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+
+        app.agent_mut().input.set_text("issue ".to_string());
+        app.handle_action(Action::AiSendChar('#')).unwrap();
+
+        assert!(!app.agent_profile_panel_active);
+        assert!(app.agent().input.text().contains("issue #"));
     }
 
     #[test]

@@ -354,7 +354,9 @@ dismiss, or quit confirmation). Ctrl+K stays chat-history scrolling;
 delete-to-line-end is intentionally not bound.
 Terminal support is needed to distinguish
 Shift+Enter from Enter; Ctrl+J also works in terminals without that support.
-Full-width `／` `＃` `！` become `/` `#` `!` at the start of an empty draft;
+Full-width `／` `＃` `！` become `/` `#` `!` at the start of an empty draft,
+except `#` (or `＃`) on an otherwise empty draft, which opens the Installed ACP
+agents panel — the same picker as `/acp`; `#` anywhere else stays literal text.
 `＠` becomes `@` at mention boundaries. An empty composer stays blank; focus is
 shown by the border and block caret only (no placeholder copy or trigger chips).
 Sent prompts are stored per project under the app data directory and drive both
@@ -597,7 +599,7 @@ with `-R` or Feature buffers are dirty.
 | `/approval` | ACP agent approval settings; native backend approval modes |
 | `/approval local` | Teshi permission-response policy (Manual/Auto/Bypass) |
 | `/agent` | Session agent backend |
-| `/acp` | Installed ACP agents and registry |
+| `/acp` | Installed ACP agents and registry; `#` typed on an empty composer opens the same panel |
 | `/settings` | ACP model, mode, thinking, and other advertised settings |
 | `/preferences` | Teshi app settings: UI language and extra AI system-prompt sections |
 | `/agent-profile` | Native Agent Profile selection |
