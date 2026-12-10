@@ -2578,6 +2578,11 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     // Register clickable regions for the viewport slice only, mirroring the
     // Features pane; off-screen rows are unreachable by pointer anyway.
+    // Coordinates stay *logical* (content_area.y + list row), matching the
+    // ExploreStep bindings: render_mindmap_panel remaps them onto the
+    // viewport and drops rows outside it. Subtracting the scroll offset here
+    // would misclassify scrolled rows and drop every region once the list
+    // scrolls (regression: pointer clicks on Explore scenarios after wheel).
     let offset = app.explore_viewports[ColumnFocus::Scenario.index()].offset;
     let visible_height = content_area.height as usize;
     if app
@@ -2590,7 +2595,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx: i,
-                    row_y: content_area.y + (row - offset) as u16,
+                    row_y: content_area.y + row as u16,
                     col_x: content_area.x,
                     col_right: content_area.right(),
                 });
@@ -2603,7 +2608,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx,
-                    row_y: content_area.y + (scenario_idx - offset) as u16,
+                    row_y: content_area.y + scenario_idx as u16,
                     col_x: content_area.x,
                     col_right: content_area.right(),
                 });
@@ -2618,7 +2623,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx: deleted_idx,
-                    row_y: content_area.y + (deleted_idx - offset) as u16,
+                    row_y: content_area.y + deleted_idx as u16,
                     col_x: content_area.x,
                     col_right: content_area.right(),
                 });
