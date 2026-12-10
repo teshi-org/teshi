@@ -100,6 +100,36 @@ impl AgentBackendRuntime {
         }
     }
 
+    /// Effective ACP permission policy without cloning the full controls snapshot.
+    /// Returns `Some(policy)` for ACP backends and `None` for native backends.
+    pub fn acp_policy(&self) -> Option<Option<teshi_acp::PermissionPolicy>> {
+        match self {
+            Self::Acp(backend) => Some(backend.policy()),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Current remote ACP session ID without cloning the full controls snapshot.
+    pub fn acp_session_id(&self) -> Option<String> {
+        match self {
+            Self::Acp(backend) => backend.session_id(),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Whether an ACP backend's status bar or picker is currently animating,
+    /// without cloning the full controls snapshot.
+    pub fn acp_controls_animating(
+        &self,
+        discovery_started: bool,
+        no_discovery_error: bool,
+    ) -> bool {
+        match self {
+            Self::Acp(backend) => backend.controls_animating(discovery_started, no_discovery_error),
+            Self::Native(_) => false,
+        }
+    }
+
     /// Change one advertised setting on the current remote session.
     ///
     /// # Errors

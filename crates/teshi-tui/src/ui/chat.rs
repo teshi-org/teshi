@@ -124,7 +124,24 @@ struct CachedMessageEntry {
     expanded: bool,
     show_reasoning: bool,
     completed: bool,
+    tool_outcomes: Vec<bool>,
     projection: ChatProjection,
+}
+
+fn tool_calls_equal(left: Option<&Vec<ToolCall>>, right: Option<&Vec<ToolCall>>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(x, y)| {
+                    x.id == y.id
+                        && x.name == y.name
+                        && x.arguments == y.arguments
+                        && x.execution_duration_ms == y.execution_duration_ms
+                })
+        }
+        _ => false,
+    }
 }
 
 struct CachedPartial {
@@ -775,13 +792,18 @@ pub(super) fn render_chat_panel(
     // The draft already shows `[Image #N]`. Polling here still starts the
     // header read and compression while the user is editing, without a
     // second filename row between the toolbar and the composer.
-    for mention in crate::chat_images::draft_attachments(
-        &app.agent().input,
-        &app.agent().input_images,
-        &app.project.root_dir,
-    ) {
-        let _ = app.chat_attachments.info(&mention.path);
-    }
+    let draft_attachments: Vec<(crate::chat_images::ImageMention, bool)> =
+        crate::chat_images::draft_attachments(
+            &app.agent().input,
+            &app.agent().input_images,
+            &app.project.root_dir,
+        )
+        .into_iter()
+        .map(|mention| {
+            let exists = app.chat_attachments.info(&mention.path).is_ok();
+            (mention, exists)
+        })
+        .collect();
     let dock_height = status_above_height + queue_height + meta_height + toolbar_height;
     let input_width = composer_text_width(inner.width);
     let input_rows =
@@ -900,6 +922,7 @@ pub(super) fn render_chat_panel(
         app,
         Rect::new(inner.x, dock_y, inner.width, input_height),
         input_active,
+        &draft_attachments,
     );
     dock_y += input_height;
     if toolbar_height > 0 {
@@ -1706,26 +1729,32 @@ fn hash_str_sample(text: &str, hasher: &mut impl std::hash::Hasher) {
     }
 }
 
-fn full_projection_key(
-    app: &App,
-    width: usize,
-    view_height: usize,
-    placement: ChatPlacement,
-) -> Option<u64> {
+fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Option<u64> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
-    if app.has_agent_change_prompt() || app.has_acp_permission_prompt() {
+    let agent = app.agent();
+    // Only `push_pending_diff` depends on `view_height` and `pending_change_diffs`,
+    // and only when the selected agent itself is awaiting change approval.
+    if agent.status == AiStatus::AwaitingApproval && app.has_agent_change_prompt() {
         return None;
     }
-    let agent = app.agent();
     let messages = agent.messages();
     let mut hasher = DefaultHasher::new();
     app.selected_agent.hash(&mut hasher);
     width.hash(&mut hasher);
-    view_height.hash(&mut hasher);
     std::mem::discriminant(&placement).hash(&mut hasher);
     agent.selection_warning().hash(&mut hasher);
+    if let Some(prompt) = agent.pending_acp_permission.as_ref() {
+        1u8.hash(&mut hasher);
+        prompt.selected.hash(&mut hasher);
+        prompt.options.len().hash(&mut hasher);
+        for option in &prompt.options {
+            option.display_label().hash(&mut hasher);
+        }
+    } else {
+        0u8.hash(&mut hasher);
+    }
     if messages.is_empty() {
         agent.backend.is_connected().hash(&mut hasher);
         agent.backend_selected.hash(&mut hasher);
@@ -1834,7 +1863,7 @@ fn build_chat_projection(
     view_height: usize,
     placement: ChatPlacement,
 ) -> std::rc::Rc<ChatProjection> {
-    let full_key = full_projection_key(app, width, view_height, placement);
+    let full_key = full_projection_key(app, width, placement);
     if let Some(key) = full_key {
         let mut cache = app.chat_layout_cache.borrow_mut();
         let msg_len = app.agent().messages().len();
@@ -1926,6 +1955,16 @@ fn build_chat_projection(
     let last_user = messages
         .iter()
         .rposition(|message| message.role == AiRole::User);
+    let mut tool_results: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+    for msg in messages {
+        if matches!(msg.role, AiRole::Tool)
+            && let Some(id) = msg.tool_call_id.as_deref()
+        {
+            tool_results
+                .entry(id)
+                .or_insert_with(|| msg.content.starts_with("Error:"));
+        }
+    }
     let turns = crate::chat_state::turns(messages);
     let mut turn_index = 0;
     let mut folded_answer = None;
@@ -2077,7 +2116,9 @@ fn build_chat_projection(
             message_index = group_end;
             continue;
         }
-        // Tool-call rows depend on live approval/result state and animation.
+        // Tool-call rows depend on live approval/result state and animation while
+        // in flight, but once every tool call in the message has a recorded Tool
+        // result, its rows are immutable and safe to cache.
         let live_thought = agent.status == AiStatus::Waiting
             && msg.source.as_deref() == Some("acp_reasoning")
             && message_index + 1 == messages.len();
@@ -2085,18 +2126,28 @@ fn build_chat_projection(
             agent.activity_details_expanded || agent.chat.thoughts.contains(&message_index);
         let entry_show_reasoning = folded_answer != Some(message_index);
         let entry_completed = completed.contains(&message_index);
-        let cacheable =
-            !live_thought && msg.tool_calls.as_ref().is_none_or(|calls| calls.is_empty());
+        let tool_outcomes: Option<Vec<bool>> = match msg.tool_calls.as_ref() {
+            None => Some(Vec::new()),
+            Some(calls) if calls.is_empty() => Some(Vec::new()),
+            Some(calls) => calls
+                .iter()
+                .map(|tc| tool_results.get(tc.id.as_str()).copied())
+                .collect(),
+        };
+        let cacheable = !live_thought && tool_outcomes.is_some();
         if cacheable
+            && let Some(outcomes) = tool_outcomes.as_deref()
             && let Some(cached) = cache.entries.get(&message_index)
             && cached.expanded == entry_expanded
             && cached.show_reasoning == entry_show_reasoning
             && cached.completed == entry_completed
+            && cached.tool_outcomes.as_slice() == outcomes
             && cached.message.role == msg.role
             && cached.message.content == msg.content
             && cached.message.source == msg.source
             && cached.message.reasoning_content == msg.reasoning_content
             && cached.message.tool_call_id == msg.tool_call_id
+            && tool_calls_equal(cached.message.tool_calls.as_ref(), msg.tool_calls.as_ref())
         {
             out.extend(cached.projection.lines.iter().cloned());
             blocks.extend(cached.projection.blocks.iter().cloned());
@@ -2122,6 +2173,7 @@ fn build_chat_projection(
                     live: live_thought,
                     completed: entry_completed,
                 },
+                &tool_results,
             ),
         };
         let block_text = if live_thought && !entry_expanded {
@@ -2154,7 +2206,9 @@ fn build_chat_projection(
                 Some(crate::keymap::Action::AiToggleThought(message_index));
         }
         append_blank(&mut out);
-        if cacheable {
+        if let Some(tool_outcomes) = tool_outcomes
+            && cacheable
+        {
             cache.entries.insert(
                 message_index,
                 CachedMessageEntry {
@@ -2162,6 +2216,7 @@ fn build_chat_projection(
                     expanded: entry_expanded,
                     show_reasoning: entry_show_reasoning,
                     completed: entry_completed,
+                    tool_outcomes,
                     projection: ChatProjection {
                         lines: out[line_start..].to_vec(),
                         blocks: blocks[block_start..].to_vec(),
@@ -2498,6 +2553,7 @@ fn push_message(
     msg: &AiChatMessage,
     width: usize,
     display: MessageDisplay,
+    tool_results: &std::collections::HashMap<&str, bool>,
 ) -> Vec<(usize, usize)> {
     let entry = out.len();
     if msg.source.as_deref() == Some("acp_reasoning") {
@@ -2545,7 +2601,11 @@ fn push_message(
         code_blocks = blocks;
     }
     if let Some(tool_calls) = &msg.tool_calls {
-        body.extend(tool_calls.iter().map(|tc| tool_call_line(app, tc)));
+        body.extend(
+            tool_calls
+                .iter()
+                .map(|tc| tool_call_line(app, tc, tool_results)),
+        );
     }
     let rail = match msg.role {
         AiRole::User => RailKind::User,
@@ -2830,20 +2890,21 @@ fn push_activity_group(
 
 /// One status row per requested tool call, derived from the follow-up tool
 /// messages and the pending-approval queue.
-fn tool_call_line(app: &App, tc: &ToolCall) -> Line<'static> {
+fn tool_call_line(
+    app: &App,
+    tc: &ToolCall,
+    tool_results: &std::collections::HashMap<&str, bool>,
+) -> Line<'static> {
     let agent = app.agent();
-    let result = agent
-        .messages()
-        .iter()
-        .find(|m| matches!(m.role, AiRole::Tool) && m.tool_call_id.as_deref() == Some(&tc.id));
+    let result_is_error = tool_results.get(tc.id.as_str()).copied();
     let is_pending = agent.status == AiStatus::AwaitingApproval
         && app
             .pending_agent_changes
             .iter()
             .any(|c| c.tool_call_id == tc.id);
-    let (icon, color) = match result {
-        Some(m) if m.content.starts_with("Error:") => ("✗", theme::ERROR),
-        Some(_) => ("✓", theme::SUCCESS),
+    let (icon, color) = match result_is_error {
+        Some(true) => ("✗", theme::ERROR),
+        Some(false) => ("✓", theme::SUCCESS),
         None if is_pending => ("◆", theme::WARNING),
         None => (tool_spinner_frame(), theme::WARNING),
     };
@@ -3256,7 +3317,13 @@ fn render_composer_dir_badge(
     frame.render_widget(Paragraph::new(label).style(style), rect);
 }
 
-fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: bool) {
+fn render_chat_input(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    active: bool,
+    draft_attachments: &[(crate::chat_images::ImageMention, bool)],
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -3311,15 +3378,18 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
     if text_width > 0
         && let Some(selection) = agent.input.selection()
     {
-        let layout = crate::composer::layout(agent.input.text(), text_width);
-        paint_composer_selection(frame, text_area, &layout, selection, scroll);
+        paint_composer_selection(frame, text_area, &wrapped_layout.cells, selection, scroll);
     }
     app.chat_input_text_rect = Some((text_area, scroll));
     // Registered after the composer region so a click on a placeholder opens
     // the image instead of only focusing the input.
-    for (rect, path) in
-        attachment_hitboxes_with_cells(app, text_area, scroll, &wrapped_layout.cells)
-    {
+    for (rect, path) in attachment_hitboxes_from_mentions(
+        app.agent().input.text(),
+        draft_attachments,
+        text_area,
+        scroll,
+        &wrapped_layout.cells,
+    ) {
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect,
             action: crate::keymap::Action::OpenImageViewer(path),
@@ -3422,25 +3492,25 @@ fn render_chat_input(frame: &mut Frame<'_>, app: &mut App, area: Rect, active: b
 fn paint_composer_selection(
     frame: &mut Frame<'_>,
     area: Rect,
-    layout: &crate::composer::Layout,
+    cells: &[(u16, u16, u16)],
     selection: std::ops::Range<usize>,
     scroll: u16,
 ) {
     let style = Style::default()
         .fg(theme::FG)
         .bg(theme::EDITOR_SELECTION_BG);
-    paint_composer_range(frame, area, layout, selection, scroll, style);
+    paint_composer_range(frame, area, cells, selection, scroll, style);
 }
 
 fn paint_composer_range(
     frame: &mut Frame<'_>,
     area: Rect,
-    layout: &crate::composer::Layout,
+    cells: &[(u16, u16, u16)],
     range: std::ops::Range<usize>,
     scroll: u16,
     style: Style,
 ) {
-    for &(row, column, cells) in layout.cells.get(range).unwrap_or_default() {
+    for &(row, column, cells) in cells.get(range).unwrap_or_default() {
         if cells == 0 || row < scroll {
             continue;
         }
@@ -3680,6 +3750,7 @@ fn paste_hitboxes(app: &App, text_area: Rect, scroll: u16) -> Vec<(Rect, usize)>
     paste_hitboxes_with_cells(app, text_area, scroll, &cells)
 }
 
+#[cfg(test)]
 fn attachment_hitboxes_with_cells(
     app: &App,
     text_area: Rect,
@@ -3687,21 +3758,38 @@ fn attachment_hitboxes_with_cells(
     cells: &[(u16, u16, u16)],
 ) -> Vec<(Rect, std::path::PathBuf)> {
     let agent = app.agent();
-    let attachments = crate::chat_images::draft_attachments(
-        &agent.input,
-        &agent.input_images,
-        &app.project.root_dir,
-    );
+    let attachments: Vec<(crate::chat_images::ImageMention, bool)> =
+        crate::chat_images::draft_attachments(
+            &agent.input,
+            &agent.input_images,
+            &app.project.root_dir,
+        )
+        .into_iter()
+        .map(|mention| {
+            let exists = mention.path.is_file();
+            (mention, exists)
+        })
+        .collect();
+    attachment_hitboxes_from_mentions(agent.input.text(), &attachments, text_area, scroll, cells)
+}
+
+fn attachment_hitboxes_from_mentions(
+    input: &str,
+    attachments: &[(crate::chat_images::ImageMention, bool)],
+    text_area: Rect,
+    scroll: u16,
+    cells: &[(u16, u16, u16)],
+) -> Vec<(Rect, std::path::PathBuf)> {
     if attachments.is_empty() {
         return Vec::new();
     }
     let mut hitboxes = Vec::new();
-    for mention in attachments {
-        if !mention.path.is_file() {
+    for (mention, exists) in attachments {
+        if !*exists {
             continue;
         }
-        let start = agent.input[..mention.range.start].chars().count();
-        let end = agent.input[..mention.range.end].chars().count();
+        let start = input[..mention.range.start].chars().count();
+        let end = input[..mention.range.end].chars().count();
         let mut spans: Vec<(u16, u16, u16)> = Vec::new();
         for &(row, column, width) in cells.get(start..end).unwrap_or_default() {
             match spans.last_mut() {
@@ -4433,6 +4521,62 @@ mod tests {
         app.agents[0].messages_mut().clear();
         build_chat_projection(&app, 40, 24, ChatPlacement::Tab);
         assert!(app.chat_layout_cache.borrow().entries.is_empty());
+    }
+
+    #[test]
+    fn chat_projection_reuses_full_cache_when_composer_height_changes() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "Hello", None));
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::Assistant, "World", None));
+        let tall = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        let shorter = build_chat_projection(&app, 80, 26, ChatPlacement::Tab);
+        assert!(
+            std::rc::Rc::ptr_eq(&tall, &shorter),
+            "changing chat viewport height when composer wraps should reuse cached projection"
+        );
+    }
+
+    #[test]
+    fn chat_projection_caches_resolved_tool_calls() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "Checking files".into(),
+            tool_calls: Some(vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"README.md"}"#.into(),
+                execution_duration_ms: Some(12),
+            }]),
+            tool_call_id: None,
+            reasoning_content: None,
+            source: Some("agent_progress".into()),
+            activity: None,
+        });
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Tool,
+            content: "ok".into(),
+            tool_calls: None,
+            tool_call_id: Some("call_1".into()),
+            reasoning_content: None,
+            source: None,
+            activity: None,
+        });
+        let first = build_chat_projection(&app, 80, 24, ChatPlacement::Tab);
+        assert!(
+            app.chat_layout_cache.borrow().entries.contains_key(&0),
+            "resolved tool-call message should be cached"
+        );
+        // Append a later user message to miss cache.full and verify entry 0 is reused.
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "Next turn", None));
+        let second = build_chat_projection(&app, 80, 24, ChatPlacement::Tab);
+        assert!(std::rc::Rc::ptr_eq(&first.lines[0], &second.lines[0]));
     }
 
     #[test]
