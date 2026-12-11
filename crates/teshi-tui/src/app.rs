@@ -721,7 +721,7 @@ impl AgentThread {
     /// Reconstruct an `AgentThread` from a persisted `Session` without spawning its backend.
     pub(crate) fn from_saved_session(
         id: usize,
-        session: crate::session::Session,
+        mut session: crate::session::Session,
         selection_root: Option<PathBuf>,
         _current_project_root: &Path,
     ) -> Self {
@@ -758,6 +758,11 @@ impl AgentThread {
         agent.settled = session.settled;
         agent.last_activity_at = parse_session_timestamp(&session.updated_at);
         agent.refresh_display_title();
+        // The backend owns the durable transcript and every checkpoint rewrites
+        // the file from it, so keeping a second full copy inside `saved_session`
+        // would only double the resident memory of restored conversations. The
+        // snapshot keeps its metadata (id, titles, ownership, `message_count`).
+        session.messages = Vec::new();
         agent.saved_session = Some(session);
         agent
     }
@@ -940,6 +945,11 @@ impl AgentThread {
             .as_millis()
             .to_string();
         teshi_engine::write_atomic(&root.join(format!("{}.json", session.id)), &session)?;
+        // The file just written is the durable transcript. Drop the in-memory
+        // copy before retaining the snapshot: the next checkpoint rebuilds
+        // `messages` from the backend anyway, and keeping both resident would
+        // double the memory footprint of every conversation.
+        session.messages = Vec::new();
         self.saved_session = Some(session);
         self.pending_acp_session_id = None;
         self.last_session_snapshot = snapshot;
@@ -27469,6 +27479,73 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_keeps_single_resident_transcript_copy_and_writes_full_file() {
+        with_workspaces_dir(|_registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                app.agents[0].messages_mut().push(AiChatMessage {
+                    role: AiRole::User,
+                    content: "First durable line".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                app.save_sessions(true).unwrap();
+                let id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                // The checkpoint writes the full transcript to disk but must not
+                // retain a second in-memory copy beside the backend's messages.
+                assert!(
+                    app.agents[0]
+                        .saved_session
+                        .as_ref()
+                        .unwrap()
+                        .messages
+                        .is_empty()
+                );
+                let on_disk = crate::session::Session::load_by_id(&id).expect("checkpoint file");
+                assert_eq!(on_disk.messages.len(), 1);
+                assert_eq!(on_disk.message_count, 1);
+
+                // Restoring the conversation keeps the transcript in the backend
+                // only, while titles and snapshot metadata still work.
+                let mut restored =
+                    AgentThread::from_saved_session(100, on_disk, None, project_a.path());
+                assert_eq!(restored.messages().len(), 1);
+                let snapshot = restored.saved_session.as_ref().unwrap();
+                assert!(snapshot.messages.is_empty());
+                assert_eq!(snapshot.message_count, 1);
+                assert_eq!(restored.title, "First durable line");
+
+                // The next checkpoint still rewrites the full transcript from
+                // the backend, so the durable file never loses messages.
+                restored.messages_mut().push(AiChatMessage {
+                    role: AiRole::Assistant,
+                    content: "Second message".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                });
+                restored
+                    .save_session_to(
+                        &crate::session::Session::storage_dir(),
+                        project_a.path(),
+                        None,
+                    )
+                    .unwrap();
+                let reloaded =
+                    crate::session::Session::load_by_id(&id).expect("updated checkpoint");
+                assert_eq!(reloaded.messages.len(), 2);
+                assert_eq!(reloaded.message_count, 2);
+            });
+        });
+    }
+
+    #[test]
     fn shared_workspace_member_switch_preserves_member_dir_for_saved_and_pending_acp_tabs() {
         with_workspaces_dir(|registry| {
             crate::session::with_temp_session_dir(|_| {
@@ -39713,6 +39790,678 @@ Feature: B
                 rows[0]
             );
         });
+    }
+
+    /// Probe: per-frame cost of `explore_changed_steps` when the selected
+    /// Feature has a large Git diff (the Steps pane rebuilds it every frame).
+    #[test]
+    fn explore_changed_steps_perf_large_diff() {
+        let mut old = String::from("Feature: Big\n");
+        let mut new = String::from("Feature: Big\n");
+        for i in 0..200 {
+            old.push_str(&format!(
+                "  Scenario: Scenario {i:03}\n    Given original step {i}\n    And another original step\n"
+            ));
+            new.push_str(&format!(
+                "  Scenario: Scenario {i:03}\n    Given modified step {i} with a longer tail\n    And another original step\n"
+            ));
+        }
+        let mut app = App::from_args().expect("app init");
+        let path = std::path::PathBuf::from("big.feature");
+        app.project.features = vec![teshi_core::gherkin::parse_feature(&new, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            current: vec![teshi_core::git::map_feature_git_diff(
+                path,
+                teshi_core::git::FileGitStatus::Modified,
+                teshi_core::git::GitFileDiff::from_contents(Some(&old), Some(&new)),
+            )],
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        let mut total = 0;
+        for scenario in 0..200 {
+            app.explore_selected_scenario = scenario;
+            total += app.explore_changed_steps().len();
+        }
+        let per = start.elapsed() / 200;
+        eprintln!("changed-steps perf: avg {per:?} per call ({total} total changed steps)");
+        // One modified Step line shows up as a deleted + added pair per scenario.
+        assert_eq!(total, 400);
+    }
+
+    /// One realistic Feature file: feature tags and description, three tagged
+    /// Rules, each with three scenarios (comments, Chinese/English steps, one
+    /// DocString) plus a tagged Scenario Outline with an Examples table.
+    fn realistic_feature_content(module: usize, file: usize, tags: &str) -> String {
+        let mut out = String::new();
+        if !tags.is_empty() {
+            out.push_str(tags);
+            out.push('\n');
+        }
+        out.push_str("@auth @regression\n");
+        out.push_str(&format!(
+            "Feature: 模块 {module} · 服务 {file} 的用户行为\n\n  作为系统用户，我希望跨模块功能按照业务规则运行，\n  保证端到端流程的可靠性与可追溯性。\n"
+        ));
+        for rule in 0..3 {
+            out.push_str(&format!(
+                "\n  @rule{rule} @critical\n  Rule: 规则 {rule} — {module}.{file} 的核心约束\n"
+            ));
+            for scenario in 0..3 {
+                let idx = rule * 10 + scenario;
+                out.push_str(&format!(
+                    "\n    @smoke @scenario{idx}\n    Scenario: 场景 {idx} — 用户完成 {module}-{file}-{idx}\n"
+                ));
+                out.push_str("      # 注释行，模拟真实文档习惯\n");
+                out.push_str("      Given 用户已经登录系统并完成初始化配置\n");
+                out.push_str(&format!("      When 用户触发操作 {idx} 并等待结果返回\n"));
+                out.push_str("      Then 系统应当返回正确结果并记录审计日志\n");
+                if scenario == 0 {
+                    out.push_str("      And 校验以下内容：\n");
+                    out.push_str("        \"\"\"\n");
+                    out.push_str("        { \"key\": \"value\", \"说明\": \"中文文档字符串\" }\n");
+                    out.push_str("        \"\"\"\n");
+                }
+            }
+            out.push_str(&format!(
+                "\n    @outline\n    Scenario Outline: 规则 {rule} 的参数化场景\n"
+            ));
+            out.push_str(
+                "      Given 参数 <param> 已配置\n      When 执行 <action>\n      Then 得到 <expected>\n",
+            );
+            out.push_str("\n    @examples @fast\n    Examples: 参数表\n");
+            out.push_str("      | param | action | expected |\n");
+            out.push_str("      | p1    | run    | ok       |\n");
+            out.push_str("      | p2    | stop   | done     |\n");
+            out.push_str("      | p3    | resume | ok       |\n");
+        }
+        out
+    }
+
+    /// Deterministic 120-tag pool with CJK namespaces, mirroring the
+    /// generator's tag vocabulary for realistic tag-strip pressure.
+    fn realistic_tag_pool() -> Vec<String> {
+        let mut pool = Vec::new();
+        for ns in [
+            "domain",
+            "team",
+            "svc",
+            "env",
+            "release",
+            "owner",
+            "cap",
+            "中文标签",
+        ] {
+            for k in 0..15 {
+                pool.push(format!("@{ns}-{k:03}"));
+            }
+        }
+        while pool.len() < 120 {
+            pool.push(format!("@teshi-tp-TP-{:04}", pool.len()));
+        }
+        pool.truncate(120);
+        pool
+    }
+
+    /// Picks `count` deterministic tags from `pool` for one feature file.
+    fn realistic_tags_for(pool: &[String], seed: usize, count: usize) -> String {
+        (0..count)
+            .map(|j| pool[(seed * 37 + j * 11) % pool.len()].clone())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// End-to-end Explore performance probe on a realistic generated project:
+    /// 304 Feature files — 240 under 4-level nested module directories
+    /// (org/domain/svc/team) plus a 16-level deep branch with four tagged
+    /// files per level — every file carrying 8 pool tags on top of the static
+    /// @auth/@regression header, with rules, outlines, DocStrings, and
+    /// Chinese/English step text, plus 50 seeded replay-run directories so the
+    /// details pane pays its real cold-path cost. Prints load, frame, search,
+    /// and column-navigation timings; the guards only catch catastrophic
+    /// regressions because absolute numbers depend on the host.
+    ///
+    /// This uses eager loading (`from_directory` keeps all 304 features in
+    /// `project.features`) as a deliberate stress ceiling. Production opens a
+    /// directory lazily and holds ~one parsed feature, so the tag-filter frame
+    /// cost below is an upper bound, not the typical cost: the filter cache key
+    /// iterates loaded features, which is ~1 in production. Cold/warm/nav frame
+    /// costs are representative either way because the Feature tree renders the
+    /// same ~304 rows and the other panes act on the selected feature.
+    #[test]
+    fn explore_realistic_project_perf() {
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let pool = realistic_tag_pool();
+        for d in 0..20 {
+            let mut dir = project.path().to_path_buf();
+            for (lvl, prefix) in ["org", "domain", "svc", "team"].into_iter().enumerate() {
+                dir = dir.join(format!("{prefix}-{:02}", (d / 4usize.pow(lvl as u32)) % 4));
+            }
+            dir = dir.join(format!("module-{d:02}"));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..12 {
+                let tags = realistic_tags_for(&pool, d * 12 + f, 8);
+                let content = realistic_feature_content(d, f, &tags);
+                fs::write(dir.join(format!("feature-{f:02}.feature")), content).unwrap();
+            }
+        }
+        // Deep branch: a 16-level spine with four tagged features per level,
+        // stressing tree rendering at depth where flat layouts stay cheap.
+        let mut deep = project.path().join("deep");
+        fs::create_dir_all(&deep).unwrap();
+        for lvl in 0..16 {
+            for f in 0..4 {
+                let tags = realistic_tags_for(&pool, 900 + lvl * 4 + f, 8);
+                let content = realistic_feature_content(99, lvl * 4 + f, &tags);
+                fs::write(deep.join(format!("deep-{lvl:02}-{f:02}.feature")), content).unwrap();
+            }
+            deep = deep.join(format!("layer-{lvl:02}"));
+            fs::create_dir_all(&deep).unwrap();
+        }
+        // Seed replay history: 50 run manifests so details-pane history
+        // enumeration and parsing reflect a project with accumulated runs.
+        let history_root = project.path().join(".teshi/logs/replay-screenshots");
+        for r in 0..50 {
+            let run = history_root.join(format!("run-{r:04}"));
+            fs::create_dir_all(&run).unwrap();
+            fs::write(
+                run.join("run.json"),
+                r#"{"schema_version":2,"started_at":"2026-01-01T00:00:00Z","status":"passed","events":[]}"#,
+            )
+            .unwrap();
+        }
+
+        // Real project load: recursive parse of every generated file.
+        let start = Instant::now();
+        let mut app = App::from_directory(
+            project.path(),
+            crate::config::load_config().unwrap(),
+            true,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        let load = start.elapsed();
+        let feature_total = app.project.features.len();
+        let scenario_total: usize = app
+            .project
+            .features
+            .iter()
+            .map(|feature| feature.scenario_count())
+            .sum();
+        assert_eq!(feature_total, 304);
+        assert!(
+            scenario_total >= 3000,
+            "unexpected scenario count: {scenario_total}"
+        );
+        eprintln!(
+            "realistic-project: {feature_total} files, {scenario_total} scenarios, load took {load:?}"
+        );
+        // Mark 20 features Modified so the tree paints git markers on real
+        // rows while the other panes keep their cold-path history work.
+        app.git_status.available = true;
+        app.git_status.repository_root = Some(project.path().to_path_buf());
+        for i in 0..20 {
+            let idx = i * feature_total / 20;
+            if let Some(path) = app.project.features.get(idx).map(|f| f.file_path.clone()) {
+                let relative = path.strip_prefix(project.path()).unwrap_or(path.as_path());
+                let key = relative.to_string_lossy().replace('\\', "/");
+                app.git_status
+                    .statuses
+                    .insert(key, teshi_core::git::FileGitStatus::Modified);
+            }
+        }
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 50)).unwrap();
+        let feature_count = app.project.features.len();
+
+        // Cold frames: 60 distinct features, first visit of each details key
+        // (fresh scenario-history lookup against the seeded runs).
+        let start = Instant::now();
+        for i in 0..60 {
+            app.explore_selected_feature = i * feature_count / 60;
+            app.explore_selected_scenario = 0;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let cold = start.elapsed();
+        // Warm frames: revisit the same selection; history lookups are cached.
+        let start = Instant::now();
+        for i in 0..60 {
+            app.explore_selected_feature = i * feature_count / 60;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let warm = start.elapsed();
+        // Tag-filter frames: the AND filter stays active while rendering.
+        app.feature_tags.selected = ["@regression".to_string()].into_iter().collect();
+        let start = Instant::now();
+        for i in 0..60 {
+            app.explore_selected_feature = i * feature_count / 60;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let filter = start.elapsed();
+        // Isolate the filtered-tree cache-key cost from the rest of the frame:
+        // resolve the rows alone with the filter still active. Under a filter the
+        // cache key re-hashes effective_scenario_tags for every loaded feature, so
+        // this number scales with eager-loaded features (304 here, ~1 in production).
+        let start = Instant::now();
+        for _ in 0..60 {
+            std::hint::black_box(app.feature_browser_rows());
+        }
+        let rows = start.elapsed();
+        eprintln!(
+            "realistic-rows: filtered feature_browser_rows {:?}",
+            rows / 60
+        );
+        app.feature_tags.selected.clear();
+        // Realistic navigation: MoveDown through the project with full action
+        // handling, which includes selection normalization per keystroke.
+        app.explore_selected_feature = 0;
+        app.explore_selected_scenario = 0;
+        let start = Instant::now();
+        for _ in 0..30 {
+            app.handle_action(Action::MoveDown).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let nav = start.elapsed();
+        eprintln!(
+            "realistic-frames: cold {:?}, warm {:?}, filter {:?}, nav {:?}",
+            cold / 60,
+            warm / 60,
+            filter / 60,
+            nav / 30
+        );
+        // Search phase: live query edits (ASCII + CJK + backspace) rotating
+        // across realistic matching terms so the probe measures real filtered
+        // tree rendering rather than an empty result set.
+        app.feature_browser.searching = true;
+        let search_terms = ["module", "layer", "模块", "feature-00"];
+        let mut non_empty_search_frames = 0usize;
+        let start = Instant::now();
+        for i in 0..40 {
+            match i % 4 {
+                0 => {
+                    while !app.feature_browser.query.text().is_empty() {
+                        app.feature_browser.query.backspace();
+                    }
+                    let term = search_terms[(i / 4) % search_terms.len()];
+                    for ch in term.chars() {
+                        app.feature_browser.query.insert(ch);
+                    }
+                }
+                1 | 2 => app.feature_browser.query.backspace(),
+                _ => app.feature_browser.query.insert('0'),
+            }
+            if !app.feature_browser_rows().is_empty() {
+                non_empty_search_frames += 1;
+            }
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let search = start.elapsed();
+        assert!(
+            non_empty_search_frames >= 20,
+            "search probe should render non-empty matches, got {non_empty_search_frames}/40"
+        );
+        // Column-navigation phase: focus shifts and list jumps across columns.
+        app.feature_browser.searching = false;
+        while !app.feature_browser.query.text().is_empty() {
+            app.feature_browser.query.backspace();
+        }
+        app.explore_selected_feature = 0;
+        app.explore_selected_scenario = 0;
+        let start = Instant::now();
+        for i in 0..40 {
+            match i % 5 {
+                0 => app.explore_focus_next(),
+                1 => app.explore_focus_prev(),
+                2 => app.explore_move_end(),
+                3 => app.explore_move_home(),
+                _ => {
+                    let _ = app.handle_action(Action::PageDown);
+                }
+            }
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let col_nav = start.elapsed();
+        eprintln!(
+            "realistic-interactions: search {:?}, column-nav {:?}",
+            search / 40,
+            col_nav / 40
+        );
+        let frame_budget = Duration::from_millis(250);
+        assert!(
+            cold / 60 < frame_budget,
+            "cold frame regression: {:?}",
+            cold / 60
+        );
+        assert!(
+            warm / 60 < frame_budget,
+            "warm frame regression: {:?}",
+            warm / 60
+        );
+        assert!(filter / 60 < frame_budget, "filter frame regression");
+        assert!(nav / 30 < frame_budget, "navigation frame regression");
+        assert!(
+            search / 40 < frame_budget,
+            "search interaction regression: {:?}",
+            search / 40
+        );
+        assert!(
+            col_nav / 40 < frame_budget,
+            "column navigation regression: {:?}",
+            col_nav / 40
+        );
+    }
+
+    /// Performance probe for the Details pane run history: one Feature with
+    /// 30 scenarios and 30 seeded runs carrying 30 cases each. Measures the
+    /// cold full-history scan (the first selection cost for a scenario) and
+    /// the per-switch render cost while users page through runs.
+    #[test]
+    fn explore_history_and_details_perf() {
+        const RUNS: usize = 30;
+        const CASES: usize = 30;
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let feature_name = "hist.feature";
+        let mut content = String::from("@history\nFeature: history probe\n");
+        for i in 0..CASES {
+            content.push_str(&format!(
+                "  Scenario: 场景 {i}\n    Given a step {i}\n    When it runs\n    Then it passes\n"
+            ));
+        }
+        fs::write(project.path().join(feature_name), content).unwrap();
+        let history_root = project.path().join(".teshi/logs/replay-screenshots");
+        for r in 0..RUNS {
+            let run = history_root.join(format!("run-{r:04}"));
+            fs::create_dir_all(&run).unwrap();
+            let mut events = vec![serde_json::json!({
+                "type": "stderr",
+                "message": format!("replay run {r} started"),
+            })];
+            for c in 0..CASES {
+                let case_id = format!("c{r:04}-{c:04}");
+                let scenario = format!("场景 {}", c % CASES);
+                let failed = r % 5 == 0 && c % 7 == 0;
+                events.push(serde_json::json!({
+                    "type": "start_case",
+                    "case_id": case_id,
+                    "feature": feature_name,
+                    "name": scenario,
+                }));
+                events.push(serde_json::json!({
+                    "type": "start_step",
+                    "case_id": case_id,
+                    "step_id": format!("{case_id}:L1"),
+                    "text": "Given 前置条件已就绪",
+                }));
+                events.push(serde_json::json!({
+                    "type": "end_step",
+                    "case_id": case_id,
+                    "step_id": format!("{case_id}:L1"),
+                    "status": if failed { "failed" } else { "passed" },
+                }));
+                events.push(serde_json::json!({
+                    "type": if failed { "case_failed" } else { "case_passed" },
+                    "case_id": case_id,
+                    "duration_ms": 12 + c * 3,
+                }));
+            }
+            let manifest = serde_json::json!({
+                "schema_version": 2,
+                "id": format!("run-{r:04}"),
+                "started_at": format!("2026-12-0{}T10:00:00Z", (r % 9) + 1),
+                "status": if r % 5 == 0 { "failed" } else { "passed" },
+                "events": events,
+            });
+            fs::write(run.join("run.json"), manifest.to_string()).unwrap();
+        }
+        let mut app = App::from_directory(
+            project.path(),
+            crate::config::load_config().unwrap(),
+            true,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        app.explore_selected_feature = 0;
+        app.explore_selected_scenario = 2;
+        // Cold scan: every run manifest is parsed on the first selection.
+        let start = Instant::now();
+        app.ensure_history_for((0, 2));
+        let load = start.elapsed();
+        assert_eq!(
+            app.explore_history.totals.get(&(0, 2)).copied(),
+            Some(RUNS),
+            "history scan lost matching runs"
+        );
+        app.ensure_explore_detail();
+        // Switch renders: page through runs with the details pane visible.
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 50)).unwrap();
+        let start = Instant::now();
+        for i in 0..30 {
+            app.explore_run_switch(if i % 2 == 0 { 1 } else { -1 });
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let switch = start.elapsed();
+        eprintln!(
+            "history-perf: {RUNS} runs, load {load:?}, switch-render avg {:?}",
+            switch / 30
+        );
+        let frame_budget = Duration::from_millis(250);
+        assert!(load < frame_budget, "history scan regression: {load:?}");
+        assert!(
+            switch / 30 < frame_budget,
+            "history switch render regression: {:?}",
+            switch / 30
+        );
+    }
+
+    /// Performance probe for Explore with a dirty Git working tree. Phase A
+    /// renders 40 frames over a lazy catalog of 300 files whose rows carry
+    /// mixed Modified/Untracked/Deleted markers. Phase B renders the mapped
+    /// diff view of a Feature whose working copy deleted 100 scenarios plus
+    /// the HEAD-only deleted-Feature row.
+    #[test]
+    fn explore_git_dirty_and_deleted_perf() {
+        let root = tempdir().unwrap();
+        let loaded = root.path().join("loaded.feature");
+        let source = "Feature: Loaded\n  Scenario: S\n    Given a step\n";
+        fs::write(&loaded, source).unwrap();
+        let mut paths = vec![loaded.clone()];
+        for i in 0..300 {
+            let dir = root.path().join(format!("module-{:02}", i % 12));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("dirty-{i:03}.feature"));
+            fs::write(&path, "Feature: Dirty\n  Scenario: S\n    Given a step\n").unwrap();
+            paths.push(path);
+        }
+        let mut app = App::from_args().expect("app init");
+        app.active_tab = crate::app::MainTab::Explore;
+        app.explore_focus = crate::app::ColumnFocus::Feature;
+        app.project.root_dir = root.path().to_path_buf();
+        app.project.features = vec![teshi_core::gherkin::parse_feature(source, loaded.clone())];
+        let mut lazy = crate::lazy_features::LazyFeatures::new(root.path().to_path_buf(), true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lazy.ready {
+            assert!(Instant::now() < deadline, "catalog scan stalled");
+            lazy.poll_catalog();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        lazy.selected = Some(loaded);
+        app.lazy_features = Some(lazy);
+        let mut statuses = HashMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            let relative = path.strip_prefix(root.path()).unwrap();
+            let key = relative.to_string_lossy().replace('\\', "/");
+            let status = match i % 3 {
+                0 => teshi_core::git::FileGitStatus::Modified,
+                1 => teshi_core::git::FileGitStatus::Untracked,
+                _ => teshi_core::git::FileGitStatus::Deleted,
+            };
+            statuses.insert(key, status);
+        }
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            repository_root: Some(root.path().to_path_buf()),
+            statuses,
+            ..Default::default()
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 50)).unwrap();
+        let start = Instant::now();
+        for _ in 0..40 {
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let tree = start.elapsed();
+
+        // Mapped diff view: the working copy deleted 100 of 120 scenarios.
+        let old_full = format!(
+            "@dirty\nFeature: dirty diff\n{}",
+            (0..120)
+                .map(|i| format!("  Scenario: 场景 {i:03}\n    Given a step {i}\n"))
+                .collect::<String>()
+        );
+        let new_full = format!(
+            "@dirty\nFeature: dirty diff\n{}",
+            (100..120)
+                .map(|i| format!("  Scenario: 场景 {i:03}\n    Given a step {i}\n"))
+                .collect::<String>()
+        );
+        let changed = root.path().join("changed.feature");
+        fs::write(&changed, &new_full).unwrap();
+        let diff = teshi_core::git::GitFileDiff::from_contents(
+            Some(old_full.as_str()),
+            Some(new_full.as_str()),
+        );
+        let view = teshi_core::git::map_feature_git_diff(
+            changed.clone(),
+            teshi_core::git::FileGitStatus::Modified,
+            diff,
+        );
+        app.project.features = vec![teshi_core::gherkin::parse_feature(
+            &new_full,
+            changed.clone(),
+        )];
+        app.git_status.current = vec![view];
+        app.git_status.statuses.insert(
+            "changed.feature".to_string(),
+            teshi_core::git::FileGitStatus::Modified,
+        );
+        app.explore_selected_feature = 0;
+        app.explore_selected_scenario = 0;
+        let start = Instant::now();
+        for _ in 0..30 {
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let diff_frames = start.elapsed();
+        // Deleted Feature row: HEAD-only file with no working-tree copy.
+        app.git_status.deleted = vec![teshi_core::git::FeatureGitView {
+            path: root.path().join("gone.feature"),
+            file_status: teshi_core::git::FileGitStatus::Deleted,
+            diff: None,
+            scenarios: Vec::new(),
+            background: None,
+            feature_diff_lines: Vec::new(),
+        }];
+        app.explore_set_deleted_feature(0);
+        let start = Instant::now();
+        for _ in 0..15 {
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        let deleted_frames = start.elapsed();
+        let diff_avg = (diff_frames + deleted_frames) / 45;
+        eprintln!(
+            "git-dirty-perf: dirty-tree avg {:?}, diff-deleted avg {diff_avg:?}",
+            tree / 40
+        );
+        let frame_budget = Duration::from_millis(250);
+        assert!(tree / 40 < frame_budget, "dirty tree frame regression");
+        assert!(
+            diff_avg < frame_budget,
+            "git diff frame regression: {diff_avg:?}"
+        );
+    }
+
+    /// Performance probe for Explore edit mode: a 500-scenario Feature with
+    /// edit mode toggled on and off, each toggle followed by a full frame.
+    /// Entering edit mode rebuilds the editor focus and step context for the
+    /// selected scenario, the cost users pay every time they start editing.
+    #[test]
+    fn explore_edit_mode_perf() {
+        const SCENARIOS: usize = 500;
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let mut content = String::from("@edit\nFeature: edit stress\n");
+        for i in 0..SCENARIOS {
+            content.push_str(&format!(
+                "  Scenario: 场景 {i:03}\n    Given a step {i}\n    When it runs\n    Then it passes\n"
+            ));
+        }
+        fs::write(project.path().join("edit.feature"), content).unwrap();
+        let mut app = App::from_directory(
+            project.path(),
+            crate::config::load_config().unwrap(),
+            true,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        app.explore_selected_feature = 0;
+        app.explore_selected_scenario = 100;
+        app.explore_selected_step = 0;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 50)).unwrap();
+        const CYCLES: usize = 30;
+        let mut toggles = Duration::ZERO;
+        let mut edit_frames = Duration::ZERO;
+        let mut explore_frames = Duration::ZERO;
+        for _ in 0..CYCLES {
+            let start = Instant::now();
+            app.explore_enter_edit();
+            toggles += start.elapsed();
+            let start = Instant::now();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            edit_frames += start.elapsed();
+            let start = Instant::now();
+            app.explore_exit_edit();
+            toggles += start.elapsed();
+            let start = Instant::now();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            explore_frames += start.elapsed();
+        }
+        let avg = (toggles + edit_frames + explore_frames) / (CYCLES as u32 * 2);
+        eprintln!(
+            "edit-mode-perf: avg {avg:?} per toggle+frame (toggles {:?}, edit frames {:?}, explore frames {:?} each)",
+            toggles / (CYCLES as u32 * 2),
+            edit_frames / (CYCLES as u32),
+            explore_frames / (CYCLES as u32),
+        );
+        let budget = Duration::from_millis(250);
+        assert!(avg < budget, "edit mode toggle regression: {avg:?}");
     }
 
     #[test]

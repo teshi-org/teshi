@@ -14,7 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use teshi_core::authoring::TESHI_TP_TAG_PREFIX;
-use teshi_core::gherkin::BddFeature;
+use teshi_core::gherkin::{BddFeature, BddScenario};
 
 use crate::app::{App, ColumnFocus, MainTab};
 use crate::theme;
@@ -113,6 +113,27 @@ fn tags_have_all(tags: &[String], selected: &BTreeSet<String>) -> bool {
     selected
         .iter()
         .all(|wanted| tags.iter().any(|tag| tag == wanted))
+}
+
+/// Whether one scenario's effective tags (Feature + Rule + Scenario + Examples)
+/// cover every selected tag, checked by reference. This mirrors
+/// [`tags_have_all`] on the union built by [`effective_scenario_tags`] without
+/// cloning any tag lists, which matters on the per-frame Explore filter path.
+fn scenario_matches_filter(
+    feature_tags: &[String],
+    rule_tags: Option<&Vec<String>>,
+    scenario: &BddScenario,
+    selected: &BTreeSet<String>,
+) -> bool {
+    selected.iter().all(|wanted| {
+        feature_tags.iter().any(|tag| tag == wanted)
+            || rule_tags.is_some_and(|tags| tags.iter().any(|tag| tag == wanted))
+            || scenario.tags.iter().any(|tag| tag == wanted)
+            || scenario
+                .examples
+                .iter()
+                .any(|table| table.tags.iter().any(|tag| tag == wanted))
+    })
 }
 
 fn parse_file_tags(path: &Path) -> TagResult {
@@ -494,9 +515,23 @@ impl App {
             .iter()
             .find(|feature| feature.file_path == path)
         {
-            return effective_scenario_tags(feature)
-                .iter()
-                .any(|tags| tags_have_all(tags, &self.feature_tags.selected));
+            // Borrow-based scan: the first scenario whose effective tags cover
+            // every selected tag wins, without cloning per-scenario tag lists.
+            for rule in &feature.rules {
+                for scenario in &rule.scenarios {
+                    if scenario_matches_filter(
+                        &feature.tags,
+                        Some(&rule.tags),
+                        scenario,
+                        &self.feature_tags.selected,
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            return feature.scenarios.iter().any(|scenario| {
+                scenario_matches_filter(&feature.tags, None, scenario, &self.feature_tags.selected)
+            });
         }
         self.feature_tags
             .index
@@ -525,12 +560,31 @@ impl App {
         };
         let current_count = feature.scenario_count();
         if self.filter_active() {
-            let tags = effective_scenario_tags(feature);
-            return (0..current_count)
-                .filter(|&index| {
-                    tags.get(index)
-                        .is_some_and(|tags| tags_have_all(tags, &self.feature_tags.selected))
+            // Borrow-based filter: walk scenarios with their Rule context and
+            // stable-sort by line number, matching the ordering
+            // `effective_scenario_tags` produces, without cloning tag lists.
+            let mut tagged: Vec<(usize, &BddScenario, Option<&Vec<String>>)> = Vec::new();
+            for rule in &feature.rules {
+                for scenario in &rule.scenarios {
+                    tagged.push((scenario.line_number, scenario, Some(&rule.tags)));
+                }
+            }
+            for scenario in &feature.scenarios {
+                tagged.push((scenario.line_number, scenario, None));
+            }
+            tagged.sort_by_key(|(line, _, _)| *line);
+            return tagged
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, scenario, rule_tags))| {
+                    scenario_matches_filter(
+                        &feature.tags,
+                        *rule_tags,
+                        scenario,
+                        &self.feature_tags.selected,
+                    )
                 })
+                .map(|(index, _)| index)
                 .collect();
         }
         let deleted_count = self
@@ -889,5 +943,161 @@ Feature: Auth
             .map(|s| s.to_string())
             .collect();
         assert!(!effective.iter().any(|tags| tags_have_all(tags, &mixed)));
+    }
+
+    /// Performance probe for the Explore tag-AND filter on a large Feature.
+    /// Compares the borrow-based visible-index walk against the allocation
+    /// path it replaced (`effective_scenario_tags` clone + `tags_have_all`),
+    /// both of which run per frame while the filter is active.
+    #[test]
+    fn explore_tag_filter_perf_large_feature() {
+        let mut content = String::from("@file\nFeature: Big\n");
+        for i in 0..500 {
+            content.push_str(&format!(
+                "  @tag{}\n  Scenario: Scenario {i:03} with a deliberately long name\n    Given a step for {i}\n",
+                i % 5
+            ));
+        }
+        let mut app = App::from_args().expect("app init");
+        app.project.features = vec![teshi_core::gherkin::parse_feature(
+            &content,
+            "big.feature".into(),
+        )];
+        app.feature_tags.selected = ["@file".to_string(), "@tag1".to_string()]
+            .into_iter()
+            .collect();
+        assert!(app.filter_active());
+
+        const CALLS: u32 = 300;
+        let start = std::time::Instant::now();
+        let mut matches = 0;
+        for _ in 0..CALLS {
+            matches += app.explore_visible_scenario_indices().len();
+        }
+        let borrow_based = start.elapsed() / CALLS;
+        eprintln!(
+            "tag-filter borrow-based: avg {borrow_based:?} per call ({matches} total matches)"
+        );
+
+        let feature = &app.project.features[0];
+        let start = std::time::Instant::now();
+        let mut old_matches = 0;
+        for _ in 0..CALLS {
+            let tags = effective_scenario_tags(feature);
+            old_matches += tags
+                .iter()
+                .filter(|tags| tags_have_all(tags, &app.feature_tags.selected))
+                .count();
+        }
+        let clone_based = start.elapsed() / CALLS;
+        eprintln!("tag-filter clone-based baseline: avg {clone_based:?} per call");
+        assert_eq!(matches, old_matches);
+        assert!(
+            borrow_based < clone_based,
+            "borrow-based filter should beat the clone path: {borrow_based:?} vs {clone_based:?}"
+        );
+    }
+
+    /// Performance probe for the lazy tag index on a tag-heavy project: 300
+    /// feature files spread over 12 modules, each carrying 10–12 Feature-level
+    /// tags drawn from a 200-tag pool that includes CJK namespaces. Measures
+    /// the full background index build (the first frame cost users pay while
+    /// the tag strip fills in) and the per-file AND filter the Features pane
+    /// runs over every catalog row once chips are selected.
+    #[test]
+    fn explore_tag_index_and_multi_filter_perf() {
+        const FILES: usize = 300;
+        const POOL: usize = 200;
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = Vec::new();
+        for ns in [
+            "domain",
+            "team",
+            "svc",
+            "env",
+            "release",
+            "owner",
+            "cap",
+            "中文标签",
+        ] {
+            for k in 0..25 {
+                pool.push(format!("@{ns}-{k:03}"));
+            }
+        }
+        while pool.len() < POOL {
+            pool.push(format!("@teshi-tp-{:04}", pool.len()));
+        }
+        pool.truncate(POOL);
+
+        let mut paths = Vec::new();
+        for i in 0..FILES {
+            let dir = root.path().join(format!("module-{:02}", i % 12));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("tagged-{i:03}.feature"));
+            let mut content = String::new();
+            let mut tags = Vec::new();
+            for j in 0..(10 + i % 3) {
+                tags.push(pool[(i * 37 + j * 11) % POOL].clone());
+            }
+            content.push_str(&tags.join(" "));
+            content.push_str("\nFeature: tagged service\n");
+            for s in 0..5 {
+                content.push_str(&format!(
+                    "  Scenario: scenario {s} with a deliberately long name\n    Given a step\n"
+                ));
+            }
+            std::fs::write(&path, content).unwrap();
+            paths.push(path);
+        }
+
+        let mut app = App::from_args().expect("app init");
+        app.project.root_dir = root.path().to_path_buf();
+        let index = &mut app.feature_tags.index;
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(15);
+        loop {
+            index.poll_paths(None, || paths.iter().map(PathBuf::as_path));
+            if index.is_complete() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tag index build stalled before completion"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let build = start.elapsed();
+        let unique = index.all_tags().len();
+        assert_eq!(unique, POOL, "pool counts lost tags during the build");
+
+        // Multi-tag AND filter across every file: what the pane pays per
+        // frame while chips are selected, once per catalog row.
+        // File 0 draws pool indices 0, 11, 22, 33, …, 99, so these three
+        // tags are guaranteed to co-occur and the AND filter has real work.
+        let selected: BTreeSet<String> = ["@domain-000", "@team-008", "@svc-005"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        const ROUNDS: u32 = 100;
+        let fstart = std::time::Instant::now();
+        let mut matches = 0;
+        for _ in 0..ROUNDS {
+            for path in &paths {
+                matches += index.file_matches(path, &selected) as usize;
+            }
+        }
+        let filter_avg = fstart.elapsed() / (ROUNDS * FILES as u32);
+        eprintln!(
+            "tag-index-perf: {FILES} files, {unique} tags, build took {build:?}, multi-filter avg {filter_avg:?}"
+        );
+        assert!(
+            build < std::time::Duration::from_secs(10),
+            "tag index build regressed: {build:?}"
+        );
+        assert!(matches > 0, "selected tags never match any file");
+        assert!(
+            filter_avg < std::time::Duration::from_micros(500),
+            "multi-tag filter regressed: {filter_avg:?} per file"
+        );
     }
 }
