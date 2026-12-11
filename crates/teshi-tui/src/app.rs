@@ -6762,6 +6762,7 @@ impl App {
         self.ai_sidebar_cursor = None;
         self.ai_sidebar_searching = false;
         self.agent_mut().backend_selected = true;
+        self.agent_mut().unseen_completion = false;
         // Focusing prepares a connection, not a turn. It must never reset an
         // active response or send an empty prompt, including on repeated clicks.
         if self.agent().backend.is_connected() {
@@ -28730,6 +28731,34 @@ mod tests {
         assert!(
             !app.agents[0].unseen_completion,
             "a queued follow-up must not keep the green dot while running"
+        );
+    }
+
+    #[test]
+    fn focusing_ai_input_clears_unseen_completion() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agents[0] = AgentThread::new_with_backend(
+            0,
+            "First",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        app.agents.push(AgentThread::new_with_backend(
+            1,
+            "Second",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.agents[0].unseen_completion = true;
+        app.agents[1].unseen_completion = true;
+        app.selected_agent = 0;
+
+        app.focus_ai_input();
+        assert!(
+            !app.agents[0].unseen_completion,
+            "focusing the input box should clear the active conversation's completion mark"
+        );
+        assert!(
+            app.agents[1].unseen_completion,
+            "other conversations keep their completion marks"
         );
     }
 
