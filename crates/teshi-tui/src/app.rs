@@ -6756,6 +6756,11 @@ impl App {
     }
 
     fn focus_ai_input(&mut self) {
+        self.agent_mut().unseen_completion = false;
+        self.focus_ai_input_preserving_unseen();
+    }
+
+    fn focus_ai_input_preserving_unseen(&mut self) {
         self.ai_input_focused = true;
         self.ai_composer_button_focused = false;
         self.ai_sidebar_focused = false;
@@ -7667,7 +7672,7 @@ impl App {
         self.ai_sidebar_follow_selection = true;
         self.save_sidebar_workspace(false);
         if self.ai_input_focused {
-            self.focus_ai_input();
+            self.focus_ai_input_preserving_unseen();
         }
         let remaining = self
             .agents
@@ -18387,7 +18392,7 @@ impl App {
                     self.save_sidebar_workspace(false);
                     self.status = crate::i18n::fill(crate::i18n::t("status.switched_to"), &[("arg0", &crate::i18n::arg(&self.agent().title))]);
                     if self.ai_input_focused {
-                        self.focus_ai_input();
+                        self.focus_ai_input_preserving_unseen();
                     } else if self.ai_sidebar_visible {
                         self.ai_sidebar_focused = true;
                     }
@@ -20959,6 +20964,13 @@ impl App {
         if chat_context && self.chat_selection.is_some() {
             return true;
         }
+        if self.active_tab == MainTab::Requirements {
+            return if self.authoring_ui.is_previewing() {
+                !self.authoring_ui.preview_selected_text().is_empty()
+            } else {
+                self.authoring_ui.source_selected_text().is_some()
+            };
+        }
         self.selection_anchor.is_some() && self.selection_end.is_some()
     }
 
@@ -21078,6 +21090,43 @@ impl App {
                 ),
             );
             self.clear_chat_selection();
+            return Ok(());
+        }
+        if self.active_tab == MainTab::Requirements {
+            let text = if self.authoring_ui.is_previewing() {
+                let text = self.authoring_ui.preview_selected_text();
+                (!text.is_empty()).then_some(text)
+            } else {
+                self.authoring_ui.source_selected_text()
+            };
+            let Some(text) = text else {
+                self.status = crate::i18n::t("status.no_selection_to_copy").to_string();
+                self.set_status_message(self.status.clone());
+                return Ok(());
+            };
+            self.clipboard = Some(text.clone());
+            if self.authoring_ui.is_previewing() {
+                self.authoring_ui.clear_preview_selection();
+            } else if matches!(
+                self.authoring_ui.editor_mode,
+                crate::authoring_tab::RequirementsEditorMode::VisualChar
+                    | crate::authoring_tab::RequirementsEditorMode::VisualLine
+            ) {
+                self.authoring_ui.exit_visual_mode();
+            } else {
+                self.authoring_ui.selection_anchor = None;
+                self.authoring_ui.selection_end = None;
+            }
+            let write = self.try_copy_to_clipboard(&text);
+            if write.ok() {
+                self.set_copy_status(
+                    write,
+                    crate::i18n::fill(
+                        crate::i18n::t("status.copied_character_s"),
+                        &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+                    ),
+                );
+            }
             return Ok(());
         }
         let text = self.selection_text();
@@ -21544,9 +21593,18 @@ impl App {
             let pane = ui.pane_areas.iter().position(|area| area.contains(pos));
             if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
                 ui.selection_dragging = false;
+                ui.preview_selection_dragging = false;
                 if ui.scrollbar_grab.take().is_some() {
                     return Ok(());
                 }
+            }
+            if matches!(kind, MouseEventKind::Up(MouseButton::Right))
+                && pane == Some(1)
+                && ((ui.is_previewing() && !ui.preview_selected_text().is_empty())
+                    || (!ui.is_previewing() && ui.source_selected_text().is_some()))
+            {
+                self.handle_action(Action::CopySelection)?;
+                return Ok(());
             }
             if matches!(kind, MouseEventKind::Drag(MouseButton::Left))
                 && let Some((pane, axis, grab)) = ui.scrollbar_grab
@@ -21557,8 +21615,31 @@ impl App {
                 ui.set_pane_scroll(pane, axis, value);
                 return Ok(());
             }
+            if ui.preview_selection_dragging
+                && matches!(kind, MouseEventKind::Drag(MouseButton::Left))
+            {
+                let inner = ui.pane_areas[1].inner(ratatui::layout::Margin {
+                    horizontal: 1,
+                    vertical: 1,
+                });
+                if inner.width > 0 && inner.height > 0 {
+                    let clamped_x = pos.x.clamp(inner.x, inner.x + inner.width - 1);
+                    let clamped_y = pos.y.clamp(inner.y, inner.y + inner.height - 1);
+                    if let Some((row, col)) = ui.preview_position_at(
+                        (clamped_x - inner.x) as usize,
+                        (clamped_y - inner.y) as usize,
+                        true,
+                    ) {
+                        ui.preview_selection_end = Some((row, col));
+                    }
+                }
+                return Ok(());
+            }
             if let Some(pane) = pane {
                 if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+                    if pane != 1 {
+                        ui.clear_preview_selection();
+                    }
                     for axis in [0, 1] {
                         let Some(bar) = ui.pane_bars[pane][axis] else {
                             continue;
@@ -21646,6 +21727,28 @@ impl App {
                         let index = ui.linked_scroll + pos.y.saturating_sub(inner.y) as usize;
                         if inner.contains(pos) && index < ui.filtered_linked_test_points().len() {
                             ui.selected_linked_index = index;
+                        }
+                    }
+                }
+                if pane == 1
+                    && ui.is_previewing()
+                    && matches!(kind, MouseEventKind::Down(MouseButton::Left))
+                {
+                    let inner = ui.pane_areas[1].inner(ratatui::layout::Margin {
+                        horizontal: 1,
+                        vertical: 1,
+                    });
+                    if inner.contains(pos) {
+                        if let Some((row, col)) = ui.preview_position_at(
+                            (pos.x - inner.x) as usize,
+                            (pos.y - inner.y) as usize,
+                            false,
+                        ) {
+                            ui.preview_selection_anchor = Some((row, col));
+                            ui.preview_selection_end = Some((row, col));
+                            ui.preview_selection_dragging = true;
+                        } else {
+                            ui.clear_preview_selection();
                         }
                     }
                 }
@@ -28740,6 +28843,34 @@ mod tests {
     }
 
     #[test]
+    fn focusing_ai_input_clears_unseen_completion() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agents[0] = AgentThread::new_with_backend(
+            0,
+            "First",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        app.agents.push(AgentThread::new_with_backend(
+            1,
+            "Second",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.agents[0].unseen_completion = true;
+        app.agents[1].unseen_completion = true;
+        app.selected_agent = 0;
+
+        app.focus_ai_input();
+        assert!(
+            !app.agents[0].unseen_completion,
+            "focusing the input box should clear the active conversation's completion mark"
+        );
+        assert!(
+            app.agents[1].unseen_completion,
+            "other conversations keep their completion marks"
+        );
+    }
+
+    #[test]
     fn esc_withdraws_a_queued_message_before_interrupting() {
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0] = AgentThread::new_with_backend(
@@ -34864,6 +34995,154 @@ mod tests {
         ));
         assert!(app.authoring_ui.selected_document_id.is_none());
         assert!(project.path().join("testpoints/testpoints.json").exists());
+    }
+
+    #[test]
+    fn test_requirements_preview_mouse_selection_and_copy() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.enter_preview();
+        render_rows(&mut app, 120);
+        let inner = app.authoring_ui.pane_areas[1].inner(ratatui::layout::Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+        assert!(app.authoring_ui.is_previewing());
+        assert!(!app.authoring_ui.preview().lines.is_empty());
+
+        // Stale editor selection from another tab must not make Requirements report copyable.
+        app.selection_anchor = Some((0, 0));
+        app.selection_end = Some((0, 3));
+        assert!(!app.has_copyable_selection());
+
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.authoring_ui.preview_selection_dragging);
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x + 5,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 5,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.authoring_ui.preview_selection_dragging);
+        assert!(app.has_copyable_selection());
+
+        let selected = app.authoring_ui.preview_selected_text();
+        assert!(
+            !selected.is_empty(),
+            "preview mouse drag should select text"
+        );
+
+        app.handle_action(Action::CopySelection).unwrap();
+        assert_eq!(app.clipboard.as_deref(), Some(selected.as_str()));
+        assert!(app.authoring_ui.preview_selection_anchor.is_none());
+        assert!(app.authoring_ui.preview_selection_end.is_none());
+        assert!(!app.has_copyable_selection());
+    }
+
+    #[test]
+    fn test_requirements_preview_drag_into_adjacent_pane_clamps_selection() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.enter_preview();
+        render_rows(&mut app, 120);
+        let inner = app.authoring_ui.pane_areas[1].inner(ratatui::layout::Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+        let left_pane = app.authoring_ui.pane_areas[0];
+        let bottom_pane = app.authoring_ui.pane_areas[2];
+        assert!(left_pane.width > 0 && left_pane.height > 0);
+        assert!(bottom_pane.width > 0 && bottom_pane.height > 0);
+
+        // Drag from preview into the adjacent left pane (pane 0); selection end must still update.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 5,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.authoring_ui.preview_selection_dragging);
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            left_pane.x + 1,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            left_pane.x + 1,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.authoring_ui.preview_selected_text().is_empty(),
+            "dragging from preview into left pane should keep updating selection"
+        );
+
+        // Drag from preview down into the adjacent linked pane (pane 2).
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x + 5,
+            bottom_pane.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 5,
+            bottom_pane.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.authoring_ui.preview_selected_text().is_empty(),
+            "dragging from preview into bottom pane should keep updating selection"
+        );
+    }
+
+    #[test]
+    fn test_requirements_visual_copy_exits_visual_mode() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.enter_edit_view();
+        app.authoring_ui.cursor_row = 0;
+        app.authoring_ui.cursor_col = 0;
+        app.authoring_ui.enter_visual_line();
+        assert!(app.has_copyable_selection());
+
+        app.handle_action(Action::CopySelection).unwrap();
+        assert!(app.clipboard.is_some());
+        assert_eq!(
+            app.authoring_ui.editor_mode,
+            crate::authoring_tab::RequirementsEditorMode::Browse
+        );
+        assert!(app.authoring_ui.selection_anchor.is_none());
+        assert!(app.authoring_ui.selection_end.is_none());
+        assert!(!app.has_copyable_selection());
     }
 
     #[test]
