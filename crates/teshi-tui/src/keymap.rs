@@ -1122,7 +1122,7 @@ impl Action {
         if context.quit_pending_confirm {
             return match (event.code, event.modifiers) {
                 (KeyCode::Char('y' | 'Y'), _) => Some(Self::DeleteConfirm),
-                (KeyCode::Enter, _) => Some(Self::Quit),
+                (KeyCode::Enter, _) => Some(Self::OverlayConfirm),
                 (KeyCode::Char('n'), KeyModifiers::NONE)
                 | (KeyCode::Char('N'), KeyModifiers::SHIFT)
                 | (KeyCode::Esc, _) => Some(Self::ClearInputState),
@@ -3130,7 +3130,7 @@ mod tests {
                     ..context
                 }
             ),
-            Some(Action::Quit),
+            Some(Action::OverlayConfirm),
             "the quit panel keeps input over the prompt"
         );
     }

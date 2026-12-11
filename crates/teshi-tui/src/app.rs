@@ -15094,11 +15094,11 @@ impl App {
         // Quit confirmation panel intercept (highest priority after prompts)
         if self.quit_pending_confirm {
             return match action {
-                Action::DeleteConfirm => {
+                Action::DeleteConfirm | Action::Quit => {
                     self.should_quit = true;
                     Ok(())
                 }
-                Action::Quit => {
+                Action::OverlayConfirm => {
                     if self.quit_panel_selection == 0 {
                         self.should_quit = true;
                     } else {
@@ -28537,7 +28537,7 @@ mod tests {
         );
 
         // Enter while Cancel is selected dismisses without exiting.
-        app.handle_action(Action::Quit).unwrap();
+        app.handle_action(Action::OverlayConfirm).unwrap();
         assert!(!app.quit_pending_confirm);
         assert!(!app.should_quit);
 
@@ -28551,6 +28551,13 @@ mod tests {
         app.handle_action(Action::RequestQuit).unwrap();
         app.handle_action(Action::MoveLeft).unwrap();
         assert_eq!(app.quit_panel_selection, 0);
+        app.handle_action(Action::OverlayConfirm).unwrap();
+        assert!(app.should_quit);
+
+        // Ctrl+Q (Action::Quit) exits immediately even when Cancel is selected.
+        let (mut app, _project, _store) = slash_test_app();
+        app.handle_action(Action::RequestQuit).unwrap();
+        assert_eq!(app.quit_panel_selection, 1);
         app.handle_action(Action::Quit).unwrap();
         assert!(app.should_quit);
     }
