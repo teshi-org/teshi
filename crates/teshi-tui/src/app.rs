@@ -14941,6 +14941,7 @@ impl App {
         ) {
             self.clear_ai_sidebar_hover();
         }
+        let had_pending_char = self.pending_char.is_some();
         if !matches!(action, Action::PendingChar(_)) {
             self.pending_char = None;
         }
@@ -18256,23 +18257,31 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::ClearInputState => {
+                let mut dismissed = had_pending_char
+                    || self.selection_anchor.is_some()
+                    || self.selection_end.is_some()
+                    || self.chat_selection.is_some()
+                    || self.scenario_dropdown_open;
                 self.selection_anchor = None;
                 self.selection_end = None;
                 self.clear_chat_selection();
                 self.scenario_dropdown_open = false;
                 if self.change_summary_visible {
                     self.change_summary_visible = false;
+                    dismissed = true;
                 } else if self.active_tab == MainTab::MindMap
                     && self.mindmap_focus == MindMapFocus::AiPanel
                 {
                     self.mindmap_focus = MindMapFocus::Main;
                     self.status = crate::i18n::t("status.focus_returned_to_tree").to_string();
+                    dismissed = true;
                 } else if self.active_tab == MainTab::MindMap
                     && self.mindmap_ai_panel_visible
                     && self.mindmap_focus == MindMapFocus::Main
                 {
                     self.mindmap_ai_panel_visible = false;
                     self.status = crate::i18n::t("status.ai_preview_panel_closed").to_string();
+                    dismissed = true;
                 } else if self.active_tab == MainTab::Ai {
                     // If AI is streaming, cancel the LLM request
                     if self.agent().status == AiStatus::Waiting
@@ -18294,24 +18303,35 @@ impl App {
                     self.agent_mut().status = AiStatus::Idle;
                     self.slash_suggestion_active = false;
                     self.slash_suggestion_selection = 0;
+                    dismissed = true;
                 } else {
                     if self.step_input_active || self.step_keyword_picker.is_some() {
                         self.clear_step_input_state();
                         self.clear_step_keyword_picker();
                         self.status = crate::i18n::t("status.input_state_cleared").to_string();
+                        dismissed = true;
                     } else if self.active_tab == MainTab::Explore && self.explore_edit_mode {
                         self.explore_exit_edit();
+                        dismissed = true;
                     } else if self.active_tab == MainTab::Explore
                         && self.explore_focus == ColumnFocus::Details
                     {
                         // Leave the fourth pane; narrow terminals then paint
                         // Scenarios again, and wide ones keep the same target.
                         self.explore_focus = ColumnFocus::Scenario;
-                    } else if self.view_stage != ViewStage::TreeOnly {
+                        dismissed = true;
+                    } else if self.active_tab == MainTab::MindMap
+                        && self.view_stage != ViewStage::TreeOnly
+                    {
                         self.stage_back();
+                        dismissed = true;
                     }
                 }
-                self.quit_pending_confirm = false;
+                if !dismissed {
+                    self.request_quit_confirmation();
+                } else {
+                    self.quit_pending_confirm = false;
+                }
             }
             // Agent panel actions are handled in the intercept above — unreachable here.
             Action::AgentPanelUp
@@ -18463,8 +18483,8 @@ impl App {
         Ok(())
     }
 
-    /// Open the quit confirmation without quitting: Esc on an idle chat asks to
-    /// leave, matching the host agent's Esc ladder.
+    /// Open the quit confirmation without quitting, defaulting focus to Cancel
+    /// (`[No]` / `[否]`) so an accidental Enter after Esc does not exit.
     fn request_quit_confirmation(&mut self) {
         if self
             .authoring_ui
@@ -18476,7 +18496,7 @@ impl App {
         }
         self.ai_interrupt_confirm = false;
         self.quit_pending_confirm = true;
-        self.quit_panel_selection = 0;
+        self.quit_panel_selection = 1;
     }
 
     /// Asks this process to exit because an installation update is waiting.
@@ -28511,16 +28531,73 @@ mod tests {
         app.handle_action(Action::RequestQuit).unwrap();
         assert!(app.quit_pending_confirm);
         assert!(!app.should_quit, "asking must not exit on its own");
-        assert_eq!(app.quit_panel_selection, 0);
+        assert_eq!(
+            app.quit_panel_selection, 1,
+            "quit confirmation defaults to Cancel"
+        );
 
-        // Esc again keeps the session; Enter executes the focused button.
+        // Enter while Cancel is selected dismisses without exiting.
+        app.handle_action(Action::Quit).unwrap();
+        assert!(!app.quit_pending_confirm);
+        assert!(!app.should_quit);
+
+        // Esc again keeps the session.
+        app.handle_action(Action::RequestQuit).unwrap();
         app.handle_action(Action::ClearInputState).unwrap();
         assert!(!app.quit_pending_confirm);
         assert!(!app.should_quit);
 
+        // Selecting Yes and pressing Enter exits.
         app.handle_action(Action::RequestQuit).unwrap();
+        app.handle_action(Action::MoveLeft).unwrap();
+        assert_eq!(app.quit_panel_selection, 0);
         app.handle_action(Action::Quit).unwrap();
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn esc_opens_quit_confirmation_globally_when_nothing_to_dismiss() {
+        // Explore: Details steps back to Scenario first; idle browse asks to quit.
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.explore_edit_mode = false;
+        app.explore_focus = ColumnFocus::Details;
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+        assert!(!app.quit_pending_confirm);
+
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert!(app.quit_pending_confirm);
+        assert_eq!(app.quit_panel_selection, 1);
+
+        // Pending operator (`d`) is cancelled by Esc without opening quit confirm.
+        app.quit_pending_confirm = false;
+        app.pending_char = Some('d');
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert!(app.pending_char.is_none());
+        assert!(!app.quit_pending_confirm);
+
+        // MindMap: TreeAndEditor stages back first; TreeOnly asks to quit.
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_focus = MindMapFocus::Main;
+        app.mindmap_ai_panel_visible = false;
+        app.view_stage = ViewStage::TreeAndEditor;
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert_eq!(app.view_stage, ViewStage::TreeOnly);
+        assert!(!app.quit_pending_confirm);
+
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert!(app.quit_pending_confirm);
+        assert_eq!(app.quit_panel_selection, 1);
+
+        // Requirements & TestPoints idle views ask to quit with Cancel selected.
+        for tab in [MainTab::Requirements, MainTab::TestPoints] {
+            app.quit_pending_confirm = false;
+            app.active_tab = tab;
+            app.handle_action(Action::ClearInputState).unwrap();
+            assert!(app.quit_pending_confirm, "{tab:?} must open quit confirm");
+            assert_eq!(app.quit_panel_selection, 1);
+        }
     }
 
     #[test]

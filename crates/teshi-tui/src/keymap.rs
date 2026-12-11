@@ -1533,7 +1533,7 @@ impl Action {
                 (KeyCode::BackTab, _) if context.active_tab == MainTab::Ai => {
                     Some(Self::AiFocusCyclePrev)
                 }
-                (KeyCode::Esc, _) => Some(Self::FocusNextColumn),
+                (KeyCode::Esc, _) => Some(Self::RequestQuit),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::AgentNew),
                 (KeyCode::Char('x'), KeyModifiers::NONE) => Some(Self::AgentClose),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::AgentToggleSettle),
@@ -1654,8 +1654,14 @@ impl Action {
                 {
                     Some(Self::AiInterruptRequest)
                 }
-                // An idle AI tab has nothing to dismiss: Esc asks to leave, like
-                // the host agent's own Esc ladder.
+                // An idle AI chat steps back to the left chat sidebar when it is
+                // visible; pressing Esc there (or when the sidebar is hidden) asks
+                // to quit Teshi.
+                (KeyCode::Esc, _)
+                    if context.active_tab == MainTab::Ai && context.ai_sidebar_visible =>
+                {
+                    Some(Self::FocusPrevColumn)
+                }
                 (KeyCode::Esc, _) if context.active_tab == MainTab::Ai => Some(Self::RequestQuit),
                 (KeyCode::Esc, _) if context.active_tab == MainTab::MindMap => {
                     Some(Self::ClearInputState)
@@ -1719,6 +1725,7 @@ impl Action {
                             Some(Self::SelectTab(MainTab::TestPoints))
                         }
                         (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
+                        (KeyCode::Esc, _) => Some(Self::ClearInputState),
                         _ => None,
                     };
                 }
@@ -2345,6 +2352,7 @@ impl Action {
                 (KeyCode::Char('p'), KeyModifiers::NONE) => Some(Self::ToggleMindMapAiPanel),
                 (KeyCode::Char('o'), _) => Some(Self::ToggleScenarioDropdown),
                 (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
+                (KeyCode::Esc, _) => Some(Self::ClearInputState),
                 _ => None,
             };
         }
@@ -2788,7 +2796,7 @@ mod tests {
             (KeyCode::Char(' '), Action::AiSidebarToggleFocus),
             (KeyCode::Enter, Action::AiSidebarActivate),
             (KeyCode::Char('i'), Action::AiFocusInput),
-            (KeyCode::Esc, Action::FocusNextColumn),
+            (KeyCode::Esc, Action::RequestQuit),
             (KeyCode::Char('['), Action::AgentPrev),
             (KeyCode::Char(']'), Action::AgentNext),
         ] {
@@ -4007,7 +4015,7 @@ mod tests {
             (key('h'), normal, Some(Action::MoveLeft)),
             (key('x'), preview, None),
             (key('p'), preview, None),
-            (esc, preview, None),
+            (esc, preview, Some(Action::ClearInputState)),
             (key('e'), normal, Some(Action::ReqVimWordEnd)),
             (key('p'), normal, Some(Action::ReqVimPasteAfter)),
             (esc, normal, Some(Action::ReqEnterPreview)),
@@ -4866,18 +4874,58 @@ mod tests {
     }
 
     #[test]
-    fn idle_ai_tab_esc_asks_to_quit() {
-        let context = chat_context(MainTab::Ai, MindMapFocus::Main, false);
-        assert_eq!(
-            Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), context),
-            Some(Action::RequestQuit),
-            "an idle chat has nothing to dismiss, so Esc offers to exit"
-        );
-        // The focused input still only blurs: the ladder is blur, then quit.
+    fn idle_ai_tab_esc_steps_to_sidebar_then_asks_to_quit() {
+        // Focused input blurs first.
         let focused = chat_context(MainTab::Ai, MindMapFocus::Main, true);
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), focused),
             Some(Action::AiBlurInput)
+        );
+
+        // Idle chat with a visible sidebar moves focus to the left chat list.
+        let idle_with_sidebar = KeyContext {
+            ai_sidebar_visible: true,
+            ..chat_context(MainTab::Ai, MindMapFocus::Main, false)
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                idle_with_sidebar
+            ),
+            Some(Action::FocusPrevColumn),
+            "idle chat must focus the left chat sidebar before offering to quit"
+        );
+
+        // Pressing Esc in the left chat sidebar asks to quit Teshi.
+        let sidebar = KeyContext {
+            ai_sidebar_focused: true,
+            ..idle_with_sidebar
+        };
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), sidebar),
+            Some(Action::RequestQuit)
+        );
+
+        // When the sidebar is hidden, Esc on an idle chat asks to quit directly.
+        let idle_no_sidebar = chat_context(MainTab::Ai, MindMapFocus::Main, false);
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                idle_no_sidebar
+            ),
+            Some(Action::RequestQuit),
+            "with no sidebar on screen, Esc offers to exit"
+        );
+
+        // MindMap TreeOnly also routes Esc through ClearInputState so idle Esc
+        // reaches the global quit confirmation.
+        let mindmap_tree = chat_context(MainTab::MindMap, MindMapFocus::Main, false);
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                mindmap_tree
+            ),
+            Some(Action::ClearInputState)
         );
     }
 
