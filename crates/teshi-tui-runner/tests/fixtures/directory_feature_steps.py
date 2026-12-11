@@ -182,6 +182,9 @@ class World:
                 time.sleep(.08)
 
     def search_paths(self):
+        # Enter search mode first so Esc clears any existing query instead of
+        # opening the global quit confirmation on an idle Explore tab.
+        self.op("key", "/")
         self.op("key", "Escape")
         self.op("key", "/")
         self.op("write", ".feature")
