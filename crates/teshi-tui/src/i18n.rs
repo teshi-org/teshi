@@ -321,6 +321,7 @@ fn en(key: &str) -> Option<&'static str> {
         "command.resume" => "Resume the most recent session",
         "command.retry" => "Continue an interrupted ACP task",
         "command.copy" => "Copy last N assistant responses to clipboard",
+        "command.paste" => "Paste clipboard text or image into the composer",
         "command.details" => "Expand or collapse thinking and tool details",
         "command.unqueue" => "Restore the latest queued message for editing",
         "command.rename" => "Rename this conversation (/rename --clear to reset)",
@@ -1704,6 +1705,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "command.resume" => "恢复最近的会话",
         "command.retry" => "继续被中断的 ACP 任务",
         "command.copy" => "复制最近 N 条助手回答到剪贴板",
+        "command.paste" => "从剪贴板粘贴文本或截图到输入框",
         "command.details" => "展开或折叠思考与工具详情",
         "command.unqueue" => "取回最近一条排队消息继续编辑",
         "command.rename" => "重命名此会话（/rename --clear 可重置）",
@@ -2763,6 +2765,7 @@ pub fn slash_description(name: &str) -> Option<&'static str> {
         "resume" => "command.resume",
         "retry" => "command.retry",
         "copy" => "command.copy",
+        "paste" => "command.paste",
         "details" => "command.details",
         "unqueue" => "command.unqueue",
         "rename" => "command.rename",
@@ -2905,6 +2908,7 @@ mod tests {
             slash_description("preferences"),
             Some(t("command.preferences"))
         );
+        assert_eq!(slash_description("paste"), Some(t("command.paste")));
         assert_eq!(
             slash_description("generate"),
             Some("Start requirements → test points → scenarios generation")

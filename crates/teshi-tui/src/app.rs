@@ -39,6 +39,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("resume", "Resume the most recent session"),
     ("retry", "Continue an interrupted ACP task"),
     ("copy", "Copy last N assistant responses to clipboard"),
+    ("paste", "Paste clipboard text or image into the composer"),
     ("details", "Expand or collapse thinking and tool details"),
     ("unqueue", "Restore the latest queued message for editing"),
     (
@@ -22020,12 +22021,17 @@ impl App {
                 self.test_points_ui.canvas_drag = None;
             }
             MouseEventKind::Up(MouseButton::Right) => {
-                // Composer selection wins on a right-click inside the input
-                // (iCode), before region focus handlers can clear intent.
-                if matches!(self.hit_test(&pos), Some(ClickableRegion::ChatInput { .. }))
-                    && self.agent().input.has_selection()
+                // Inside the composer, right-click copies an active selection
+                // and otherwise pastes from the clipboard (text or image).
+                if let Some(region @ ClickableRegion::ChatInput { .. }) =
+                    self.hit_test(&pos).cloned()
                 {
-                    self.copy_selection_to_clipboard()?;
+                    if self.agent().input.has_selection() {
+                        self.copy_selection_to_clipboard()?;
+                    } else {
+                        self.handle_region_click(&region, &pos)?;
+                        self.handle_action(Action::AiClipboardPaste)?;
+                    }
                     return Ok(());
                 }
                 // Try clickable regions first (e.g. right-click on a tab/item)
@@ -24413,6 +24419,9 @@ impl App {
         }
         if command == "copy" {
             return self.cmd_copy(None);
+        }
+        if command == "paste" {
+            return self.handle_action(Action::AiClipboardPaste);
         }
         if command == "copy-code" {
             return self.cmd_copy_code_block(None);
@@ -31278,6 +31287,72 @@ mod tests {
                 || app.system_clipboard.is_some()
                 || app.agent().input.has_selection(),
             "right-click should attempt a composer copy: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn right_click_on_composer_without_selection_pastes_from_clipboard() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = false;
+        app.agent_mut().input.set_text("hello world".to_string());
+        app.clickable_regions = vec![ClickableRegion::ChatInput {
+            rect: ratatui::layout::Rect::new(0, 0, 20, 3),
+        }];
+        app.chat_input_text_rect = Some((ratatui::layout::Rect::new(1, 1, 18, 1), 0));
+
+        app.handle_mouse_event(
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Right),
+            6,
+            1,
+            crossterm::event::KeyModifiers::NONE,
+        )
+        .unwrap();
+
+        assert!(
+            app.ai_input_focused,
+            "right-click should focus the composer"
+        );
+        let pasted_something =
+            app.agent().input.text() != "hello world" || !app.agent().input_images.is_empty();
+        assert!(
+            pasted_something
+                || app.status == crate::i18n::t("status.the_clipboard_holds_no_text_or_image")
+                || app.status.to_lowercase().contains("clipboard"),
+            "right-click without selection should trigger clipboard paste: {}",
+            app.status
+        );
+        if !pasted_something {
+            assert_eq!(
+                app.agent().input.cursor(),
+                5,
+                "right-click should place the caret at the clicked column before pasting"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_slash_command_is_suggested_and_triggers_clipboard_paste() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = false;
+
+        let matches = app.matching_slash_commands("paste");
+        assert!(
+            matches.iter().any(|cmd| cmd.name == "paste"),
+            "/paste should appear in slash command suggestions"
+        );
+
+        app.execute_slash_command("paste").unwrap();
+        assert!(app.ai_input_focused, "/paste should focus the composer");
+        let pasted_something =
+            !app.agent().input.is_empty() || !app.agent().input_images.is_empty();
+        assert!(
+            pasted_something
+                || app.status == crate::i18n::t("status.the_clipboard_holds_no_text_or_image")
+                || app.status.to_lowercase().contains("clipboard"),
+            "/paste should trigger clipboard paste instead of unknown command: {}",
             app.status
         );
     }
