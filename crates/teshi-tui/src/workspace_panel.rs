@@ -765,42 +765,6 @@ fn cached_comparable_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Cached equivalent of [`teshi_engine::workspace::path_matches`] for hot UI
-/// paths such as per-card sidebar metadata rendering.
-#[must_use]
-pub fn cached_path_matches(left: &Path, right: &Path) -> bool {
-    if left.as_os_str().is_empty() || right.as_os_str().is_empty() {
-        return false;
-    }
-    let left_resolved = cached_comparable_path(left);
-    let right_resolved = cached_comparable_path(right);
-    if left_resolved.as_os_str().is_empty() || right_resolved.as_os_str().is_empty() {
-        return false;
-    }
-    to_match_key(&left_resolved) == to_match_key(&right_resolved)
-}
-
-/// Cached equivalent of `workspace.member_for_path(path).is_some()` for hot UI
-/// paths so per-card rendering avoids repeated `canonicalize` syscalls.
-#[must_use]
-pub fn cached_workspace_has_member(workspace: &Workspace, path: &Path) -> bool {
-    if path.as_os_str().is_empty() {
-        return false;
-    }
-    let target = cached_comparable_path(path);
-    if target.as_os_str().is_empty() {
-        return false;
-    }
-    let target_key = to_match_key(&target);
-    workspace.members.iter().any(|member| {
-        if member.path.as_os_str().is_empty() {
-            return false;
-        }
-        let member_resolved = cached_comparable_path(&member.path);
-        !member_resolved.as_os_str().is_empty() && to_match_key(&member_resolved) == target_key
-    })
-}
-
 /// Collapse identity for a directory-backed sidebar group.
 ///
 /// Directory keys stay distinct from workspace ids so a folder never shares a
