@@ -9206,7 +9206,7 @@ impl App {
                                     | "max_turn_requests"
                             )
                         );
-                        self.agents[i].chat.rate.clear();
+                        self.agents[i].chat.clear_rates();
                         let completed_normally = !matches!(
                             finish_reason.as_deref(),
                             Some(
@@ -9280,6 +9280,7 @@ impl App {
                         assistant_message_index: assistant_msg_idx,
                         finish_reason,
                     })) => {
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].last_finish_reason = finish_reason;
                         let mut runtime = self.agents[i].backend.take_for_host_call();
                         let pending_queued = runtime.execute_tool_batch(
@@ -9410,6 +9411,7 @@ impl App {
                         }
                     }
                     Ok(Some(AgentBackendEvent::Failed(message))) => {
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].chat.queue_ready = false;
                         self.agents[i].tool_status = None;
                         self.agents[i].pending_acp_permission = None;
@@ -9442,7 +9444,7 @@ impl App {
                     })) => {
                         // The turn is still running; the waiting row shows the
                         // retry until the next attempt reports activity.
-                        self.agents[i].chat.rate.clear();
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].chat.last_activity = Some(Instant::now());
                         let notice = format!(
                             "Connection interrupted — retrying in {}s ({attempt}/{max_attempts})",
@@ -9454,7 +9456,7 @@ impl App {
                         self.agents[i].tool_status = Some(notice);
                     }
                     Ok(Some(AgentBackendEvent::ExternalToolActivity { title, status, .. })) => {
-                        self.agents[i].chat.rate.clear();
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].chat.last_activity = Some(Instant::now());
                         self.agents[i].tool_status = if matches!(
                             status.as_deref(),
@@ -9513,13 +9515,17 @@ impl App {
                             .to_string();
                         }
                     }
-                    Ok(Some(
-                        AgentBackendEvent::MessageChunk { content }
-                        | AgentBackendEvent::ReasoningChunk { content },
-                    )) => {
+                    Ok(Some(AgentBackendEvent::MessageChunk { content })) => {
                         let now = Instant::now();
                         self.agents[i].chat.last_activity = Some(now);
-                        self.agents[i].chat.rate.record(&content, now);
+                        self.agents[i].chat.reasoning_rate.clear();
+                        self.agents[i].chat.reply_rate.record(&content, now);
+                    }
+                    Ok(Some(AgentBackendEvent::ReasoningChunk { content })) => {
+                        let now = Instant::now();
+                        self.agents[i].chat.last_activity = Some(now);
+                        self.agents[i].chat.reply_rate.clear();
+                        self.agents[i].chat.reasoning_rate.record(&content, now);
                     }
                     Ok(Some(AgentBackendEvent::Ignored))
                     | Ok(None)
@@ -10292,7 +10298,7 @@ impl App {
         self.agents[agent_idx].last_finish_reason = None;
         self.agents[agent_idx].last_stop_detail = None;
         self.agents[agent_idx].chat.queue_ready = false;
-        self.agents[agent_idx].chat.rate.clear();
+        self.agents[agent_idx].chat.clear_rates();
         self.agents[agent_idx].chat.last_activity = Some(Instant::now());
         self.agents[agent_idx].task_started = Some(Instant::now());
         self.agents[agent_idx].reset_scroll();
