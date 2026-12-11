@@ -5551,15 +5551,15 @@ mod tests {
         let card_1 = rect_of(&app, 1);
         assert_eq!(card_0.height, 2);
         assert_eq!(card_1.height, 2);
-        // Both rows of the selected card share the unfocused selection surface on a tinted group.
+        // Both rows of the selected card share the unfocused active surface on a tinted group.
         let buffer = terminal.backend().buffer();
         assert_eq!(
             buffer[(card_1.x + 1, card_1.y)].bg,
-            theme::SELECTION_INACTIVE_BG
+            theme::SIDEBAR_ACTIVE_BG
         );
         assert_eq!(
             buffer[(card_1.x + 1, card_1.y + 1)].bg,
-            theme::SELECTION_INACTIVE_BG
+            theme::SIDEBAR_ACTIVE_BG
         );
 
         // Clicking row 2 of card 0 selects agent 0.
@@ -6898,13 +6898,13 @@ mod tests {
             let rail = &terminal.backend().buffer()[(selected_card.x, y)];
             assert_eq!(
                 (rail.symbol(), rail.fg),
-                ("▌", theme::PRIMARY_MUTED),
-                "unfocused selected card keeps a dimmed rail on both rows"
+                ("▌", theme::PRIMARY),
+                "unfocused selected card keeps the bright rail on both rows so the open session stays scannable"
             );
         }
         assert_eq!(
             terminal.backend().buffer()[(selected_card.x + 1, selected_card.y)].bg,
-            theme::SELECTION_INACTIVE_BG
+            theme::SIDEBAR_ACTIVE_BG
         );
 
         app.ai_sidebar_focused = true;

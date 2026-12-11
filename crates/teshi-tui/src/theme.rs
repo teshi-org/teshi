@@ -121,6 +121,11 @@ pub(crate) const TAB_ACTIVE_BG: Color = Color::Rgb(0x41, 0x37, 0x55);
 pub(crate) const TAB_INACTIVE: Color = Color::Rgb(0xB2, 0xB2, 0xB2);
 /// Selection retained outside the focused widget.
 pub(crate) const SELECTION_INACTIVE_BG: Color = Color::Rgb(0x44, 0x44, 0x44);
+/// Surface for the active AI sidebar card when focus sits outside that card.
+///
+/// Sits cleanly above every tinted workspace group (`ACTION_CHIP_*_BG`) while
+/// remaining visibly dimmer than the focused card surface (`EDITOR_SELECTION_BG`).
+pub(crate) const SIDEBAR_ACTIVE_BG: Color = Color::Rgb(0x4E, 0x46, 0x72);
 /// Surface tinted under the pointer for clickable regions.
 pub(crate) const HOVER_BG: Color = Color::Rgb(0x3A, 0x3A, 0x3A);
 /// Selected editor text.
