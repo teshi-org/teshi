@@ -3514,6 +3514,48 @@ fn composer_button_width(inner_width: u16) -> u16 {
     }
 }
 
+/// Trigger chips and newline hint shown only while the draft text is empty.
+fn composer_empty_trigger_labels() -> [(&'static str, crate::keymap::Action); 2] {
+    [
+        (
+            crate::i18n::t("chat.composer.trigger.acp"),
+            crate::keymap::Action::AiSendChar('#'),
+        ),
+        (
+            crate::i18n::t("chat.composer.trigger.slash"),
+            crate::keymap::Action::AiSendChar('/'),
+        ),
+    ]
+}
+
+/// Columns reserved on the empty first row for `#`/`/` chips and the newline hint.
+///
+/// Narrow composers drop the newline hint first, then the chips, so the Send
+/// button and caret keep priority.
+fn composer_empty_affordance_width(inner_width: u16, button_width: u16) -> (u16, bool, bool) {
+    let triggers = composer_empty_trigger_labels();
+    let chip_gap = 2u16;
+    let chips_width = triggers
+        .iter()
+        .map(|(label, _)| label.width() as u16)
+        .sum::<u16>()
+        .saturating_add(chip_gap.saturating_mul(triggers.len().saturating_sub(1) as u16));
+    let newline = crate::i18n::t("chat.composer.newline_hint");
+    let newline_width = newline.width() as u16;
+    // › + one gap before the right cluster + optional gaps around newline/button.
+    let base = 2u16 + u16::from(button_width > 0);
+    let with_all =
+        base + chips_width + 2 + newline_width + u16::from(button_width > 0) + button_width;
+    if inner_width >= with_all {
+        return (chips_width + 2 + newline_width, true, true);
+    }
+    let with_chips = base + chips_width + u16::from(button_width > 0) + button_width;
+    if inner_width >= with_chips {
+        return (chips_width, true, false);
+    }
+    (0, false, false)
+}
+
 fn composer_text_width(outer_width: u16) -> u16 {
     let inner = outer_width.saturating_sub(2);
     inner
@@ -3521,6 +3563,93 @@ fn composer_text_width(outer_width: u16) -> u16 {
             2 + composer_button_width(inner) + u16::from(composer_button_width(inner) > 0),
         )
         .max(1)
+}
+
+/// Editing width for the current draft. An empty composer reserves columns for
+/// the discovery chips / newline hint so they do not collide with the caret.
+fn composer_text_width_for_draft(outer_width: u16, empty: bool) -> u16 {
+    if !empty {
+        return composer_text_width(outer_width);
+    }
+    let inner = outer_width.saturating_sub(2);
+    let button_width = composer_button_width(inner);
+    let (affordance_width, _, _) = composer_empty_affordance_width(inner, button_width);
+    inner
+        .saturating_sub(2 + button_width + u16::from(button_width > 0) + affordance_width)
+        .max(1)
+}
+
+/// Draws the empty-composer discovery row: muted placeholder, `#`/`/` chips,
+/// and an optional newline hint before the Send button.
+fn render_empty_composer_affordances(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    text_area: Rect,
+    button_width: u16,
+    show_chips: bool,
+    show_newline: bool,
+) {
+    if text_area.width == 0 || text_area.height == 0 {
+        return;
+    }
+    let mut cursor_x = text_area.right();
+    if button_width > 0 {
+        cursor_x = cursor_x.saturating_sub(button_width.saturating_add(1));
+    }
+    if show_newline {
+        let newline = crate::i18n::t("chat.composer.newline_hint");
+        let width = (newline.width() as u16).min(cursor_x.saturating_sub(text_area.x));
+        if width > 0 {
+            cursor_x = cursor_x.saturating_sub(width);
+            let rect = Rect::new(cursor_x, text_area.y, width, 1);
+            frame.render_widget(Paragraph::new(newline).style(muted()), rect);
+            cursor_x = cursor_x.saturating_sub(2.min(cursor_x.saturating_sub(text_area.x)));
+        }
+    }
+    if show_chips {
+        let triggers = composer_empty_trigger_labels();
+        for (label, action) in triggers.iter().rev() {
+            let width = (label.width() as u16).min(cursor_x.saturating_sub(text_area.x));
+            if width == 0 {
+                continue;
+            }
+            cursor_x = cursor_x.saturating_sub(width);
+            let rect = Rect::new(cursor_x, text_area.y, width, 1);
+            let hovered = app
+                .mouse_position
+                .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
+            let style = if hovered {
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .bg(theme::HOVER_BG)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                muted()
+            };
+            frame.render_widget(Paragraph::new(*label).style(style), rect);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect,
+                action: action.clone(),
+                modal: false,
+            });
+            cursor_x = cursor_x.saturating_sub(2.min(cursor_x.saturating_sub(text_area.x)));
+        }
+    }
+    let placeholder_budget = cursor_x.saturating_sub(text_area.x);
+    if placeholder_budget == 0 {
+        return;
+    }
+    let placeholder = super::truncate_str(
+        crate::i18n::t("chat.composer.placeholder"),
+        usize::from(placeholder_budget),
+    );
+    if placeholder.is_empty() {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(placeholder).style(muted()),
+        Rect::new(text_area.x, text_area.y, placeholder_budget, 1),
+    );
 }
 
 /// Formats the composer workspace badge as `<full-path>(<branch>)` (or
@@ -3654,17 +3783,28 @@ fn render_chat_input(
         return;
     }
     let button_width = composer_button_width(inner.width);
-    let text_width = composer_text_width(area.width).min(inner.width.saturating_sub(2));
+    let draft_empty = app.agent().input.is_empty();
+    let (affordance_width, show_trigger_chips, show_newline_hint) = if draft_empty {
+        composer_empty_affordance_width(inner.width, button_width)
+    } else {
+        (0, false, false)
+    };
+    let text_width =
+        composer_text_width_for_draft(area.width, draft_empty).min(inner.width.saturating_sub(2));
     let text_x = inner.x + 2.min(inner.width);
     let text_area = Rect::new(text_x, inner.y, text_width, inner.height);
-    // Register `ChatInput` before border chips so reverse-order hit-testing
-    // hits the border buttons instead of focusing the input underneath.
+    // Register `ChatInput` before Send / trigger chips so reverse-order
+    // hit-testing prefers those buttons over focusing the input underneath.
     app.clickable_regions.push(ClickableRegion::ChatInput {
         rect: Rect::new(
             area.x,
             area.y,
-            area.width
-                .saturating_sub(button_width + u16::from(button_width > 0)),
+            area.width.saturating_sub(
+                button_width
+                    + u16::from(button_width > 0)
+                    + affordance_width
+                    + u16::from(affordance_width > 0),
+            ),
             area.height,
         ),
     });
@@ -3674,25 +3814,48 @@ fn render_chat_input(
     );
     app.composer_text_width = text_width;
     let chips = paste_chips(app);
-    let agent = app.agent();
-    let wrapped_layout = input_layout(agent.input.text(), text_width);
-    let (rows, cursor) = input_rows_from_layout(
-        agent.input.text(),
-        agent.input.cursor(),
-        &wrapped_layout,
-        &chips,
+    let draft_text = app.agent().input.text().to_string();
+    let draft_cursor = app.agent().input.cursor();
+    let draft_selection = app.agent().input.selection();
+    let under_char = app.agent().input.chars().nth(draft_cursor);
+    let busy = matches!(
+        app.agent().status,
+        AiStatus::Waiting | AiStatus::AwaitingApproval
     );
+    let has_payload = !app.agent().input.is_empty() || !app.agent().attached_contexts.is_empty();
+    let wrapped_layout = input_layout(&draft_text, text_width);
+    let (rows, cursor) = input_rows_from_layout(&draft_text, draft_cursor, &wrapped_layout, &chips);
     let scroll = cursor.0.saturating_sub(inner.height - 1);
-    // Keep an empty composer blank: no placeholder copy or trigger chips.
-    // Focus is still visible via the PRIMARY border and the block caret.
-    let display = Text::from(
-        rows.into_iter()
-            .skip(usize::from(scroll))
-            .collect::<Vec<_>>(),
-    );
-    frame.render_widget(Paragraph::new(display), text_area);
+    if draft_empty {
+        // Empty discovery row: muted placeholder + `#`/`/` chips + newline hint.
+        // Focus stays visible via the PRIMARY border and the block caret.
+        let affordance_area = Rect::new(
+            text_x,
+            inner.y,
+            inner
+                .width
+                .saturating_sub(2)
+                .min(inner.right().saturating_sub(text_x)),
+            1,
+        );
+        render_empty_composer_affordances(
+            frame,
+            app,
+            affordance_area,
+            button_width,
+            show_trigger_chips,
+            show_newline_hint,
+        );
+    } else {
+        let display = Text::from(
+            rows.into_iter()
+                .skip(usize::from(scroll))
+                .collect::<Vec<_>>(),
+        );
+        frame.render_widget(Paragraph::new(display), text_area);
+    }
     if text_width > 0
-        && let Some(selection) = agent.input.selection()
+        && let Some(selection) = draft_selection
     {
         paint_composer_selection(frame, text_area, &wrapped_layout.cells, selection, scroll);
     }
@@ -3700,7 +3863,7 @@ fn render_chat_input(
     // Registered after the composer region so a click on a placeholder opens
     // the image instead of only focusing the input.
     for (rect, path) in attachment_hitboxes_from_mentions(
-        app.agent().input.text(),
+        &draft_text,
         draft_attachments,
         text_area,
         scroll,
@@ -3723,18 +3886,14 @@ fn render_chat_input(
             });
         }
     }
-    let agent = app.agent();
     if active && text_width > 0 && app.agent_title_rename.is_none() {
         let position = (text_x + cursor.1, inner.y + cursor.0 - scroll);
-        let under = agent.input.chars().nth(agent.input.cursor());
-        paint_block_cursor(frame, text_area, position, under);
+        paint_block_cursor(frame, text_area, position, under_char);
         // The hardware cursor stays at the caret so OS IME candidate windows
         // anchor to the typed text even when the terminal hides it.
         frame.set_cursor_position(position);
     }
     if button_width > 0 {
-        let busy = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval);
-        let has_payload = !agent.input.is_empty() || !agent.attached_contexts.is_empty();
         let (label, action, tone) = if busy && !has_payload {
             (
                 crate::i18n::t("chat.composer.stop"),
@@ -5996,13 +6155,18 @@ mod tests {
         let (mut app, _project, _store) = activity_test_app();
         let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
 
-        // Cases: (draft, caret, expected glyphs under the block). Empty
-        // composers stay blank, so the caret paints over a space cell.
-        let cases: [(&str, usize, &[&str]); 4] = [
-            ("", 0, &[" "]),
-            ("ab", 1, &["b"]),
-            ("ab", 2, &[" "]),
-            ("a中", 1, &["中", " "]),
+        // Cases: (draft, caret, expected glyphs under the block). An empty
+        // focused composer paints the caret over the first placeholder cell.
+        let placeholder_head = crate::i18n::t("chat.composer.placeholder")
+            .chars()
+            .next()
+            .expect("placeholder")
+            .to_string();
+        let cases: [(&str, usize, Vec<&str>); 4] = [
+            ("", 0, vec![placeholder_head.as_str()]),
+            ("ab", 1, vec!["b"]),
+            ("ab", 2, vec![" "]),
+            ("a中", 1, vec!["中", " "]),
         ];
         for (draft, caret, expected) in cases {
             app.ai_input_focused = true;
@@ -6026,6 +6190,90 @@ mod tests {
         assert!(
             cells.is_empty(),
             "an unfocused composer shows no caret: {cells:?}"
+        );
+    }
+
+    #[test]
+    fn empty_composer_shows_placeholder_trigger_chips_and_newline_hint() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agent_mut().input.set_text(String::new());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab)
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let rows: Vec<String> = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains(crate::i18n::t("chat.composer.placeholder")),
+            "empty composer shows muted placeholder: {joined}"
+        );
+        assert!(
+            joined.contains(crate::i18n::t("chat.composer.trigger.acp")),
+            "empty composer shows # ACP chip: {joined}"
+        );
+        assert!(
+            joined.contains(crate::i18n::t("chat.composer.trigger.slash")),
+            "empty composer shows / Command chip: {joined}"
+        );
+        assert!(
+            joined.contains(crate::i18n::t("chat.composer.newline_hint")),
+            "empty composer shows newline hint: {joined}"
+        );
+
+        let chip_actions: Vec<_> = app
+            .clickable_regions
+            .iter()
+            .filter_map(|region| match region {
+                ClickableRegion::ActionButton { action, .. } => Some(action.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            chip_actions.contains(&crate::keymap::Action::AiSendChar('#')),
+            "empty # chip is clickable: {chip_actions:?}"
+        );
+        assert!(
+            chip_actions.contains(&crate::keymap::Action::AiSendChar('/')),
+            "empty / chip is clickable: {chip_actions:?}"
+        );
+
+        app.agent_mut().input.set_text("hello".to_string());
+        terminal
+            .draw(|frame| {
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab)
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let typed: String = (area.top()..area.bottom())
+            .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .collect();
+        assert!(
+            typed.contains("hello"),
+            "typed draft replaces discovery copy: {typed}"
+        );
+        assert!(
+            !typed.contains(crate::i18n::t("chat.composer.placeholder")),
+            "placeholder hides after typing: {typed}"
+        );
+        assert!(
+            !typed.contains(crate::i18n::t("chat.composer.trigger.acp")),
+            "trigger chips hide after typing: {typed}"
         );
     }
 

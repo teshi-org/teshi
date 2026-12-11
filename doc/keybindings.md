@@ -360,11 +360,14 @@ Shift+Enter from Enter; Ctrl+J also works in terminals without that support.
 Full-width `／` `＃` `！` become `/` `#` `!` at the start of an empty draft,
 except `#` (or `＃`) on an otherwise empty draft, which opens the Installed ACP
 agents panel — the same picker as `/acp`; `#` anywhere else stays literal text.
-`＠` becomes `@` at mention boundaries. An empty composer stays blank; focus is
-shown by the border and block caret only (no placeholder copy or trigger chips).
-Sent prompts are stored per project under the app data directory and drive both
-Up/Down recall and Ctrl+R search. Requirements search and other single-line
-fields reuse the same Composer edit model for select-all, undo, and word delete.
+`＠` becomes `@` at mention boundaries. An empty composer shows a muted
+placeholder (`Type a message (Ctrl+O open editor)`), `# ACP` / `/ Command`
+trigger chips, and a `Ctrl+J newline` hint on the same row as `Send ↵`; focus
+is still marked by the PRIMARY border and block caret. Typing replaces that
+discovery row with the draft. Sent prompts are stored per project under the
+app data directory and drive both Up/Down recall and Ctrl+R search.
+Requirements search and other single-line fields reuse the same Composer edit
+model for select-all, undo, and word delete.
 
 A pasted screenshot or a pasted or dropped image file appears in the input as
 an `[Image #N]` placeholder; typing `@path` to a PNG, JPEG, GIF, WebP, or BMP

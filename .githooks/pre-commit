@@ -36,8 +36,10 @@ fi
 
 # ---- 2c. Root package version sync ------------------------------------------
 echo ":: Root version check (Cargo.toml vs Cargo.lock) ..."
-CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed 's/version = "\(.*\)"/\1/')
-LOCK_VERSION=$(grep -A2 '^name = "teshi"' Cargo.lock | grep '^version = ' | tr -d '\r' | sed 's/version = "\(.*\)"/\1/')
+CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed 's/version = "\(.*\)"/\1/' || true)
+# Virtual workspace roots have no package named "teshi"; keep the soft warning
+# path instead of aborting under `set -o pipefail` when grep finds nothing.
+LOCK_VERSION=$( { grep -A2 '^name = "teshi"' Cargo.lock || true; } | { grep '^version = ' || true; } | tr -d '\r' | sed 's/version = "\(.*\)"/\1/')
 if [ -z "$CARGO_VERSION" ] || [ -z "$LOCK_VERSION" ]; then
     echo -e "${YELLOW}   !  Could not extract version from Cargo.toml or Cargo.lock.${NC}"
 elif [ "$CARGO_VERSION" != "$LOCK_VERSION" ]; then
@@ -50,14 +52,21 @@ fi
 # ---- 2d. Version sync across all component files ----------------------------
 echo ":: Component version sync check ..."
 MISMATCH=false
+# Prefer [workspace.package] over member crates that use version.workspace = true.
 VERSION_FILES=(
-  "apps/teshi-cli/Cargo.toml:^version = "
+  "Cargo.toml:^version = "
   "extension/teshi-bridge/manifest.json:\"version\": "
 )
+extract_version() {
+    local file="$1"
+    local pattern="$2"
+    # `|| true` keeps `set -o pipefail` from aborting when a pattern is absent.
+    { grep -m1 "$pattern" "$file" 2>/dev/null || true; } | tr -d '\r' | sed 's/.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/' | sed 's/.*= "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/'
+}
 for entry in "${VERSION_FILES[@]}"; do
     FILE="${entry%%:*}"
     PATTERN="${entry#*:}"
-    FOUND=$(grep -m1 "$PATTERN" "$FILE" 2>/dev/null | tr -d '\r' | sed 's/.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/' | sed 's/.*= "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/')
+    FOUND=$(extract_version "$FILE" "$PATTERN")
     if [ -n "$FOUND" ]; then
         echo "   $FILE  →  $FOUND"
     fi
@@ -67,14 +76,14 @@ VALS=()
 for entry in "${VERSION_FILES[@]}"; do
     FILE="${entry%%:*}"
     PATTERN="${entry#*:}"
-    FOUND=$(grep -m1 "$PATTERN" "$FILE" 2>/dev/null | tr -d '\r' | sed 's/.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/' | sed 's/.*= "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/')
+    FOUND=$(extract_version "$FILE" "$PATTERN")
     VALS+=("$FOUND")
 done
 REF="${VALS[0]}"
 for i in "${!VALS[@]}"; do
-    if [ "${VALS[$i]}" != "$REF" ]; then
+    if [ -z "${VALS[$i]}" ] || [ "${VALS[$i]}" != "$REF" ]; then
         FILE="${VERSION_FILES[$i]%%:*}"
-        echo -e "${RED}   x  $FILE version (${VALS[$i]}) does not match reference ($REF).${NC}"
+        echo -e "${RED}   x  $FILE version (${VALS[$i]:-missing}) does not match reference ($REF).${NC}"
         MISMATCH=true
     fi
 done
@@ -91,7 +100,7 @@ LOCK_FAIL=0
 for entry in "${VERSION_FILES[@]}"; do
     FILE="${entry%%:*}"
     PATTERN="${entry#*:}"
-    FOUND=$(grep -m1 "$PATTERN" "$FILE" 2>/dev/null | tr -d '\r' | sed 's/.*"\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/' | sed 's/.*= "\([0-9]*\.[0-9]*\.[0-9]*\)".*/\1/')
+    FOUND=$(extract_version "$FILE" "$PATTERN")
     if [ -n "$FOUND" ]; then
         MAJOR=$(echo "$FOUND" | cut -d. -f1)
         MINOR=$(echo "$FOUND" | cut -d. -f2)
