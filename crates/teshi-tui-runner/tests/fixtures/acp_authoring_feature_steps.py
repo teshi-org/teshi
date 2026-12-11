@@ -127,7 +127,7 @@ class World:
             self.expect("Proposed")
             self.op("key", "Escape")
             self.input_focused = False
-            self.op("key", "5")
+            self.op("key", "2")
             self.expect("Test Points")
             self.expect("Valid login")
         elif text == "I approve the proposed test point":
@@ -148,7 +148,7 @@ class World:
             self.op("write", "y")
             self.expect_absent("Pending Change", timeout=45)
         elif text == "the generated Feature is visible in the editor":
-            self.op("key", "1")
+            self.op("key", "4")
             self.expect("Valid login")
             self.expect("Then access is granted")
         elif text == "I save the generated Feature":

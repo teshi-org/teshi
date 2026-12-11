@@ -88,11 +88,11 @@ pub(crate) struct SlashCommandSuggestion {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainTab {
-    Explore,
-    MindMap,
-    Ai,
     Requirements,
     TestPoints,
+    Ai,
+    Explore,
+    MindMap,
 }
 
 pub use teshi_agent_runtime::{AiChatMessage, AiRole};
@@ -18852,11 +18852,11 @@ impl App {
                 self.cmd_dir(arg)?;
             }
             "agent" | "agents" => self.handle_action(Action::AiOpenAgentSelector)?,
-            "explore" | "1" => self.select_tab(MainTab::Explore),
-            "mindmap" | "map" | "2" => self.select_tab(MainTab::MindMap),
+            "req" | "requirements" | "1" => self.select_tab(MainTab::Requirements),
+            "tp" | "testpoints" | "2" => self.select_tab(MainTab::TestPoints),
             "ai" | "chat" | "3" => self.select_tab(MainTab::Ai),
-            "req" | "requirements" | "4" => self.select_tab(MainTab::Requirements),
-            "tp" | "testpoints" | "5" => self.select_tab(MainTab::TestPoints),
+            "explore" | "4" => self.select_tab(MainTab::Explore),
+            "mindmap" | "map" | "5" => self.select_tab(MainTab::MindMap),
             "" => self.set_status_message(crate::i18n::t("status.type_q_w_wq_or_x").to_string()),
             other => self.set_status_message(crate::i18n::fill(
                 crate::i18n::t("status.unknown_command"),
@@ -18967,11 +18967,11 @@ impl App {
 
     fn cycle_tab(&mut self, forward: bool) {
         const ORDER: [MainTab; 5] = [
-            MainTab::Explore,
-            MainTab::MindMap,
-            MainTab::Ai,
             MainTab::Requirements,
             MainTab::TestPoints,
+            MainTab::Ai,
+            MainTab::Explore,
+            MainTab::MindMap,
         ];
         let idx = ORDER
             .iter()
@@ -35688,11 +35688,11 @@ mod tests {
         render_test_app(&mut app, 100);
 
         let expected = [
-            (MainTab::Explore, Rect::new(1, 0, 13, 1)),
-            (MainTab::MindMap, Rect::new(17, 0, 13, 1)),
-            (MainTab::Ai, Rect::new(33, 0, 8, 1)),
-            (MainTab::Requirements, Rect::new(44, 0, 12, 1)),
-            (MainTab::TestPoints, Rect::new(59, 0, 17, 1)),
+            (MainTab::Requirements, Rect::new(1, 0, 18, 1)),
+            (MainTab::TestPoints, Rect::new(22, 0, 17, 1)),
+            (MainTab::Ai, Rect::new(42, 0, 8, 1)),
+            (MainTab::Explore, Rect::new(53, 0, 13, 1)),
+            (MainTab::MindMap, Rect::new(69, 0, 13, 1)),
         ];
         let actual = app
             .clickable_regions
@@ -35792,7 +35792,7 @@ mod tests {
                 _ => None,
             })
             .expect("compact Test Points tab should be registered");
-        assert_eq!(test_points_rect.width, "Points [5]".len() as u16);
+        assert_eq!(test_points_rect.width, "Points [2]".len() as u16);
         assert!(test_points_rect.right() <= 55);
         assert_eq!(
             app.clickable_regions
@@ -35842,7 +35842,7 @@ mod tests {
 
         app.handle_mouse_event(
             MouseEventKind::Down(MouseButton::Left),
-            17,
+            69,
             0,
             KeyModifiers::NONE,
         )
@@ -38478,7 +38478,9 @@ Feature: B
             .find(|line| line.contains("@issue"))
             .expect("missing @issue row");
         assert!(
-            !issue_row.contains("Req") && !issue_row.contains("Second Issue Title"),
+            !issue_row.contains("Requirement ")
+                && !issue_row.contains("Second Issue Title")
+                && !issue_row.contains("Currently Viewed Issue"),
             "category row should not display first item title:\n{issue_row}"
         );
 
@@ -38509,7 +38511,7 @@ Feature: B
         app.handle_action(Action::AiMentionSelect).unwrap();
         assert_eq!(
             app.agent().attached_contexts[0].badge_label(),
-            "[Issues] Currently Viewed Issue"
+            "[Requirements] Currently Viewed Issue"
         );
     }
 

@@ -172,7 +172,7 @@ meta area to the remaining width after the tabs without shrinking or moving any
 tab's click region.
 
 ```text
-Explore [1]
+Explore [4]
 ╭Features────╮╭Scenarios (1)──────────────╮╭Steps────────────────────────╮
 │ sample     ││● Show the shared palette││Given a feature is selected  │
 ╰────────────╯╰─────────────────────────╯╰─────────────────────────────╯
@@ -180,7 +180,7 @@ sample  Show the shared palette                                0/1 通过
 ```
 
 ```text
-MindMap [2]
+MindMap [5]
 ╭MindMap────────────────────╮╭Scenario: Show the shared palette╮
 │▼ project                  ││Given a feature is selected      │
 │  ▸ a feature is selected   │╰─────────────────────────────────╯
@@ -219,7 +219,7 @@ Command line prompt
 ```
 
 ```text
-Requirements [4]
+Requirements [1]
 ╭Requirements · All──────╮╭Shared visual language──╮╭Linked test points╮
 │Shared visual language ││# Shared visual language││                  │
 │ Filter  New  Actions  ││ Edit  Point  New       ││                  │
@@ -228,7 +228,7 @@ Requirements [4]
 ```
 
 ```text
-Test Points [5]
+Test Points [2]
 ╭Test Points────────╮╭Details───────────────────╮╭Requirement excerpts╮
 │Visual style       ││Focus is visible          ││                    │
 │ Approve Reject Filter││Verify panel focus     ││                    │

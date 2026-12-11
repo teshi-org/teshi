@@ -59,8 +59,8 @@ fn requirement_title_tracks_keyboard_save_and_survives_restart() {
     };
     let terminal = Terminal::launch(config.clone()).unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
-    terminal.expect_text("Issues", true, 10000).unwrap();
+    terminal.key("1").unwrap();
+    terminal.expect_text("Requirements", true, 10000).unwrap();
     terminal.key("Ctrl+n").unwrap();
     terminal.expect_text("# Document 1", true, 10000).unwrap();
     // Ctrl+n focuses the editor below the H1 in insert mode; climb back to the
@@ -127,7 +127,7 @@ fn requirement_title_tracks_keyboard_save_and_survives_restart() {
 
     let reopened = Terminal::launch(config).unwrap();
     reopened.expect_text("sample", true, 10000).unwrap();
-    reopened.key("4").unwrap();
+    reopened.key("1").unwrap();
     // A reopened document starts in the rendered preview, which drops the H1 marker.
     reopened.expect_text("[PREVIEW]", true, 10000).unwrap();
     reopened.expect_text(title, true, 10000).unwrap();

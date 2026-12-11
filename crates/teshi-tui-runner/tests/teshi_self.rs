@@ -628,7 +628,7 @@ fn verify(source: &str, command: &str) {
             vec![text("Sample scenario")],
             vec![key("3")],
             vec![text("Welcome to AI Chat!")],
-            vec![key("1")],
+            vec![key("4")],
             vec![
                 json!({"action":"expect_stable_text","text":"Sample scenario","visible":true,"timeout_ms":15000,"stable_ms":300}),
             ],

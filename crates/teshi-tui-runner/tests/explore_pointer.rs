@@ -238,7 +238,7 @@ fn deleted_feature_pointer_shows_head_content_without_running_or_recreating_the_
     assert!(!deleted.exists(), "deleted source was recreated");
     fs::write(&deleted, original).unwrap();
     std::thread::sleep(Duration::from_millis(500));
-    terminal.key("1").unwrap();
+    terminal.key("4").unwrap();
     fixture.capture(&terminal, "externally-restored");
     assert_eq!(fs::read_to_string(&deleted).unwrap(), original);
     quit(terminal);

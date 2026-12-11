@@ -65,11 +65,11 @@ impl HelpGuideState {
     pub fn open_for_tab(&mut self, active_tab: MainTab) {
         self.active = true;
         self.selected_topic = match active_tab {
-            MainTab::Explore => 1,
-            MainTab::MindMap => 2,
+            MainTab::Requirements => 1,
+            MainTab::TestPoints => 2,
             MainTab::Ai => 3,
-            MainTab::Requirements => 4,
-            MainTab::TestPoints => 5,
+            MainTab::Explore => 4,
+            MainTab::MindMap => 5,
         };
         self.focus_doc = false;
         self.doc_scroll = 0;
@@ -371,16 +371,16 @@ fn topic_label(index: usize, locale: EffectiveUiLocale) -> &'static str {
     match (index, locale) {
         (0, EffectiveUiLocale::ZhCn) => "概览与模式",
         (0, EffectiveUiLocale::En) => "Overview & Modes",
-        (1, EffectiveUiLocale::ZhCn) => "探索 (Explore)",
-        (1, EffectiveUiLocale::En) => "Explore",
-        (2, EffectiveUiLocale::ZhCn) => "思维导图 (MindMap)",
-        (2, EffectiveUiLocale::En) => "MindMap",
-        (3, EffectiveUiLocale::ZhCn) => "AI 对话",
+        (1, EffectiveUiLocale::ZhCn) => "需求文档",
+        (1, EffectiveUiLocale::En) => "Requirements",
+        (2, EffectiveUiLocale::ZhCn) => "测试点",
+        (2, EffectiveUiLocale::En) => "Test Points",
+        (3, EffectiveUiLocale::ZhCn) => "灵犀 (AI)",
         (3, EffectiveUiLocale::En) => "AI Chat",
-        (4, EffectiveUiLocale::ZhCn) => "Issues",
-        (4, EffectiveUiLocale::En) => "Issues",
-        (5, EffectiveUiLocale::ZhCn) => "测试点",
-        (5, EffectiveUiLocale::En) => "Test Points",
+        (4, EffectiveUiLocale::ZhCn) => "探索 (Explore)",
+        (4, EffectiveUiLocale::En) => "Explore",
+        (5, EffectiveUiLocale::ZhCn) => "思维导图 (MindMap)",
+        (5, EffectiveUiLocale::En) => "MindMap",
         (6, EffectiveUiLocale::ZhCn) => "Vim 与命令行",
         (6, EffectiveUiLocale::En) => "Vim & Commands",
         (7, EffectiveUiLocale::ZhCn) => "鼠标与 GUI 操作",
@@ -399,7 +399,7 @@ Teshi 终端界面融合了 **GUI 直观点击** 与 **Vim 高效键位**。底�
 
 | 快捷键 | 作用 |
 |---|---|
-| `1` – `5` | 直接切换到 探索 / 思维导图 / AI / Issues / 测试点 |
+| `1` – `5` | 直接切换到 需求 / 测试点 / 灵犀 / 探索 / 思维导图 |
 | `gt` / `gT` | 顺序切换到下一个 / 上一个标签页 |
 | `Ctrl+W` + `h/j/k/l` 或方向键 | 在当前页可见面板间切换焦点 |
 | `Ctrl+U` / `Ctrl+D` | 向上 / 向下半页滚动（全标签页通用） |
@@ -428,7 +428,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 
 | Key | Action |
 |---|---|
-| `1` – `5` | Jump directly to Explore / MindMap / AI / Issues / Test Points |
+| `1` – `5` | Jump directly to Requirements / Test Points / AI / Explore / MindMap |
 | `gt` / `gT` | Cycle to next / previous tab |
 | `Ctrl+W` + `h/j/k/l` or Arrows | Move focus across visible panes |
 | `Ctrl+U` / `Ctrl+D` | Scroll half-page up / down across all tabs |
@@ -448,7 +448,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 - **SEARCH**: Press `/` or click the pane search title; press `Enter` or click `✓` to keep filter, `Esc` or `✗` to clear.
 "#
         }
-        (1, EffectiveUiLocale::ZhCn) => {
+        (4, EffectiveUiLocale::ZhCn) => {
             r#"# 探索 (Explore)
 
 四栏联动浏览与执行 BDD Feature：左侧 **功能树**，右上 **场景列表**，右下分为 **步骤** 与 **运行详情 (Run Details)**。
@@ -481,7 +481,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `F5` / `Ctrl+S` / `Esc` | 后台运行 / 保存 / 返回浏览模式 |
 "#
         }
-        (1, EffectiveUiLocale::En) => {
+        (4, EffectiveUiLocale::En) => {
             r#"# Explore
 
 Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios** top-right, and **Steps** + **Run Details** bottom-right.
@@ -514,7 +514,7 @@ Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios*
 | `F5` / `Ctrl+S` / `Esc` | Run in background / save / return to browse |
 "#
         }
-        (2, EffectiveUiLocale::ZhCn) => {
+        (5, EffectiveUiLocale::ZhCn) => {
             r#"# 思维导图 (MindMap)
 
 以公共步骤前缀树可视化当前项目或 Feature 的场景结构，右侧支持场景源码预览与内置 AI 对话面板。
@@ -534,7 +534,7 @@ Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios*
 | `Enter` | 将焦点切换到右侧 AI 面板 |
 "#
         }
-        (2, EffectiveUiLocale::En) => {
+        (5, EffectiveUiLocale::En) => {
             r#"# MindMap
 
 Visualizes shared step prefixes as a collapsible trie, with a live scenario preview and embedded AI chat panel on the right.
@@ -658,7 +658,7 @@ When an ACP agent asks for permission:
 `/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
 "#
         }
-        (4, EffectiveUiLocale::ZhCn) => {
+        (1, EffectiveUiLocale::ZhCn) => {
             r#"# 需求文档 (Requirements)
 
 三栏式需求管理与 Markdown 编辑：左侧 **目录树**、右上 **文档预览/源码**、右下 **关联测试点**。
@@ -686,7 +686,7 @@ When an ACP agent asks for permission:
 | `Ctrl+S` / `Esc` | 保存 / 逐级退回（Insert → Browse → Preview） |
 "#
         }
-        (4, EffectiveUiLocale::En) => {
+        (1, EffectiveUiLocale::En) => {
             r#"# Requirements
 
 Three-pane requirement library and Markdown editor: **Tree** on the left, **Preview / Source** top-right, and **Linked Test Points** bottom-right.
@@ -714,7 +714,7 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
 | `Ctrl+S` / `Esc` | Save / step back (`Insert → Browse → Preview`) |
 "#
         }
-        (5, EffectiveUiLocale::ZhCn) => {
+        (2, EffectiveUiLocale::ZhCn) => {
             r#"# 测试点思维导图 (Test Points)
 
 左侧 **FE 需求侧栏**（按 `b` 显隐）按需求文档聚合测试点，中间 **2D 思维导图画布** 呈现测试点层级、业务覆盖与实时运行状态（`○ 未覆盖` / `◐ 已关联` / `⠋ 运行中` / `✔ 通过` / `✖ 失败`）；右侧 **联动详情栏** 实时展示关联的 Gherkin 场景、需求来源、运行结果与精简备注。
@@ -743,7 +743,7 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
 | 拖拽 / 滚轮 / Shift+滚轮 | 上下与水平平移画布；单击选中节点，双击折叠分支或编辑叶子 |
 "#
         }
-        (5, EffectiveUiLocale::En) => {
+        (2, EffectiveUiLocale::En) => {
             r#"# Test Points MindMap
 
 Left **FE Requirement sidebar** (`b` to toggle) groups test points by requirement, center **2D MindMap canvas** displays test-point hierarchy alongside live coverage & execution status (`○ Uncovered` / `◐ Linked` / `⠋ Running` / `✔ Passed` / `✖ Failed`), and right **Linked Inspector** syncs associated Gherkin scenarios, requirement sources, run results, and concise notes.
@@ -801,7 +801,7 @@ Left **FE Requirement sidebar** (`b` to toggle) groups test points by requiremen
 | `:models` / `:sessions` / `:agent` | 打开模型 / 会话 / Agent 管理面板 |
 | `:project` | 打开项目切换器 |
 | `:workspace` / `:ws` | 打开工作区管理面板（或按名称切换） |
-| `:1`–`:5` 或 `:explore`/`:map`/`:ai`/`:req`/`:tp` | 快速切换对应标签页 |
+| `:1`–`:5` 或 `:req`/`:tp`/`:ai`/`:explore`/`:map` | 快速切换对应标签页 |
 
 ## 工作区管理面板
 
@@ -843,7 +843,7 @@ Press `:` in any Normal/Browse mode to enter an Ex command, and press `Tab` to a
 | `:models` / `:sessions` / `:agent` | Open Models / Sessions / Agent panel |
 | `:project` | Open Project Picker |
 | `:workspace` / `:ws` | Open Workspace overlay (or switch by name) |
-| `:1`–`:5` or `:explore`/`:map`/`:ai`/`:req`/`:tp` | Switch active tab |
+| `:1`–`:5` or `:req`/`:tp`/`:ai`/`:explore`/`:map` | Switch active tab |
 
 ## Workspace Overlay
 

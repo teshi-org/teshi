@@ -233,7 +233,7 @@ impl Fixture {
     fn launch(&self) -> Terminal {
         let terminal = Terminal::launch(self.config.clone()).unwrap();
         terminal.expect_text("sample", true, 10000).unwrap();
-        terminal.key("4").unwrap();
+        terminal.key("1").unwrap();
         // Narrow panes show one column at a time and the tab may open on either
         // the list or the document, so walk forward until the document is drawn.
         // The document opens in the preview, so its body identifies the editor.
