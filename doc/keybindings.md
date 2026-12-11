@@ -339,7 +339,7 @@ Clicking a conversation focuses the sidebar too.
 | Esc | Return to Normal |
 | Ctrl+R | Search persisted prompt history for this project; Enter inserts, Esc restores the draft |
 | Ctrl+O | Open a fullscreen draft editor; Ctrl+S / Ctrl+Enter apply, Esc discards |
-| Right-click | Copy the composer selection when the pointer is over the input |
+| Right-click | Copy the composer selection when text is selected; otherwise paste clipboard text or image into the composer |
 
 In the AI tab, Esc from Input returns to Normal; Esc there withdraws the newest
 queued follow-up back into the composer, or opens an "Interrupt the current
@@ -592,6 +592,7 @@ with `-R` or Feature buffers are dirty.
 | `/resume` | Resume the current project's most recent session |
 | `/retry` | Continue an interrupted ACP task in the current session |
 | `/copy`, `/copy N` | Copy the latest / last N completed nonempty assistant answers |
+| `/paste` | Paste clipboard text or image into the composer |
 | `/copy-code [N]` | Copy block N (default 1) from the last assistant answer |
 | `/details` | Toggle full thinking and tool details |
 | `/rename <title>`, `/rename --clear` | Set a custom conversation title / drop it and resume automatic titles |

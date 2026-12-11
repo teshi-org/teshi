@@ -584,7 +584,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 |---|---|
 | `Enter` | 发送消息（AI 运行中时加入排队） |
 | `Shift+Enter` / `Ctrl+J` | 插入换行 |
-| `Ctrl+V` / `Alt+V` | 粘贴文本或剪贴板截图 |
+| `Ctrl+V` / `Alt+V` / 右键 | 粘贴文本或剪贴板截图（有选区时右键为复制） |
 | `Ctrl+R` | 搜索历史提示词 |
 | `Ctrl+O` | 打开全屏草稿编辑器 |
 | `Esc` | 返回浏览模式 |
@@ -603,7 +603,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 
 ## 常用斜杠命令
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy` `/paste`
 "#
         }
         (3, EffectiveUiLocale::En) => {
@@ -636,7 +636,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 |---|---|
 | `Enter` | Send message (or queue while agent is running) |
 | `Shift+Enter` / `Ctrl+J` | Insert newline |
-| `Ctrl+V` / `Alt+V` | Paste text or attach clipboard image |
+| `Ctrl+V` / `Alt+V` / Right-click | Paste text or attach clipboard image (right-click copies when text is selected) |
 | `Ctrl+R` | Search persisted prompt history |
 | `Ctrl+O` | Open fullscreen draft editor |
 | `Esc` | Return to Normal mode |
@@ -655,7 +655,7 @@ When an ACP agent asks for permission:
 
 ## Popular Slash Commands
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy` `/paste`
 "#
         }
         (1, EffectiveUiLocale::ZhCn) => {
