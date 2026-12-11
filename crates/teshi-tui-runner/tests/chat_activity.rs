@@ -405,9 +405,7 @@ fn native_streaming_keeps_the_composer_active_and_sends_the_next_turn_once() {
     let terminal = launch_backend(root.path(), Some(&format!("http://127.0.0.1:{port}/v1")));
     terminal.write("Inspect native chat").unwrap();
     terminal.key("Enter").unwrap();
-    terminal
-        .expect_text("NATIVE_REASONING", true, 10000)
-        .unwrap();
+    terminal.expect_text("▸ Thinking", true, 10000).unwrap();
     // An empty busy composer shows Stop; Queue appears only after a follow-up is typed.
     terminal.expect_text("■ Stop", true, 10000).unwrap();
     terminal.expect_text("tok/s", false, 10000).unwrap();
