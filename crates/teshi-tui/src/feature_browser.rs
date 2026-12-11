@@ -396,6 +396,7 @@ impl App {
             || self.explore_focus != ColumnFocus::Feature
             || self.pending_delete.is_some()
             || self.quit_pending_confirm
+            || self.command_line.is_some()
             || self.auth_panel_active
             || self.model_panel_active
             || self.session_panel_active

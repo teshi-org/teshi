@@ -873,6 +873,17 @@ impl App {
             if state.auth_required {
                 self.agent_mut().acp_controls_ui.awaiting_auth_recovery = true;
             } else if state.ready && state.error.is_none() {
+                if let Some(model) = state
+                    .config
+                    .options
+                    .iter()
+                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                    .map(|o| o.current.clone())
+                    .filter(|v| !v.is_null())
+                    && self.agent().acp_model.as_ref() != Some(&model)
+                {
+                    self.agent_mut().acp_model = Some(model);
+                }
                 if self.agent().acp_controls_ui.awaiting_auth_recovery {
                     self.agent_mut().acp_controls_ui.awaiting_auth_recovery = false;
                     if self.agent().status == crate::app::AiStatus::Error {

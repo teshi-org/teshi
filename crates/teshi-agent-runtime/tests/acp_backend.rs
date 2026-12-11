@@ -235,6 +235,68 @@ fn confirmed_model_survives_backend_recreation() {
 }
 
 #[test]
+fn confirmed_model_survives_inplace_reconnect_without_preference_file() {
+    let mut backend = backend_with_preference("settings_prompt_failed", None);
+    backend.connect_acp().unwrap();
+    let initial = wait_controls(&backend, |s| s.ready);
+    backend
+        .set_acp_option("model", "b".into(), initial.revision)
+        .unwrap();
+    let changed = wait_controls(&backend, |s| !s.pending);
+    assert!(changed.error.is_none(), "{:?}", changed.error);
+    assert_eq!(option_value(&changed, "model"), "b");
+
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "boom")], None)
+        .unwrap();
+    let events = events_until_terminal(&mut backend);
+    assert!(matches!(events.last(), Some(AgentBackendEvent::Failed(_))));
+    assert_eq!(backend.status(), AgentBackendStatus::Failed);
+    let stopped = wait_controls(&backend, |s| !s.ready);
+    assert!(!stopped.ready);
+    std::thread::sleep(Duration::from_millis(150));
+
+    backend.connect_acp().unwrap();
+    let reconnected = wait_controls(&backend, |s| s.ready);
+    assert_eq!(option_value(&reconnected, "model"), "b");
+    assert!(reconnected.error.is_none(), "{:?}", reconnected.error);
+}
+
+#[test]
+fn per_conversation_model_survives_reconnect_even_when_agent_preference_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("model.json");
+    let mut backend = backend_with_preference("settings_prompt_failed", Some(path.clone()));
+    backend.connect_acp().unwrap();
+    let initial = wait_controls(&backend, |s| s.ready);
+    backend
+        .set_acp_option("model", "b".into(), initial.revision)
+        .unwrap();
+    let changed = wait_controls(&backend, |s| !s.pending);
+    assert!(changed.error.is_none(), "{:?}", changed.error);
+
+    // Another conversation updates the agent-wide preference back to "a".
+    std::fs::write(&path, "\"a\"").unwrap();
+
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "boom")], None)
+        .unwrap();
+    let events = events_until_terminal(&mut backend);
+    assert!(matches!(events.last(), Some(AgentBackendEvent::Failed(_))));
+    assert_eq!(backend.status(), AgentBackendStatus::Failed);
+    let stopped = wait_controls(&backend, |s| !s.ready);
+    assert!(!stopped.ready);
+    std::thread::sleep(Duration::from_millis(150));
+
+    backend.connect_acp().unwrap();
+    let reconnected = wait_controls(&backend, |s| s.ready);
+    assert_eq!(option_value(&reconnected, "model"), "b");
+    assert!(reconnected.error.is_none(), "{:?}", reconnected.error);
+}
+
+#[test]
 fn unavailable_saved_model_keeps_agent_default() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("model.json");
