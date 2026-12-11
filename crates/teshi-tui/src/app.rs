@@ -2027,29 +2027,50 @@ fn branch_dir_name(branch: &str) -> String {
 fn git_branch_from_head(dir: &Path) -> Option<String> {
     for ancestor in dir.ancestors() {
         let dot_git = ancestor.join(".git");
-        let head_path = if dot_git.is_dir() {
-            dot_git.join("HEAD")
-        } else if dot_git.is_file() {
-            let content = std::fs::read_to_string(&dot_git).ok()?;
-            let raw = content
-                .lines()
-                .find_map(|line| line.strip_prefix("gitdir:"))?
-                .trim();
-            let gitdir = Path::new(raw);
-            let resolved = if gitdir.is_absolute() {
-                gitdir.to_path_buf()
-            } else {
-                ancestor.join(gitdir)
-            };
-            resolved.join("HEAD")
-        } else {
+        if !dot_git.is_dir() && !dot_git.is_file() {
             continue;
-        };
-        let head = std::fs::read_to_string(head_path).ok()?;
-        let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
-        return (!branch.is_empty()).then(|| branch.to_string());
+        }
+        return branch_from_dot_git(ancestor, &dot_git);
     }
     None
+}
+
+/// Returns the checked-out branch when `dir` is a git repository root itself
+/// (its own `.git` directory or worktree file). Ancestor repositories are
+/// intentionally ignored: a plain subfolder of a repository is not a repo and
+/// reports no branch.
+fn branch_if_repo_root(dir: &Path) -> Option<String> {
+    let dot_git = dir.join(".git");
+    if !dot_git.is_dir() && !dot_git.is_file() {
+        return None;
+    }
+    branch_from_dot_git(dir, &dot_git)
+}
+
+/// Resolves a directory's `.git` entry — a repo directory or a worktree/submodule
+/// `gitdir:` file — to its `HEAD` file and reads the checked-out branch.
+fn branch_from_dot_git(dir: &Path, dot_git: &Path) -> Option<String> {
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(dot_git).ok()?;
+        let raw = content
+            .lines()
+            .find_map(|line| line.strip_prefix("gitdir:"))?
+            .trim();
+        let gitdir = Path::new(raw);
+        let resolved = if gitdir.is_absolute() {
+            gitdir.to_path_buf()
+        } else {
+            dir.join(gitdir)
+        };
+        resolved.join("HEAD")
+    } else {
+        return None;
+    };
+    let head = std::fs::read_to_string(head_path).ok()?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
 }
 
 fn parse_session_timestamp(updated_at: &str) -> SystemTime {
@@ -8505,53 +8526,40 @@ impl App {
         branch
     }
 
-    /// Left metadata label for row 2 of a conversation card (member dir, folder, or git branch).
-    pub(crate) fn agent_sidebar_location_label(&mut self, agent_idx: usize) -> Option<String> {
+    /// Left metadata label for row 2 of a conversation card: the checked-out
+    /// branch when the directory is a git repository, otherwise its path.
+    pub(crate) fn agent_sidebar_location_label(&self, agent_idx: usize) -> Option<String> {
         let agent = self.agents.get(agent_idx)?;
         if agent.unassigned_dir {
             return Some(crate::i18n::t("workspace.sidebar.unspecified").to_string());
         }
-        let member_dir = agent.member_dir.clone();
-        if let Some(dir) = member_dir {
-            if crate::workspace_panel::cached_path_matches(&dir, &self.project.root_dir) {
-                return self.cached_git_branch(&dir);
-            }
-            if let Ok(rel) = dir.strip_prefix(&self.project.root_dir)
-                && !rel.as_os_str().is_empty()
-            {
-                let joined = rel
-                    .components()
-                    .filter_map(|comp| match comp {
-                        std::path::Component::Normal(part) => {
-                            Some(part.to_string_lossy().into_owned())
-                        }
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/");
-                if !joined.is_empty() {
-                    return Some(joined);
-                }
-            }
-            let in_workspace = self
-                .sidebar_workspace()
-                .is_some_and(|ws| crate::workspace_panel::cached_workspace_has_member(&ws, &dir));
-            if in_workspace {
-                if let Some(branch) = self.cached_git_branch(&dir) {
-                    return Some(branch);
-                }
-                return dir
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned());
-            }
-            let name = crate::dir_picker::dir_display_name(&dir);
-            return Some(match self.cached_git_branch(&dir) {
-                Some(branch) => format!("{name} · {branch}"),
-                None => name,
-            });
+        let dir = agent
+            .member_dir
+            .clone()
+            .unwrap_or_else(|| self.project.root_dir.clone());
+        if let Some(branch) = branch_if_repo_root(&dir) {
+            return Some(branch);
         }
-        let root = self.project.root_dir.clone();
-        self.cached_git_branch(&root)
+        Some(self.directory_path_label(&dir))
+    }
+
+    /// Path label for a directory that is not a git repository: relative to the
+    /// project root when inside it, otherwise the directory display name.
+    fn directory_path_label(&self, dir: &Path) -> String {
+        if let Ok(rel) = dir.strip_prefix(&self.project.root_dir) {
+            let joined = rel
+                .components()
+                .filter_map(|comp| match comp {
+                    std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+        crate::dir_picker::dir_display_name(dir)
     }
 
     /// Right metadata label for row 2 of a conversation card (ACP agent name or Native model).
@@ -40454,5 +40462,101 @@ Feature: B
         );
         let budget = Duration::from_millis(250);
         assert!(avg < budget, "edit mode toggle regression: {avg:?}");
+    }
+
+    #[test]
+    fn branch_if_repo_root_only_reads_the_directorys_own_git() {
+        let dir = tempdir().unwrap();
+        // No `.git` at all: not a repository.
+        assert_eq!(super::branch_if_repo_root(dir.path()), None);
+
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/HEAD"), "ref: refs/heads/trunk\n").unwrap();
+        assert_eq!(
+            super::branch_if_repo_root(dir.path()).as_deref(),
+            Some("trunk")
+        );
+
+        // A subfolder without its own `.git` is not a repo root, even when an
+        // ancestor directory is one.
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert_eq!(super::branch_if_repo_root(&sub), None);
+
+        // Linked worktree: a `.git` file points at the real gitdir.
+        let real_gitdir = tempdir().unwrap();
+        fs::write(real_gitdir.path().join("HEAD"), "ref: refs/heads/wt\n").unwrap();
+        let worktree = tempdir().unwrap();
+        fs::write(
+            worktree.path().join(".git"),
+            format!("gitdir: {}\n", real_gitdir.path().display()),
+        )
+        .unwrap();
+        assert_eq!(
+            super::branch_if_repo_root(worktree.path()).as_deref(),
+            Some("wt")
+        );
+    }
+
+    #[test]
+    fn sidebar_location_label_shows_branch_for_repos_and_path_otherwise() {
+        let (mut app, project, _store) = slash_test_app();
+        if app.agents.is_empty() {
+            app.agents.push(AgentThread::new(0, "Agent 1"));
+        }
+        let root = project.path();
+        let set_member = |app: &mut App, dir: Option<PathBuf>| {
+            app.agents[0].unassigned_dir = dir.is_none();
+            app.agents[0].member_dir = dir;
+        };
+
+        // Project root is a git repository: show the branch.
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        set_member(&mut app, Some(root.to_path_buf()));
+        assert_eq!(
+            app.agent_sidebar_location_label(0).as_deref(),
+            Some("main"),
+            "repository root shows its branch"
+        );
+
+        // A nested repository shows its own branch, not the parent's.
+        let nested = root.join("repo");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::write(nested.join(".git/HEAD"), "ref: refs/heads/feat/label\n").unwrap();
+        set_member(&mut app, Some(nested));
+        assert_eq!(
+            app.agent_sidebar_location_label(0).as_deref(),
+            Some("feat/label"),
+            "nested repository shows its own branch"
+        );
+
+        // A plain subfolder outside any repo shows its path relative to the root.
+        let plain = root.join("plain").join("deep");
+        fs::create_dir_all(&plain).unwrap();
+        set_member(&mut app, Some(plain));
+        assert_eq!(
+            app.agent_sidebar_location_label(0).as_deref(),
+            Some("plain/deep"),
+            "non-repo subfolder shows its relative path"
+        );
+
+        // An external non-repo directory shows its display name.
+        let outside = tempdir().unwrap();
+        set_member(&mut app, Some(outside.path().to_path_buf()));
+        let outside_name = crate::dir_picker::dir_display_name(outside.path());
+        assert_eq!(
+            app.agent_sidebar_location_label(0).as_deref(),
+            Some(outside_name.as_str()),
+            "external non-repo directory shows its display name"
+        );
+
+        // No directory assigned keeps the unspecified label.
+        set_member(&mut app, None);
+        assert_eq!(
+            app.agent_sidebar_location_label(0).as_deref(),
+            Some(crate::i18n::t("workspace.sidebar.unspecified")),
+            "unassigned directory keeps the unspecified label"
+        );
     }
 }
