@@ -6756,13 +6756,17 @@ impl App {
     }
 
     fn focus_ai_input(&mut self) {
+        self.agent_mut().unseen_completion = false;
+        self.focus_ai_input_preserving_unseen();
+    }
+
+    fn focus_ai_input_preserving_unseen(&mut self) {
         self.ai_input_focused = true;
         self.ai_composer_button_focused = false;
         self.ai_sidebar_focused = false;
         self.ai_sidebar_cursor = None;
         self.ai_sidebar_searching = false;
         self.agent_mut().backend_selected = true;
-        self.agent_mut().unseen_completion = false;
         // Focusing prepares a connection, not a turn. It must never reset an
         // active response or send an empty prompt, including on repeated clicks.
         if self.agent().backend.is_connected() {
@@ -7668,7 +7672,7 @@ impl App {
         self.ai_sidebar_follow_selection = true;
         self.save_sidebar_workspace(false);
         if self.ai_input_focused {
-            self.focus_ai_input();
+            self.focus_ai_input_preserving_unseen();
         }
         let remaining = self
             .agents
@@ -18382,7 +18386,7 @@ impl App {
                     self.save_sidebar_workspace(false);
                     self.status = crate::i18n::fill(crate::i18n::t("status.switched_to"), &[("arg0", &crate::i18n::arg(&self.agent().title))]);
                     if self.ai_input_focused {
-                        self.focus_ai_input();
+                        self.focus_ai_input_preserving_unseen();
                     } else if self.ai_sidebar_visible {
                         self.ai_sidebar_focused = true;
                     }
@@ -21094,17 +21098,7 @@ impl App {
                 self.set_status_message(self.status.clone());
                 return Ok(());
             };
-            let write = self.try_copy_to_clipboard(&text);
-            if !write.ok() {
-                return Ok(());
-            }
-            self.set_copy_status(
-                write,
-                crate::i18n::fill(
-                    crate::i18n::t("status.copied_character_s"),
-                    &[("arg0", &crate::i18n::arg(&text.chars().count()))],
-                ),
-            );
+            self.clipboard = Some(text.clone());
             if self.authoring_ui.is_previewing() {
                 self.authoring_ui.clear_preview_selection();
             } else if matches!(
@@ -21117,7 +21111,16 @@ impl App {
                 self.authoring_ui.selection_anchor = None;
                 self.authoring_ui.selection_end = None;
             }
-            self.clipboard = Some(text);
+            let write = self.try_copy_to_clipboard(&text);
+            if write.ok() {
+                self.set_copy_status(
+                    write,
+                    crate::i18n::fill(
+                        crate::i18n::t("status.copied_character_s"),
+                        &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+                    ),
+                );
+            }
             return Ok(());
         }
         let text = self.selection_text();
