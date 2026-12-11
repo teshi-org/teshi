@@ -48,16 +48,16 @@ pub fn t(key: &str) -> &str {
 
 fn en(key: &str) -> Option<&'static str> {
     Some(match key {
-        "tab.explore" => " Explore [1] ",
-        "tab.mindmap" => " MindMap [2] ",
+        "tab.requirements" => " Requirements [1] ",
+        "tab.test_points" => " Test Points [2] ",
         "tab.ai" => " AI [3] ",
-        "tab.requirements" => " Issues [4] ",
-        "tab.test_points" => " Test Points [5] ",
-        "tab.explore.compact" => "Explore [1]",
-        "tab.mindmap.compact" => "Map [2]",
+        "tab.explore" => " Explore [4] ",
+        "tab.mindmap" => " MindMap [5] ",
+        "tab.requirements.compact" => "Req [1]",
+        "tab.test_points.compact" => "Points [2]",
         "tab.ai.compact" => "AI [3]",
-        "tab.requirements.compact" => "Iss [4]",
-        "tab.test_points.compact" => "Points [5]",
+        "tab.explore.compact" => "Explore [4]",
+        "tab.mindmap.compact" => "Map [5]",
         "settings.title" => " Settings ",
         "settings.tab.general" => " General ",
         "settings.subtitle" => "Control what Teshi adds to every AI conversation.",
@@ -150,9 +150,9 @@ fn en(key: &str) -> Option<&'static str> {
         "pane.crumb.mindmap.ai" => "MindMap › AI Panel",
         "pane.crumb.ai.chats" => "AI › Chats",
         "pane.crumb.ai.chat" => "AI › Chat",
-        "pane.crumb.req.tree" => "Issues › Tree",
-        "pane.crumb.req.doc" => "Issues › Doc",
-        "pane.crumb.req.linked" => "Issues › Linked",
+        "pane.crumb.req.tree" => "Requirements › Tree",
+        "pane.crumb.req.doc" => "Requirements › Doc",
+        "pane.crumb.req.linked" => "Requirements › Linked",
         "pane.crumb.tp.tree" => "Test Points › MindMap",
         "pane.crumb.tp.details" => "Test Points › Inspector",
         "pane.crumb.tp.excerpts" => "Test Points › Links",
@@ -629,7 +629,7 @@ fn en(key: &str) -> Option<&'static str> {
         "draft.pasted_text" => "Pasted text #{number}",
         "draft.pasted_text_lines" => "Pasted text #{number} +{lines} lines",
         "chat.mention.last_fail_empty" => "No failed runs yet",
-        "chat.mention.category.issue" => "Issues ({count})",
+        "chat.mention.category.issue" => "Requirements ({count})",
         "chat.mention.category.tp" => "Test Points ({count})",
         "chat.mention.category.feature" => "Features ({count})",
         "chat.mention.current" => "[Viewing]",
@@ -1360,7 +1360,7 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "status.requirement_library_reload_failed" => "Requirement library reload failed: {error}",
         "status.requirement_scope" => "Requirement scope: {arg0}",
-        "status.issue_filter" => "Issues filter: {arg0}",
+        "status.issue_filter" => "Requirements filter: {arg0}",
         "status.context_attached" => "Attached context: {arg0}",
         "status.context_removed" => "Removed context: {arg0}",
         "status.mention_empty_last_fail" => "No failed run recorded yet",
@@ -1431,16 +1431,16 @@ fn en(key: &str) -> Option<&'static str> {
 
 fn zh_cn(key: &str) -> Option<&'static str> {
     Some(match key {
-        "tab.explore" => " 探索 [1] ",
-        "tab.mindmap" => " 思维导图 [2] ",
-        "tab.ai" => " AI [3] ",
-        "tab.requirements" => " Issues [4] ",
-        "tab.test_points" => " 测试点 [5] ",
-        "tab.explore.compact" => "探索 [1]",
-        "tab.mindmap.compact" => "导图 [2]",
-        "tab.ai.compact" => "AI [3]",
-        "tab.requirements.compact" => "Iss [4]",
-        "tab.test_points.compact" => "测试点 [5]",
+        "tab.requirements" => " 需求 [1] ",
+        "tab.test_points" => " 测试点 [2] ",
+        "tab.ai" => " 灵犀 [3] ",
+        "tab.explore" => " 探索 [4] ",
+        "tab.mindmap" => " 思维导图 [5] ",
+        "tab.requirements.compact" => "需求 [1]",
+        "tab.test_points.compact" => "测试点 [2]",
+        "tab.ai.compact" => "灵犀 [3]",
+        "tab.explore.compact" => "探索 [4]",
+        "tab.mindmap.compact" => "导图 [5]",
         "settings.title" => " 设置 ",
         "settings.tab.general" => " 通用 ",
         "settings.subtitle" => "控制 Teshi 向每次 AI 对话附加的内容。",
@@ -1524,11 +1524,11 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "pane.crumb.explore.source" => "探索 › 源码",
         "pane.crumb.mindmap.tree" => "思维导图 › 树",
         "pane.crumb.mindmap.ai" => "思维导图 › AI 面板",
-        "pane.crumb.ai.chats" => "AI › 会话列表",
-        "pane.crumb.ai.chat" => "AI › 对话",
-        "pane.crumb.req.tree" => "Issues › 目录",
-        "pane.crumb.req.doc" => "Issues › 文档",
-        "pane.crumb.req.linked" => "Issues › 关联测试点",
+        "pane.crumb.ai.chats" => "灵犀 › 会话列表",
+        "pane.crumb.ai.chat" => "灵犀 › 对话",
+        "pane.crumb.req.tree" => "需求 › 目录",
+        "pane.crumb.req.doc" => "需求 › 文档",
+        "pane.crumb.req.linked" => "需求 › 关联测试点",
         "pane.crumb.tp.tree" => "测试点 › 思维导图",
         "pane.crumb.tp.details" => "测试点 › 检查器",
         "pane.crumb.tp.excerpts" => "测试点 › 需求关联",
@@ -1987,7 +1987,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "draft.pasted_text" => "粘贴文本 #{number}",
         "draft.pasted_text_lines" => "粘贴文本 #{number} +{lines} 行",
         "chat.mention.last_fail_empty" => "暂无失败记录",
-        "chat.mention.category.issue" => "Issues（{count}）",
+        "chat.mention.category.issue" => "需求（{count}）",
         "chat.mention.category.tp" => "测试点（{count}）",
         "chat.mention.category.feature" => "Feature 文件（{count}）",
         "chat.mention.current" => "[正在查看]",
@@ -2640,7 +2640,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.requirement_library_refresh_failed" => "需求库刷新失败：{error}",
         "status.requirement_library_reload_failed" => "需求库重新加载失败：{error}",
         "status.requirement_scope" => "需求范围：{arg0}",
-        "status.issue_filter" => "Issues 筛选：{arg0}",
+        "status.issue_filter" => "需求筛选：{arg0}",
         "status.context_attached" => "已挂载上下文：{arg0}",
         "status.context_removed" => "已移除上下文：{arg0}",
         "status.mention_empty_last_fail" => "当前暂无失败记录",
@@ -2787,10 +2787,13 @@ mod tests {
     #[test]
     fn chinese_catalog_covers_tabs_and_settings() {
         set_effective_locale(EffectiveUiLocale::ZhCn);
-        assert_eq!(t("tab.explore").trim(), "探索 [1]");
+        assert_eq!(t("tab.requirements").trim(), "需求 [1]");
+        assert_eq!(t("tab.ai").trim(), "灵犀 [3]");
+        assert_eq!(t("tab.explore").trim(), "探索 [4]");
         assert_eq!(t("settings.ui_locale"), "界面语言");
         set_effective_locale(EffectiveUiLocale::En);
-        assert_eq!(t("tab.explore"), " Explore [1] ");
+        assert_eq!(t("tab.requirements"), " Requirements [1] ");
+        assert_eq!(t("tab.explore"), " Explore [4] ");
     }
 
     #[test]

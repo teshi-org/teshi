@@ -345,7 +345,7 @@ fn mindmap_location_open_and_close_footer_actions() {
     for (cols, rows, stage) in [(150, 30, "normal"), (55, 16, "narrow")] {
         let fixture = Fixture::new(cols, rows);
         let terminal = fixture.launch();
-        terminal.key("2").unwrap();
+        terminal.key("5").unwrap();
         terminal.expect_text("MindMap", true, WAIT_MS).unwrap();
         terminal.click_text("▶ overlay-project", WAIT_MS).unwrap();
         terminal.expect_text("SHARED", true, WAIT_MS).unwrap();

@@ -196,7 +196,7 @@ class World:
         self.expect("Sessions · xxx")
         self.expect("DIRECTORY-SAVED-SESSION")
         self.op("key", "Escape")
-        self.op("click", "Explore [1]")
+        self.op("click", "Explore [4]")
         self.search_paths()
         self.expect("登录")
         self.op("click", "登录")
@@ -341,7 +341,7 @@ class World:
                 (self.evidence / "screen.txt").write_text(self.screen(), encoding="utf-8")
                 self.op("screenshot", str(self.evidence / "screen.svg"))
                 self.op("key", "Escape")
-                self.op("click", "Explore [1]")
+                self.op("click", "Explore [4]")
                 self.op("key", "ctrl+q")
                 self.op("exit")
         finally:

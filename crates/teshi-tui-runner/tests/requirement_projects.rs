@@ -119,7 +119,7 @@ fn project_views_link_existing_sources_and_create_project_owned_documents() {
     })
     .unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     terminal
         .expect_text("Current project", true, 10000)
         .unwrap();

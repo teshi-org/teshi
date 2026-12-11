@@ -1545,15 +1545,15 @@ impl Action {
                 (KeyCode::Char('g'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{7}'), _) => {
                     Some(Self::AiToggleSidebar)
                 }
-                (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-                (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-                (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
-                (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                (KeyCode::Char('2'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::TestPoints))
                 }
+                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+                (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 _ => None,
             };
         }
@@ -1631,15 +1631,15 @@ impl Action {
                 (KeyCode::Char('s'), KeyModifiers::NONE) if context.active_tab == MainTab::Ai => {
                     Some(Self::AgentToggleSettle)
                 }
-                (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-                (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-                (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
-                (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                (KeyCode::Char('2'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::TestPoints))
                 }
+                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+                (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
                 (KeyCode::Char('c' | 'C'), modifiers)
                     if modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT) =>
@@ -1704,19 +1704,19 @@ impl Action {
                         (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::ReqIssueFilter),
                         (KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(Self::ReqNewDocument),
                         (KeyCode::Char('1'), KeyModifiers::NONE) => {
-                            Some(Self::SelectTab(MainTab::Explore))
+                            Some(Self::SelectTab(MainTab::Requirements))
                         }
                         (KeyCode::Char('2'), KeyModifiers::NONE) => {
-                            Some(Self::SelectTab(MainTab::MindMap))
+                            Some(Self::SelectTab(MainTab::TestPoints))
                         }
                         (KeyCode::Char('3'), KeyModifiers::NONE) => {
                             Some(Self::SelectTab(MainTab::Ai))
                         }
                         (KeyCode::Char('4'), KeyModifiers::NONE) => {
-                            Some(Self::SelectTab(MainTab::Requirements))
+                            Some(Self::SelectTab(MainTab::Explore))
                         }
                         (KeyCode::Char('5'), KeyModifiers::NONE) => {
-                            Some(Self::SelectTab(MainTab::TestPoints))
+                            Some(Self::SelectTab(MainTab::MindMap))
                         }
                         (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
                         _ => None,
@@ -1851,17 +1851,17 @@ impl Action {
                     (KeyCode::Char('n'), KeyModifiers::NONE) => Some(Self::ReqNewTestPoint),
                     (KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(Self::ReqNewDocument),
                     (KeyCode::Char('1'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::Explore))
+                        Some(Self::SelectTab(MainTab::Requirements))
                     }
                     (KeyCode::Char('2'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::MindMap))
+                        Some(Self::SelectTab(MainTab::TestPoints))
                     }
                     (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
                     (KeyCode::Char('4'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::Requirements))
+                        Some(Self::SelectTab(MainTab::Explore))
                     }
                     (KeyCode::Char('5'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::TestPoints))
+                        Some(Self::SelectTab(MainTab::MindMap))
                     }
                     (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
                     (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
@@ -1917,15 +1917,15 @@ impl Action {
                 (KeyCode::Char('R'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
                     Some(Self::ReqReloadStore)
                 }
-                (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-                (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-                (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
-                (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                (KeyCode::Char('2'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::TestPoints))
                 }
+                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+                (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
                 (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
@@ -1983,17 +1983,17 @@ impl Action {
                     (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::TpReviewFilter),
                     (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::TpToggleFullscreen),
                     (KeyCode::Char('1'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::Explore))
+                        Some(Self::SelectTab(MainTab::Requirements))
                     }
                     (KeyCode::Char('2'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::MindMap))
+                        Some(Self::SelectTab(MainTab::TestPoints))
                     }
                     (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
                     (KeyCode::Char('4'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::Requirements))
+                        Some(Self::SelectTab(MainTab::Explore))
                     }
                     (KeyCode::Char('5'), KeyModifiers::NONE) => {
-                        Some(Self::SelectTab(MainTab::TestPoints))
+                        Some(Self::SelectTab(MainTab::MindMap))
                     }
                     (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
                     (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
@@ -2063,15 +2063,15 @@ impl Action {
                 (KeyCode::Char('o'), KeyModifiers::NONE) => Some(Self::TpFollowScenario),
                 (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::TpReviewFilter),
                 (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::TpToggleFullscreen),
-                (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-                (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-                (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
-                (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                (KeyCode::Char('2'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::TestPoints))
                 }
+                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+                (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
                 (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
                 (KeyCode::Esc, _) => Some(Self::ClearInputState),
@@ -2110,15 +2110,15 @@ impl Action {
                 (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Self::ExploreCopyPath),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::AiSuggest),
                 (KeyCode::Char('e'), KeyModifiers::NONE) => Some(Self::EnterEdit),
-                (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-                (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-                (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
-                (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                (KeyCode::Char('2'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::TestPoints))
                 }
+                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+                (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
                 (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
                 (KeyCode::Esc, _) => Some(Self::ClearInputState),
@@ -2331,15 +2331,15 @@ impl Action {
                 (KeyCode::Enter, _) if context.mindmap_ai_panel_visible => {
                     Some(Self::MindMapFocusAiPanel)
                 }
-                (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-                (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-                (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
-                (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                (KeyCode::Char('2'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::TestPoints))
                 }
+                (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+                (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+                (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::MindMapSendToAi),
                 (KeyCode::Char('p'), KeyModifiers::NONE) => Some(Self::ToggleMindMapAiPanel),
@@ -2352,13 +2352,13 @@ impl Action {
         // Default: editor (stage 3) and global keys
         match (event.code, event.modifiers) {
             (KeyCode::Char('u'), KeyModifiers::NONE) => Some(Self::Undo),
-            (KeyCode::Char('1'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
-            (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
-            (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
-            (KeyCode::Char('4'), KeyModifiers::NONE) => {
+            (KeyCode::Char('1'), KeyModifiers::NONE) => {
                 Some(Self::SelectTab(MainTab::Requirements))
             }
-            (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::TestPoints)),
+            (KeyCode::Char('2'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::TestPoints)),
+            (KeyCode::Char('3'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Ai)),
+            (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
+            (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
             (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
             (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
             (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
@@ -3250,7 +3250,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
             context,
         );
-        assert_eq!(action, Some(Action::SelectTab(MainTab::Explore)));
+        assert_eq!(action, Some(Action::SelectTab(MainTab::Requirements)));
     }
 
     #[test]

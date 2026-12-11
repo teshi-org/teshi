@@ -32,10 +32,10 @@ pub enum ContextSource {
 }
 
 impl ContextSource {
-    /// Short bracket tag rendered inside capsule pills (`Issues`, `Test Points`, `Explore`, `Feature`).
+    /// Short bracket tag rendered inside capsule pills (`Requirements`, `Test Points`, `Explore`, `Feature`).
     pub const fn tag(self) -> &'static str {
         match self {
-            Self::Issues => "Issues",
+            Self::Issues => "Requirements",
             Self::TestPoints => "Test Points",
             Self::Explore => "Explore",
             Self::Feature => "Feature",
@@ -291,7 +291,7 @@ pub fn capsule_from_test_point(
         lines.push(format!("Expected Outcomes: {exp}"));
     }
     if !tp.requirement_links.is_empty() {
-        lines.push("Linked Issues:".into());
+        lines.push("Linked Requirements:".into());
         for link in &tp.requirement_links {
             let doc_title = artifacts
                 .and_then(|a| a.index.documents.iter().find(|d| d.id == link.document_id))
@@ -485,7 +485,7 @@ mod tests {
                 .into(),
         };
         let capsule = capsule_from_issue(&doc);
-        assert_eq!(capsule.badge_label(), "[Issues] Export timeout");
+        assert_eq!(capsule.badge_label(), "[Requirements] Export timeout");
         assert!(capsule.prompt_text.contains("Type: bug"));
         assert!(capsule.prompt_text.contains("Status: testing"));
         assert!(capsule.prompt_text.contains("Ref: GH-7"));

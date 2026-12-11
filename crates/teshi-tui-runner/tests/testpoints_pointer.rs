@@ -156,12 +156,12 @@ impl Fixture {
         let terminal = Terminal::launch(self.config.clone()).unwrap();
         terminal.expect_text("sample", true, 10000).unwrap();
         if self.config.cols < 60 {
-            terminal.click_text("Points [5]", 10000).unwrap();
+            terminal.click_text("Points [2]", 10000).unwrap();
             terminal
                 .expect_text("Test Points MindMap", true, 10000)
                 .unwrap();
         } else {
-            terminal.click_text("Test Points [5]", 10000).unwrap();
+            terminal.click_text("Test Points [2]", 10000).unwrap();
             terminal.expect_text("Inspector", true, 10000).unwrap();
         }
         self.capture(&terminal, "opened");
@@ -554,7 +554,7 @@ fn testpoint_excerpt_and_realized_scenario_rows_select_before_navigation() {
         terminal.screen().unwrap().contains("# SOURCE_05")
     });
     terminal.resize(150, 30).unwrap();
-    terminal.click_text("Test Points [5]", 1000).unwrap();
+    terminal.click_text("Test Points [2]", 1000).unwrap();
     terminal.expect_text("Inspector", true, 1000).unwrap();
     for _ in 0..20 {
         if terminal.screen().unwrap().contains("REFERENCE_05") {
@@ -637,8 +637,8 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
     terminal.resize(55, 16).unwrap();
     terminal
         .expect_screen("narrow 55x16 Test Points MindMap layout", 3000, |screen| {
-            screen.contains("Points [5]")
-                && !screen.contains("Test Points [5]")
+            screen.contains("Points [2]")
+                && !screen.contains("Test Points [2]")
                 && screen.contains("Test Points MindMap")
                 && ["+Child", "+Sib", "Edit", "Del"]
                     .iter()
@@ -692,7 +692,7 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
     terminal.resize(150, 30).unwrap();
     terminal
         .expect_screen("wide 150x30 Test Points layout", 3000, |screen| {
-            screen.contains("Test Points [5]")
+            screen.contains("Test Points [2]")
                 && screen.contains("Test Points MindMap")
                 && screen.contains("Inspector")
         })
@@ -717,12 +717,12 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
         .unwrap();
     // Backdrop click on the tab bar cancels the Add form back to Model Profiles,
     // and a second backdrop click dismisses Model Profiles without switching tabs.
-    terminal.click_text("Test Points [5]", 1000).unwrap();
+    terminal.click_text("Test Points [2]", 1000).unwrap();
     terminal
         .expect_text("Add Model Profile", false, 2000)
         .unwrap();
     terminal.expect_text("Model Profiles", true, 2000).unwrap();
-    terminal.click_text("Test Points [5]", 1000).unwrap();
+    terminal.click_text("Test Points [2]", 1000).unwrap();
     terminal.expect_text("Model Profiles", false, 2000).unwrap();
     terminal
         .expect_text("Test Points MindMap", true, 2000)

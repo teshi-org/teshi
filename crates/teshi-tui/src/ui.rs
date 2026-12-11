@@ -56,26 +56,6 @@ fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
     let compact = width < 85;
     [
         (
-            MainTab::Explore,
-            crate::i18n::t(if compact {
-                "tab.explore.compact"
-            } else {
-                "tab.explore"
-            }),
-        ),
-        (
-            MainTab::MindMap,
-            crate::i18n::t(if compact {
-                "tab.mindmap.compact"
-            } else {
-                "tab.mindmap"
-            }),
-        ),
-        (
-            MainTab::Ai,
-            crate::i18n::t(if compact { "tab.ai.compact" } else { "tab.ai" }),
-        ),
-        (
             MainTab::Requirements,
             crate::i18n::t(if compact {
                 "tab.requirements.compact"
@@ -89,6 +69,26 @@ fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
                 "tab.test_points.compact"
             } else {
                 "tab.test_points"
+            }),
+        ),
+        (
+            MainTab::Ai,
+            crate::i18n::t(if compact { "tab.ai.compact" } else { "tab.ai" }),
+        ),
+        (
+            MainTab::Explore,
+            crate::i18n::t(if compact {
+                "tab.explore.compact"
+            } else {
+                "tab.explore"
+            }),
+        ),
+        (
+            MainTab::MindMap,
+            crate::i18n::t(if compact {
+                "tab.mindmap.compact"
+            } else {
+                "tab.mindmap"
             }),
         ),
     ]
@@ -412,11 +412,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
             .collect::<Vec<_>>(),
     )
     .select(match app.active_tab {
-        MainTab::Explore => 0,
-        MainTab::MindMap => 1,
+        MainTab::Requirements => 0,
+        MainTab::TestPoints => 1,
         MainTab::Ai => 2,
-        MainTab::Requirements => 3,
-        MainTab::TestPoints => 4,
+        MainTab::Explore => 3,
+        MainTab::MindMap => 4,
     })
     .style(theme::topbar_style())
     .highlight_style(
@@ -11710,7 +11710,7 @@ mod truncate_tests {
         let row: String = (0..200)
             .map(|x| wide.backend().buffer()[(x, 0)].symbol())
             .collect();
-        assert!(row.contains("Test Points [5]"), "tabs keep their row");
+        assert!(row.contains("MindMap [5]"), "tabs keep their row");
         assert!(row.contains("Workspaces"), "{row}");
         assert!(!row.contains("Project:"), "{row}");
         assert!(row.ends_with("(1234567)"), "{row}");
@@ -14975,7 +14975,7 @@ mod gui_chrome_tests {
             (MainTab::Explore, "Explore ›"),
             (MainTab::MindMap, "MindMap ›"),
             (MainTab::Ai, "AI ›"),
-            (MainTab::Requirements, "Issues ›"),
+            (MainTab::Requirements, "Requirements ›"),
             (MainTab::TestPoints, "Test Points ›"),
         ] {
             let mut app = App::from_args().expect("app init");
@@ -15270,10 +15270,10 @@ mod gui_chrome_tests {
             "footer advertises Help [?], got: {footer}"
         );
 
-        // Open via F1 (matches active tab = MindMap -> topic 2).
+        // Open via F1 (matches active tab = MindMap -> topic 5).
         assert!(app.handle_help_guide_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
         assert!(app.help_guide.active);
-        assert_eq!(app.help_guide.selected_topic, 2);
+        assert_eq!(app.help_guide.selected_topic, 5);
 
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let top = row_text(terminal.backend().buffer(), 2);
@@ -15292,7 +15292,7 @@ mod gui_chrome_tests {
 
         // Move topic down with j, then focus doc with l and scroll with Ctrl+D.
         assert!(app.handle_help_guide_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)));
-        assert_eq!(app.help_guide.selected_topic, 3);
+        assert_eq!(app.help_guide.selected_topic, 6);
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         assert!(app.handle_help_guide_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
         assert!(app.help_guide.focus_doc);
@@ -15336,7 +15336,7 @@ mod gui_chrome_tests {
         app.handle_action(Action::NextTab).unwrap();
         assert_eq!(app.active_tab, MainTab::MindMap);
         app.handle_action(Action::NextTab).unwrap();
-        assert_eq!(app.active_tab, MainTab::Ai);
+        assert_eq!(app.active_tab, MainTab::Requirements);
         app.handle_action(Action::PrevTab).unwrap();
         assert_eq!(app.active_tab, MainTab::MindMap);
 
@@ -15355,9 +15355,9 @@ mod gui_chrome_tests {
         assert!(app.help_guide.active, ":help opens the User Guide");
         app.close_help_guide();
 
-        // `:4` jumps directly to Requirements tab.
+        // `:1` jumps directly to Requirements tab.
         app.handle_action(Action::CommandLineOpen).unwrap();
-        app.handle_action(Action::CommandLineInsert('4')).unwrap();
+        app.handle_action(Action::CommandLineInsert('1')).unwrap();
         app.handle_action(Action::CommandLineConfirm).unwrap();
         assert_eq!(app.active_tab, MainTab::Requirements);
 

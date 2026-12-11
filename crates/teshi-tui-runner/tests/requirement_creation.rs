@@ -73,8 +73,8 @@ fn new_requirement_creation_keeps_tree_and_editor_in_sync() {
 
     let terminal = Terminal::launch(launch_config(&binary, &project, &store, root.path())).unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
-    terminal.expect_text("Issues", true, 10000).unwrap();
+    terminal.key("1").unwrap();
+    terminal.expect_text("Requirements", true, 10000).unwrap();
     terminal
         .expect_text("No requirement artifacts", true, 10000)
         .unwrap();
@@ -173,7 +173,7 @@ fn requirements_keyboard_save_persists_documents() {
     fs::write(project.join("sample.feature"), "Feature: Sample\n").unwrap();
     let terminal = Terminal::launch(launch_config(&binary, &project, &store, root.path())).unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     terminal.key("Ctrl+n").unwrap();
     terminal.expect_text("# Document 1", true, 10000).unwrap();
     // Saving is keyboard-only (s / Ctrl+s); the footer Save control was removed.
@@ -238,10 +238,10 @@ fn clipped_footer_blank_space_does_not_trigger_hidden_action() {
     config.rows = 16;
     let terminal = Terminal::launch(config).unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     terminal.key("Ctrl+n").unwrap();
     terminal.expect_text("Document 1", true, 10000).unwrap();
-    terminal.expect_text("Issues › Doc", true, 10000).unwrap();
+    terminal.expect_text("Requirements › Doc", true, 10000).unwrap();
     let screen = terminal.screen().unwrap();
     let footer = screen.lines().nth(15).unwrap();
     let blank = footer
@@ -289,8 +289,8 @@ fn new_requirement_creation_dirty_guard_supports_cancel_and_discard() {
 
     let terminal = Terminal::launch(launch_config(&binary, &project, &store, root.path())).unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
-    terminal.expect_text("Issues", true, 10000).unwrap();
+    terminal.key("1").unwrap();
+    terminal.expect_text("Requirements", true, 10000).unwrap();
     terminal.key("Ctrl+n").unwrap();
     terminal.expect_text("# Document 1", true, 10000).unwrap();
     terminal.key("Right").unwrap();
@@ -349,8 +349,8 @@ fn requirements_tree_wheel_routes_under_pointer_and_keeps_editor_selection() {
 
     let terminal = Terminal::launch(launch_config(&binary, &project, &store, root.path())).unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
-    terminal.key("4").unwrap();
-    terminal.expect_text("Issues", true, 10000).unwrap();
+    terminal.key("1").unwrap();
+    terminal.expect_text("Requirements", true, 10000).unwrap();
 
     for number in 1..=18 {
         terminal.key("Ctrl+n").unwrap();

@@ -159,7 +159,7 @@ class World:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         (self.evidence / "launch.json").write_text(json.dumps(dict(config=config, sha256=digest), indent=2), encoding="utf-8")
         self.wait(lambda screen: "Image fixture" in screen or "images" in screen)
-        self.key("2")
+        self.key("5")
         self.wait(lambda screen: "MindMap [current" in screen)
         self.key("l")
         self.key("l")
@@ -250,7 +250,7 @@ class World:
             self.wait(lambda screen: "no image protocol" in screen
                       and "TESHI_IMAGE_PROTOCOL=none" in screen and "Press o" in screen)
         elif action == "explore_pane":
-            self.key("1")
+            self.key("4")
             self.wait(lambda screen: "Steps" in screen and "Features" in screen)
             # Features -> Scenarios -> Steps owns the `i` entry point.
             self.key("l")

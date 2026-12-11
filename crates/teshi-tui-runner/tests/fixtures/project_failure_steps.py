@@ -226,7 +226,7 @@ class World(TerminalWorld):
             (self.requirements / "_teshi.json").write_text(json.dumps(dict(version=2, store_id="reqstore-boundary",
                 documents=[dict(id="boundary", path="req.md", title="Boundary requirement", revision="fixture", projects={project_id: "planned"})])), encoding="utf-8")
             self.launch_project()
-            self.op("key", "4")
+            self.op("key", "1")
             self.expect("body")
             self.op("click", "body")
             self.op("key", "i")
@@ -265,7 +265,7 @@ class World(TerminalWorld):
                 objective="Check persistence", hierarchy_path=["Boundary"], review_state="approved",
                 requirement_links=[], scenario_refs=[])])), encoding="utf-8")
             self.launch_project()
-            self.op("key", "5")
+            self.op("key", "2")
             self.expect("Boundary point")
             self.op("click", "Title:")
             self.op("write", "界")
@@ -290,7 +290,7 @@ class World(TerminalWorld):
             return
         if text == "the operator undoes and redoes in project B's editor":
             self.op("key", "Escape")
-            self.op("key", "1")
+            self.op("key", "4")
             self.expect("project-b step")
             self.op("key", "e")
             self.op("key", "Enter")
@@ -330,7 +330,7 @@ class World(TerminalWorld):
             self.wait_file("project-a/testpoints/testpoints.json")
             self.expect("Pipeline paused for human review")
             self.op("key", "Escape")
-            self.op("key", "5")
+            self.op("key", "2")
             self.expect("Valid login")
             self.review_snapshot = (self.project / "testpoints/testpoints.json").read_bytes()
             points = json.loads(self.review_snapshot)["test_points"]
@@ -555,7 +555,7 @@ class World(TerminalWorld):
         if text == "project B becomes active through the path picker":
             screen = self.expect("Switched project:")
             assert "project-b" in screen, screen
-            self.op("key", "1")
+            self.op("key", "4")
             self.expect("project-b step")
             return
         raise AssertionError("Unbound step: " + text)

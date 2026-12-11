@@ -243,7 +243,7 @@ Built with **ratatui 0.29**. Uses `render_stateful_widget` for tree state.
 ### Layout
 
 ```
-[0] Tab bar (Explore | Mind Map | AI | Requirements | Test Points)
+[0] Tab bar (Requirements | Test Points | AI | Explore | Mind Map)
 [1] Horizontal separator
 [2] Main panel → render_main_panel → dispatch by active tab
 [3] Footer (status / command line / global Settings [F10]·Exit [Ctrl+Q]; tab workflows use pane strips)
