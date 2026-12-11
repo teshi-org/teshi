@@ -556,7 +556,7 @@ for line in sys.stdin:
                         "content": {"type": "text", "text": "restored-ok"}}}})
                 send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
                 continue
-        if mode == "prompt_failed":
+        if mode in ("prompt_failed", "settings_prompt_failed"):
             send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -1, "message": "prompt rejected"}})
         elif mode in ("permission_then_exit", "crash_once_then_permission"):
             send({"jsonrpc": "2.0", "method": "session/update", "params": {

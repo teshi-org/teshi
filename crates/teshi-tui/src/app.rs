@@ -344,6 +344,8 @@ pub struct AgentThread {
     pub profile_id: Option<String>,
     /// Current conversation's ACP selection, also included in session snapshots.
     pub selected_acp_id: Option<String>,
+    /// Last confirmed ACP model value for this conversation, restored on reconnect.
+    pub(crate) acp_model: Option<serde_json::Value>,
     /// A remembered choice is a preselection, not permission to connect on display.
     pub(crate) backend_selected: bool,
     /// Approval mode remembered for this conversation's installed ACP agent,
@@ -668,6 +670,7 @@ impl AgentThread {
             task_elapsed: Duration::ZERO,
             profile_id: None,
             selected_acp_id: None,
+            acp_model: None,
             backend_selected: false,
             acp_approval: None,
             selection_root: None,
@@ -732,6 +735,7 @@ impl AgentThread {
         agent.selection_root = selection_root;
         *agent.messages_mut() = session.messages.clone();
         agent.selected_acp_id = session.acp_agent_id.clone();
+        agent.acp_model = session.acp_model.clone();
         // Keep each non-unassigned conversation explicitly bound to its own
         // directory so switching workspaces never shifts its working directory.
         // An archived worktree no longer exists on disk, so fall back to `None`.
@@ -782,6 +786,22 @@ impl AgentThread {
             .or_else(|| self.pending_acp_session_id.clone())
     }
 
+    pub(crate) fn current_acp_model(&self) -> Option<serde_json::Value> {
+        self.backend
+            .acp_controls()
+            .filter(|state| state.ready && state.error.is_none())
+            .and_then(|state| {
+                state
+                    .config
+                    .options
+                    .iter()
+                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                    .map(|o| o.current.clone())
+                    .filter(|v| !v.is_null())
+            })
+            .or_else(|| self.acp_model.clone())
+    }
+
     /// Checkpoint visible history, including an unfinished streamed reply.
     #[cfg(test)]
     fn save_session_to(
@@ -804,6 +824,7 @@ impl AgentThread {
         // can become ready without changing the transcript, and resume depends
         // on the id surviving the next restart.
         let acp_session_id = self.current_acp_session_id();
+        let acp_model = self.current_acp_model();
         let persist_empty_remote = self.saved_session.is_some() && acp_session_id.is_some();
         if self.messages().is_empty() && !persist_empty_remote {
             return Ok(());
@@ -821,6 +842,7 @@ impl AgentThread {
             project,
             model.as_deref(),
             acp_session_id.as_deref(),
+            acp_model.as_ref(),
             resolved_workspace.as_ref(),
         );
         if !self.last_session_snapshot.is_empty() && self.last_session_fast_key == Some(fast_key) {
@@ -830,6 +852,7 @@ impl AgentThread {
             project,
             model.as_deref(),
             acp_session_id.as_deref(),
+            acp_model.as_ref(),
             resolved_workspace.as_ref(),
         );
         if !self.last_session_snapshot.is_empty() && self.last_session_hash == Some(quick_hash) {
@@ -894,6 +917,7 @@ impl AgentThread {
             self.backend_kind(),
             &self.selected_acp_id,
             &acp_session_id,
+            &acp_model,
             &model,
             &owner_root,
             &persisted_member_dir,
@@ -932,6 +956,7 @@ impl AgentThread {
         session.backend_kind = Some(self.backend_kind());
         session.acp_agent_id = self.selected_acp_id.clone();
         session.acp_session_id = acp_session_id;
+        session.acp_model = acp_model;
         session.member_dir = persisted_member_dir;
         session.workspace_id = workspace_id;
         session.unassigned_dir = self.unassigned_dir;
@@ -965,6 +990,7 @@ impl AgentThread {
         project: &Path,
         model: Option<&str>,
         acp_session_id: Option<&str>,
+        acp_model: Option<&serde_json::Value>,
         resolved_workspace: Option<&teshi_engine::workspace::Workspace>,
     ) -> u64 {
         use std::collections::hash_map::DefaultHasher;
@@ -980,6 +1006,9 @@ impl AgentThread {
         std::mem::discriminant(&self.backend_kind()).hash(&mut hasher);
         self.selected_acp_id.hash(&mut hasher);
         acp_session_id.hash(&mut hasher);
+        acp_model
+            .map(serde_json::Value::to_string)
+            .hash(&mut hasher);
         model.hash(&mut hasher);
         project.hash(&mut hasher);
         self.member_dir.hash(&mut hasher);
@@ -1003,6 +1032,7 @@ impl AgentThread {
         project: &Path,
         model: Option<&str>,
         acp_session_id: Option<&str>,
+        acp_model: Option<&serde_json::Value>,
         resolved_workspace: Option<&teshi_engine::workspace::Workspace>,
     ) -> u64 {
         use std::collections::hash_map::DefaultHasher;
@@ -1082,6 +1112,12 @@ impl AgentThread {
         std::mem::discriminant(&self.backend_kind()).hash(&mut hasher);
         self.selected_acp_id.hash(&mut hasher);
         acp_session_id.hash(&mut hasher);
+        if let Some(val) = acp_model {
+            1u8.hash(&mut hasher);
+            hash_json_value(val, &mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
         model.hash(&mut hasher);
         project.hash(&mut hasher);
         self.member_dir.hash(&mut hasher);
@@ -6627,6 +6663,7 @@ impl App {
                 // the worker.
                 config.restore_session_id = thread.current_acp_session_id();
                 config.model_preference_path = thread.acp_preference_path("model-preferences")?;
+                config.preferred_model = thread.current_acp_model();
                 config.option_preferences_path = thread.acp_preference_path("session-options")?;
                 let approval_path = thread.acp_preference_path("approval-preferences")?;
                 // Reload on every configuration so a conversation that switched
@@ -8183,6 +8220,7 @@ impl App {
                 pending_acp_tabs.push(crate::session::PendingAcpWorkspaceTab {
                     acp_agent_id: agent.selected_acp_id.clone(),
                     acp_session_id,
+                    acp_model: agent.current_acp_model(),
                     member_dir: (!agent.unassigned_dir).then(|| self.agent_dir(idx).to_path_buf()),
                     agent_title: agent.agent_title.clone(),
                     custom_title: agent.custom_title.clone(),
@@ -8258,6 +8296,10 @@ impl App {
             {
                 agent.selected_acp_id.hash(&mut hasher);
                 agent.current_acp_session_id().hash(&mut hasher);
+                agent
+                    .current_acp_model()
+                    .map(|v| v.to_string())
+                    .hash(&mut hasher);
                 agent.agent_title.hash(&mut hasher);
                 agent.custom_title.hash(&mut hasher);
             }
@@ -8369,6 +8411,7 @@ impl App {
             thread.selection_root = selection_root.clone();
             thread.selected_acp_id = pending.acp_agent_id.clone();
             thread.pending_acp_session_id = Some(pending.acp_session_id.clone());
+            thread.acp_model = pending.acp_model.clone();
             thread.unassigned_dir = force_unassigned || pending.unassigned_dir;
             thread.member_dir = if thread.unassigned_dir {
                 None
@@ -16157,6 +16200,7 @@ impl App {
                                     backend_kind: Some(teshi_agent::backend::AgentBackendKind::Acp),
                                     acp_agent_id: session.acp_agent_id.clone(),
                                     acp_session_id: Some(remote_id.clone()),
+                                    acp_model: session.acp_model.clone(),
                                     member_dir: session.member_dir.clone(),
                                     workspace_id: session.workspace_id.clone(),
                                     pending_messages: Default::default(),
@@ -23983,10 +24027,12 @@ impl App {
         thread.replace_backend(kind);
         *thread.messages_mut() = messages;
         thread.selected_acp_id = selected_id;
+        thread.acp_model = None;
         // A different agent (or Native) cannot resume the previous ACP session.
         thread.pending_acp_session_id = None;
         if let Some(session) = thread.saved_session.as_mut() {
             session.acp_session_id = None;
+            session.acp_model = None;
             session.acp_agent_id = thread.selected_acp_id.clone();
         }
         thread.backend_selected = true;
@@ -25076,6 +25122,7 @@ impl App {
                                     backend_kind: Some(teshi_agent::backend::AgentBackendKind::Acp),
                                     acp_agent_id: selected_acp_id.clone(),
                                     acp_session_id: Some(remote.session_id),
+                                    acp_model: None,
                                     member_dir: member_dir.clone(),
                                     workspace_id: remote_workspace_id.clone(),
                                     pending_messages: Default::default(),
@@ -31448,6 +31495,57 @@ mod tests {
                 .and_then(|session| session.acp_session_id.as_ref())
                 .is_none(),
             "switching backend must drop the previous ACP session id"
+        );
+    }
+
+    #[test]
+    fn restoring_history_preserves_acp_model_and_clears_on_backend_switch() {
+        let (mut app, _project, _store) = slash_test_app();
+        let mut session = crate::session::Session::from_messages(
+            vec![AiChatMessage {
+                role: AiRole::User,
+                content: "hello".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                source: None,
+                activity: None,
+            }],
+            None,
+        );
+        session.backend_kind = Some(teshi_agent::backend::AgentBackendKind::Acp);
+        session.acp_agent_id = Some("alpha".into());
+        session.acp_session_id = Some("saved-session".into());
+        session.acp_model = Some(serde_json::json!("b"));
+        session.project_root = Some(app.project.root_dir.clone());
+        stop_fixture_agents(&mut app);
+        assert!(app.restore_session(session, false));
+        assert_eq!(app.agent().acp_model, Some(serde_json::json!("b")));
+        assert_eq!(
+            app.agent().current_acp_model(),
+            Some(serde_json::json!("b"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = app.project.root_dir.clone();
+        app.agent_mut()
+            .save_session_to(dir.path(), &root_dir, None)
+            .unwrap();
+        let saved_id = app.agent().session_id().unwrap().to_string();
+        let on_disk =
+            crate::session::Session::load_from_file(&dir.path().join(format!("{saved_id}.json")))
+                .unwrap();
+        assert_eq!(on_disk.acp_model, Some(serde_json::json!("b")));
+
+        app.select_backend(None);
+        assert!(app.agent().acp_model.is_none());
+        assert!(
+            app.agent()
+                .saved_session
+                .as_ref()
+                .and_then(|session| session.acp_model.as_ref())
+                .is_none(),
+            "switching backend must drop the previous ACP model"
         );
     }
 
@@ -39300,6 +39398,7 @@ Feature: B
             backend_kind: Some(teshi_agent::backend::AgentBackendKind::Acp),
             acp_agent_id: Some("pooled-test".into()),
             acp_session_id: Some(sid.into()),
+            acp_model: None,
             member_dir: None,
             unassigned_dir: false,
             workspace_id: None,
