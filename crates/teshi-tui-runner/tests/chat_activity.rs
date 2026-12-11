@@ -116,19 +116,21 @@ fn live_thinking_speed_inline_wait_and_independent_process_folding() {
         .unwrap();
     capture(&terminal, "waiting");
     gate(root.path(), "thinking");
-    terminal.expect_text("Thinking:", true, 10000).unwrap();
+    terminal.expect_text("▸ Thinking", true, 10000).unwrap();
     terminal.expect_text("tok/s", false, 10000).unwrap();
     let screen = terminal.screen().unwrap();
     assert_eq!(
         screen
             .lines()
-            .filter(|line| line.contains("Thinking:"))
+            .filter(|line| line.contains("▸ Thinking"))
             .count(),
         1,
         "{screen}"
     );
     capture(&terminal, "thinking");
-    terminal.click_text("Thinking:", 10000).unwrap();
+    terminal.click_text("▸ Thinking", 10000).unwrap();
+    terminal.expect_text("▾ Activity", true, 10000).unwrap();
+    terminal.click_text("▸ Thinking", 10000).unwrap();
     terminal.expect_text("▾ Thinking", true, 10000).unwrap();
     terminal.write("FOCUS_SURVIVED").unwrap();
     terminal.expect_text("FOCUS_SURVIVED", true, 10000).unwrap();
@@ -139,6 +141,7 @@ fn live_thinking_speed_inline_wait_and_independent_process_folding() {
         .unwrap();
     terminal.expect_text("tok/s", false, 10000).unwrap();
     capture(&terminal, "tools");
+    terminal.click_text("▾ 2 tool calls:", 10000).unwrap();
     gate(root.path(), "finish");
     terminal
         .expect_text("ACTIVITY_DONE_1", true, 10000)
@@ -402,9 +405,7 @@ fn native_streaming_keeps_the_composer_active_and_sends_the_next_turn_once() {
     let terminal = launch_backend(root.path(), Some(&format!("http://127.0.0.1:{port}/v1")));
     terminal.write("Inspect native chat").unwrap();
     terminal.key("Enter").unwrap();
-    terminal
-        .expect_text("NATIVE_REASONING", true, 10000)
-        .unwrap();
+    terminal.expect_text("▸ Thinking", true, 10000).unwrap();
     // An empty busy composer shows Stop; Queue appears only after a follow-up is typed.
     terminal.expect_text("■ Stop", true, 10000).unwrap();
     terminal.expect_text("tok/s", false, 10000).unwrap();

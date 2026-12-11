@@ -90,6 +90,8 @@ fn acp_tool_activity_advances_and_completion_is_indicated() {
     terminal.key("Enter").unwrap();
     terminal.write("Inspect the project").unwrap();
     terminal.key("Enter").unwrap();
+    terminal.expect_text("▸ Replying…", true, 15000).unwrap();
+    terminal.click_text("▸ Replying…", 5000).unwrap();
     terminal
         .expect_text("I will inspect the project", true, 15000)
         .unwrap();

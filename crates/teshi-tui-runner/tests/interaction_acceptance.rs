@@ -190,7 +190,7 @@ fn vim_boundaries_pages_and_arrow_pane_chords_work_across_tabs() {
     terminal.expect_text("Given step 01", true, 10000).unwrap();
     capture(&terminal, "vim-explore-pages");
 
-    terminal.key("2").unwrap();
+    terminal.key("5").unwrap();
     terminal.expect_text("Preview", true, 10000).unwrap();
     prefix(&terminal, "Right");
     terminal.key("i").unwrap();
@@ -204,7 +204,7 @@ fn vim_boundaries_pages_and_arrow_pane_chords_work_across_tabs() {
     terminal.expect_text("hjkl q12345z", false, 10000).unwrap();
     prefix(&terminal, "Left");
 
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     expect_editor_text(&terminal, "Req 01", true, 10000);
     terminal.key("End").unwrap();
     expect_editor_text(&terminal, "Req 35", true, 10000);
@@ -294,11 +294,11 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
     for (tab, label, body) in [
-        ("1", "Explore [1]", "Scenario"),
-        ("2", "MindMap [2]", "Preview"),
+        ("1", "Requirements [1]", "body 01"),
+        ("2", "Test Points [2]", "Inspector"),
         ("3", "AI [3]", "AI Chat"),
-        ("4", "Issues [4]", "body 01"),
-        ("5", "Test Points [5]", "Inspector"),
+        ("4", "Explore [4]", "Scenario"),
+        ("5", "MindMap [5]", "Preview"),
     ] {
         terminal.resize(150, 30).unwrap();
         terminal.click_text(label, 10000).unwrap();
@@ -308,34 +308,34 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
         capture(&terminal, &format!("tab-{tab}-normal"));
         terminal.resize(55, 16).unwrap();
         let compact_label = match tab {
-            "1" => "Explore [1]",
-            "2" => "Map [2]",
+            "1" => "Req [1]",
+            "2" => "Points [2]",
             "3" => "AI [3]",
-            "4" => "Iss [4]",
-            _ => "Points [5]",
+            "4" => "Explore [4]",
+            _ => "Map [5]",
         };
         terminal.click_text(compact_label, 10000).unwrap();
         capture(&terminal, &format!("tab-{tab}-narrow"));
         let focused_body = match tab {
-            "1" => "sample",
-            "4" => "Req 01",
-            "5" => "Test Points MindMap (",
+            "1" => "Req 01",
+            "2" => "Test Points MindMap (",
+            "4" => "sample",
             _ => body,
         };
         terminal.expect_text(focused_body, true, 10000).unwrap();
-        if tab == "1" {
+        if tab == "4" {
             prefix(&terminal, "Right");
             terminal.expect_text("Scenarios (30)", true, 3000).unwrap();
             prefix(&terminal, "Left");
         }
-        if tab == "4" {
+        if tab == "1" {
             prefix(&terminal, "Right");
             terminal.expect_text("body 01", true, 3000).unwrap();
             prefix(&terminal, "Left");
         }
     }
     terminal.resize(150, 30).unwrap();
-    terminal.key("1").unwrap();
+    terminal.key("4").unwrap();
     terminal.expect_text("Scenarios (30)", true, 10000).unwrap();
     terminal.write(":project").unwrap();
     terminal.key("Enter").unwrap();
@@ -343,7 +343,7 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
     terminal.scroll_at(2, 6, false, false).unwrap();
     terminal.expect_text("Open path", true, 1000).unwrap();
     // Clicking outside the non-destructive picker dismisses it without switching tabs.
-    terminal.click_text("Issues [4]", 10000).unwrap();
+    terminal.click_text("Requirements [1]", 10000).unwrap();
     capture(&terminal, "project-modal-pointer-owned");
     terminal.expect_text("Open path", false, 10000).unwrap();
     terminal.expect_text("Scenario", true, 1000).unwrap();
@@ -372,7 +372,7 @@ fn project_header_pointer_opens_picker_on_explore() {
 fn pane_prefix_cancel_keeps_mindmap_preview_visible() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
-    terminal.key("2").unwrap();
+    terminal.key("5").unwrap();
     terminal.expect_text("Preview", true, 10000).unwrap();
     prefix(&terminal, "Escape");
     capture(&terminal, "mindmap-prefix-cancel");
@@ -387,7 +387,7 @@ fn pane_prefix_cancel_keeps_mindmap_preview_visible() {
 fn requirements_pointer_wheel_scrollbar_and_resize_keep_independent_panes() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     expect_editor_text(&terminal, "Req 01", true, 10000);
     let screen = terminal.screen().unwrap();
     let (tree_top, tree_border) = screen
@@ -745,7 +745,7 @@ fn pointer_hover_changes_visible_action_style_and_clears_on_exit() {
         ("COLORTERM".into(), "truecolor".into()),
     ]);
     let terminal = fixture.launch();
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     // Opening the loaded store hands focus to the tree, so let the document
     // render before moving to the editor or the chord lands too early.
     terminal.expect_text("body 01", true, 10000).unwrap();
@@ -872,9 +872,9 @@ fn normal_tabs_place_navigation_left_and_details_vertically_right() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
     for (tab, nav, upper, lower, exact_column) in [
-        ("1", "Features", "Scenarios (30)", "Steps", true),
+        ("4", "Features", "Scenarios (30)", "Steps", true),
         (
-            "4",
+            "1",
             "Current project ·",
             // The editor border names the pane, not the document: the H1 in the
             // body carries the title, so a title-based anchor would find the body.
@@ -883,7 +883,7 @@ fn normal_tabs_place_navigation_left_and_details_vertically_right() {
             true,
         ),
         (
-            "5",
+            "2",
             "Test Points MindMap (all)",
             "Inspector [NORMAL]",
             "Direct children:",
@@ -938,7 +938,7 @@ fn narrow_requirements_panes_remain_reachable_with_selection_and_edit() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
     terminal.resize(55, 16).unwrap();
-    terminal.key("4").unwrap();
+    terminal.key("1").unwrap();
     terminal.expect_text("Req 01", true, 10000).unwrap();
     terminal.key("j").unwrap();
     prefix(&terminal, "Right");

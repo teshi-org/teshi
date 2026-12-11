@@ -16,7 +16,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 
 | Key | Action |
 |-----|--------|
-| `1` / `2` / `3` / `4` / `5` | Explore / MindMap / AI / Requirements / Test Points, in Normal mode |
+| `1` / `2` / `3` / `4` / `5` | Requirements / Test Points / AI / Explore / MindMap, in Normal mode |
 | `Ctrl+W`, then `h/j/k/l` or Left/Down/Up/Right | Focus the adjacent visible pane; stop at edges. The AI composer keeps `Ctrl+W` for deleting the previous word |
 | `Esc` after `Ctrl+W` | Cancel the prefix |
 | `j/k` or Down/Up | Navigate lists and trees |
@@ -39,7 +39,7 @@ below it; layouts with no vertical neighbor ignore `Ctrl+W j/k` and
 All five tab labels and the top-right Workspaces chip are clickable; in AI Chat,
 the right side of the composer toolbar (below the input) shows the active
 directory and opens the directory picker (`/dir` / `:dir`). Narrow terminals use
-Explore, Map, AI, Req, and Points labels. Wheels target the pane beneath the
+Req, Points, AI, Explore, and Map labels. Wheels target the pane beneath the
 pointer; Shift+wheel scrolls horizontally where supported.
 
 ### Global footer

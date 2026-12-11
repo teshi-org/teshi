@@ -84,7 +84,7 @@ impl Fixture {
     fn launch(&self) -> Terminal {
         let terminal = Terminal::launch(self.config.clone()).unwrap();
         terminal.expect_text("sample", true, 10000).unwrap();
-        terminal.key("4").unwrap();
+        terminal.key("1").unwrap();
         // Documents open in the rendered preview, which drops the H1 marker.
         terminal.expect_text("[PREVIEW]", true, 10000).unwrap();
         terminal.expect_text("Vim acceptance", true, 10000).unwrap();
