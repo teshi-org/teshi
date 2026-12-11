@@ -831,17 +831,13 @@ impl ControlsUi {
         self.awaiting_auth_recovery = false;
     }
 
-    /// Whether the ACP status bar or settings picker is currently rendering a loading spinner.
-    pub(crate) fn is_animating(&self, state: Option<&teshi_agent_runtime::AcpControls>) -> bool {
-        let Some(state) = state else {
-            return false;
-        };
-        state.pending
-            || (!state.ready
-                && !state.auth_required
-                && state.error.is_none()
-                && self.discovery_error.is_none()
-                && self.discovery_started)
+    /// Whether the ACP status bar or settings picker is currently rendering a loading spinner,
+    /// without cloning the full `AcpControls` snapshot.
+    pub(crate) fn is_backend_animating(
+        &self,
+        backend: &teshi_agent_runtime::backend::AgentBackendRuntime,
+    ) -> bool {
+        backend.acp_controls_animating(self.discovery_started, self.discovery_error.is_none())
     }
 
     /// Whether settings own text/paste input ahead of the underlying chat.
@@ -1082,7 +1078,19 @@ impl App {
 
     pub(crate) fn sync_acp_policy(&mut self) {
         use teshi_agent::approval::ApprovalMode;
-        let forced_auto = std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto");
+        let forced_auto = {
+            #[cfg(test)]
+            {
+                std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto")
+            }
+            #[cfg(not(test))]
+            {
+                static FORCED_AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *FORCED_AUTO.get_or_init(|| {
+                    std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto")
+                })
+            }
+        };
         for index in 0..self.agents.len() {
             // Each conversation follows its own agent's mode, so threads of
             // different agents can hold different policies at once.
@@ -1098,8 +1106,8 @@ impl App {
             let thread = &mut self.agents[index];
             if thread
                 .backend
-                .acp_controls()
-                .is_some_and(|s| s.policy != Some(policy))
+                .acp_policy()
+                .is_some_and(|current| current != Some(policy))
                 && let Err(error) = thread.backend.set_acp_policy(policy)
             {
                 self.status = error.to_string();

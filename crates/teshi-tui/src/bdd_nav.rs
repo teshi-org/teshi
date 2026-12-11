@@ -137,24 +137,26 @@ pub fn bdd_editor_nav_rows(buffer: &EditorBuffer) -> Vec<usize> {
     rows
 }
 
-/// `true` when `row` is on or below the feature's `Background:` header and before the next scenario boundary.
-pub fn row_is_in_background_block(buffer: &EditorBuffer, row: usize) -> bool {
-    let Some(bg_row) = (0..buffer.line_count())
-        .find(|&r| is_background_header_line(&buffer.line(r), buffer.language()))
-    else {
-        return false;
-    };
-    if row < bg_row {
-        return false;
-    }
+/// The feature's `Background:` block as a half-open row range: `(header_row,
+/// end_row)`. `end_row` is `None` when no scenario boundary follows the
+/// header, meaning the block runs to the end of the buffer.
+///
+/// Computed with a single buffer walk: callers that ask about many rows
+/// (for example the editor renderer's per-row dim check) must hoist this out
+/// of their loop instead of re-deriving the range per row, which used to
+/// rescan the whole buffer once per visible row.
+pub fn background_block_range(buffer: &EditorBuffer) -> Option<(usize, Option<usize>)> {
     let lang = buffer.language();
+    let bg_row =
+        (0..buffer.line_count()).find(|&r| is_background_header_line(&buffer.line(r), lang))?;
+    let mut end = None;
     for r in (bg_row + 1)..buffer.line_count() {
-        let line = buffer.line(r);
-        if is_scenario_boundary(line.trim_start(), lang) {
-            return row < r;
+        if is_scenario_boundary(buffer.line(r).trim_start(), lang) {
+            end = Some(r);
+            break;
         }
     }
-    true
+    Some((bg_row, end))
 }
 
 /// First editable UTF-8 column for the navigable "body": step text or a supported header title.

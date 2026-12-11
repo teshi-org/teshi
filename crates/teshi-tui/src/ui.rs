@@ -11,9 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{
     App, CaseDetail, ChangedStep, ClickableRegion, ColumnFocus, MainTab, MindMapFocus, RunStatus,
 };
-use crate::bdd_nav::{
-    nav_body_char_range_in_buffer, row_is_in_background_block, structural_prefix_char_range,
-};
+use crate::bdd_nav::{nav_body_char_range_in_buffer, structural_prefix_char_range};
 use crate::highlight::{
     StepHighlightState, highlight_line_with_state, kind_to_style, leading_whitespace_chars,
     step_keyword_gutter_pad, step_keyword_gutter_styled_span,
@@ -2232,6 +2230,119 @@ fn render_explore_features(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
+/// Cell width with an ASCII fast path. `UnicodeWidthStr::width` decodes UTF-8
+/// char by char, which dominates the width probe on large catalogs; ASCII text
+/// is one cell per byte, so the byte length is the exact width there.
+fn fast_text_width(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        UnicodeWidthStr::width(text)
+    }
+}
+
+/// Test-point badge for a Scenario row, shared by the width probe and the row
+/// builder so both agree on the exact rendered width.
+fn explore_scenario_tp_badge(app: &App, scenario: &BddScenario) -> String {
+    let tp_ids = app
+        .authoring_ui
+        .artifacts
+        .as_ref()
+        .map(|artifacts| {
+            teshi_core::authoring::parse_teshi_tp_tags_for_test_points(
+                &scenario.tags,
+                &artifacts.test_points.test_points,
+            )
+        })
+        .unwrap_or_else(|| teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags));
+    if tp_ids.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", tp_ids.join(","))
+    }
+}
+
+/// One styled Scenario-pane row without full-width padding. The shared
+/// viewport renderer extends selection backgrounds via `theme::popup_rows`,
+/// so per-row background padding is no longer needed here.
+fn explore_scenario_row_line(
+    app: &App,
+    index: usize,
+    scenario: &BddScenario,
+    focused: bool,
+) -> Line<'static> {
+    let status = app
+        .explore_case_status
+        .get(&(app.explore_selected_feature, index))
+        .copied()
+        .unwrap_or(RunStatus::Idle);
+    let status_dot = Span::styled("●", theme::status_style(status));
+    let tp_badge = explore_scenario_tp_badge(app, scenario);
+    let git_status = app
+        .git_status
+        .current_at(app.explore_selected_feature)
+        .map(|view| view.scenario_status(scenario))
+        .unwrap_or_default();
+    let git_marker = Span::styled(
+        format!("{} ", git_status.marker()),
+        git_diff_status_style(git_status),
+    );
+    let name = Span::styled(format!(" {}{}", scenario.name, tp_badge), Style::default());
+    let mut spans = vec![git_marker, status_dot, name];
+    let captures = app.explore_scenario_captures(index);
+    if captures > 0 {
+        spans.push(capture_badge(captures));
+    }
+    let mut line = Line::from(spans);
+    if index == app.explore_selected_scenario {
+        line = apply_line_background(line, explore_select_style(focused));
+    }
+    line
+}
+
+/// Widest Scenario-pane row content, measured without building styled Lines so
+/// the viewport can resolve its scrollbars before any row is rendered.
+fn explore_scenario_content_width(
+    app: &App,
+    visible: &[usize],
+    scenarios: Option<&Vec<&BddScenario>>,
+    deleted_scenarios: &[teshi_core::git::ScenarioGitStatus],
+) -> usize {
+    let mut content_width = 0usize;
+    if let Some(scenarios) = scenarios {
+        for &i in visible {
+            let Some(scenario) = scenarios.get(i) else {
+                continue;
+            };
+            let git_status = app
+                .git_status
+                .current_at(app.explore_selected_feature)
+                .map(|view| view.scenario_status(scenario))
+                .unwrap_or_default();
+            let captures = app.explore_scenario_captures(i);
+            // git marker + trailing space + status dot + name lead space +
+            // name + test-point badge + optional capture badge (" ●{count}").
+            let width = git_status.marker().width()
+                + 1
+                + "●".width()
+                + 1
+                + fast_text_width(&scenario.name)
+                + fast_text_width(&explore_scenario_tp_badge(app, scenario))
+                + if captures > 0 {
+                    " ●".width() + captures.ilog10() as usize + 1
+                } else {
+                    0
+                };
+            content_width = content_width.max(width);
+        }
+    }
+    for deleted in deleted_scenarios {
+        content_width = content_width
+            .max("- ".width() + fast_text_width(&format!("Scenario: {}", deleted.name)));
+    }
+    content_width
+}
+
 fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let explore_actions = [
         ActionItem::new(
@@ -2361,15 +2472,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
-    let normal = Style::default();
-    let mut lines: Vec<Line> = Vec::new();
-
     let visible = app.explore_visible_scenario_indices();
-    let scenarios = app
-        .project
-        .features
-        .get(app.explore_selected_feature)
-        .map(|f| f.all_scenarios());
     let deleted_scenarios: Vec<_> = if app.filter_active() {
         Vec::new()
     } else {
@@ -2380,118 +2483,115 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     };
 
     if visible.is_empty() && deleted_scenarios.is_empty() {
-        lines.push(Line::styled(
-            " (no scenarios)",
-            Style::default().fg(theme::MUTED),
-        ));
-    }
-    let current_scenario_count = visible.len();
-    if let Some(scenarios) = scenarios.as_ref() {
-        for &i in &visible {
-            let Some(scenario) = scenarios.get(i) else {
-                continue;
-            };
-            let status = app
-                .explore_case_status
-                .get(&(app.explore_selected_feature, i))
-                .copied()
-                .unwrap_or(RunStatus::Idle);
-            let status_dot = Span::styled("●", theme::status_style(status));
-            let tp_ids = app
-                .authoring_ui
-                .artifacts
-                .as_ref()
-                .map(|artifacts| {
-                    teshi_core::authoring::parse_teshi_tp_tags_for_test_points(
-                        &scenario.tags,
-                        &artifacts.test_points.test_points,
-                    )
-                })
-                .unwrap_or_else(|| teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags));
-            let tp_badge = if tp_ids.is_empty() {
-                String::new()
-            } else {
-                format!(" [{}]", tp_ids.join(","))
-            };
-            let git_status = app
-                .git_status
-                .current_at(app.explore_selected_feature)
-                .map(|view| view.scenario_status(scenario))
-                .unwrap_or_default();
-            let git_marker = Span::styled(
-                format!("{} ", git_status.marker()),
-                git_diff_status_style(git_status),
-            );
-            let name = Span::styled(format!(" {}{}", scenario.name, tp_badge), normal);
-            let mut spans = vec![git_marker, status_dot, name];
-            let captures = app.explore_scenario_captures(i);
-            if captures > 0 {
-                spans.push(capture_badge(captures));
-            }
-            let mut line = Line::from(spans);
-            if i == app.explore_selected_scenario {
-                line = apply_line_background(line, explore_select_style(focused));
-            }
-            let trail = if i == app.explore_selected_scenario {
-                explore_select_style(focused)
-            } else {
-                Style::default()
-            };
-            line = pad_line_to_width(line, list_area.width, trail);
-            lines.push(line);
-        }
-    }
-
-    for (deleted_idx, deleted) in deleted_scenarios.iter().enumerate() {
-        let scenario_idx = current_scenario_count + deleted_idx;
-        let selected = scenario_idx == app.explore_selected_scenario;
-        let mut line = Line::from(vec![
-            Span::styled(
-                "- ",
-                git_diff_status_style(teshi_core::git::DiffStatus::Deleted),
-            ),
-            Span::styled(
-                format!("Scenario: {}", deleted.name),
-                if selected {
-                    explore_select_style(focused)
-                } else {
-                    Style::default().fg(theme::ERROR)
-                },
-            ),
-        ]);
-        line = pad_line_to_width(
-            line,
-            inner.width,
-            if selected {
-                explore_select_style(focused)
-            } else {
-                Style::default()
-            },
+        let content_area = render_explore_lines(
+            frame,
+            app,
+            ColumnFocus::Scenario,
+            list_area,
+            vec![Line::styled(
+                " (no scenarios)",
+                Style::default().fg(theme::MUTED),
+            )],
         );
-        lines.push(line);
+        let _ = content_area;
+        if let Some(action_area) = action_area {
+            render_chip_action_bar(
+                frame,
+                &mut app.clickable_regions,
+                action_area,
+                &explore_actions,
+                false,
+            );
+        }
+        return;
     }
 
+    // Build styled lines only after the viewport is known: a large Feature can
+    // hold hundreds of scenarios, and row dressing (test-point badges, Git
+    // markers, capture badges) is pointless for rows the viewport never shows.
+    let current_scenario_count = visible.len();
+    let row_count = current_scenario_count + deleted_scenarios.len();
+    let content_width = {
+        let scenarios = app
+            .project
+            .features
+            .get(app.explore_selected_feature)
+            .map(|f| f.all_scenarios());
+        explore_scenario_content_width(app, &visible, scenarios.as_ref(), &deleted_scenarios)
+    };
     let selected_position = visible
         .iter()
         .position(|&index| index == app.explore_selected_scenario)
         .unwrap_or(0);
-    let content_area = render_explore_lines_selected(
+    let content_area = render_explore_viewport(
         frame,
         app,
         ColumnFocus::Scenario,
         list_area,
-        lines,
+        row_count,
+        content_width,
         Some(selected_position),
+        |app, range| {
+            // Re-derive the flat scenario list from the borrowed App so the
+            // closure does not keep an immutable borrow of `app` alive.
+            let scenarios = app
+                .project
+                .features
+                .get(app.explore_selected_feature)
+                .map(|f| f.all_scenarios());
+            let mut lines: Vec<Line> = Vec::new();
+            for row in range {
+                if row < current_scenario_count {
+                    let Some(i) = visible.get(row).copied() else {
+                        continue;
+                    };
+                    let Some(scenario) = scenarios.as_ref().and_then(|list| list.get(i)) else {
+                        continue;
+                    };
+                    lines.push(explore_scenario_row_line(app, i, scenario, focused));
+                } else {
+                    let deleted = &deleted_scenarios[row - current_scenario_count];
+                    let selected = row == app.explore_selected_scenario;
+                    let mut line = Line::from(vec![
+                        Span::styled(
+                            "- ",
+                            git_diff_status_style(teshi_core::git::DiffStatus::Deleted),
+                        ),
+                        Span::styled(
+                            format!("Scenario: {}", deleted.name),
+                            if selected {
+                                explore_select_style(focused)
+                            } else {
+                                Style::default().fg(theme::ERROR)
+                            },
+                        ),
+                    ]);
+                    if selected {
+                        line = apply_line_background(line, explore_select_style(focused));
+                    }
+                    lines.push(line);
+                }
+            }
+            lines
+        },
     );
 
-    // Register clickable regions for each scenario row
+    // Register clickable regions for the viewport slice only, mirroring the
+    // Features pane; off-screen rows are unreachable by pointer anyway.
+    // Coordinates stay *logical* (content_area.y + list row), matching the
+    // ExploreStep bindings: render_mindmap_panel remaps them onto the
+    // viewport and drops rows outside it. Subtracting the scroll offset here
+    // would misclassify scrolled rows and drop every region once the list
+    // scrolls (regression: pointer clicks on Explore scenarios after wheel).
+    let offset = app.explore_viewports[ColumnFocus::Scenario.index()].offset;
+    let visible_height = content_area.height as usize;
     if app
         .project
         .features
         .get(app.explore_selected_feature)
         .is_some()
     {
-        for (row, &i) in visible.iter().enumerate() {
+        for (row, &i) in visible.iter().enumerate().skip(offset).take(visible_height) {
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx: i,
@@ -2502,6 +2602,9 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         for (deleted_idx, _deleted) in deleted_scenarios.iter().enumerate() {
             let scenario_idx = current_scenario_count + deleted_idx;
+            if scenario_idx < offset || scenario_idx >= offset + visible_height {
+                continue;
+            }
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx,
@@ -2511,12 +2614,16 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 });
         }
     } else {
-        for (deleted_idx, _deleted) in deleted_scenarios.iter().enumerate() {
-            let scenario_idx = deleted_idx;
+        for (deleted_idx, _deleted) in deleted_scenarios
+            .iter()
+            .enumerate()
+            .skip(offset)
+            .take(visible_height)
+        {
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
-                    scenario_idx,
-                    row_y: content_area.y + scenario_idx as u16,
+                    scenario_idx: deleted_idx,
+                    row_y: content_area.y + deleted_idx as u16,
                     col_x: content_area.x,
                     col_right: content_area.right(),
                 });
@@ -4400,6 +4507,11 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     let mut lines = Vec::with_capacity(visible_lines);
     let preview_row_style = Style::default().bg(theme::CURRENT_LINE_BG).fg(theme::FG);
     let mut step_state = StepHighlightState::default();
+    // Resolve the Background block once per frame; the per-row dim check
+    // below used to rescan the whole buffer for every visible row.
+    let background_range = (!preview && app.editor_focus_scenario_row.is_some())
+        .then(|| crate::bdd_nav::background_block_range(buffer))
+        .flatten();
     for &row in visible_rows.iter().take(scroll_idx) {
         if row >= buffer.line_count() {
             break;
@@ -4456,7 +4568,8 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             let is_different_scenario =
                 header_row.is_some() && header_row != Some(focus_row) && header_row != Some(row);
             let is_not_focused_header = row != focus_row;
-            let in_background = row_is_in_background_block(buffer, row);
+            let in_background = background_range
+                .is_some_and(|(start, end)| row >= start && end.is_none_or(|e| row < e));
             if is_different_scenario && is_not_focused_header && !in_background {
                 styled = apply_line_background(
                     styled,
@@ -15394,5 +15507,268 @@ mod test_points_fe_sidebar_tests {
         assert!(app.test_points_ui.select_fe_row(8));
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         assert_eq!(app.test_points_ui.scroll_offsets[2], 6);
+    }
+
+    /// Performance probe for the Explore panel on a large Feature file. It
+    /// prints per-frame timings instead of asserting an exact budget, because
+    /// machine speed varies; the loose guard only catches catastrophic
+    /// regressions (for example an accidental O(n²) per frame).
+    #[test]
+    fn explore_panel_render_perf_large_feature() {
+        let mut content = String::from("Feature: Big\n");
+        for i in 0..500 {
+            content.push_str(&format!(
+                "  Scenario: Scenario {i:03} with a deliberately long name\n    Given a step for {i}\n"
+            ));
+        }
+        let path = std::path::PathBuf::from("big.feature");
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = crate::app::ColumnFocus::Scenario;
+        app.project.features = vec![teshi_core::gherkin::parse_feature(&content, path)];
+        app.explore_selected_feature = 0;
+
+        let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal
+            .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+            .expect("warmup");
+        const FRAMES: u32 = 300;
+        // Cold phase: every frame selects a scenario that was never visited
+        // before, so each frame also pays the one-time run-history load for
+        // that scenario (a bounded, cached cost in real usage).
+        let start = std::time::Instant::now();
+        for frame_idx in 0..FRAMES {
+            app.explore_selected_scenario = (frame_idx as usize * 7) % 500;
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+                .expect("render");
+        }
+        let cold = start.elapsed() / FRAMES;
+        eprintln!("explore-perf cold: 500 scenarios, avg {cold:?} per panel frame");
+        assert!(
+            cold < std::time::Duration::from_millis(50),
+            "Explore panel cold frame regressed past 50ms: {cold:?}"
+        );
+        // Warm phase: navigation revisits an already-loaded window of the same
+        // scenarios the cold phase touched (multiples of 7), the steady state
+        // of j/k browsing. This isolates pure render cost from history loads.
+        let warm_selections: Vec<usize> = (0..FRAMES).map(|i| ((i as usize) * 7) % 140).collect();
+        for &scenario_idx in warm_selections.iter().take(20) {
+            app.explore_selected_scenario = scenario_idx;
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+                .expect("warmup");
+        }
+        let start = std::time::Instant::now();
+        for &scenario_idx in &warm_selections {
+            app.explore_selected_scenario = scenario_idx;
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+                .expect("render");
+        }
+        let warm = start.elapsed() / FRAMES;
+        eprintln!("explore-perf warm: 500 scenarios, avg {warm:?} per panel frame");
+        assert!(
+            warm < std::time::Duration::from_millis(15),
+            "Explore panel warm frame regressed past 15ms: {warm:?}"
+        );
+    }
+
+    /// Wide-unicode + heavy-step render stress: the Explore tab must keep
+    /// frames cheap when the selected scenario carries 300-row DataTables,
+    /// 150-line DocStrings, 300-row Examples tables, and ~200-column CJK/emoji
+    /// scenario titles (fast_text_width, tp_badge, horizontal scrolling).
+    #[test]
+    fn explore_wide_unicode_and_heavy_steps_perf() {
+        const SCENARIOS: usize = 43;
+        let mut content = String::from(
+            "@teshi-tp-wide\nFeature: 宽字符与重步骤压力测试 Wide-Unicode & Heavy-Steps Stress 🔥\n",
+        );
+        // Scenario 0: 300-row DataTable.
+        content.push_str(
+            "  @teshi-tp-table\n  Scenario: 数据表压力测试\n    Given 数据表\n      | 列A | 列B | 列C |\n",
+        );
+        for i in 0..300 {
+            content.push_str(&format!("      | 值{i} | 值{i}b | 值{i}c |\n"));
+        }
+        // Scenario 1: 150-line JSON DocString.
+        content.push_str(
+            "  @teshi-tp-doc\n  Scenario: 文档字符串压力测试\n    Given 文档字符串\n      \"\"\"json\n",
+        );
+        for i in 0..148 {
+            content.push_str(&format!("      \"key{i}\": \"值{i} 压力数据\",\n"));
+        }
+        content.push_str("      \"end\": true\n      \"\"\"\n");
+        // Scenario 2: 300-row Examples table.
+        content.push_str(
+            "  @teshi-tp-examples\n  Scenario Outline: 示例表压力测试\n    When 执行 <参数>\n    Then 校验结果\n    Examples:\n      | 参数 |\n",
+        );
+        for i in 0..300 {
+            content.push_str(&format!("      | 值{i} |\n"));
+        }
+        // Remaining scenarios: ~200-column CJK+emoji titles.
+        for i in 3..SCENARIOS {
+            let mut title = String::new();
+            while title.chars().count() < 200 {
+                title.push_str("宽字符压力测试🚀");
+            }
+            content.push_str(&format!(
+                "  @teshi-tp-{i:03} @宽字符\n  Scenario: {title}\n    Given 步骤 {i}\n"
+            ));
+        }
+        let feature = teshi_core::gherkin::parse_feature(
+            &content,
+            std::path::PathBuf::from("heavy-unicode.feature"),
+        );
+        assert_eq!(feature.scenario_count(), SCENARIOS);
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = crate::app::ColumnFocus::Step;
+        app.project.features = vec![feature];
+        app.explore_selected_feature = 0;
+        let area = ratatui::layout::Rect::new(0, 0, 200, 50);
+        let mut terminal = Terminal::new(TestBackend::new(200, 50)).expect("terminal");
+        // Warmup: touch every scenario once so first-frame one-time costs
+        // (history/detail loads) stay out of the measured phases.
+        for scenario_idx in 0..SCENARIOS {
+            app.explore_selected_scenario = scenario_idx;
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+                .expect("warmup");
+        }
+        // Phase A: vertical browsing through heavy steps.
+        const FRAMES: u32 = 40;
+        let start = std::time::Instant::now();
+        for frame_idx in 0..FRAMES {
+            app.explore_selected_scenario = frame_idx as usize % SCENARIOS;
+            app.explore_selected_step = frame_idx as usize % 4;
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+                .expect("render");
+        }
+        let steps = start.elapsed() / FRAMES;
+        // Phase B: horizontal scrolling over wide-unicode titles.
+        app.explore_focus = crate::app::ColumnFocus::Scenario;
+        let start = std::time::Instant::now();
+        for frame_idx in 0..FRAMES {
+            app.explore_selected_scenario = frame_idx as usize % SCENARIOS;
+            app.explore_horizontal_scroll[crate::app::ColumnFocus::Scenario.index()] =
+                frame_idx as usize * 40;
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, area))
+                .expect("render");
+        }
+        let hscroll = start.elapsed() / FRAMES;
+        eprintln!("heavy-steps-perf: steps-render avg {steps:?}, hscroll-unicode avg {hscroll:?}");
+        assert!(
+            steps < std::time::Duration::from_millis(250),
+            "heavy steps render regressed past 250ms: {steps:?}"
+        );
+        assert!(
+            hscroll < std::time::Duration::from_millis(250),
+            "wide-unicode horizontal scroll regressed past 250ms: {hscroll:?}"
+        );
+    }
+
+    /// 3,000-row feature tree with mixed shapes (deep nesting, mega-flat,
+    /// long names): the Explore feature tree must cull to the viewport and
+    /// keep frames flat while navigating top-to-bottom.
+    #[test]
+    fn explore_large_tree_viewport_culling_perf() {
+        const FEATURES: usize = 3_000;
+        let mut features = Vec::with_capacity(FEATURES);
+        for i in 0..FEATURES {
+            let content = match i % 5 {
+                0 => {
+                    let mut c = String::from("Feature: 扁平压力 Mega-Flat\n");
+                    for s in 0..50 {
+                        c.push_str(&format!(
+                            "  Scenario: 场景 {s:03} 长名称压力测试用例\n    Given 步骤 {s}\n"
+                        ));
+                    }
+                    c
+                }
+                1 => {
+                    let mut c = String::from("Feature: 嵌套压力 Nested\n");
+                    for r in 0..3 {
+                        c.push_str(&format!("  Rule: 规则 {r}\n"));
+                        for s in 0..10 {
+                            c.push_str(&format!(
+                                "    Scenario: 场景 {r}-{s} 压力\n      Given 步骤\n"
+                            ));
+                        }
+                    }
+                    c
+                }
+                2 => {
+                    let long = "长".repeat(120);
+                    format!("Feature: {long} {i}")
+                }
+                3 => {
+                    let long = "x".repeat(150);
+                    format!("Feature: {long} {i}")
+                }
+                _ => {
+                    format!("Feature: 普通场景 Feature {i}\n  Scenario: 场景 {i}\n    Given 步骤\n")
+                }
+            };
+            features.push(teshi_core::gherkin::parse_feature(
+                &content,
+                std::path::PathBuf::from(format!(
+                    "deep/module-{}/features/file-{i:05}.feature",
+                    i % 37
+                )),
+            ));
+        }
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = crate::app::ColumnFocus::Feature;
+        app.project.features = features;
+        app.git_status = Default::default();
+        app.explore_selected_feature = 0;
+        // The feature pane is a collapsible directory tree: expand every
+        // directory so all 3,000 files are tree rows, then assert the viewport
+        // culls them instead of laying out the whole tree.
+        for path in std::iter::once("deep".to_string()).chain((0..37).flat_map(|m| {
+            [
+                format!("deep/module-{m}"),
+                format!("deep/module-{m}/features"),
+            ]
+        })) {
+            app.toggle_feature_directory(&path);
+        }
+        let rows = app.feature_browser_rows().len();
+        // 3,000 file rows + 1 shared "deep" dir + 2 dirs per module (37 modules).
+        assert_eq!(rows, FEATURES + 75);
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("terminal");
+        terminal
+            .draw(|frame| super::render_explore_panel(frame, &mut app, frame.area()))
+            .expect("warmup");
+        let view = &app.explore_viewports[crate::app::ColumnFocus::Feature.index()];
+        assert_eq!(view.max_vertical, rows - view.rect.height as usize);
+        const FRAMES: u32 = 60;
+        let start = std::time::Instant::now();
+        for frame_idx in 0..FRAMES {
+            let action = match frame_idx % 5 {
+                2 => Action::PageDown,
+                3 => Action::MoveEnd,
+                4 => Action::MoveHome,
+                _ => Action::MoveDown,
+            };
+            app.handle_action(action).expect("navigate");
+            terminal
+                .draw(|frame| super::render_explore_panel(frame, &mut app, frame.area()))
+                .expect("render");
+        }
+        let avg = start.elapsed() / FRAMES;
+        eprintln!("large-tree-culling-perf: {rows} rows, avg {avg:?}");
+        assert!(
+            avg < std::time::Duration::from_millis(250),
+            "large tree frame regressed past 250ms: {avg:?}"
+        );
     }
 }

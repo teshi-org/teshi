@@ -627,6 +627,35 @@ impl AcpAgentBackend {
             .unwrap_or_default()
     }
 
+    /// Current effective permission policy without cloning the full controls snapshot.
+    #[must_use]
+    pub fn policy(&self) -> Option<PermissionPolicy> {
+        self.controls.lock().ok().and_then(|state| state.policy)
+    }
+
+    /// Current remote ACP session ID without cloning the full controls snapshot.
+    #[must_use]
+    pub fn session_id(&self) -> Option<String> {
+        self.controls
+            .lock()
+            .ok()
+            .and_then(|state| state.session_id.clone())
+    }
+
+    /// Whether the ACP status bar or settings picker is currently animating,
+    /// without cloning the full controls snapshot.
+    #[must_use]
+    pub fn controls_animating(&self, discovery_started: bool, no_discovery_error: bool) -> bool {
+        self.controls.lock().ok().is_some_and(|state| {
+            state.pending
+                || (!state.ready
+                    && !state.auth_required
+                    && state.error.is_none()
+                    && no_discovery_error
+                    && discovery_started)
+        })
+    }
+
     /// Queue a validated setting change for this conversation.
     ///
     /// # Errors

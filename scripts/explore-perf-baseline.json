@@ -1,0 +1,126 @@
+{
+  "profile": "debug",
+  "notes": "Measured on teshi-tui --locked --lib perf -- --test-threads=1 probes (200x50 terminal, debug build). max values are regression guard budgets (3.5x frame/UI, 4-4.5x I/O/load, 5x micro-benchmarks of the calibrated baseline).",
+  "metrics": {
+    "changed_steps_avg_us": {
+      "unit": "us",
+      "baseline": 24.5,
+      "max": 150.0
+    },
+    "tag_filter_borrow_avg_us": {
+      "unit": "us",
+      "baseline": 185.7,
+      "max": 600.0
+    },
+    "catalog_scan_ms": {
+      "unit": "ms",
+      "baseline": 2.6,
+      "max": 25.0
+    },
+    "realistic_load_ms": {
+      "unit": "ms",
+      "baseline": 272.6,
+      "max": 1000.0
+    },
+    "realistic_rows_ms": {
+      "unit": "ms",
+      "baseline": 12.5,
+      "max": 45.0
+    },
+    "realistic_cold_ms": {
+      "unit": "ms",
+      "baseline": 11.1,
+      "max": 45.0
+    },
+    "realistic_warm_ms": {
+      "unit": "ms",
+      "baseline": 9.7,
+      "max": 30.0
+    },
+    "realistic_filter_ms": {
+      "unit": "ms",
+      "baseline": 46.3,
+      "max": 165.0
+    },
+    "realistic_nav_ms": {
+      "unit": "ms",
+      "baseline": 10.4,
+      "max": 30.0
+    },
+    "large_feature_cold_ms": {
+      "unit": "ms",
+      "baseline": 9.7,
+      "max": 45.0
+    },
+    "large_feature_warm_ms": {
+      "unit": "ms",
+      "baseline": 4.3,
+      "max": 15.0
+    },
+    "catalog_scan_deep_ms": {
+      "unit": "ms",
+      "baseline": 4.9,
+      "max": 22.1
+    },
+    "tag_index_all_files_ms": {
+      "unit": "ms",
+      "baseline": 43.6,
+      "max": 174.6
+    },
+    "tag_multi_filter_avg_us": {
+      "unit": "us",
+      "baseline": 2.6,
+      "max": 13.0
+    },
+    "realistic_search_ms": {
+      "unit": "ms",
+      "baseline": 13.2,
+      "max": 46.2
+    },
+    "realistic_column_nav_ms": {
+      "unit": "ms",
+      "baseline": 12.3,
+      "max": 42.9
+    },
+    "history_load_ms": {
+      "unit": "ms",
+      "baseline": 47.6,
+      "max": 214.3
+    },
+    "history_switch_render_ms": {
+      "unit": "ms",
+      "baseline": 8.1,
+      "max": 28.5
+    },
+    "git_dirty_tree_render_ms": {
+      "unit": "ms",
+      "baseline": 8.3,
+      "max": 29.0
+    },
+    "git_diff_deleted_render_ms": {
+      "unit": "ms",
+      "baseline": 7.9,
+      "max": 27.8
+    },
+    "heavy_steps_render_ms": {
+      "unit": "ms",
+      "baseline": 8.6,
+      "max": 30.2
+    },
+    "hscroll_unicode_width_ms": {
+      "unit": "ms",
+      "baseline": 10.0,
+      "max": 34.8
+    },
+    "large_tree_culling_ms": {
+      "unit": "ms",
+      "baseline": 48.5,
+      "max": 169.9
+    },
+    "edit_mode_toggle_ms": {
+      "unit": "ms",
+      "baseline": 38.9,
+      "max": 136.1
+    }
+  }
+}

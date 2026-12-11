@@ -360,8 +360,21 @@ fn discover_bounded(
             continue;
         }
         let path = entry.path();
-        let metadata = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if metadata.is_dir() && recursive {
+        // `DirEntry::file_type` is answered from readdir's d_type on Unix and
+        // costs no extra syscall for plain files and directories; only entries
+        // it cannot classify (symlinks, sockets, Unknown filesystems) pay for
+        // a full stat, which follows symlinks exactly like before.
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (is_dir, is_file) = if file_type.is_dir() || file_type.is_file() {
+            (file_type.is_dir(), file_type.is_file())
+        } else {
+            let metadata =
+                std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            (metadata.is_dir(), metadata.is_file())
+        };
+        if is_dir && recursive {
             let identity = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
             if visited.contains(&identity) {
                 continue;
@@ -375,7 +388,7 @@ fn discover_bounded(
             }
             visited.insert(identity);
             stack.push(std::fs::read_dir(&path).map_err(|e| e.to_string())?);
-        } else if metadata.is_file() && path.extension().is_some_and(|ext| ext == "feature") {
+        } else if is_file && path.extension().is_some_and(|ext| ext == "feature") {
             retained = retained.saturating_add(path.as_os_str().len() * 4 + 128);
             if retained > PATH_BUDGET {
                 return Err(
@@ -401,6 +414,106 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Performance probe for the catalog directory walk on a large tree. It
+    /// prints the elapsed time; the guard only catches catastrophic
+    /// regressions such as an extra syscall per entry.
+    #[test]
+    fn catalog_scan_perf_large_tree() {
+        let root = tempfile::tempdir().unwrap();
+        for d in 0..50 {
+            let dir = root.path().join(format!("dir{d:02}"));
+            std::fs::create_dir(&dir).unwrap();
+            for f in 0..40 {
+                std::fs::write(dir.join(format!("f{f:02}.feature")), "Feature: x\n").unwrap();
+            }
+            std::fs::write(dir.join("noise.txt"), "noise").unwrap();
+        }
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let start = Instant::now();
+        let paths = discover_bounded(root.path(), true, &cancelled).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(paths.len(), 2000);
+        eprintln!("catalog-perf: 2051 entries, discover_bounded took {elapsed:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "catalog scan regressed: {elapsed:?}"
+        );
+    }
+
+    /// Performance probe for the catalog walk on a *deeply branching* tree:
+    /// a 20-level spine with tagged features at every level, side branches at
+    /// levels 2/5/9, a 135-char ASCII+CJK leaf name, and a cyclic symlink back
+    /// to the root of `deep/`. Exercises cycle safety and per-level syscall
+    /// cost where flat scans stay cheap.
+    #[test]
+    fn catalog_scan_perf_deep_tree() {
+        const DEPTH: usize = 20;
+        const FILES_PER_LEVEL: usize = 4;
+        const BRANCH_LEVELS: [usize; 3] = [2, 5, 9];
+        const BRANCH_DEPTH: usize = 5;
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("deep");
+        std::fs::create_dir(&deep).unwrap();
+        let mut feature_files = 0usize;
+        let mut write_level = |dir: &Path, level: usize| {
+            std::fs::create_dir_all(dir).unwrap();
+            for i in 0..FILES_PER_LEVEL {
+                std::fs::write(
+                    dir.join(format!("deep-edge-{level:02}-{i:02}.feature")),
+                    "Feature: deep\n  Scenario: s\n    Given a step\n",
+                )
+                .unwrap();
+                feature_files += 1;
+            }
+            std::fs::write(dir.join("noise.md"), "# noise\n").unwrap();
+        };
+        write_level(&deep, 0);
+        let mut path = deep.clone();
+        for lvl in 1..=DEPTH {
+            path = path.join(format!("layer-{lvl:02}-enterprise-domain"));
+            write_level(&path, lvl);
+            if BRANCH_LEVELS.contains(&lvl) && lvl < DEPTH {
+                let branch_depth = BRANCH_DEPTH.min(DEPTH - lvl);
+                for b in 0..3 {
+                    let mut bpath = path.clone();
+                    for bl in 0..branch_depth {
+                        bpath = bpath.join(format!("branch-{b}-satellite-level-{bl:02}"));
+                        write_level(&bpath, lvl);
+                    }
+                }
+            }
+        }
+        // Very long ASCII+CJK leaf name (under NAME_MAX) to stress truncation.
+        let long_leaf = deep.join(format!(
+            "long-tail-integration-suite-cross-region{}超长目录",
+            "-deep-chain-verification".repeat(2)
+        ));
+        write_level(&long_leaf, DEPTH + 1);
+        // Cyclic symlink: the walk must terminate via its visited set.
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&deep, deep.join("loop-back"));
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&deep, deep.join("loop-back"));
+
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let start = Instant::now();
+        let paths = discover_bounded(root.path(), true, &cancelled).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            paths.len() >= feature_files,
+            "deep walk lost entries: {} < {feature_files}",
+            paths.len()
+        );
+        eprintln!(
+            "catalog-deep-perf: {} entries, depth {DEPTH}, discover_bounded took {elapsed:?}",
+            paths.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "deep catalog scan regressed: {elapsed:?}"
+        );
     }
 
     #[test]
