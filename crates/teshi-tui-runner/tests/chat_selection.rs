@@ -1178,6 +1178,8 @@ fn chat_selection_invalidates_changed_stream_and_copy_excludes_live_partial() {
         std::thread::sleep(Duration::from_millis(25));
     };
     write_native_events(&trace, &turn, &[json_event("reply", "STREAM_SELECTED")]);
+    terminal.expect_text("▸ Replying…", true, 5000).unwrap();
+    terminal.click_text("▸ Replying…", 5000).unwrap();
     terminal.expect_text("STREAM_SELECTED", true, 5000).unwrap();
     clipboard.set_text("STREAM_PARTIAL_SENTINEL").unwrap();
     command(&terminal, "/copy");

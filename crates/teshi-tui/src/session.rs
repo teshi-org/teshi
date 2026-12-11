@@ -53,6 +53,9 @@ pub struct Session {
     /// checkpoints and native conversations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_session_id: Option<String>,
+    /// Last confirmed ACP model value for this conversation, restored on reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<serde_json::Value>,
     /// Workspace directory the conversation ran in; absent when it ran
     /// in the project root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +189,7 @@ impl Session {
             backend_kind: None,
             acp_agent_id: None,
             acp_session_id: None,
+            acp_model: None,
             member_dir: None,
             workspace_id: None,
             pending_messages: Default::default(),
@@ -250,6 +254,8 @@ pub struct PendingAcpWorkspaceTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent_id: Option<String>,
     pub acp_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,6 +440,7 @@ mod tests {
                 pending_acp_tabs: vec![super::PendingAcpWorkspaceTab {
                     acp_agent_id: Some("antigravity-acp".into()),
                     acp_session_id: "remote-1".into(),
+                    acp_model: None,
                     member_dir: Some(PathBuf::from("/tmp/alpha")),
                     agent_title: Some("Draft".into()),
                     custom_title: None,
@@ -463,6 +470,7 @@ mod tests {
                 pending_acp_tabs: vec![super::PendingAcpWorkspaceTab {
                     acp_agent_id: Some("antigravity-acp".into()),
                     acp_session_id: "remote-1".into(),
+                    acp_model: None,
                     member_dir: None,
                     agent_title: Some("Draft".into()),
                     custom_title: None,
