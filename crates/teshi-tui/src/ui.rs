@@ -7946,9 +7946,21 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.authoring_ui.scroll_limits = [[0; 2]; 3];
     app.authoring_ui.pane_bars = [[None; 2]; 3];
     app.authoring_ui.pointer = app.mouse_position;
+    app.linked_test_points_canvas_rect = None;
     if area.width < 20 || area.height < 3 {
         return;
     }
+    app.sync_linked_test_points_ui();
+
+    if app.linked_mindmap_edit_mode
+        && app.linked_test_points_ui.fullscreen_canvas
+        && app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::LinkedTestPoints
+    {
+        app.authoring_ui.pane_areas[2] = area;
+        render_requirements_linked_mindmap(frame, app, area, true);
+        return;
+    }
+
     let layout = compact_panes(
         area,
         match app.authoring_ui.focus {
@@ -7958,6 +7970,8 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         },
     );
 
+    let linked_focused =
+        app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
     {
         for (index, pane) in layout.iter().enumerate() {
             app.authoring_ui.pane_areas[index] = *pane;
@@ -7973,11 +7987,11 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             render_requirements_editor(frame, ui, regions, Some(images), layout[1], true);
         } else {
             let editor_focused = ui.focus == crate::authoring_tab::RequirementsFocus::Editor;
-            let linked_focused =
-                ui.focus == crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
             render_requirements_editor(frame, ui, regions, Some(images), layout[1], editor_focused);
-            render_requirements_linked(frame, ui, layout[2], linked_focused);
         }
+    }
+    if layout.len() > 2 && layout[2].width > 0 && layout[2].height > 0 {
+        render_requirements_linked_mindmap(frame, app, layout[2], linked_focused);
     }
     if app.authoring_ui.current_document_meta().is_some() && layout[1].width > 2 {
         let pane = layout[1];
@@ -8856,6 +8870,171 @@ fn apply_col_range_highlight(
     apply_patch_to_char_range(line, lo_col..hi_col, patch)
 }
 
+fn render_requirements_linked_mindmap(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    focused: bool,
+) {
+    let mut title = crate::i18n::t("req.linked.title").to_string();
+    if app.linked_test_points_ui.fullscreen_canvas {
+        title.push_str(" [ZOOM]");
+    }
+    if app.linked_test_points_ui.inline_edit.is_some() {
+        title.push_str(" [INLINE]");
+    } else if app.linked_mindmap_edit_mode {
+        title.push_str(" [EDIT]");
+    }
+    let block = theme::panel_block(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let (content_inner, action_area) = split_pane_action_row(inner);
+    let actions: Vec<ActionItem<'_>> = if app.linked_test_points_ui.inline_edit.is_some() {
+        vec![
+            ActionItem::new(
+                crate::i18n::t("editor.btn.save.key"),
+                crate::i18n::t("tp.insert.save"),
+                Action::Save,
+                theme::ActionTone::Success,
+            ),
+            ActionItem::new(
+                crate::i18n::t("editor.btn.normal.key"),
+                crate::i18n::t("tp.insert.normal"),
+                Action::TpExitInsert,
+                theme::ActionTone::Warning,
+            ),
+        ]
+    } else if app.linked_mindmap_edit_mode {
+        vec![
+            ActionItem::new(
+                crate::i18n::t("tp.btn.add_child.key"),
+                crate::i18n::t("tp.btn.add_child"),
+                Action::TpAddChild,
+                theme::ActionTone::Primary,
+            ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.add_sibling.key"),
+                crate::i18n::t("tp.btn.add_sibling"),
+                Action::TpAddSibling,
+                theme::ActionTone::Info,
+            ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.edit.key"),
+                crate::i18n::t("tp.btn.edit"),
+                Action::TpInlineEdit,
+                theme::ActionTone::Neutral,
+            ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.delete.key"),
+                crate::i18n::t("tp.btn.delete"),
+                Action::TpDeleteNode,
+                theme::ActionTone::Danger,
+            ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.zoom.key"),
+                crate::i18n::t("tp.btn.zoom"),
+                Action::TpToggleFullscreen,
+                theme::ActionTone::Neutral,
+            ),
+            ActionItem::new(
+                crate::i18n::t("editor.btn.normal.key"),
+                crate::i18n::t("tp.insert.normal"),
+                Action::ReqLinkedExitEdit,
+                theme::ActionTone::Warning,
+            ),
+        ]
+    } else {
+        vec![ActionItem::new(
+            crate::i18n::t("tp.btn.edit.key"),
+            crate::i18n::t("tp.btn.edit"),
+            Action::ReqLinkedEnterEdit,
+            theme::ActionTone::Primary,
+        )]
+    };
+
+    let has_leaf = app
+        .linked_test_points_ui
+        .placed_nodes
+        .iter()
+        .any(|node| matches!(node.kind, crate::test_points_tab::TpNodeKind::Leaf { .. }));
+
+    if !has_leaf {
+        let message = if app.authoring_ui.selected_document_id.is_none() {
+            " (no linked test points)"
+        } else if app.linked_mindmap_edit_mode {
+            " (no linked test points · [a] add)"
+        } else {
+            " (no linked test points · [e] edit)"
+        };
+        let lines = vec![Line::styled(message, Style::default().fg(theme::MUTED))];
+        frame.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            content_inner,
+        );
+    } else if content_inner.width > 0 && content_inner.height > 0 {
+        let ui = &mut app.linked_test_points_ui;
+        let canvas_area = content_inner;
+        app.linked_test_points_canvas_rect = Some(canvas_area);
+        ui.canvas_viewport = (canvas_area.width, canvas_area.height);
+        ui.canvas_scroll_x = ui
+            .canvas_scroll_x
+            .min(ui.canvas_width.saturating_sub(canvas_area.width));
+        ui.canvas_scroll_y = ui
+            .canvas_scroll_y
+            .min(ui.canvas_height.saturating_sub(canvas_area.height));
+
+        let scroll_x = ui.canvas_scroll_x;
+        let scroll_y = ui.canvas_scroll_y;
+        let lines = ui.build_canvas_cached(theme::SCREEN_BG).to_ratatui_lines(
+            scroll_x,
+            scroll_y,
+            canvas_area.width,
+            canvas_area.height,
+            theme::SCREEN_BG,
+        );
+        frame.render_widget(Paragraph::new(lines), canvas_area);
+
+        // Register clickable hit targets for every visible MindMap node box.
+        let vx0 = ui.canvas_scroll_x;
+        let vy0 = ui.canvas_scroll_y;
+        let vx1 = vx0.saturating_add(canvas_area.width);
+        let vy1 = vy0.saturating_add(canvas_area.height);
+        for node in &ui.placed_nodes {
+            let nx0 = node.x.max(vx0);
+            let ny0 = node.y.max(vy0);
+            let nx1 = node.x.saturating_add(node.width).min(vx1);
+            let ny1 = node.y.saturating_add(node.height).min(vy1);
+            if nx0 < nx1 && ny0 < ny1 {
+                app.clickable_regions
+                    .push(ClickableRegion::TestPointCanvasNode {
+                        rect: Rect::new(
+                            canvas_area.x + (nx0 - vx0),
+                            canvas_area.y + (ny0 - vy0),
+                            nx1 - nx0,
+                            ny1 - ny0,
+                        ),
+                        node_id: node.id.clone(),
+                    });
+            }
+        }
+    }
+
+    if let Some(action_area) = action_area {
+        render_chip_action_bar(
+            frame,
+            &mut app.clickable_regions,
+            action_area,
+            &actions,
+            false,
+        );
+    }
+}
+
+#[allow(dead_code)]
 fn render_requirements_linked(
     frame: &mut Frame<'_>,
     ui: &mut crate::authoring_tab::AuthoringUiState,
@@ -14843,6 +15022,7 @@ Feature: Checkout
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         };
         let mut session =
             crate::session::Session::from_messages(vec![message], Some("gpt-test".into()));

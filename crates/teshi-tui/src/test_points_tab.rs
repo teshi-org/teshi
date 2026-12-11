@@ -707,6 +707,10 @@ pub struct TestPointsUiState {
     pub review_filter: ReviewFilter,
     /// Selected FE requirement document (`None` = all test points).
     pub fe_filter: Option<String>,
+    /// When true, `fe_filter` is pinned to a single FE (embedded Requirements mindmap):
+    /// empty FEs stay empty instead of falling back to all project test points, and
+    /// newly added nodes keep the filter active.
+    pub fe_filter_pinned: bool,
     /// FE sidebar rows derived from test-point requirement links; first row is "All".
     pub fe_rows: Vec<FeRow>,
     pub fe_search: LineInput,
@@ -759,6 +763,7 @@ impl TestPointsUiState {
             inline_edit: None,
             review_filter: StatusFilter::All,
             fe_filter: None,
+            fe_filter_pinned: false,
             fe_rows: Vec::new(),
             fe_search: LineInput::default(),
             fe_search_active: false,
@@ -927,6 +932,7 @@ impl TestPointsUiState {
         root_label.hash(&mut hasher);
         std::mem::discriminant(&self.review_filter).hash(&mut hasher);
         self.fe_filter.hash(&mut hasher);
+        self.fe_filter_pinned.hash(&mut hasher);
         self.selected_node_id.hash(&mut hasher);
         self.selected_test_point_id.hash(&mut hasher);
         std::mem::discriminant(&self.detail_field).hash(&mut hasher);
@@ -976,7 +982,8 @@ impl TestPointsUiState {
         self.layout_key = Some(key);
         self.layout_version = self.layout_version.wrapping_add(1);
         self.fe_rows = build_fe_rows(all_points, &self.exec_statuses, documents);
-        if let Some(selected) = self.fe_filter.as_deref()
+        if !self.fe_filter_pinned
+            && let Some(selected) = self.fe_filter.as_deref()
             && !self
                 .fe_rows
                 .iter()
@@ -984,12 +991,16 @@ impl TestPointsUiState {
         {
             self.fe_filter = None;
         }
-        let points = filtered_test_points(
-            all_points,
-            &self.exec_statuses,
-            self.review_filter,
-            self.fe_filter.as_deref(),
-        );
+        let points = if self.fe_filter_pinned && self.fe_filter.is_none() {
+            Vec::new()
+        } else {
+            filtered_test_points(
+                all_points,
+                &self.exec_statuses,
+                self.review_filter,
+                self.fe_filter.as_deref(),
+            )
+        };
 
         let mut tree: HashMap<String, LayoutDraft> = HashMap::new();
         let root_id = "root".to_string();
@@ -1543,18 +1554,53 @@ impl TestPointsUiState {
         self.redo_stack.clear();
     }
 
+    pub fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Whether `tp` belongs to the active FE scope (used to prevent branch edits/deletes
+    /// from mutating test points that belong to other FE documents).
+    fn tp_in_scope(&self, tp: &TestPoint) -> bool {
+        match self.fe_filter.as_deref() {
+            Some(doc_id) => tp
+                .requirement_links
+                .iter()
+                .any(|link| link.document_id == doc_id),
+            None => !self.fe_filter_pinned,
+        }
+    }
+
     /// Add a child TestPoint beneath the selected node and start inline editing (`a` / `Tab`).
     pub fn start_add_child(&mut self, artifacts: &mut Option<AuthoringArtifacts>) -> bool {
+        self.start_add_child_with_link(artifacts, None)
+    }
+
+    /// Add a child TestPoint beneath the selected node with an optional initial requirement link.
+    pub fn start_add_child_with_link(
+        &mut self,
+        artifacts: &mut Option<AuthoringArtifacts>,
+        default_link: Option<teshi_core::authoring::RequirementLink>,
+    ) -> bool {
         let artifacts = artifacts.get_or_insert_with(AuthoringArtifacts::default);
         let target_path = self.target_child_hierarchy(artifacts);
-        self.create_node_and_edit(artifacts, target_path)
+        self.create_node_and_edit(artifacts, target_path, default_link)
     }
 
     /// Add a sibling TestPoint alongside the selected node and start inline editing (`n` / `O`).
     pub fn start_add_sibling(&mut self, artifacts: &mut Option<AuthoringArtifacts>) -> bool {
+        self.start_add_sibling_with_link(artifacts, None)
+    }
+
+    /// Add a sibling TestPoint alongside the selected node with an optional initial requirement link.
+    pub fn start_add_sibling_with_link(
+        &mut self,
+        artifacts: &mut Option<AuthoringArtifacts>,
+        default_link: Option<teshi_core::authoring::RequirementLink>,
+    ) -> bool {
         let artifacts = artifacts.get_or_insert_with(AuthoringArtifacts::default);
         let target_path = self.target_sibling_hierarchy(artifacts);
-        self.create_node_and_edit(artifacts, target_path)
+        self.create_node_and_edit(artifacts, target_path, default_link)
     }
 
     fn target_child_hierarchy(&self, artifacts: &AuthoringArtifacts) -> HierarchyPath {
@@ -1605,11 +1651,17 @@ impl TestPointsUiState {
         &mut self,
         artifacts: &mut AuthoringArtifacts,
         hierarchy_path: HierarchyPath,
+        default_link: Option<teshi_core::authoring::RequirementLink>,
     ) -> bool {
+        if self.fe_filter_pinned && default_link.is_none() {
+            return false;
+        }
         self.push_undo(artifacts);
-        // A new node has no requirement links yet, so an active FE filter would
-        // hide it (and the inline edit) immediately.
-        self.fe_filter = None;
+        // When not pinned to an FE, a new node with no requirement links would be
+        // hidden by an active FE filter immediately.
+        if !self.fe_filter_pinned && default_link.is_none() {
+            self.fe_filter = None;
+        }
         // Expand any ancestor dirs covering hierarchy_path.
         self.collapsed_dirs.remove("root");
         let segs = hierarchy_path.as_slice();
@@ -1627,7 +1679,7 @@ impl TestPointsUiState {
             expected_outcomes: None,
             hierarchy_path,
             review_state: ReviewState::Approved,
-            requirement_links: Vec::new(),
+            requirement_links: default_link.into_iter().collect(),
             scenario_refs: Vec::new(),
         };
         artifacts.test_points.test_points.push(tp);
@@ -1714,6 +1766,9 @@ impl TestPointsUiState {
                     self.push_undo(artifacts);
                     let idx = path.len() - 1;
                     for tp in &mut artifacts.test_points.test_points {
+                        if !self.tp_in_scope(tp) {
+                            continue;
+                        }
                         let segs = tp.hierarchy_path.as_slice();
                         if segs.len() >= path.len() && segs[..path.len()] == path[..] {
                             let mut next = segs.to_vec();
@@ -1791,6 +1846,9 @@ impl TestPointsUiState {
                 let before = artifacts.test_points.test_points.len();
                 self.push_undo(artifacts);
                 artifacts.test_points.test_points.retain(|t| {
+                    if !self.tp_in_scope(t) {
+                        return true;
+                    }
                     let segs = t.hierarchy_path.as_slice();
                     !(segs.len() >= path.len() && segs[..path.len()] == path[..])
                 });
@@ -3059,5 +3117,104 @@ mod tests {
         assert_eq!(ui.focus, TestPointsFocus::Details);
         ui.focus_next_column();
         assert_eq!(ui.focus, TestPointsFocus::Excerpts);
+    }
+
+    #[test]
+    fn pinned_fe_filter_stays_empty_when_fe_has_no_test_points() {
+        let artifacts = artifacts_with(vec![tp_with_links(
+            sample_tp("tp-1", "Other FE point", &["Auth"], 0),
+            &["doc-other"],
+        )]);
+        let mut ui = TestPointsUiState::empty();
+        ui.fe_filter_pinned = true;
+        ui.fe_filter = Some("doc-empty".into());
+        ui.rebuild_canvas_layout(Some(&artifacts), "Empty FE");
+
+        assert_eq!(
+            ui.fe_filter.as_deref(),
+            Some("doc-empty"),
+            "pinned FE filter must not reset to None when the FE has zero test points"
+        );
+        let leaves: Vec<_> = ui
+            .placed_nodes
+            .iter()
+            .filter(|n| matches!(n.kind, TpNodeKind::Leaf { .. }))
+            .collect();
+        assert!(leaves.is_empty(), "other FE test points must not leak in");
+    }
+
+    #[test]
+    fn pinned_fe_add_attaches_link_and_branch_edits_do_not_affect_other_fes() {
+        let mut artifacts = Some(artifacts_with(vec![
+            tp_with_links(
+                sample_tp("tp-a", "A login", &["Shared", "Login"], 0),
+                &["doc-a"],
+            ),
+            tp_with_links(
+                sample_tp("tp-b", "B login", &["Shared", "Login"], 0),
+                &["doc-b"],
+            ),
+        ]));
+        let mut ui = TestPointsUiState::empty();
+        ui.fe_filter_pinned = true;
+        ui.fe_filter = Some("doc-a".into());
+        ui.rebuild_canvas_layout(artifacts.as_ref(), "FE A");
+
+        // Adding a child with a link keeps the pinned FE filter and attaches the link.
+        let link = teshi_core::authoring::RequirementLink {
+            store_id: None,
+            document_id: "doc-a".into(),
+            document_revision: "rev-1".into(),
+            position: TextRange::new(0, 6),
+            quote: teshi_core::authoring::QuoteSelector {
+                quote: "# FE A".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+            },
+            resolution: ResolutionState::Resolved,
+        };
+        assert!(ui.start_add_child_with_link(&mut artifacts, Some(link)));
+        assert_eq!(ui.fe_filter.as_deref(), Some("doc-a"));
+        if let Some(edit) = ui.inline_edit.as_mut() {
+            edit.buffer = "A logout".into();
+        }
+        assert!(ui.commit_inline_edit(artifacts.as_mut().unwrap(), false));
+        let added = artifacts
+            .as_ref()
+            .unwrap()
+            .test_points
+            .test_points
+            .iter()
+            .find(|tp| tp.title == "A logout")
+            .expect("new node created");
+        assert_eq!(added.requirement_links.len(), 1);
+        assert_eq!(added.requirement_links[0].document_id, "doc-a");
+
+        // Renaming shared branch "Login" while pinned to doc-a must NOT rename doc-b's path.
+        ui.select_node_by_id("dir:Shared/Login", artifacts.as_ref());
+        assert!(ui.start_inline_edit(artifacts.as_ref()));
+        if let Some(edit) = ui.inline_edit.as_mut() {
+            edit.buffer = "SignIn".into();
+        }
+        assert!(ui.commit_inline_edit(artifacts.as_mut().unwrap(), false));
+        let pts = &artifacts.as_ref().unwrap().test_points.test_points;
+        let tp_a = pts.iter().find(|tp| tp.id == "tp-a").unwrap();
+        let tp_b = pts.iter().find(|tp| tp.id == "tp-b").unwrap();
+        assert_eq!(tp_a.hierarchy_path.as_slice(), &["Shared", "SignIn"]);
+        assert_eq!(
+            tp_b.hierarchy_path.as_slice(),
+            &["Shared", "Login"],
+            "branch rename must not touch test points belonging to other FEs"
+        );
+
+        // Deleting shared branch "Shared" while pinned to doc-a must NOT delete doc-b's test point.
+        ui.select_node_by_id("dir:Shared", artifacts.as_ref());
+        assert!(ui.delete_selected(artifacts.as_mut().unwrap()).is_some());
+        let pts = &artifacts.as_ref().unwrap().test_points.test_points;
+        assert!(pts.iter().all(|tp| tp.id != "tp-a"));
+        assert!(
+            pts.iter().any(|tp| tp.id == "tp-b"),
+            "branch delete must not delete test points belonging to other FEs"
+        );
     }
 }

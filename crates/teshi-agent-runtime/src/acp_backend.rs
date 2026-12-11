@@ -920,6 +920,7 @@ impl AcpAgentBackend {
                         tool_call_id: None,
                         source: Some("agent_progress".into()),
                         activity: None,
+                        timestamp_ms: Some(crate::current_timestamp_ms()),
                     });
                 }
                 match &event {
@@ -942,6 +943,7 @@ impl AcpAgentBackend {
                                 tool_call_id: None,
                                 source: Some("acp_reasoning".into()),
                                 activity: None,
+                                timestamp_ms: Some(crate::current_timestamp_ms()),
                             });
                         }
                     }
@@ -984,6 +986,7 @@ impl AcpAgentBackend {
                                 tool_call_id: tool_call_id.clone(),
                                 source: Some("acp_activity".into()),
                                 activity: Some(details.clone()),
+                                timestamp_ms: Some(crate::current_timestamp_ms()),
                             });
                         }
                     }
@@ -1018,6 +1021,7 @@ impl AcpAgentBackend {
                                     tool_call_id: None,
                                     source: Some("acp_plan".into()),
                                     activity: None,
+                                    timestamp_ms: Some(crate::current_timestamp_ms()),
                                 });
                             }
                         }
@@ -1034,6 +1038,7 @@ impl AcpAgentBackend {
                                 source: matches!(finish_reason.as_deref(), Some("cancelled"))
                                     .then(|| "agent_progress".into()),
                                 activity: None,
+                                timestamp_ms: Some(crate::current_timestamp_ms()),
                             });
                         }
                         self.state = AgentBackendStatus::Completed;
@@ -3018,6 +3023,7 @@ mod tests {
             tool_call_id: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
 
         let entry = |text: &str| teshi_agent::backend::AcpPlanEntry {
@@ -3058,6 +3064,7 @@ mod tests {
             tool_call_id: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         tx.send(AgentBackendEvent::PlanUpdate {
             entries: vec![entry("Step 2A")],

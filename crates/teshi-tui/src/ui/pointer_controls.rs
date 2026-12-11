@@ -38,6 +38,7 @@ impl ShelfKind {
 
 #[derive(Clone)]
 struct GroupHeaderRow {
+    section: AiSidebarSection,
     key: String,
     label: String,
     count: usize,
@@ -51,6 +52,7 @@ struct GroupHeaderRow {
 
 #[derive(Clone)]
 struct GroupMoreRow {
+    section: AiSidebarSection,
     key: String,
     hidden_count: usize,
     expanded_all: bool,
@@ -289,6 +291,7 @@ fn build_grouped_section_card_rows(
                 cursor_span = Some((header_idx, 1));
             }
             rows.push(SidebarRow::GroupHeader(GroupHeaderRow {
+                section,
                 key: group.key.clone(),
                 label: group.label.clone(),
                 count: group.indices.len(),
@@ -345,6 +348,7 @@ fn build_grouped_section_card_rows(
                 cursor_span = Some((more_idx, 1));
             }
             rows.push(SidebarRow::GroupMore(GroupMoreRow {
+                section,
                 key: group.key.clone(),
                 hidden_count: total - cap,
                 expanded_all: show_all,
@@ -421,17 +425,24 @@ fn render_shelf_header_row(
     if area.is_empty() {
         return;
     }
-    let (label, expanded) = match kind {
+    let (label, expanded, section) = match kind {
         ShelfKind::Working => (
             crate::i18n::t("chat.sidebar.working"),
             app.ai_sidebar_working_expanded,
+            AiSidebarSection::Working,
         ),
         ShelfKind::Settled => (
             crate::i18n::t("chat.sidebar.settled"),
             app.ai_sidebar_settled_expanded,
+            AiSidebarSection::Settled,
         ),
     };
-    let line = shelf_header_line(label, count, awaiting_count, expanded, area.width);
+    let focused = app.ai_sidebar_focused
+        && matches!(
+            app.effective_ai_sidebar_cursor(),
+            Some(AiSidebarCursor::Shelf(s)) if s == section
+        );
+    let line = shelf_header_line(label, count, awaiting_count, expanded, focused, area.width);
     frame.render_widget(Paragraph::new(line), area);
     app.clickable_regions.push(ClickableRegion::ActionButton {
         rect: area,
@@ -445,6 +456,7 @@ fn shelf_header_line(
     count: usize,
     awaiting_count: usize,
     expanded: bool,
+    focused: bool,
     width: u16,
 ) -> Line<'static> {
     let chevron = if expanded { "⌄" } else { ">" };
@@ -463,11 +475,34 @@ fn shelf_header_line(
             0
         };
     let gap = content_w.saturating_sub(left_w + right_w);
-    let label_style = Style::default()
-        .fg(theme::MUTED)
-        .add_modifier(Modifier::BOLD);
-    let right_style = Style::default().fg(theme::MUTED);
-    let mut spans = vec![Span::raw(" "), Span::styled(label, label_style)];
+    let label_style = if focused {
+        Style::default()
+            .fg(theme::PRIMARY)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::BOLD)
+    };
+    let right_style = if focused {
+        Style::default().fg(theme::PRIMARY)
+    } else {
+        Style::default().fg(theme::MUTED)
+    };
+    let rail = if focused { "▎" } else { " " };
+    let mut spans = vec![
+        Span::styled(
+            rail,
+            if focused {
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        ),
+        Span::styled(label, label_style),
+    ];
     if show_awaiting && let Some(text) = awaiting_text {
         spans.push(Span::styled(
             text,
@@ -482,27 +517,32 @@ fn shelf_header_line(
     Line::from(spans)
 }
 
-fn sidebar_card_focused(app: &App) -> bool {
+fn sidebar_focus_on_other_row(app: &App) -> bool {
     app.ai_sidebar_focused
-        && !matches!(
+        && matches!(
             app.ai_sidebar_cursor,
-            Some(AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::GroupMore { .. })
+            Some(
+                AiSidebarCursor::Shelf(_)
+                    | AiSidebarCursor::GroupHeader { .. }
+                    | AiSidebarCursor::GroupMore { .. }
+            )
         )
+}
+
+fn sidebar_card_focused(app: &App) -> bool {
+    app.ai_sidebar_focused && !sidebar_focus_on_other_row(app)
 }
 
 fn sidebar_card_bg(app: &App, selected: bool, hovered: bool, group_bg: Option<Color>) -> Style {
     if selected {
-        let card_focused = sidebar_card_focused(app);
-        let bg = if card_focused {
+        let bg = if sidebar_card_focused(app) {
             // Workspace tints sit near TAB_ACTIVE_BG, so the focused card
             // takes a surface clearly lighter than every group fill.
             theme::EDITOR_SELECTION_BG
-        } else if group_bg.is_some() {
-            // The group fill can match the old unfocused selection, so a
-            // selected card on a tinted workspace needs a lighter surface.
-            theme::SELECTION_INACTIVE_BG
         } else {
-            theme::BLOCK_BG
+            // Keep a distinct purple-tinted surface when focus is in the chat
+            // pane or on another sidebar row so the open session stays easy to spot.
+            theme::SIDEBAR_ACTIVE_BG
         };
         return Style::default().bg(bg);
     }
@@ -517,13 +557,18 @@ fn sidebar_card_bg(app: &App, selected: bool, hovered: bool, group_bg: Option<Co
 
 /// Left rail painted on both rows of the selected card.
 ///
-/// Group tints make the row fill alone ambiguous, so the open conversation
-/// always keeps a solid rail; it dims only while focus sits on another row.
-fn selected_card_rail(row_bg: Style, selected: bool, card_focused: bool) -> (&'static str, Style) {
-    match (selected, card_focused) {
+/// Keeps a bright primary rail whenever this card is the active conversation
+/// (including while focus is in the chat pane), and dims only while another
+/// sidebar row (group header / show-more) holds the sidebar focus cursor.
+fn selected_card_rail(
+    row_bg: Style,
+    selected: bool,
+    focus_on_other_row: bool,
+) -> (&'static str, Style) {
+    match (selected, focus_on_other_row) {
         (false, _) => (" ", row_bg),
-        (true, true) => ("▌", row_bg.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-        (true, false) => ("▌", row_bg.fg(theme::PRIMARY_MUTED)),
+        (true, false) => ("▌", row_bg.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
+        (true, true) => ("▌", row_bg.fg(theme::PRIMARY_MUTED)),
     }
 }
 
@@ -535,7 +580,7 @@ fn render_top_line_parts(
     badge_style: Style,
     settled: bool,
     selected: bool,
-    sidebar_focused: bool,
+    focus_on_other_row: bool,
     width: u16,
 ) -> Line<'static> {
     let content_w = width.saturating_sub(2) as usize;
@@ -546,11 +591,13 @@ fn render_top_line_parts(
     let title_budget = content_w.saturating_sub(right_w + 1);
     let title_text = super::ellipsize_to_cols(title, title_budget as u16);
     let gap = content_w.saturating_sub(title_text.width() + right_w);
-    let (prefix, prefix_style) = selected_card_rail(row_bg, selected, sidebar_focused);
+    let (prefix, prefix_style) = selected_card_rail(row_bg, selected, focus_on_other_row);
     let title_style = if settled && !selected {
         row_bg.fg(theme::MUTED)
-    } else {
+    } else if selected {
         row_bg.fg(theme::FG).add_modifier(Modifier::BOLD)
+    } else {
+        row_bg.fg(theme::FG)
     };
 
     Line::from(vec![
@@ -578,7 +625,7 @@ fn sidebar_card_top_line(
         settleable && app.ai_sidebar_hover.hovered_card_key.as_deref() == Some(card_key.as_str());
     let btn_hovered = row_hovered && app.ai_sidebar_hover.hovering_archive_btn;
     let row_bg = sidebar_card_bg(app, selected, row_hovered, group_bg);
-    let sidebar_focused = sidebar_card_focused(app);
+    let focus_on_other_row = sidebar_focus_on_other_row(app);
     match target {
         CardTarget::OpenAgent(agent_idx) => {
             let Some(agent) = app.agents.get(*agent_idx) else {
@@ -656,7 +703,7 @@ fn sidebar_card_top_line(
                 badge_style,
                 settled,
                 selected,
-                sidebar_focused,
+                focus_on_other_row,
                 width,
             )
         }
@@ -733,7 +780,7 @@ fn sidebar_card_bottom_line(
     } else {
         row_bg.fg(meta_fg)
     };
-    let (rail, rail_style) = selected_card_rail(row_bg, selected, sidebar_card_focused(app));
+    let (rail, rail_style) = selected_card_rail(row_bg, selected, sidebar_focus_on_other_row(app));
 
     Line::from(vec![
         Span::styled(rail, rail_style),
@@ -933,7 +980,10 @@ fn register_group_header_clicks(app: &mut App, header: &GroupHeaderRow, row: Rec
     if toggle_width > 0 {
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect: Rect::new(row.x, row.y, toggle_width, 1),
-            action: Action::AiSidebarToggleGroup(header.key.clone()),
+            action: Action::AiSidebarToggleGroup {
+                section: header.section,
+                key: header.key.clone(),
+            },
             modal: false,
         });
     }
@@ -1098,7 +1148,10 @@ fn render_card_list_region(
             SidebarRow::GroupMore(more) => {
                 app.clickable_regions.push(ClickableRegion::ActionButton {
                     rect: line1_rect,
-                    action: Action::AiSidebarToggleGroupMore(more.key.clone()),
+                    action: Action::AiSidebarToggleGroupMore {
+                        section: more.section,
+                        key: more.key.clone(),
+                    },
                     modal: false,
                 });
                 group_more_line(more, list_area.width)

@@ -3563,6 +3563,7 @@ mod pipeline_gate_tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,

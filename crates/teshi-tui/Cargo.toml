@@ -17,6 +17,7 @@ anyhow.workspace = true
 # would report an empty clipboard unless this feature is enabled.
 arboard = { version = "3", features = ["wayland-data-control"] }
 base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 crossterm = "=0.28.1"
 dirs = "6"

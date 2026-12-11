@@ -1269,6 +1269,8 @@ fn en(key: &str) -> Option<&'static str> {
         "status.conversation_title_reset_to" => "Conversation title reset to '{arg0}'",
         "status.copied_code_block_line_s" => "Copied code block ({lines} line(s))",
         "status.copied_code_block_line_s_2" => "Copied code block {arg0} ({lines} line(s))",
+        "status.copied_message" => "Copied message ({lines} line(s))",
+        "status.message_is_no_longer_available" => "Message is no longer available",
         "status.copied_last_assistant_response_s_to_clipboard" => {
             "Copied last {arg0} assistant response(s) to clipboard"
         }
@@ -2557,6 +2559,8 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.conversation_title_reset_to" => "会话标题已重置为“{arg0}”",
         "status.copied_code_block_line_s" => "已复制代码块（{lines} 行）",
         "status.copied_code_block_line_s_2" => "已复制代码块 {arg0}（{lines} 行）",
+        "status.copied_message" => "已复制消息（{lines} 行）",
+        "status.message_is_no_longer_available" => "该消息已不可用",
         "status.copied_last_assistant_response_s_to_clipboard" => {
             "已复制最近 {arg0} 条助手回复到剪贴板"
         }
