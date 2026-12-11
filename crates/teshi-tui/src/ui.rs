@@ -8730,6 +8730,10 @@ fn render_requirement_preview(
     ui.preview_scroll = ui.preview_scroll.min(total.saturating_sub(visible));
     let scroll = ui.preview_scroll;
     let preview = ui.preview();
+    let selection = ui
+        .preview_selection_anchor
+        .zip(ui.preview_selection_end)
+        .filter(|(a, b)| a != b);
     let lines: Vec<Line<'static>> = preview
         .lines
         .iter()
@@ -8738,7 +8742,46 @@ fn render_requirement_preview(
         .take(visible)
         .map(|(index, line)| match preview.images.get(&index) {
             Some(image) => requirement_image_label(image, viewport.width as usize),
-            None => line.clone(),
+            None => {
+                let Some((anchor, end)) = selection else {
+                    return line.clone();
+                };
+                let (start, finish) = if anchor <= end {
+                    (anchor, end)
+                } else {
+                    (end, anchor)
+                };
+                if index < start.0 || index > finish.0 {
+                    return line.clone();
+                }
+                let line_len: usize = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.chars().count())
+                    .sum();
+                let lo_col = if index == start.0 {
+                    start.1.min(line_len)
+                } else {
+                    0
+                };
+                let hi_col = if index == finish.0 {
+                    finish.1.min(line_len)
+                } else {
+                    line_len
+                };
+                if lo_col < hi_col {
+                    apply_col_range_highlight(
+                        line.clone(),
+                        lo_col,
+                        hi_col,
+                        Style::default()
+                            .bg(theme::EDITOR_SELECTION_BG)
+                            .fg(theme::FG),
+                    )
+                } else {
+                    line.clone()
+                }
+            }
         })
         .collect();
     frame.render_widget(Paragraph::new(Text::from(lines)), viewport);
