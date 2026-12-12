@@ -29,7 +29,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (same as the top-bar Workspaces chip / `/workspace` / `:workspace`). Active modals keep ownership of input |
 | `Ctrl+G` | Show or hide the left pane of the active tab (Requirements tree, Test Points FE sidebar, AI Chats, Explore Features, MindMap tree). The Gherkin source editor keeps `Ctrl+G` as Set Given |
-| `Ctrl+Q` or `:q` | Exit; the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
+| `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
 
 Pane chords do not steal text input or Requirements visual selections. Existing
 Tab/Shift+Tab and non-text column-navigation keys remain available. In
@@ -366,11 +366,14 @@ Shift+Enter from Enter; Ctrl+J also works in terminals without that support.
 Full-width `／` `＃` `！` become `/` `#` `!` at the start of an empty draft,
 except `#` (or `＃`) on an otherwise empty draft, which opens the Installed ACP
 agents panel — the same picker as `/acp`; `#` anywhere else stays literal text.
-`＠` becomes `@` at mention boundaries. An empty composer stays blank; focus is
-shown by the border and block caret only (no placeholder copy or trigger chips).
-Sent prompts are stored per project under the app data directory and drive both
-Up/Down recall and Ctrl+R search. Requirements search and other single-line
-fields reuse the same Composer edit model for select-all, undo, and word delete.
+`＠` becomes `@` at mention boundaries. An empty composer shows a muted
+placeholder (`Type a message (Ctrl+O open editor)`), `# ACP` / `/ Command`
+trigger chips, and a `Ctrl+J newline` hint on the same row as `Send ↵`; focus
+is still marked by the PRIMARY border and block caret. Typing replaces that
+discovery row with the draft. Sent prompts are stored per project under the
+app data directory and drive both Up/Down recall and Ctrl+R search.
+Requirements search and other single-line fields reuse the same Composer edit
+model for select-all, undo, and word delete.
 
 A pasted screenshot or a pasted or dropped image file appears in the input as
 an `[Image #N]` placeholder; typing `@path` to a PNG, JPEG, GIF, WebP, or BMP

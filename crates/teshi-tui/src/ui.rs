@@ -6987,16 +6987,36 @@ fn paint_overlay_block_cursor(
 
 /// Render the quit confirmation popup panel.
 fn render_quit_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let message = if app.dirty {
-        crate::i18n::t("dialog.quit.body_dirty")
+    let message = if app.is_daemon_mode() {
+        let (active, awaiting_permission) = app.active_background_agent_counts();
+        if app.dirty {
+            crate::i18n::t("dialog.quit.body_daemon_dirty").to_string()
+        } else if active > 0 && awaiting_permission > 0 {
+            crate::i18n::fill(
+                crate::i18n::t("dialog.quit.body_daemon_active_approval"),
+                &[
+                    ("active", &crate::i18n::arg(&active)),
+                    ("approval", &crate::i18n::arg(&awaiting_permission)),
+                ],
+            )
+        } else if active > 0 {
+            crate::i18n::fill(
+                crate::i18n::t("dialog.quit.body_daemon_active"),
+                &[("active", &crate::i18n::arg(&active))],
+            )
+        } else {
+            crate::i18n::t("dialog.quit.body_daemon").to_string()
+        }
+    } else if app.dirty {
+        crate::i18n::t("dialog.quit.body_dirty").to_string()
     } else {
-        crate::i18n::t("dialog.quit.body")
+        crate::i18n::t("dialog.quit.body").to_string()
     };
     // The arrow keys move the selection that Enter activates.
     let rects = Dialog {
         title: crate::i18n::t("dialog.quit.title"),
         warning: app.dirty,
-        body: vec![dialog_question(message.to_string())],
+        body: vec![dialog_question(message)],
         buttons: vec![
             DialogButton {
                 label: crate::i18n::t("dialog.quit.yes"),
@@ -7069,7 +7089,7 @@ fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     frame.render_widget(Clear, panel_area);
 
-    let overridden = app.agent().backend.acp_controls().is_some()
+    let overridden = app.agent().effective_acp_controls().is_some()
         && std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto");
     let block = theme::popup_block(if overridden {
         crate::i18n::t("approval.title_override")

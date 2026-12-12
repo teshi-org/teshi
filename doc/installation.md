@@ -65,7 +65,7 @@ their PIDs and paths and, on an interactive terminal, asks whether to close them
 downloading anything. A TUI exits on its own when it observes the pending update's
 exit request (unsaved work still asks first); desktop windows receive a normal close request,
 and registered daemons are asked to shut down over their verified loopback endpoint. Use
-`teshi daemon stop` from that daemon's project for a daemon that does not respond, or
+`teshi daemon --project PATH stop` from that daemon's project for a project web daemon that does not respond, or `teshi daemon stop` for the user-level agent daemon, or
 explicitly run `teshi update --force-close` / `teshi update --retry-install --force-close`
 to permit termination after the graceful-exit deadline. Non-interactive runs fail fast with
 the process list and that next step instead of waiting for the helper timeout. Force close can

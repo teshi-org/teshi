@@ -7290,11 +7290,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "teshi-agent-daemon"
+version = "0.7.15"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "fd-lock",
+ "futures-util",
+ "getrandom 0.3.4",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "teshi-acp",
+ "teshi-agent",
+ "teshi-agent-runtime",
+ "teshi-core",
+ "teshi-engine",
+ "teshi-update",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "teshi-agent-runtime"
 version = "0.7.15"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "dirs",
  "getrandom 0.3.4",
  "serde",
  "serde_json",
@@ -7338,6 +7370,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "tempfile",
+ "teshi-agent-daemon",
  "teshi-browser-broker",
  "teshi-core",
  "teshi-daemon",
@@ -7520,6 +7553,7 @@ dependencies = [
  "termwiz",
  "teshi-acp",
  "teshi-agent",
+ "teshi-agent-daemon",
  "teshi-agent-runtime",
  "teshi-core",
  "teshi-engine",

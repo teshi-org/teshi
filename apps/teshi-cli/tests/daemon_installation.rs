@@ -192,7 +192,9 @@ impl Fixture {
     fn stop(&self, daemon: &mut OwnedProcess) {
         let output = self
             .command()
-            .args(["daemon", "stop"])
+            .args(["daemon", "--project"])
+            .arg(&self.project)
+            .arg("stop")
             .current_dir(&self.project)
             .env("HTTP_PROXY", "http://127.0.0.1:1")
             .env("ALL_PROXY", "http://127.0.0.1:1")

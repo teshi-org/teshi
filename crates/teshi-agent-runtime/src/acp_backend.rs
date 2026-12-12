@@ -142,7 +142,7 @@ enum WorkerCommand {
 }
 
 /// Confirmed settings and asynchronous operation state for one backend instance.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AcpControls {
     /// Remote session identity, absent while connecting.
     pub session_id: Option<String>,

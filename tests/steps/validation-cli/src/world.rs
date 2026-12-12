@@ -227,7 +227,13 @@ impl World {
     pub fn start_daemon(&mut self) -> Result<()> {
         fs::create_dir_all(self.project.path().join(".teshi"))
             .context("create daemon project directory")?;
-        let result = self.run_str(&["daemon", "start"])?;
+        let project_arg = self.project.path().to_string_lossy().into_owned();
+        let result = self.run(&[
+            "daemon".to_string(),
+            "--project".to_string(),
+            project_arg,
+            "start".to_string(),
+        ])?;
         if result.status != 0 {
             bail!(
                 "starting daemon failed ({}): {}{}",
@@ -295,7 +301,9 @@ impl Drop for World {
         }
         let _ = Command::new(&self.teshi)
             .current_dir(self.project.path())
-            .args(["daemon", "stop"])
+            .args(["daemon", "--project"])
+            .arg(self.project.path())
+            .arg("stop")
             .env("TESHI_APP_DATA_DIR", self.app_data.path())
             .env_remove("TESHI_REQUIREMENTS_DIR")
             .env_remove("TESHI_ENGINE_CMD")

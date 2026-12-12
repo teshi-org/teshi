@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+teshi-agent-daemon = { workspace = true }
 teshi-browser-broker = { path = "../../crates/teshi-browser-broker" }
 teshi-daemon = { path = "../teshi-daemon" }
 teshi-tui = { workspace = true }

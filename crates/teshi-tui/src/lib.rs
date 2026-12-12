@@ -14,6 +14,7 @@ mod chat_title;
 mod cli;
 mod composer;
 mod config;
+mod daemon_bridge;
 mod diff;
 mod dir_picker;
 mod doc_images;
@@ -336,8 +337,8 @@ pub fn run() -> Result<()> {
         Some(cli::Command::Export { args }) => {
             return cli::export::handle_export_command(&args);
         }
-        Some(cli::Command::Daemon { action }) => {
-            return cli::daemon::handle_daemon_command(&action);
+        Some(cli::Command::Daemon { project, action }) => {
+            return cli::daemon::handle_daemon_command(project.as_deref(), &action);
         }
         Some(cli::Command::Record {
             url,
@@ -350,6 +351,37 @@ pub fn run() -> Result<()> {
             return engine::handle_generate_command(&action);
         }
         None => {}
+    }
+
+    let use_daemon = !cli_args.standalone
+        && !teshi_agent_daemon::is_standalone_env()
+        && std::env::var_os("TESHI_TUI_RUNNER").is_none();
+    // Probe the daemon before taking over the terminal so a live incompatible or
+    // stuck daemon can refuse startup with a readable `teshi daemon restart` hint
+    // instead of silently writing `sessions/*.json` from a second process.
+    let mut daemon_connect = None;
+    let mut standalone_fallback = None;
+    if use_daemon {
+        match teshi_agent_daemon::agent_daemon_dir() {
+            Ok(dir) => match teshi_agent_daemon::ensure_agent_daemon(&dir) {
+                Ok(connected) => daemon_connect = Some((dir, connected)),
+                Err(error) if teshi_agent_daemon::daemon_process_alive(&dir) => {
+                    return Err(error.context(
+                        "a live agent daemon is already running; run `teshi daemon restart`",
+                    ));
+                }
+                Err(error) => {
+                    standalone_fallback = Some(format!(
+                        "Agent daemon unavailable (standalone fallback): {error}"
+                    ));
+                }
+            },
+            Err(error) => {
+                standalone_fallback = Some(format!(
+                    "Agent daemon unavailable (standalone fallback): {error}"
+                ));
+            }
+        }
     }
 
     let mut guard = TerminalGuard::setup()?;
@@ -372,6 +404,26 @@ pub fn run() -> Result<()> {
     app.set_image_support(image_detection);
     app.version = version_display().to_string();
     app.load_inject_prompt_sections();
+    if let Some((dir, connected)) = daemon_connect {
+        let build_differs = connected.build_differs();
+        match teshi_agent_daemon::DaemonClient::connect_with_state_dir(
+            connected.manifest,
+            Some(dir.clone()),
+            Some(app.project.root_dir.clone()),
+        ) {
+            Ok(client) => app.attach_daemon_client(client, build_differs),
+            Err(error) if teshi_agent_daemon::daemon_process_alive(&dir) => {
+                return Err(error.context(
+                    "a live agent daemon is already running; run `teshi daemon restart`",
+                ));
+            }
+            Err(error) => {
+                app.status = format!("Agent daemon unavailable (standalone fallback): {error}");
+            }
+        }
+    } else if let Some(message) = standalone_fallback {
+        app.status = message;
+    }
     let mut event_source = input::EventSource::new()?;
     // Pointer reporting goes out only once the console reads input as VT;
     // see `TerminalGuard::enable_mouse_capture`.
@@ -943,6 +995,13 @@ pub fn run() -> Result<()> {
     // nothing to release and `drop` would just trip clippy::drop_non_drop.
     #[cfg(windows)]
     drop(event_source);
+
+    if app.is_daemon_mode() {
+        // Detach cleanly from the persistent user-level daemon without stopping
+        // background ACP/Native sessions or racing daemon disk persistence.
+        drop(app);
+        return Ok(());
+    }
 
     let saved = app.save_sessions(true);
     stop_agents(&mut app);

@@ -36,6 +36,12 @@ fn main() -> Result<()> {
         None
     };
 
+    if args.iter().any(|arg| arg == "--agent-daemon-internal") {
+        let options = teshi_agent_daemon::AgentDaemonInternalOptions::parse_from(args);
+        let runtime = tokio::runtime::Runtime::new().context("create tokio runtime")?;
+        return runtime.block_on(teshi_agent_daemon::run_agent_daemon_internal(options));
+    }
+
     if args.iter().any(|arg| arg == "--daemon-internal") {
         let options = teshi_daemon::DaemonInternalOptions::parse_from(args);
         let runtime = tokio::runtime::Runtime::new().context("create tokio runtime")?;

@@ -146,7 +146,7 @@ mod tests {
 }
 
 /// A tool definition conforming to OpenAI's function-calling JSON Schema format.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDefinition {
     /// The name of the function (a-z, A-Z, 0-9, underscores, dashes).
     pub name: String,
