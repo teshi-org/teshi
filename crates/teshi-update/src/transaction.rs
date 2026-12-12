@@ -77,7 +77,9 @@ pub fn registers_install_participant<S: AsRef<str>>(args: &[S]) -> bool {
             break;
         }
     }
-    if command.starts_with(&["daemon", "stop"]) {
+    // Global (`teshi daemon stop`) and project (`teshi daemon --project PATH stop`)
+    // shutdown must remain usable while a helper holds gate.lock waiting for daemons.
+    if command.first() == Some(&"daemon") && command.contains(&"stop") {
         return false;
     }
     if rest.first().is_some_and(|arg| {
@@ -995,6 +997,13 @@ mod tests {
     fn inspect_commands_skip_install_participant() {
         assert!(!registers_install_participant(&[
             "teshi", "daemon", "stop", "--force"
+        ]));
+        assert!(!registers_install_participant(&[
+            "teshi",
+            "daemon",
+            "--project",
+            "/tmp/proj",
+            "stop"
         ]));
         assert!(!registers_install_participant(&[
             "teshi",

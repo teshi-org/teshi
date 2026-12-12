@@ -59,6 +59,10 @@ pub struct Cli {
     /// Override the user-level requirement store root for this process
     #[arg(long, value_name = "PATH", global = true)]
     pub requirements_root: Option<PathBuf>,
+
+    /// Run TUI in-process without connecting to or spawning the background agent daemon
+    #[arg(long)]
+    pub standalone: bool,
 }
 
 /// Parses process arguments with the product version display for `-V`/`--version`.
@@ -231,8 +235,11 @@ pub enum Command {
         #[command(flatten)]
         args: ExportArgs,
     },
-    /// Manage the project daemon
+    /// Manage the persistent user-level agent daemon (or project web daemon with --project)
     Daemon {
+        /// Target the legacy project-level web daemon in PATH instead of the user-level global daemon
+        #[arg(long, value_name = "PATH", global = true)]
+        project: Option<PathBuf>,
         #[command(subcommand)]
         action: DaemonCommand,
     },
@@ -2293,13 +2300,31 @@ pub enum AuthCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum DaemonCommand {
-    /// Start the project daemon if not already running
+    /// Start the daemon if not already running
     Start,
-    /// Stop the running project daemon
+    /// Stop the running daemon
     Stop {
         /// Force-close the verified daemon if graceful shutdown does not finish
         #[arg(long)]
         force: bool,
+    },
+    /// Show status, connected clients, and active background sessions
+    Status {
+        /// Print status as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the running daemon cleanly
+    Restart {
+        /// Force-close the verified daemon if graceful shutdown does not finish
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print recent lines from the user-level daemon log file
+    Logs {
+        /// Number of trailing lines to show
+        #[arg(long, default_value_t = 50)]
+        tail: usize,
     },
 }
 

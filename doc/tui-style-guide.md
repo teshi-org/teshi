@@ -200,7 +200,7 @@ AI [3]
 │                 ││                                            │
 │                 ││ Agent Native ▾  Model ▾  0m18s · ctx 12%   │
 │                 ││╭──────────────────────────────────────────╮│
-│ New [a] Close[x]│││› Continue the review…              Send ↵ ││
+│ New [a] Close[x]│││› Type a message…  # ACP / Command  Ctrl+J newline  Send ↵ ││
 │                 ││╰──────────────────────────────────────────╯│
 ╰─────────────────╯╰────────────────────────────────────────────╯
                                       Settings [F10]              Exit [Ctrl+Q]

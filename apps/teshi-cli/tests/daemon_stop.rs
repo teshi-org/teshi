@@ -50,7 +50,9 @@ fn manifest(project: &Path, process: &ProcessIdentity, port: u16, start: &str) {
 fn stop(project: &Path, force: bool) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_teshi"));
     command
-        .args(["daemon", "stop"])
+        .args(["daemon", "--project"])
+        .arg(project)
+        .arg("stop")
         .current_dir(project)
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("ALL_PROXY", "http://127.0.0.1:1");

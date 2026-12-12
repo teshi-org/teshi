@@ -411,7 +411,7 @@ Teshi 终端界面融合了 **GUI 直观点击** 与 **Vim 高效键位**。底�
 | `Alt+W` | 打开工作区管理面板（任意标签页 / 输入中均可；活跃对话框仍优先） |
 | `Ctrl+S` / `s` | 保存当前正在编辑的缓冲区 |
 | `Ctrl+G` | 折叠 / 展开当前标签页的左侧栏 |
-| `Ctrl+Q` 或 `:q` | 安全退出（有未保存改动时会确认） |
+| `Ctrl+Q` 或 `:q` | 退出界面（后台守护进程与运行中的 Agent 保持运行；使用 `teshi daemon stop` 停止后台） |
 
 ## 交互模式
 
@@ -441,7 +441,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (active modals keep ownership) |
 | `Ctrl+S` / `s` | Save the active editable buffer |
 | `Ctrl+G` | Show / hide the left pane of the active tab |
-| `Ctrl+Q` or `:q` | Guarded quit |
+| `Ctrl+Q` or `:q` | Exit UI (background daemon and running agents keep running; use `teshi daemon stop` to stop) |
 
 ## Modes
 

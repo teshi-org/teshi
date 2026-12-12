@@ -51,7 +51,8 @@ class ProcessProbe:
             # A terminated orphan can remain a zombie until init reaps it.
             stat = Path(f"/proc/{self.pid}/stat")
             return not stat.exists() or stat.read_text().split(") ", 1)[1][0] != "Z"
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):
+            # The pid can vanish between kill(0), exists(), and read_text().
             return False
 
     def close(self):

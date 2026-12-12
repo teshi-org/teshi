@@ -251,6 +251,9 @@ fn en(key: &str) -> Option<&'static str> {
         "dialog.delete.title" => "Confirm deletion",
         "dialog.delete.verb" => "Delete",
         "dialog.delete.body" => "This cannot be undone.",
+        "dialog.delete.active_conversation" => {
+            "active conversation '{title}' (closing will interrupt the running session)"
+        }
         "dialog.delete.confirm" => "Delete [Enter/y]",
         "dialog.cancel" => "Cancel [Esc/n]",
         "dialog.cancel.esc" => "Cancel [Esc]",
@@ -259,8 +262,23 @@ fn en(key: &str) -> Option<&'static str> {
         "dialog.quit.title" => "Quit Teshi?",
         "dialog.quit.body" => "Quit Teshi and return to the shell?",
         "dialog.quit.body_dirty" => "You have unsaved changes, quit anyway?",
+        "dialog.quit.body_daemon" => {
+            "Exit Teshi UI and return to the shell? The background daemon keeps running."
+        }
+        "dialog.quit.body_daemon_dirty" => {
+            "You have unsaved changes. Exit Teshi UI anyway? (Background daemon keeps running.)"
+        }
+        "dialog.quit.body_daemon_active" => {
+            "{active} agent(s) are running in the background. Exiting the UI will not interrupt them; reopen teshi anytime to resume."
+        }
+        "dialog.quit.body_daemon_active_approval" => {
+            "{active} agent(s) running in the background ({approval} awaiting approval). Exiting the UI will not interrupt them; reopen teshi anytime to resume."
+        }
         "dialog.quit.yes" => "[Yes]",
         "dialog.quit.no" => "[No]",
+        "status.daemon_build_mismatch" => {
+            "Agent daemon is running a different build; run 'teshi daemon restart' when idle"
+        }
         "dialog.interrupt.title" => "Interrupt the current run?",
         "dialog.interrupt.body" => "The turn ends; the session and its answer are kept.",
         "dialog.interrupt.hint" => "Enter/y interrupt · Esc/n keep running",
@@ -677,6 +695,10 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.composer.send" => " Send ↵  ",
         "chat.composer.queue" => " Queue ↵ ",
         "chat.composer.stop" => " ■ Stop  ",
+        "chat.composer.placeholder" => "Type a message (Ctrl+O open editor)",
+        "chat.composer.trigger.acp" => "# ACP",
+        "chat.composer.trigger.slash" => "/ Command",
+        "chat.composer.newline_hint" => "Ctrl+J newline",
         "chat.continue_button" => " ▶ Continue ",
         "chat.chats.title" => " Chats ",
         "chat.new" => " New [a]",
@@ -1147,6 +1169,9 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "status.sending_mindmap_context_to_ai" => "Sending MindMap context to AI...",
         "status.sending_message_to_ai" => "Sending message to AI...",
+        "status.daemon_session_not_ready" => {
+            "Conversation is not ready yet; try sending again in a moment"
+        }
         "status.sessions_for_the_active_project_sessions_legacy_shows_unassi" => {
             "Sessions for the active project. /sessions legacy shows unassigned history"
         }
@@ -1639,6 +1664,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "dialog.delete.title" => "确认删除",
         "dialog.delete.verb" => "删除",
         "dialog.delete.body" => "此操作无法撤销。",
+        "dialog.delete.active_conversation" => "运行中的对话「{title}」（关闭将中断当前任务）",
         "dialog.delete.confirm" => "删除 [Enter/y]",
         "dialog.cancel" => "取消 [Esc/n]",
         "dialog.cancel.esc" => "取消 [Esc]",
@@ -1647,8 +1673,21 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "dialog.quit.title" => "退出 Teshi？",
         "dialog.quit.body" => "退出 Teshi 并返回终端？",
         "dialog.quit.body_dirty" => "有未保存的修改，仍要退出吗？",
+        "dialog.quit.body_daemon" => "退出 Teshi 界面并返回终端？后台守护进程会继续保持运行。",
+        "dialog.quit.body_daemon_dirty" => {
+            "有未保存的修改，仍要退出界面吗？（后台守护进程会继续保持运行）"
+        }
+        "dialog.quit.body_daemon_active" => {
+            "当前有 {active} 个 Agent 正在后台运行。退出界面不会中断它们，重新运行 teshi 可随时接管。"
+        }
+        "dialog.quit.body_daemon_active_approval" => {
+            "当前有 {active} 个 Agent 正在后台运行（{approval} 个待审批）。退出界面不会中断它们，重新运行 teshi 可随时接管。"
+        }
         "dialog.quit.yes" => "[是]",
         "dialog.quit.no" => "[否]",
+        "status.daemon_build_mismatch" => {
+            "后台守护进程版本与当前 CLI 不同，空闲时可执行 `teshi daemon restart` 重启"
+        }
         "dialog.interrupt.title" => "中断当前运行？",
         "dialog.interrupt.body" => "本轮会结束；会话与其回答会保留。",
         "dialog.interrupt.hint" => "Enter/y 中断 · Esc/n 继续运行",
@@ -2043,6 +2082,10 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.composer.send" => " 发送 ↵  ",
         "chat.composer.queue" => " 排队 ↵  ",
         "chat.composer.stop" => " ■ 中断  ",
+        "chat.composer.placeholder" => "输入消息 (Ctrl+O 打开编辑器)",
+        "chat.composer.trigger.acp" => "# ACP",
+        "chat.composer.trigger.slash" => "/ 命令",
+        "chat.composer.newline_hint" => "Ctrl+J 换行",
         "chat.continue_button" => " ▶ 继续 ",
         "chat.chats.title" => " 会话 ",
         "chat.new" => " 新建 [a]",
@@ -2459,6 +2502,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "status.sending_mindmap_context_to_ai" => "正在向 AI 发送思维导图上下文...",
         "status.sending_message_to_ai" => "正在向 AI 发送消息...",
+        "status.daemon_session_not_ready" => "会话尚未就绪，请稍后重试",
         "status.sessions_for_the_active_project_sessions_legacy_shows_unassi" => {
             "当前项目的会话。旧版历史请用 /sessions legacy"
         }

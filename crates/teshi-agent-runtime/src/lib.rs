@@ -12,6 +12,8 @@ use teshi_engine::llm::{LlmConfig, LlmEvent, LlmHandle, LlmRequest};
 mod acp_backend;
 mod acp_retry;
 pub mod backend;
+pub mod chat_title;
+pub mod session;
 pub mod tool_bridge;
 
 pub use acp_backend::AcpControls;

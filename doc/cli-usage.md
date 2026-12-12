@@ -124,13 +124,22 @@ Each transaction records process-close attempts in `processes.json`; failure dia
 distinguish `process_exit` from file commit failures. Legacy processes without a verified
 shutdown endpoint may need to be closed manually or with explicit `--force-close`.
 
-### Stop the project daemon
+### Stop the user-level agent daemon
 
-Run from the intended project directory:
+`teshi daemon` without `--project` targets the persistent user-level agent daemon:
 
 ```powershell
-teshi daemon stop          # request graceful shutdown and confirm process exit
-teshi daemon stop --force  # force-close the verified daemon if graceful shutdown fails
+teshi daemon stop          # request graceful shutdown of the global agent daemon
+teshi daemon stop --force  # force-close the verified global daemon if graceful shutdown fails
+```
+
+### Stop the project web daemon
+
+The legacy project-level `teshi web` daemon is addressed with `--project`:
+
+```powershell
+teshi daemon --project PATH stop          # request graceful shutdown of that project's web daemon
+teshi daemon --project PATH stop --force  # force-close the verified project daemon if graceful shutdown fails
 ```
 
 Stop remains available while an updater holds the installation gate. The command bypasses

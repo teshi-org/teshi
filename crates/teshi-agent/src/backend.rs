@@ -9,7 +9,8 @@ use teshi_core::llm::ToolCall;
 
 /// Product-level state of one agent turn. Permission and mandatory workflow
 /// review are distinct states.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentBackendStatus {
     Idle,
     Running,
@@ -33,7 +34,7 @@ pub enum AgentBackendDecision {
 }
 
 /// One option offered by an external ACP agent when it asks for permission.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionChoice {
     pub id: String,
     pub label: Option<String>,
