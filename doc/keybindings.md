@@ -28,6 +28,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `m` | Open model settings in Normal mode |
 | `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (same as the top-bar Workspaces chip / `/workspace` / `:workspace`). Active modals keep ownership of input |
+| `Ctrl+G` | Show or hide the left pane of the active tab (Requirements tree, Test Points FE sidebar, AI Chats, Explore Features, MindMap tree). The Gherkin source editor keeps `Ctrl+G` as Set Given |
 | `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
 
 Pane chords do not steal text input or Requirements visual selections. Existing
@@ -102,6 +103,7 @@ work while the prompt is open, and a left click closes it.
 | `p` | Toggle plaintext for redacted HTTP inspector fields |
 | `a` | Request an AI suggestion |
 | `e` | Open the selected file editor |
+| Ctrl+G | Show or hide the Features column |
 | Esc | Clear the current interaction state |
 
 Features occupy the left column. In the right column, Scenarios sit above the
@@ -214,6 +216,7 @@ Ctrl+7, Ctrl+underscore, and Ctrl+Shift+minus.
 | `[` / `]` | Previous/next associated location |
 | `a` | Send the selected node to AI |
 | `p` | Show/hide the AI panel |
+| Ctrl+G | Show or hide the tree when the right panel is visible |
 | Enter | Focus the visible AI panel |
 | `o` | Open the scenario-location dropdown |
 
@@ -285,7 +288,7 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | Ctrl+U / Ctrl+D | Scroll half a viewport up / down (chat Normal mode); the AI composer uses Ctrl+U to delete to the line start |
 | `gg/G`, Home/End | History top/bottom |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Scroll history |
-| Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing |
+| Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing (same left-pane chord as the other tabs) |
 | `n` / Alt+N | Jump to the next conversation needing attention — unread completion (✓), then awaiting approval, then running (`Alt+N` works from any tab or while typing) |
 | Alt+W | Open the Workspace overlay (`Alt+W` works from any tab or while typing; same as the top-bar Workspaces chip) |
 | `i` / Enter | Focus input |
@@ -416,6 +419,7 @@ valid selections; changed streamed text or a different session clears them.
 | `I` | Edit iteration |
 | `p` | Edit optional priority (Unset, P0-P3) |
 | `s` / Ctrl+S | Save |
+| Ctrl+G | Show or hide the requirement tree |
 
 `h`/`l` and Left/Right work like the MindMap tree: one press collapses or expands
 the selected row, and repeating the key climbs to the parent or steps into the first
@@ -510,7 +514,7 @@ Running, `✔` Passed, `✖` Failed.
 | `h/j/k/l`, Left/Down/Up/Right | Navigate spatially across canvas nodes (parent, child, siblings); in FE sidebar move FE filter selection; in Inspector Details move field selection/cursor |
 | Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between FE Sidebar, Canvas, Inspector Fields, and Requirement Links |
 | `/` | Filter FE requirements by title or ID (when FE sidebar is focused; Enter keeps query, Esc clears) |
-| `b` | Show or hide the FE Requirement sidebar (persisted per project) |
+| `b` / Ctrl+G | Show or hide the FE Requirement sidebar (persisted per project) |
 | `Space` | Collapse or expand the selected branch |
 | `a` | Add child test point under the selected branch/node and edit inline (use `Sub / Title` with `/` to create nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |
