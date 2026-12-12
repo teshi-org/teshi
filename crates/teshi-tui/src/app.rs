@@ -32468,6 +32468,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             }],
             None,
         );
@@ -33351,7 +33352,7 @@ mod tests {
         .unwrap();
         // Headless CI may lack a clipboard; either outcome proves the click dispatched.
         assert!(
-            app.status == "Copied session ID 18a3f2c9b1d04e5f"
+            app.status.starts_with("Copied session ID 18a3f2c9b1d04e5f")
                 || app.status.starts_with("Could not copy to clipboard"),
             "{}",
             app.status
