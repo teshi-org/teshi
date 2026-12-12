@@ -72,9 +72,12 @@ fn daemon_start_exits_promptly() {
     let teshi_dir = tmp.path().join(".teshi");
     std::fs::create_dir_all(&teshi_dir).unwrap();
 
-    // Spawn `teshi daemon start` with CWD set to the temp project
+    // Spawn `teshi daemon --project <tmp> start` with CWD set to the temp project
     let mut child = Command::new(teshi_binary())
-        .args(["daemon", "start"])
+        .args(["daemon", "--project"])
+        .arg(tmp.path())
+        .arg("start")
+        .env("TESHI_APP_DATA_DIR", tmp.path().join("app-data"))
         .current_dir(tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -176,7 +179,10 @@ fn daemon_start_exits_fast_when_already_running() {
 
     // First start
     let mut child1 = Command::new(teshi_binary())
-        .args(["daemon", "start"])
+        .args(["daemon", "--project"])
+        .arg(tmp.path())
+        .arg("start")
+        .env("TESHI_APP_DATA_DIR", tmp.path().join("app-data"))
         .current_dir(tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -219,7 +225,10 @@ fn daemon_start_exits_fast_when_already_running() {
     // Second start — should exit fast (daemon already running)
     let start2 = std::time::Instant::now();
     let output = Command::new(teshi_binary())
-        .args(["daemon", "start"])
+        .args(["daemon", "--project"])
+        .arg(tmp.path())
+        .arg("start")
+        .env("TESHI_APP_DATA_DIR", tmp.path().join("app-data"))
         .current_dir(tmp.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

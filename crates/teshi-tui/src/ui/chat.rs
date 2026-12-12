@@ -1119,7 +1119,7 @@ fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line
     }
     let mut optional = Vec::new();
     if !app.agent_registry.uses_builtin_fallback()
-        && (app.agent().backend_selected || app.agent().backend.is_connected())
+        && (app.agent().backend_selected || app.agent().effective_is_connected())
     {
         optional.push(crate::i18n::fill(
             crate::i18n::t("chat.agent.suffix"),
@@ -1234,7 +1234,7 @@ fn needs_chat_status(app: &App) -> bool {
         app.agent().status,
         AiStatus::AwaitingApproval | AiStatus::Error
     ) || app.agent().task_interrupted()
-        || (app.agent().status == AiStatus::Idle && !app.agent().backend.is_connected())
+        || (app.agent().status == AiStatus::Idle && !app.agent().effective_is_connected())
 }
 
 /// Quiet agent/model/mode controls bar rendered cleanly beneath the composer.
@@ -1251,7 +1251,7 @@ fn render_chat_toolbar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .width
         .saturating_sub(if dir_width > 0 { dir_width + 1 } else { 0 });
     let controls = Rect::new(area.x, area.y, controls_width, 1);
-    if app.agent().backend.acp_controls().is_some() {
+    if app.agent().effective_acp_controls().is_some() {
         crate::acp_controls::render_bar(frame, app, controls);
     } else {
         render_native_controls(frame, app, controls);
@@ -1269,7 +1269,7 @@ fn render_native_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let model = activity_summary(model, area.width.saturating_sub(27) as usize);
     let controls = [
         (
-            if app.agent().backend_selected || app.agent().backend.is_connected() {
+            if app.agent().backend_selected || app.agent().effective_is_connected() {
                 crate::i18n::t("chat.agent_native")
             } else {
                 crate::i18n::t("chat.agent")
@@ -1321,7 +1321,7 @@ fn render_native_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         });
         x += width;
     }
-    if app.agent().backend.is_connected()
+    if app.agent().effective_is_connected()
         && app.agent().status == AiStatus::Idle
         && x + 7 <= area.right()
     {
@@ -1756,7 +1756,7 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
         0u8.hash(&mut hasher);
     }
     if messages.is_empty() {
-        agent.backend.is_connected().hash(&mut hasher);
+        agent.effective_is_connected().hash(&mut hasher);
         agent.backend_selected.hash(&mut hasher);
         std::mem::discriminant(&agent.backend_kind()).hash(&mut hasher);
         crate::llm::is_configured().hash(&mut hasher);
@@ -1849,7 +1849,7 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     }
     let partial = agent.partial_response();
     hash_str_sample(partial, &mut hasher);
-    let partial_reasoning = agent.backend.partial_reasoning();
+    let partial_reasoning = agent.effective_partial_reasoning();
     hash_str_sample(partial_reasoning, &mut hasher);
     if has_animated_tool {
         tool_spinner_frame().hash(&mut hasher);
@@ -1934,7 +1934,7 @@ fn build_chat_projection(
             wrap_line_to_width(Line::styled(greeting, muted()), width),
         );
         append_blank(&mut out);
-        if !agent.backend.is_connected() {
+        if !agent.effective_is_connected() {
             let hint = if agent.backend_selected {
                 crate::i18n::t("chat.hint.preselected")
             } else {
@@ -2010,7 +2010,7 @@ fn build_chat_projection(
                 .answer
                 .is_some_and(|answer| completed.contains(&answer))
                 && (turn.start + 1 < messages.len()
-                    || !agent.backend.partial_reasoning().is_empty()
+                    || !agent.effective_partial_reasoning().is_empty()
                     || !agent.partial_response().is_empty())
         })
         .map(|turn| turn.start);
@@ -2346,18 +2346,18 @@ fn build_chat_projection(
     push_pending_diff(&mut pending, app, width, view_height);
     append_unselectable(&mut out, pending);
 
-    if !active_turn_folded && !agent.backend.partial_reasoning().is_empty() {
+    if !active_turn_folded && !agent.effective_partial_reasoning().is_empty() {
         let mut reasoning = Vec::new();
         let live = agent.partial_response().is_empty().then(|| {
             live_stream_metrics(
                 &agent.chat.reasoning_rate,
-                agent.backend.partial_reasoning(),
+                agent.effective_partial_reasoning(),
                 now,
             )
         });
         push_thinking_state(
             &mut reasoning,
-            agent.backend.partial_reasoning(),
+            agent.effective_partial_reasoning(),
             width,
             agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX),
             live,
@@ -2434,7 +2434,7 @@ fn build_chat_projection(
         cache.partial = None;
     }
 
-    let shows_thought = !agent.backend.partial_reasoning().is_empty()
+    let shows_thought = !agent.effective_partial_reasoning().is_empty()
         || messages
             .last()
             .is_some_and(|m| m.source.as_deref() == Some("acp_reasoning"));
@@ -2722,7 +2722,7 @@ fn build_live_process_line(
     now: std::time::Instant,
 ) -> Line<'static> {
     let available = rail_body_width(width) as usize;
-    let partial_reasoning = agent.backend.partial_reasoning();
+    let partial_reasoning = agent.effective_partial_reasoning();
     let partial_response = agent.partial_response();
 
     let running_acp_tool = turn_messages.iter().rev().find(|m| {
@@ -3411,7 +3411,7 @@ fn render_chat_status(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
     let agent = app.agent();
     let thinking = agent.status == AiStatus::Waiting
-        && (agent.partial_response().is_empty() || agent.backend.acp_controls().is_some());
+        && (agent.partial_response().is_empty() || agent.effective_acp_controls().is_some());
     let status_text: String = match agent.status {
         AiStatus::Waiting if thinking => agent
             .tool_status
@@ -3431,7 +3431,7 @@ fn render_chat_status(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             }
         }
         AiStatus::Error => chat_error_label(&app.status),
-        AiStatus::Idle if agent.backend.is_connected() => "Ready".into(),
+        AiStatus::Idle if agent.effective_is_connected() => "Ready".into(),
         AiStatus::Idle if agent.backend_selected => "Not connected · /agent".into(),
         AiStatus::Idle => "No agent selected · /agent".into(),
         _ => String::new(),

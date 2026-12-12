@@ -28,7 +28,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `m` | Open model settings in Normal mode |
 | `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (same as the top-bar Workspaces chip / `/workspace` / `:workspace`). Active modals keep ownership of input |
-| `Ctrl+Q` or `:q` | Exit; the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
+| `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
 
 Pane chords do not steal text input or Requirements visual selections. Existing
 Tab/Shift+Tab and non-text column-navigation keys remain available. In

@@ -408,7 +408,9 @@ end;
             "a competing update must be refused while the gate is held"
         );
         let stopped = Command::new(&cli)
-            .args(["daemon", "stop"])
+            .args(["daemon", "--project"])
+            .arg(&project)
+            .arg("stop")
             .current_dir(&project)
             .output()
             .unwrap();

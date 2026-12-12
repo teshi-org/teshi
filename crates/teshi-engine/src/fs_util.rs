@@ -20,7 +20,7 @@ fn lock_file_path(path: &Path) -> std::path::PathBuf {
 ///
 /// Returns an error when the lock file cannot be created or the exclusive lock
 /// cannot be acquired, or when `f` fails.
-pub(crate) fn with_exclusive_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub fn with_exclusive_lock<T>(path: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
     }

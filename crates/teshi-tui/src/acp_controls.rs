@@ -815,9 +815,9 @@ impl ObservedControls {
 pub(crate) struct ControlsUi {
     picker: Option<Picker>,
     regions: Vec<(Rect, Target)>,
-    discovery_started: bool,
+    pub(crate) discovery_started: bool,
     animation_started: Option<std::time::Instant>,
-    discovery_error: Option<String>,
+    pub(crate) discovery_error: Option<String>,
     awaiting_auth_recovery: bool,
     last_observed: Option<ObservedControls>,
 }
@@ -863,7 +863,7 @@ impl App {
         let mut changed = false;
         // Track whether this thread entered an auth-required gate so only real
         // auth recovery clears AiStatus::Error and sets the auth-ready banner.
-        let state = self.agent().backend.acp_controls();
+        let state = self.agent().effective_acp_controls();
         let observed = state.as_ref().map(ObservedControls::from_state);
         if self.agent().acp_controls_ui.last_observed != observed {
             self.agent_mut().acp_controls_ui.last_observed = observed;
@@ -912,7 +912,7 @@ impl App {
 
     pub(crate) fn effective_approval_mode(&self) -> teshi_agent::approval::ApprovalMode {
         use teshi_agent::approval::ApprovalMode;
-        match self.agent().backend.acp_controls().and_then(|s| s.policy) {
+        match self.agent().effective_acp_controls().and_then(|s| s.policy) {
             Some(teshi_acp::PermissionPolicy::Manual) => ApprovalMode::Manual,
             Some(teshi_acp::PermissionPolicy::Auto) => ApprovalMode::Auto,
             Some(teshi_acp::PermissionPolicy::Bypass) => ApprovalMode::Bypass,
@@ -969,12 +969,22 @@ impl App {
                 );
             }
         }
+        if self.is_daemon_mode() {
+            self.daemon_set_approval_mode(index, mode);
+        }
     }
     pub(crate) fn connect_acp_controls(&mut self) {
         // A failed discovery stays inspectable instead of restarting every frame.
         self.agent_mut().backend_selected = true;
         self.agent_mut().acp_controls_ui.begin_connection();
         let index = self.selected_agent;
+        if self.is_daemon_mode() {
+            if !self.daemon_connect_acp(index) {
+                self.agent_mut().acp_controls_ui.discovery_error =
+                    Some("Agent daemon session is not ready".into());
+            }
+            return;
+        }
         if !self.ensure_agent_backend(index) {
             self.agent_mut().acp_controls_ui.discovery_error = Some(self.status.clone());
         } else if let Err(error) = self.agents[index].backend.connect_acp() {
@@ -984,7 +994,7 @@ impl App {
     }
 
     pub(crate) fn open_acp_controls(&mut self, id: Option<String>) {
-        if self.agent().backend.acp_controls().is_none() {
+        if self.agent().effective_acp_controls().is_none() {
             self.status = "Select an ACP agent with /agent first".into();
             return;
         }
@@ -992,13 +1002,12 @@ impl App {
         // would clear the failed snapshot before the picker can display it.
         if !self
             .agent()
-            .backend
-            .acp_controls()
+            .effective_acp_controls()
             .is_some_and(|s| s.ready || s.pending || s.error.is_some())
         {
             self.connect_acp_controls();
         }
-        let Some(state) = self.agent().backend.acp_controls() else {
+        let Some(state) = self.agent().effective_acp_controls() else {
             return;
         };
         if id.is_none() && state.auth_required && !state.auth_methods.is_empty() {
@@ -1021,7 +1030,7 @@ impl App {
 
     /// Open the interactive `authMethods` picker for an ACP session awaiting authentication.
     pub(crate) fn open_acp_auth(&mut self) {
-        let Some(state) = self.agent().backend.acp_controls() else {
+        let Some(state) = self.agent().effective_acp_controls() else {
             self.status = "Select an ACP agent with /agent first".into();
             return;
         };
@@ -1062,7 +1071,7 @@ impl App {
         {
             return;
         }
-        let Some(state) = self.agent().backend.acp_controls() else {
+        let Some(state) = self.agent().effective_acp_controls() else {
             return;
         };
         let Some(picker) = &mut self.agent_mut().acp_controls_ui.picker else {
@@ -1114,6 +1123,16 @@ impl App {
                     ApprovalMode::Bypass => teshi_acp::PermissionPolicy::Bypass,
                 }
             };
+            if self.is_daemon_mode() {
+                if self.agents[index]
+                    .effective_acp_controls()
+                    .and_then(|c| c.policy)
+                    .is_some_and(|current| current != policy)
+                {
+                    self.daemon_set_acp_policy(index, policy);
+                }
+                continue;
+            }
             let thread = &mut self.agents[index];
             if thread
                 .backend
@@ -1145,12 +1164,18 @@ impl App {
                 if matches!(picker.scope, PickerScope::Auth) {
                     let Some(method) = self
                         .agent()
-                        .backend
-                        .acp_controls()
+                        .effective_acp_controls()
                         .and_then(|s| s.auth_methods.get(index).cloned())
                     else {
                         return;
                     };
+                    if self.is_daemon_mode() {
+                        self.daemon_authenticate_acp(self.selected_agent, method.id.clone());
+                        self.agent_mut().acp_controls_ui.awaiting_auth_recovery = true;
+                        self.agent_mut().acp_controls_ui.picker = None;
+                        self.status = format!("Authenticating with {}...", method.name);
+                        return;
+                    }
                     match self.agent_mut().backend.authenticate_acp(method.id.clone()) {
                         Ok(()) => {
                             self.agent_mut().acp_controls_ui.awaiting_auth_recovery = true;
@@ -1170,6 +1195,17 @@ impl App {
                     let Some(choice) = option.choices.get(index) else {
                         return;
                     };
+                    if self.is_daemon_mode() {
+                        self.daemon_set_acp_option(
+                            self.selected_agent,
+                            option.id.clone(),
+                            choice.value.clone(),
+                            picker.revision,
+                        );
+                        self.agent_mut().acp_controls_ui.picker = None;
+                        self.status = format!("Updating {}...", option.name);
+                        return;
+                    }
                     match self.agent_mut().backend.set_acp_option(
                         &option.id,
                         choice.value.clone(),
@@ -1186,7 +1222,7 @@ impl App {
                             }
                         }
                     }
-                } else if let Some(state) = self.agent().backend.acp_controls()
+                } else if let Some(state) = self.agent().effective_acp_controls()
                     && let Some(option) = picker.scope.options(&state.config).get(index)
                 {
                     self.open_acp_controls(Some(option.id.clone()));
@@ -1223,7 +1259,7 @@ impl App {
         }
         if event.code == KeyCode::Char(',')
             && event.modifiers.contains(KeyModifiers::CONTROL)
-            && self.agent().backend.acp_controls().is_some()
+            && self.agent().effective_acp_controls().is_some()
         {
             self.open_acp_controls(None);
             return true;
@@ -1237,7 +1273,7 @@ impl App {
             .as_ref()
             .map(|o| o.choices.len())
             .unwrap_or_else(|| {
-                self.agent().backend.acp_controls().map_or(0, |s| {
+                self.agent().effective_acp_controls().map_or(0, |s| {
                     if is_auth_scope {
                         s.auth_methods.len()
                     } else {
@@ -1420,7 +1456,7 @@ pub(crate) const SETTINGS_ICON: &str = "⚙";
 
 /// Draw every fitting control, retaining a settings entry for overflow.
 pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some(state) = app.agent().backend.acp_controls() else {
+    let Some(state) = app.agent().effective_acp_controls() else {
         return;
     };
     let agent = app
@@ -1583,7 +1619,7 @@ pub(crate) fn render_picker(frame: &mut Frame<'_>, app: &mut App) {
     let Some(picker) = app.agent().acp_controls_ui.picker.clone() else {
         return;
     };
-    let Some(state) = app.agent().backend.acp_controls() else {
+    let Some(state) = app.agent().effective_acp_controls() else {
         return;
     };
     let screen = frame.area();

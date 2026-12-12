@@ -96,7 +96,7 @@ pub use daemon::{
     spawn_daemon_background, DaemonManifest, DaemonManifestExt,
 };
 pub use events::{HostEventCallback, RuntimeEvent, RuntimeEvents};
-pub use fs_util::{read_locked, write_atomic};
+pub use fs_util::{read_locked, with_exclusive_lock, write_atomic};
 pub use gherkin::{emit_feature_refresh, rebuild_and_emit_step_index, render_feature};
 pub use legacy_tui_import::{
     ensure_tui_legacy_imported_at, legacy_tui_config_dir, map_legacy_provider_id,

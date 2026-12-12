@@ -43,6 +43,7 @@ members = [
     "crates/teshi-core",
     "crates/teshi-agent",
     "crates/teshi-agent-runtime",
+    "crates/teshi-agent-daemon",
     "crates/teshi-acp",
     "crates/teshi-engine",
     "crates/teshi-replay-evidence",
@@ -81,6 +82,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 teshi-agent = { path = "crates/teshi-agent" }
 teshi-agent-runtime = { path = "crates/teshi-agent-runtime" }
+teshi-agent-daemon = { path = "crates/teshi-agent-daemon" }
 teshi-acp = { path = "crates/teshi-acp" }
 teshi-core = { path = "crates/teshi-core" }
 teshi-engine = { path = "crates/teshi-engine" }

@@ -113,7 +113,7 @@ class TransportLifecycleTests(unittest.TestCase):
                     self.health(environment)
             finally:
                 try:
-                    subprocess.run([str(CLI), "daemon", "stop"], cwd=self.root,
+                    subprocess.run([str(CLI), "daemon", "--project", str(self.root), "stop"], cwd=self.root,
                                    env=environment, capture_output=True, timeout=10)
                 finally:
                     try:

@@ -1,0 +1,38 @@
+[package]
+name = "teshi-agent-daemon"
+version.workspace = true
+edition = "2024"
+publish = false
+description = "Persistent user-level daemon hosting Teshi agent runtimes and multi-client session sync"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { version = "0.8", features = ["ws"] }
+base64 = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+fd-lock = "4"
+futures-util = "0.3"
+getrandom = "0.3"
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+teshi-acp = { workspace = true }
+teshi-agent = { workspace = true }
+teshi-agent-runtime = { workspace = true }
+teshi-core = { workspace = true }
+teshi-engine = { workspace = true }
+teshi-update = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = "0.24"
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+teshi-agent-runtime = { workspace = true, features = ["test-fixtures"] }

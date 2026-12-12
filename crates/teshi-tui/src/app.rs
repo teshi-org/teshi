@@ -402,6 +402,14 @@ pub struct AgentThread {
     last_session_fast_key: Option<u64>,
     session_dirty_rev: u64,
     last_session_save: Option<std::time::Instant>,
+    /// Stable cross-client session identifier when mirrored from the user-level agent daemon.
+    pub(crate) daemon_session_id: Option<String>,
+    /// Mirrored ACP controls snapshot when running in daemon mode.
+    pub(crate) mirrored_acp_controls: Option<teshi_agent_runtime::AcpControls>,
+    /// Mirrored backend connection flag when running in daemon mode.
+    pub(crate) mirrored_connected: bool,
+    /// Mirrored live partial reasoning text when running in daemon mode.
+    pub(crate) mirrored_partial_reasoning: String,
 }
 
 impl AgentThread {
@@ -699,6 +707,10 @@ impl AgentThread {
             last_session_fast_key: None,
             session_dirty_rev: 0,
             last_session_save: None,
+            daemon_session_id: None,
+            mirrored_acp_controls: None,
+            mirrored_connected: false,
+            mirrored_partial_reasoning: String::new(),
         }
     }
 
@@ -788,8 +800,7 @@ impl AgentThread {
     }
 
     pub(crate) fn current_acp_model(&self) -> Option<serde_json::Value> {
-        self.backend
-            .acp_controls()
+        self.effective_acp_controls()
             .filter(|state| state.ready && state.error.is_none())
             .and_then(|state| {
                 state
@@ -1820,6 +1831,8 @@ pub enum AgentMutation {
         end_row_0based: usize,
         new_text: String,
     },
+    /// Replace the entire file content (used for daemon-owned headless diff previews).
+    ReplaceContent { new_text: String },
 }
 
 /// A single changed node in the Change Summary panel (MindMap view).
@@ -1943,6 +1956,7 @@ pub fn requirements_tab_without_project(
         paths: Vec::new(),
         workspace: None,
         requirements_root: Some(requirements_root.to_path_buf()),
+        standalone: true,
     };
     let app = App::from_cli(&cli)?;
     let document_ids = app
@@ -2411,6 +2425,22 @@ pub struct App {
     closed_agent_backends: Vec<teshi_agent_runtime::backend::AgentBackendRuntime>,
     /// Shared ACP process pool keyed by workspace, provider, and auth method.
     pub(crate) acp_pool: std::sync::Arc<teshi_acp::AcpConnectionPool>,
+    /// Optional non-blocking client connected to the persistent user-level agent daemon.
+    pub(crate) daemon_client: Option<teshi_agent_daemon::DaemonClient>,
+    /// Whether the WebSocket link to the user-level daemon is currently healthy.
+    pub(crate) daemon_connected: bool,
+    /// Persistent non-blocking daemon status notice (e.g., build mismatch).
+    pub(crate) daemon_notice: Option<String>,
+    /// Session IDs created or opened by this client that should be selected on `SessionCreated`.
+    pub(crate) daemon_pending_select_ids: std::collections::HashSet<String>,
+    /// In-flight `SendPrompt` request IDs mapped to their target daemon session ID.
+    pub(crate) daemon_pending_prompt_reqs: std::collections::HashMap<u64, String>,
+    /// Pending client-relayed host tools awaiting claim confirmation from the daemon.
+    pub(crate) daemon_pending_host_tools: Vec<(String, teshi_agent_daemon::PendingHostToolView)>,
+    /// Deferred daemon host tool calls awaiting manual file-change accept/reject (`call_id -> session_id`).
+    pub(crate) daemon_deferred_host_tools: std::collections::HashMap<String, String>,
+    /// Daemon-owned headless file changes awaiting manual approval (`call_id -> session_id`).
+    pub(crate) daemon_pending_file_changes: std::collections::HashMap<String, String>,
     /// Pending non-blocking `session/list` response for the session browser.
     remote_sessions_rx: Option<Receiver<Vec<crate::session::Session>>>,
     /// Pending non-blocking `session/delete` operations for remote ACP sessions.
@@ -3380,6 +3410,7 @@ impl App {
         }
 
         self.project = prepared.project;
+        self.daemon_update_project_context();
         self.feature_discovery_root = None;
         self.feature_locale_follows_ui = false;
         self.feature_discovery_worker = None;
@@ -3606,7 +3637,7 @@ impl App {
             && agent.chat.queue.is_empty()
             && agent.saved_session.is_none()
             && agent.pending_acp_session_id.is_none()
-            && !agent.backend.is_connected()
+            && !agent.effective_is_connected()
             && agent.custom_title.is_none()
             && agent.agent_title.is_none()
             && agent.generated_title.is_none()
@@ -4903,7 +4934,7 @@ impl App {
     pub fn has_active_animation(&self) -> bool {
         self.agents.iter().any(|agent| {
             matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
-                || agent.acp_controls_ui.is_backend_animating(&agent.backend)
+                || agent.is_controls_animating()
         }) || self.features_loading()
             || self.runner_rx.is_some()
             || !self.workspace_init_rx.is_empty()
@@ -5265,6 +5296,14 @@ impl App {
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
+            daemon_client: None,
+            daemon_connected: false,
+            daemon_notice: None,
+            daemon_pending_select_ids: std::collections::HashSet::new(),
+            daemon_pending_prompt_reqs: std::collections::HashMap::new(),
+            daemon_pending_host_tools: Vec::new(),
+            daemon_deferred_host_tools: std::collections::HashMap::new(),
+            daemon_pending_file_changes: std::collections::HashMap::new(),
             remote_sessions_rx: None,
             remote_session_deletes: Vec::new(),
             explore_state: None,
@@ -5470,6 +5509,14 @@ impl App {
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
+            daemon_client: None,
+            daemon_connected: false,
+            daemon_notice: None,
+            daemon_pending_select_ids: std::collections::HashSet::new(),
+            daemon_pending_prompt_reqs: std::collections::HashMap::new(),
+            daemon_pending_host_tools: Vec::new(),
+            daemon_deferred_host_tools: std::collections::HashMap::new(),
+            daemon_pending_file_changes: std::collections::HashMap::new(),
             remote_sessions_rx: None,
             remote_session_deletes: Vec::new(),
             explore_state: None,
@@ -5745,6 +5792,14 @@ impl App {
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
+            daemon_client: None,
+            daemon_connected: false,
+            daemon_notice: None,
+            daemon_pending_select_ids: std::collections::HashSet::new(),
+            daemon_pending_prompt_reqs: std::collections::HashMap::new(),
+            daemon_pending_host_tools: Vec::new(),
+            daemon_deferred_host_tools: std::collections::HashMap::new(),
+            daemon_pending_file_changes: std::collections::HashMap::new(),
             remote_sessions_rx: None,
             remote_session_deletes: Vec::new(),
             explore_state: None,
@@ -6334,6 +6389,9 @@ impl App {
     }
 
     fn spawn_llm_for_agent_if_configured(&mut self, agent_idx: usize) {
+        if self.is_daemon_mode() {
+            return;
+        }
         if self.agents[agent_idx].backend.kind() == teshi_agent::backend::AgentBackendKind::Acp {
             return;
         }
@@ -6387,6 +6445,17 @@ impl App {
     fn cancel_agent_turn(&mut self) {
         self.ai_interrupt_confirm = false;
         self.agent_mut().chat.queue_ready = false;
+        if self.is_daemon_mode() {
+            // The daemon owns the live turn and its transcript; cancelling the idle
+            // local backend would leave the daemon streaming, and retaining the
+            // mirrored partial locally would duplicate the daemon's own message.
+            self.daemon_cancel_turn(self.selected_agent);
+            let agent = self.agent_mut();
+            agent.status = AiStatus::Idle;
+            agent.tool_status = None;
+            agent.pending_acp_permission = None;
+            return;
+        }
         let agent = self.agent_mut();
         agent.retain_partial_response();
         agent.backend.cancel();
@@ -6425,6 +6494,9 @@ impl App {
         let Some(message) = self.agent_mut().chat.queue.pop_back() else {
             return;
         };
+        if self.is_daemon_mode() {
+            self.daemon_pop_queued_prompt(self.selected_agent, Some(message.clone()));
+        }
         // Join as message text and collapse once, so the draft's images and
         // the queued message's images get one numbering.
         let draft = self.take_ai_draft();
@@ -6465,9 +6537,13 @@ impl App {
         let Some(prompt) = self.agents[agent_idx].pending_acp_permission.take() else {
             return false;
         };
-        let resolved = self.agents[agent_idx]
-            .backend
-            .respond_permission(prompt.request_id, option_id);
+        let resolved = if self.is_daemon_mode() {
+            self.daemon_respond_permission(agent_idx, prompt.request_id, option_id)
+        } else {
+            self.agents[agent_idx]
+                .backend
+                .respond_permission(prompt.request_id, option_id)
+        };
         self.agents[agent_idx].status = if resolved {
             AiStatus::Waiting
         } else {
@@ -6765,7 +6841,7 @@ impl App {
         self.agent_mut().backend_selected = true;
         // Focusing prepares a connection, not a turn. It must never reset an
         // active response or send an empty prompt, including on repeated clicks.
-        if self.agent().backend.is_connected() {
+        if self.agent().effective_is_connected() {
             return;
         }
         match self.agent().backend.kind() {
@@ -6841,13 +6917,16 @@ impl App {
     }
 
     /// Get the agent definition for a given agent index.
-    fn agent_profile(&self, agent_idx: usize) -> Option<&teshi_agent::definition::AgentDefinition> {
+    pub(crate) fn agent_profile(
+        &self,
+        agent_idx: usize,
+    ) -> Option<&teshi_agent::definition::AgentDefinition> {
         let profile_id = self.agents.get(agent_idx)?.profile_id.as_deref();
         let id = profile_id.unwrap_or("default");
         self.agent_registry.get(id)
     }
 
-    fn agent_tools(&self, agent_idx: usize) -> Vec<teshi_core::llm::ToolDefinition> {
+    pub(crate) fn agent_tools(&self, agent_idx: usize) -> Vec<teshi_core::llm::ToolDefinition> {
         match self.agent_profile(agent_idx).map(|profile| &profile.tools) {
             Some(teshi_agent::definition::ToolPermission::None) => Vec::new(),
             Some(teshi_agent::definition::ToolPermission::Whitelist(names)) if names.is_empty() => {
@@ -7073,6 +7152,23 @@ impl App {
     fn start_new_agent(&mut self, member_dir: Option<PathBuf>, unassigned: bool) {
         self.clear_chat_selection();
         self.reset_mention_popup();
+        if self.is_daemon_mode() {
+            let root = self.agent().selection_root.clone();
+            let probe = AgentThread::new_with_selection(self.next_agent_id, "New", root);
+            self.daemon_create_session(
+                Some(self.project.root_dir.clone()),
+                if unassigned { None } else { member_dir },
+                unassigned,
+                probe.backend_kind(),
+                probe.backend_selected,
+                probe.selected_acp_id,
+                None,
+            );
+            self.ai_sidebar_follow_selection = true;
+            self.focus_ai_input();
+            self.quit_pending_confirm = false;
+            return;
+        }
         let id = self.next_agent_id;
         self.next_agent_id += 1;
         let root = self.agent().selection_root.clone();
@@ -7934,6 +8030,11 @@ impl App {
         }
         let previous_custom = self.agents[idx].custom_title.clone();
         self.agents[idx].set_custom_title(title.clone());
+        if self.is_daemon_mode() {
+            self.daemon_rename_session(idx, Some(title.clone()));
+            self.agent_title_rename = None;
+            return Ok(());
+        }
         if let Err(error) = self.save_sessions(true) {
             if let Some(previous) = previous_custom {
                 self.agents[idx].set_custom_title(previous);
@@ -8310,6 +8411,17 @@ impl App {
 
     /// Persist globally shared open sidebar cards alongside per-project UI drawer flags.
     pub(crate) fn save_sidebar_workspace(&mut self, force: bool) {
+        if self.is_daemon_mode() {
+            if let Some(client) = &self.daemon_client {
+                client.send_command(teshi_agent_daemon::DaemonCommand::SetSidebarPrefs {
+                    settled_expanded: Some(self.ai_sidebar_settled_expanded),
+                    collapsed_groups: Some(
+                        self.ai_sidebar_collapsed_groups.iter().cloned().collect(),
+                    ),
+                });
+            }
+            return;
+        }
         if !self.persist_sidebar_state {
             return;
         }
@@ -9156,6 +9268,9 @@ impl App {
     }
 
     pub fn poll_llm_events(&mut self) -> bool {
+        if self.is_daemon_mode() {
+            return self.poll_daemon_events();
+        }
         let mut changed = false;
         self.poll_closed_agent_backends();
         for agent in &mut self.agents {
@@ -9693,6 +9808,11 @@ impl App {
     /// # Errors
     /// Returns an error if a conversation checkpoint cannot be written.
     pub fn save_sessions(&mut self, force: bool) -> Result<()> {
+        if self.is_daemon_mode() {
+            // The persistent user-level daemon is the sole writer for
+            // sessions/*.json and global-sidebar.json.
+            return Ok(());
+        }
         let now = std::time::Instant::now();
         let any_agent_due = force
             || self.agents.iter().any(|agent| {
@@ -9990,7 +10110,10 @@ impl App {
     /// Build `ChatMessage` list from the current AI chat history for LLM
     /// requests.  Prepends a project-context summary as a system message unless
     /// the Settings switch disabled prompt injection.
-    fn build_chat_messages_for_agent(&self, agent_idx: usize) -> Vec<crate::llm::ChatMessage> {
+    pub(crate) fn build_chat_messages_for_agent(
+        &self,
+        agent_idx: usize,
+    ) -> Vec<crate::llm::ChatMessage> {
         let mut msgs: Vec<crate::llm::ChatMessage> = Vec::new();
         let latest_visual_message = self.agents[agent_idx]
             .messages()
@@ -10231,7 +10354,7 @@ impl App {
         self.dispatch_user_message_for_agent(self.selected_agent, draft, capsules, true)
     }
 
-    fn dispatch_user_message_for_agent(
+    pub(crate) fn dispatch_user_message_for_agent(
         &mut self,
         agent_idx: usize,
         draft: String,
@@ -10260,6 +10383,55 @@ impl App {
             self.apply_direct_authorization(basis.to_string(), user_text.to_string());
         }
         self.agents[agent_idx].chat.queue_ready = false;
+        if self.is_daemon_mode() {
+            let images = match self.prepare_prompt_images(agent_idx, user_text) {
+                Ok(images) => images,
+                Err(reason) => {
+                    self.status = reason;
+                    self.set_status_message(self.status.clone());
+                    if restore_draft {
+                        self.restore_ai_draft(agent_idx, &draft);
+                        self.agents[agent_idx].attached_contexts = capsules;
+                    }
+                    return Ok(false);
+                }
+            };
+            let user_msg =
+                crate::ai_context::assemble_prompt_with_capsules(&prompt_body, &capsules);
+            let mut projected = self.build_chat_messages_for_agent(agent_idx);
+            projected.push(teshi_core::llm::ChatMessage::text("user", user_msg.clone()));
+            attach_prompt_images(&mut projected, images, &self.project.root_dir);
+            let profile = self.agent_profile(agent_idx);
+            let allowed: Option<&[String]> = profile.and_then(|p| match &p.tools {
+                teshi_agent::definition::ToolPermission::All => None,
+                teshi_agent::definition::ToolPermission::None => Some(&[] as &[String]),
+                teshi_agent::definition::ToolPermission::Whitelist(list) => Some(list.as_slice()),
+            });
+            let tools = teshi_agent::get_tools(allowed);
+            let system = Some(self.ai_system_prompt(Some(user_text), agent_idx));
+            self.agents[agent_idx].reset_scroll();
+            self.agents[agent_idx].last_finish_reason = None;
+            self.agents[agent_idx].last_stop_detail = None;
+            self.agents[agent_idx].status = AiStatus::Waiting;
+            self.status = crate::i18n::t("status.sending_message_to_ai").to_string();
+            let sent = self.daemon_send_prompt(agent_idx, user_msg, system, projected, tools);
+            self.quit_pending_confirm = false;
+            if !sent {
+                // The tab has no daemon session yet (or the client dropped). Leave
+                // the composer as the user typed it instead of spinning forever.
+                self.agents[agent_idx].status = AiStatus::Idle;
+                self.agents[agent_idx].task_started = None;
+                self.agents[agent_idx].tool_status = None;
+                self.status = crate::i18n::t("status.daemon_session_not_ready").to_string();
+                self.set_status_message(self.status.clone());
+                if restore_draft {
+                    self.restore_ai_draft(agent_idx, &draft);
+                    self.agents[agent_idx].attached_contexts = capsules;
+                }
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         if !self.start_agent_backend(agent_idx) {
             // An explicit queue resume may first have to reap the failed ACP process.
             // Keep that one authorized resume pending until shutdown is acknowledged.
@@ -10532,6 +10704,17 @@ impl App {
                     "Human approved test points [{}] and continued generation. Call `generate_plan` using only these approved test_point_ids.",
                     approved.join(", ")
                 );
+                self.status = crate::i18n::fill(
+                    crate::i18n::t(
+                        "status.advanced_to_scenario_planning_with_approved_test_point_s",
+                    ),
+                    &[("arg0", &crate::i18n::arg(&approved.len()))],
+                );
+                if self.is_daemon_mode() {
+                    self.agents[agent_idx].settled = false;
+                    self.daemon_submit_programmatic_prompt(agent_idx, summary);
+                    return Ok(());
+                }
                 self.agents[agent_idx].messages_mut().push(AiChatMessage {
                     role: AiRole::User,
                     content: summary.clone(),
@@ -10541,12 +10724,6 @@ impl App {
                     source: None,
                     activity: None,
                 });
-                self.status = crate::i18n::fill(
-                    crate::i18n::t(
-                        "status.advanced_to_scenario_planning_with_approved_test_point_s",
-                    ),
-                    &[("arg0", &crate::i18n::arg(&approved.len()))],
-                );
                 // Continuing generation is an explicit request, including after history restore.
                 if !self.start_agent_backend(agent_idx) {
                     return Ok(());
@@ -10672,7 +10849,7 @@ impl App {
     /// Uses the active agent profile's instructions as the base, appends the
     /// compact authoring entry, then the full pipeline block when this turn
     /// needs it. The Settings switch can suppress every extra section.
-    fn ai_system_prompt(&self, request: Option<&str>, agent_idx: usize) -> String {
+    pub(crate) fn ai_system_prompt(&self, request: Option<&str>, agent_idx: usize) -> String {
         let profile = self.agent_profile(agent_idx);
         let instructions = profile
             .map(|p| p.system_prompt.clone())
@@ -10905,6 +11082,13 @@ impl App {
         }
         task_msg.push_str("\nExplore the web application and complete each step above.\n");
         task_msg.push_str("Start by calling `browser_snapshot` to see the current page.\n");
+
+        if self.is_daemon_mode() {
+            if self.daemon_submit_programmatic_prompt(agent_idx, task_msg) {
+                self.agents[agent_idx].tool_status = Some("Teshi is exploring...".into());
+            }
+            return;
+        }
 
         // Push the task message as a user message
         self.agents[agent_idx].messages_mut().push(AiChatMessage {
@@ -12089,6 +12273,7 @@ impl App {
                 }
                 result
             }
+            AgentMutation::ReplaceContent { new_text } => new_text.clone(),
         }
     }
 
@@ -12389,6 +12574,15 @@ impl App {
                 );
                 (*start_row_0based, result)
             }
+            AgentMutation::ReplaceContent { new_text } => {
+                self.buffers[feature_idx] = EditorBuffer::from_string(new_text.clone());
+                self.set_buffer_dirty(feature_idx, true);
+                if self.active_buffer_idx == Some(feature_idx) {
+                    self.buffer = self.buffers[feature_idx].clone();
+                }
+                let result = format!("Successfully updated {}.", change.file_path);
+                (0, result)
+            }
             AgentMutation::CreateFile { .. } => unreachable!(),
         };
 
@@ -12420,6 +12614,148 @@ impl App {
         ));
 
         Ok((change.tool_call_id, result))
+    }
+
+    /// Queue a daemon-owned headless file change for manual diff approval.
+    pub(crate) fn queue_daemon_file_change(
+        &mut self,
+        session_id: &str,
+        agent_idx: usize,
+        change: &teshi_agent_daemon::PendingFileChangeView,
+    ) {
+        if self
+            .pending_agent_changes
+            .iter()
+            .any(|existing| existing.tool_call_id == change.call_id)
+        {
+            return;
+        }
+        let desc = change.description.clone();
+        let diff = crate::diff::diff_buffers(&change.old_content, &change.new_content);
+        let mutation = if change.is_new_file {
+            AgentMutation::CreateFile {
+                file_name: change.file_path.clone(),
+                text: change.new_content.clone(),
+            }
+        } else {
+            AgentMutation::ReplaceContent {
+                new_text: change.new_content.clone(),
+            }
+        };
+        let pending = AgentPendingChange {
+            description: desc.clone(),
+            file_path: change.absolute_path.to_string_lossy().to_string(),
+            mutation,
+            scenario_name: change.file_path.clone(),
+            test_point_ids: Vec::new(),
+            tool_call_id: change.call_id.clone(),
+            old_buffer_snapshot: change.old_content.clone(),
+            agent_idx,
+        };
+        self.daemon_pending_file_changes
+            .insert(change.call_id.clone(), session_id.to_string());
+        self.pending_change_diffs.push(diff);
+        self.pending_agent_changes.push(pending);
+        if self.lazy_features.is_some() {
+            self.rebuild_project_views(None);
+        }
+        self.compute_change_summary();
+        if self.explore_diff_lines.is_none()
+            && let Some(first_diff) = self.pending_change_diffs.first()
+        {
+            self.explore_diff_lines = Some(first_diff.clone());
+        }
+        if !self.pending_change_summary.is_empty() {
+            self.change_summary_visible = true;
+            self.change_summary_selection = 0;
+        }
+        self.status = crate::i18n::fill(
+            crate::i18n::t("status.ai_wants_to_y_accept_n_reject"),
+            &[("arg0", &crate::i18n::arg(&desc))],
+        );
+    }
+
+    /// Remove a pending agent change matching `call_id` (used when any client resolves a daemon file change).
+    pub(crate) fn remove_pending_agent_change_by_call_id(&mut self, call_id: &str) -> bool {
+        let Some(pos) = self
+            .pending_agent_changes
+            .iter()
+            .position(|c| c.tool_call_id == call_id)
+        else {
+            return false;
+        };
+        self.pending_agent_changes.remove(pos);
+        if pos < self.pending_change_diffs.len() {
+            self.pending_change_diffs.remove(pos);
+        }
+        self.compute_change_summary();
+        if self.pending_agent_changes.is_empty() {
+            self.explore_diff_lines = None;
+            self.change_summary_visible = false;
+            self.change_summary_selection = 0;
+        } else {
+            self.explore_diff_lines = self.pending_change_diffs.first().cloned();
+            if self.pending_change_summary.is_empty() {
+                self.change_summary_visible = false;
+            }
+        }
+        self.quit_pending_confirm = false;
+        true
+    }
+
+    /// Reload feature or authoring files modified on disk by the background daemon.
+    pub(crate) fn reload_external_paths_from_daemon(&mut self, paths: &[std::path::PathBuf]) {
+        let mut added_feature = false;
+        let mut reload_authoring = false;
+        for path in paths {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("testpoints.json"))
+            {
+                reload_authoring = true;
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("feature") {
+                continue;
+            }
+            if let Some(idx) = self
+                .project
+                .features
+                .iter()
+                .position(|f| teshi_engine::workspace::path_matches(&f.file_path, path))
+            {
+                let is_dirty = self.buffer_dirty.get(idx).copied().unwrap_or(false);
+                if !is_dirty {
+                    let _ = self.reload_feature_from_disk(idx, None);
+                } else {
+                    // Force next external check tick to surface the conflict prompt without clobbering unsaved edits.
+                    self.last_external_check = Instant::now() - Duration::from_secs(2);
+                }
+            } else if path.is_file()
+                && let Ok(body) = fs::read_to_string(path)
+            {
+                let feature = gherkin::parse_feature(&body, path.clone());
+                self.disk_stamps.push(FileStamp::capture(path));
+                self.buffers.push(EditorBuffer::from_string(body));
+                self.buffer_dirty.push(false);
+                self.project.features.push(feature);
+                added_feature = true;
+            }
+        }
+        if added_feature {
+            if self.active_buffer_idx.is_none() && !self.dirty && !self.buffers.is_empty() {
+                self.switch_to_buffer(0);
+                self.sync_cursor_to_first_node();
+            }
+            self.bump_git_status_revision();
+            let selection = self.selected_tree_location();
+            self.rebuild_project_views(selection);
+            self.refresh_git_status();
+        }
+        if reload_authoring {
+            let _ = self.authoring_ui.reload_from_disk();
+        }
     }
 
     /// Reject and discard the first pending agent change.
@@ -15068,10 +15404,15 @@ impl App {
                 // directly instead of asking first.
                 Action::AgentClose if self.agents.len() > 1 => {
                     let agent = self.agent();
-                    Some((
-                        agent.id.to_string(),
-                        format!("conversation '{}'", agent.title),
-                    ))
+                    let label = if agent.is_actively_running() {
+                        crate::i18n::fill(
+                            crate::i18n::t("dialog.delete.active_conversation"),
+                            &[("title", &crate::i18n::arg(&agent.title))],
+                        )
+                    } else {
+                        format!("conversation '{}'", agent.title)
+                    };
+                    Some((agent.id.to_string(), label))
                 }
                 _ => None,
             };
@@ -15224,15 +15565,41 @@ impl App {
             } else {
                 return match action {
                     Action::AgentChangeAccept => {
-                        let agent_idx = self.pending_agent_changes[0].agent_idx;
+                        let mut agent_idx = self.pending_agent_changes[0].agent_idx;
                         let call_id = self.pending_agent_changes[0].tool_call_id.clone();
+                        if let Some(session_id) =
+                            self.daemon_pending_file_changes.get(&call_id).cloned()
+                        {
+                            let resolved_idx = self.find_daemon_agent_idx(&session_id);
+                            if self.daemon_respond_file_change(&call_id, true) {
+                                self.remove_pending_agent_change_by_call_id(&call_id);
+                                if let Some(idx) = resolved_idx
+                                    && let Some(agent) = self.agents.get_mut(idx)
+                                    && agent.status == AiStatus::AwaitingApproval
+                                {
+                                    agent.status = AiStatus::Waiting;
+                                }
+                                return Ok(());
+                            }
+                        }
+                        if let Some(session_id) =
+                            self.daemon_deferred_host_tools.get(&call_id).cloned()
+                            && let Some(idx) = self.find_daemon_agent_idx(&session_id)
+                        {
+                            agent_idx = idx;
+                        }
                         match self.accept_agent_change() {
                             Ok((tool_call_id, result)) => {
-                                self.feed_agent_tool_result_for_agent(
-                                    agent_idx,
-                                    tool_call_id,
-                                    result,
-                                );
+                                if !self.resolve_daemon_deferred_host_tool(
+                                    &tool_call_id,
+                                    Ok(result.clone()),
+                                ) {
+                                    self.feed_agent_tool_result_for_agent(
+                                        agent_idx,
+                                        tool_call_id,
+                                        result,
+                                    );
+                                }
                             }
                             Err(error) if call_id.starts_with("teshi-mcp-") => {
                                 // Acceptance can fail either before or after it
@@ -15246,17 +15613,27 @@ impl App {
                                     self.pending_agent_changes.remove(0);
                                 }
                                 self.clear_pending_change_state();
-                                self.agents[agent_idx]
-                                    .backend
-                                    .resolve_host_tool(&call_id, Err(error.to_string()));
-                                self.agents[agent_idx].status =
-                                    if self.agents[agent_idx].backend.status()
-                                        == teshi_agent::backend::AgentBackendStatus::Running
+                                let resolved_via_daemon = self.resolve_daemon_deferred_host_tool(
+                                    &call_id,
+                                    Err(error.to_string()),
+                                );
+                                if !resolved_via_daemon
+                                    && let Some(agent) = self.agents.get_mut(agent_idx)
+                                {
+                                    agent
+                                        .backend
+                                        .resolve_host_tool(&call_id, Err(error.to_string()));
+                                }
+                                if let Some(agent) = self.agents.get_mut(agent_idx) {
+                                    agent.status = if resolved_via_daemon
+                                        || agent.backend.status()
+                                            == teshi_agent::backend::AgentBackendStatus::Running
                                     {
                                         AiStatus::Waiting
                                     } else {
                                         AiStatus::Idle
                                     };
+                                }
                                 self.status = crate::i18n::fill(
                                     crate::i18n::t("status.could_not_apply_acp_file_change"),
                                     &[("error", &crate::i18n::arg(&error))],
@@ -15267,13 +15644,44 @@ impl App {
                         Ok(())
                     }
                     Action::AgentChangeReject => {
-                        let agent_idx = self.pending_agent_changes[0].agent_idx;
-                        let (tool_call_id, result) = self.reject_agent_change();
-                        if self.agents[agent_idx]
-                            .backend
-                            .resolve_host_tool(&tool_call_id, Err(result.clone()))
+                        let mut agent_idx = self.pending_agent_changes[0].agent_idx;
+                        let call_id = self.pending_agent_changes[0].tool_call_id.clone();
+                        if let Some(session_id) =
+                            self.daemon_pending_file_changes.get(&call_id).cloned()
                         {
-                            self.agents[agent_idx].status = AiStatus::Waiting;
+                            let resolved_idx = self.find_daemon_agent_idx(&session_id);
+                            if self.daemon_respond_file_change(&call_id, false) {
+                                self.remove_pending_agent_change_by_call_id(&call_id);
+                                if let Some(idx) = resolved_idx
+                                    && let Some(agent) = self.agents.get_mut(idx)
+                                    && agent.status == AiStatus::AwaitingApproval
+                                {
+                                    agent.status = AiStatus::Waiting;
+                                }
+                                return Ok(());
+                            }
+                        }
+                        if let Some(session_id) =
+                            self.daemon_deferred_host_tools.get(&call_id).cloned()
+                            && let Some(idx) = self.find_daemon_agent_idx(&session_id)
+                        {
+                            agent_idx = idx;
+                        }
+                        let (tool_call_id, result) = self.reject_agent_change();
+                        if self
+                            .resolve_daemon_deferred_host_tool(&tool_call_id, Err(result.clone()))
+                        {
+                            if let Some(agent) = self.agents.get_mut(agent_idx) {
+                                agent.status = AiStatus::Waiting;
+                            }
+                            return Ok(());
+                        }
+                        if let Some(agent) = self.agents.get_mut(agent_idx)
+                            && agent
+                                .backend
+                                .resolve_host_tool(&tool_call_id, Err(result.clone()))
+                        {
+                            agent.status = AiStatus::Waiting;
                             return Ok(());
                         }
                         self.feed_agent_tool_result_for_agent(agent_idx, tool_call_id, result);
@@ -15527,6 +15935,34 @@ impl App {
                     if let Some(profile) = profile_clone {
                         let acp = self.agent().backend.kind()
                             == teshi_agent::backend::AgentBackendKind::Acp;
+                        if self.is_daemon_mode() {
+                            let agent = self.agent_mut();
+                            agent.profile_id = Some(profile.id.clone());
+                            agent.backend_selected = true;
+                            let _ = agent;
+                            if !acp && !profile.model_ref.is_empty() {
+                                let model_id = &profile.model_ref;
+                                if let Some(mp) = self
+                                    .model_profiles
+                                    .iter()
+                                    .find(|m| m.id == *model_id)
+                                    .cloned()
+                                {
+                                    self.activate_model_profile(&mp);
+                                }
+                            }
+                            self.daemon_select_profile(
+                                self.selected_agent,
+                                Some(profile.id.clone()),
+                            );
+                            self.status = crate::i18n::fill(
+                                crate::i18n::t("status.switched_to_agent"),
+                                &[("arg0", &crate::i18n::arg(&profile.name))],
+                            );
+                            self.agent_profile_panel_active = false;
+                            self.quit_pending_confirm = false;
+                            return Ok(());
+                        }
                         if acp {
                             self.cancel_agent_turn();
                         }
@@ -15703,6 +16139,14 @@ impl App {
                         "[MindMap] Selected step: \"{}\"\nPath: {}\nAppears in {} location(s)",
                         ctx.step_text, path_str, ctx.location_count
                     );
+                    if self.is_daemon_mode() {
+                        self.active_tab = MainTab::Ai;
+                        self.agent_mut().settled = false;
+                        self.status = crate::i18n::t("status.sending_mindmap_context_to_ai").to_string();
+                        self.daemon_submit_programmatic_prompt(self.selected_agent, msg);
+                        self.quit_pending_confirm = false;
+                        return Ok(());
+                    }
                     self.agent_mut().messages_mut().push(AiChatMessage {
                         role: AiRole::User,
                         content: msg,
@@ -16114,6 +16558,12 @@ impl App {
             Action::SessionPanelActivate => {
                 if let Some(session) = self.session_list.get(self.session_panel_selection).cloned()
                 {
+                    if self.is_daemon_mode() && !self.session_panel_legacy {
+                        self.daemon_open_saved_session(session.id);
+                        self.session_panel_active = false;
+                        self.quit_pending_confirm = false;
+                        return Ok(());
+                    }
                     self.save_sessions(true)?;
                     if !self.restore_session(session, self.session_panel_legacy) {
                         return Ok(());
@@ -16126,6 +16576,16 @@ impl App {
                 {
                     let id = session.id.clone();
                     let is_remote_only = id.starts_with("remote-acp:");
+                    if self.is_daemon_mode() && !is_remote_only {
+                        self.daemon_delete_session(id.clone());
+                        self.session_list.retain(|s| s.id != id);
+                        if self.session_panel_selection >= self.session_list.len() {
+                            self.session_panel_selection =
+                                self.session_list.len().saturating_sub(1);
+                        }
+                        self.quit_pending_confirm = false;
+                        return Ok(());
+                    }
                     let remote_delete_target = session
                         .acp_session_id
                         .clone()
@@ -17629,7 +18089,7 @@ impl App {
                     let message =
                         crate::ai_context::assemble_prompt_with_capsules(&prompt_body, &capsules);
                     self.record_prompt_history(&prompt_body);
-                    self.agent_mut().chat.queue.push_back(message);
+                    self.agent_mut().chat.queue.push_back(message.clone());
                     if paused_queue {
                         // A stopped turn keeps the queue paused; a new message
                         // must join it in order instead of overtaking it. A
@@ -17639,6 +18099,9 @@ impl App {
                         if self.agent().status == AiStatus::Error {
                             self.agent_mut().status = AiStatus::Idle;
                         }
+                    }
+                    if self.is_daemon_mode() {
+                        self.daemon_queue_prompt(self.selected_agent, message, paused_queue);
                     }
                     self.status = crate::i18n::fill(crate::i18n::t("status.message_queued_unqueue_to_edit"), &[("arg0", &crate::i18n::arg(&self.agent().chat.queue.len()))]);
                     return Ok(());
@@ -18269,6 +18732,17 @@ impl App {
                 self.reset_mention_popup();
                 if self.agents.len() <= 1 {
                     self.status = crate::i18n::t("status.cannot_close_the_last_agent").to_string();
+                } else if self.is_daemon_mode() {
+                    let name = self.agents[self.selected_agent].title.clone();
+                    self.daemon_close_session(self.selected_agent, true);
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("status.closed"),
+                        &[("name", &crate::i18n::arg(&name))],
+                    );
+                    self.set_status_message(self.status.clone());
+                    if self.ai_input_focused {
+                        self.focus_ai_input();
+                    }
                 } else {
                     // Only the closing conversation needs a final checkpoint;
                     // the others keep their periodic saves.
@@ -22137,6 +22611,9 @@ impl App {
         let prev_pos = prev_visible.iter().position(|&i| i == idx).unwrap_or(0);
         let next_settled = !self.agents[idx].settled;
         self.agents[idx].settled = next_settled;
+        if self.is_daemon_mode() {
+            self.daemon_set_settled(idx, next_settled);
+        }
         if is_selected {
             if next_settled && !self.ai_sidebar_settled_expanded {
                 let next_visible = self.agent_sidebar_visible_order();
@@ -23570,6 +24047,12 @@ impl App {
     /// `teshi-authoring` MCP bridge attachment changes.
     pub fn set_inject_prompt_sections(&mut self, enabled: bool) {
         self.inject_prompt_sections = enabled;
+        if self.is_daemon_mode() {
+            for idx in 0..self.agents.len() {
+                self.daemon_set_inject_prompt_sections(idx, enabled);
+            }
+            return;
+        }
         for agent in &mut self.agents {
             if agent.backend.set_inject_prompt_sections(enabled) {
                 agent.pending_acp_session_id = None;
@@ -24074,7 +24557,10 @@ impl App {
             }
         }
         self.agent_profile_panel_active = false;
-        if kind == teshi_agent::backend::AgentBackendKind::Acp {
+        if self.is_daemon_mode() {
+            let acp_id = self.agent().selected_acp_id.clone();
+            self.daemon_switch_backend(self.selected_agent, kind, acp_id);
+        } else if kind == teshi_agent::backend::AgentBackendKind::Acp {
             self.connect_acp_controls();
         } else {
             self.spawn_llm_if_configured();
@@ -24239,7 +24725,11 @@ impl App {
                         crate::i18n::t("status.no_custom_conversation_title_to_clear").into();
                 } else {
                     self.agent_mut().clear_custom_title();
-                    self.save_sessions(true)?;
+                    if self.is_daemon_mode() {
+                        self.daemon_rename_session(self.selected_agent, None);
+                    } else {
+                        self.save_sessions(true)?;
+                    }
                     self.status = crate::i18n::fill(
                         crate::i18n::t("status.conversation_title_reset_to"),
                         &[("arg0", &crate::i18n::arg(&self.agent().title))],
@@ -24256,7 +24746,11 @@ impl App {
                 .take(crate::chat_title::TITLE_MAX_CHARS)
                 .collect();
             self.agent_mut().set_custom_title(title.clone());
-            self.save_sessions(true)?;
+            if self.is_daemon_mode() {
+                self.daemon_rename_session(self.selected_agent, Some(title.clone()));
+            } else {
+                self.save_sessions(true)?;
+            }
             self.status = crate::i18n::fill(
                 crate::i18n::t("status.conversation_renamed_to"),
                 &[("title", &crate::i18n::arg(&title))],
@@ -24291,8 +24785,7 @@ impl App {
         if command == "auth"
             && self
                 .agent()
-                .backend
-                .acp_controls()
+                .effective_acp_controls()
                 .is_some_and(|s| s.auth_required && !s.auth_methods.is_empty())
         {
             self.open_acp_auth();
@@ -24526,12 +25019,15 @@ impl App {
                 let message =
                     crate::ai_context::assemble_prompt_with_capsules(&prompt_text, &capsules);
                 self.record_prompt_history(&prompt_text);
-                self.agent_mut().chat.queue.push_back(message);
+                self.agent_mut().chat.queue.push_back(message.clone());
                 if paused_queue {
                     self.agent_mut().chat.queue_ready = true;
                     if self.agent().status == AiStatus::Error {
                         self.agent_mut().status = AiStatus::Idle;
                     }
+                }
+                if self.is_daemon_mode() {
+                    self.daemon_queue_prompt(self.selected_agent, message, paused_queue);
                 }
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.message_queued_unqueue_to_edit"),
@@ -24726,7 +25222,8 @@ impl App {
     }
 
     fn can_rebind_agent_dir(agent: &AgentThread) -> bool {
-        !agent_busy(agent)
+        agent.daemon_session_id.is_none()
+            && !agent_busy(agent)
             && agent.messages().is_empty()
             && agent.chat.queue.is_empty()
             && agent.pending_acp_session_id.is_none()
@@ -24876,6 +25373,14 @@ impl App {
     fn cmd_new(&mut self) -> Result<()> {
         self.clear_chat_selection();
         self.reset_mention_popup();
+        if self.is_daemon_mode() && self.daemon_new_session_replacing(self.selected_agent) {
+            self.status = crate::i18n::t("status.new_session_started").to_string();
+            if self.ai_input_focused {
+                self.focus_ai_input();
+            }
+            self.show_selection_warning();
+            return Ok(());
+        }
         self.save_sessions(true)?;
         self.cancel_agent_turn();
         self.agent_mut().saved_session = None;
@@ -24925,6 +25430,37 @@ impl App {
         self.save_sessions(true)?;
         let sessions = self.project_sessions();
         if let Some(s) = sessions.into_iter().next() {
+            if self.is_daemon_mode() {
+                if let Some(open_idx) = self
+                    .agents
+                    .iter()
+                    .position(|a| a.daemon_session_id.as_deref() == Some(s.id.as_str()))
+                {
+                    self.selected_agent = open_idx;
+                    self.clear_chat_selection();
+                    self.ai_input_focused = false;
+                    self.session_panel_active = false;
+                    self.pending_session_restore = None;
+                    self.clear_ai_draft();
+                    self.agent_mut().reset_scroll();
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("status.resumed_session_from_messages"),
+                        &[("arg0", &crate::i18n::arg(&self.agent().messages().len()))],
+                    );
+                } else {
+                    let count = s.messages.len();
+                    self.daemon_open_saved_session(s.id);
+                    self.clear_chat_selection();
+                    self.ai_input_focused = false;
+                    self.session_panel_active = false;
+                    self.pending_session_restore = None;
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("status.resumed_session_from_messages"),
+                        &[("arg0", &crate::i18n::arg(&count))],
+                    );
+                }
+                return Ok(());
+            }
             // Sidebar workspace restore may already have this session open. Reloading
             // it via restore_session would shut down a live ACP backend, open the
             // session panel while waiting, and swallow transcript right-clicks.
@@ -25060,7 +25596,7 @@ impl App {
 
     /// Handle `/models` — open the model profile panel.
     fn cmd_models(&mut self) -> Result<()> {
-        if let Some(state) = self.agent().backend.acp_controls() {
+        if let Some(state) = self.agent().effective_acp_controls() {
             let id = state
                 .config
                 .options
@@ -26683,6 +27219,7 @@ mod tests {
                 paths: Vec::new(),
                 workspace: Some("demo".into()),
                 requirements_root: Some(store.path().to_path_buf()),
+                standalone: true,
             })
             .unwrap();
             assert_eq!(
@@ -26712,6 +27249,7 @@ mod tests {
                 paths: Vec::new(),
                 workspace: Some("demo".into()),
                 requirements_root: Some(store.path().to_path_buf()),
+                standalone: true,
             }) {
                 Ok(_) => panic!("expected a missing-primary error"),
                 Err(error) => error,
@@ -36624,6 +37162,14 @@ mod tests {
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
+            daemon_client: None,
+            daemon_connected: false,
+            daemon_notice: None,
+            daemon_pending_select_ids: std::collections::HashSet::new(),
+            daemon_pending_prompt_reqs: std::collections::HashMap::new(),
+            daemon_pending_host_tools: Vec::new(),
+            daemon_deferred_host_tools: std::collections::HashMap::new(),
+            daemon_pending_file_changes: std::collections::HashMap::new(),
             remote_sessions_rx: None,
             remote_session_deletes: Vec::new(),
             explore_state: None,
@@ -36902,6 +37448,14 @@ Feature: B
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
+            daemon_client: None,
+            daemon_connected: false,
+            daemon_notice: None,
+            daemon_pending_select_ids: std::collections::HashSet::new(),
+            daemon_pending_prompt_reqs: std::collections::HashMap::new(),
+            daemon_pending_host_tools: Vec::new(),
+            daemon_deferred_host_tools: std::collections::HashMap::new(),
+            daemon_pending_file_changes: std::collections::HashMap::new(),
             remote_sessions_rx: None,
             remote_session_deletes: Vec::new(),
             explore_state: None,
