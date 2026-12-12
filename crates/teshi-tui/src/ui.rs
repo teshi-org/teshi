@@ -1281,6 +1281,8 @@ const LEFT_PANE_MIN_WIDTH: u16 = 42;
 const LEFT_PANE_MAX_WIDTH: u16 = 60;
 /// The AI sidebar never appears when the conversation would fall below this.
 const AI_CHAT_MIN_WIDTH: u16 = 50;
+/// Test Points canvas (28) plus inspector (24) after the shared FE band.
+const TP_CANVAS_INSPECTOR_MIN: u16 = 52;
 
 /// Resolve the shared left-pane width (30%, clamped to 42..=60).
 pub(super) fn left_pane_width(panel_width: u16) -> u16 {
@@ -1291,6 +1293,13 @@ pub(super) fn left_pane_width(panel_width: u16) -> u16 {
 pub(super) fn ai_sidebar_width(panel_width: u16) -> Option<u16> {
     let width = left_pane_width(panel_width);
     (panel_width.saturating_sub(width) >= AI_CHAT_MIN_WIDTH).then_some(width)
+}
+
+/// Resolve the Test Points FE sidebar width, or `None` when canvas plus
+/// inspector would drop below their floors.
+pub(super) fn test_points_fe_width(panel_width: u16) -> Option<u16> {
+    let width = left_pane_width(panel_width);
+    (panel_width.saturating_sub(width) >= TP_CANVAS_INSPECTOR_MIN).then_some(width)
 }
 
 /// Renders the AI chat panel with a sidebar for agent management.
@@ -1330,9 +1339,13 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 /// Renders the MindMap layout: tree (55%) + right panel (45%) split vertically into
-/// scenario preview (top) and AI chat (bottom).
+/// scenario preview (top) and AI chat (bottom). Ctrl+G hides the tree when the
+/// right panel is on screen so the preview and chat can use the full row.
 fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    if app.mindmap_ai_panel_visible && area.width >= 30 {
+    let show_ai = app.mindmap_ai_panel_visible && area.width >= 30;
+    // Never hide both surfaces: a collapsed tree with no AI panel stays the tree.
+    let show_tree = !app.mindmap_tree_collapsed || !show_ai;
+    if show_tree && show_ai {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
@@ -1348,6 +1361,13 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let preview_focused = app.mindmap_focus == MindMapFocus::AiPanel;
         render_mindmap_scenario_preview(frame, app, right_chunks[0], preview_focused);
         render_mindmap_agent_chat(frame, app, right_chunks[1]);
+    } else if show_ai {
+        let right_chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(area);
+        render_mindmap_scenario_preview(frame, app, right_chunks[0], true);
+        render_mindmap_agent_chat(frame, app, right_chunks[1]);
     } else {
         render_tree_panel(frame, app, area, true);
     }
@@ -1356,11 +1376,16 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 /// Two columns with supporting details below the main content; tiny terminals
 /// show only the focused pane, preserving all keyboard navigation targets.
 /// Left width matches the AI tab band via [`left_pane_width`].
-fn compact_panes(area: Rect, focus: usize) -> [Rect; 3] {
+fn compact_panes(area: Rect, focus: usize, left_collapsed: bool) -> [Rect; 3] {
     if area.width < 70 || area.height < 12 {
         let mut panes = [Rect::default(); 3];
         panes[focus.min(2)] = area;
         return panes;
+    }
+    if left_collapsed {
+        let [main, detail] =
+            Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
+        return [Rect::default(), main, detail];
     }
     let [left, right] = Layout::horizontal([
         Constraint::Length(left_pane_width(area.width)),
@@ -1377,7 +1402,7 @@ fn compact_panes(area: Rect, focus: usize) -> [Rect; 3] {
 /// into Steps and Run Details. Tiny terminals still show only the focused pane.
 #[cfg_attr(not(test), allow(dead_code))]
 fn explore_panes(area: Rect, focus: usize, scenario_rows: usize) -> [Rect; 4] {
-    explore_panes_with_details(area, focus, scenario_rows, false)
+    explore_panes_with_details(area, focus, scenario_rows, false, false)
 }
 
 fn explore_panes_with_details(
@@ -1385,17 +1410,23 @@ fn explore_panes_with_details(
     focus: usize,
     scenario_rows: usize,
     details_collapsed: bool,
+    features_collapsed: bool,
 ) -> [Rect; 4] {
     if area.width < 70 || area.height < 12 {
         let mut panes = [Rect::default(); 4];
         panes[focus.min(3)] = area;
         return panes;
     }
-    let [left, right] = Layout::horizontal([
-        Constraint::Length(left_pane_width(area.width)),
-        Constraint::Min(10),
-    ])
-    .areas(area);
+    let (left, right) = if features_collapsed {
+        (Rect::default(), area)
+    } else {
+        let [left, right] = Layout::horizontal([
+            Constraint::Length(left_pane_width(area.width)),
+            Constraint::Min(10),
+        ])
+        .areas(area);
+        (left, right)
+    };
     let max_scenario = (right.height * 40 / 100).max(3);
     // Every row needs a slot: two borders, the in-pane action strip, and one
     // row per scenario. Undercounting hides the last scenario behind the strip.
@@ -1475,17 +1506,23 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
     let scenario_rows = explore_scenario_count(app);
+    if app.explore_features_collapsed && app.explore_focus == ColumnFocus::Feature {
+        app.explore_focus = ColumnFocus::Scenario;
+    }
     let cols = explore_panes_with_details(
         area,
         app.explore_focus.index(),
         scenario_rows,
         app.explore_details_collapsed,
+        app.explore_features_collapsed,
     );
     if !app.explore_details_collapsed {
         app.ensure_detail_shots();
     }
 
-    render_explore_features(frame, app, cols[0]);
+    if cols[0].width > 0 && cols[0].height > 0 {
+        render_explore_features(frame, app, cols[0]);
+    }
     render_explore_scenarios(frame, app, cols[1]);
     render_explore_steps(frame, app, cols[2]);
     if app.explore_details_collapsed {
@@ -7961,6 +7998,11 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
+    if app.authoring_ui.tree_collapsed
+        && app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Tree
+    {
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+    }
     let layout = compact_panes(
         area,
         match app.authoring_ui.focus {
@@ -7968,6 +8010,7 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             crate::authoring_tab::RequirementsFocus::Editor => 1,
             crate::authoring_tab::RequirementsFocus::LinkedTestPoints => 2,
         },
+        app.authoring_ui.tree_collapsed,
     );
 
     let linked_focused =
@@ -7981,7 +8024,9 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let regions = &mut app.clickable_regions;
         let row_spans = &mut app.req_tree_row_spans;
         let tree_focused = ui.focus == crate::authoring_tab::RequirementsFocus::Tree;
-        render_requirements_tree(frame, ui, regions, row_spans, layout[0], tree_focused);
+        if layout[0].width > 0 && layout[0].height > 0 {
+            render_requirements_tree(frame, ui, regions, row_spans, layout[0], tree_focused);
+        }
 
         if layout.len() == 2 {
             render_requirements_editor(frame, ui, regions, Some(images), layout[1], true);
@@ -10750,15 +10795,19 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
-    let show_fe = !app.test_points_ui.fe_collapsed && area.width >= 90;
+    let fe_width = if app.test_points_ui.fe_collapsed {
+        None
+    } else {
+        test_points_fe_width(area.width)
+    };
+    let show_fe = fe_width.is_some();
     app.test_points_ui.fe_visible = show_fe;
     if !show_fe && app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::FeList {
         app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
     }
     let focus = app.test_points_ui.focus;
 
-    let (fe_rect, canvas_rect, inspector_rect) = if show_fe {
-        let fe_width = (area.width / 5).clamp(20, 28);
+    let (fe_rect, canvas_rect, inspector_rect) = if let Some(fe_width) = fe_width {
         let inspector_width = (area.width * 28 / 100).max(24);
         let [fe, canvas, inspector] = Layout::horizontal([
             Constraint::Length(fe_width),
@@ -11907,7 +11956,7 @@ mod truncate_tests {
         assert_eq!(details.height, 18);
 
         let [left, _, collapsed_steps, collapsed_details] =
-            explore_panes_with_details(area, 0, 1, true);
+            explore_panes_with_details(area, 0, 1, true, false);
         assert_eq!(collapsed_details, ratatui::layout::Rect::default());
         assert_eq!(collapsed_steps.x, left.right());
         assert_eq!(collapsed_steps.right(), area.right());
@@ -15100,7 +15149,10 @@ Feature: Checkout
 
 #[cfg(test)]
 mod left_pane_width_tests {
-    use super::{ai_sidebar_width, explore_panes, left_pane_width};
+    use super::{
+        ai_sidebar_width, explore_panes, explore_panes_with_details, left_pane_width,
+        test_points_fe_width,
+    };
 
     #[test]
     fn test_left_pane_follows_shared_band() {
@@ -15129,6 +15181,28 @@ mod left_pane_width_tests {
             left.width,
             ai_sidebar_width(area.width).expect("AI sidebar fits")
         );
+    }
+
+    #[test]
+    fn test_test_points_fe_follows_shared_band() {
+        assert_eq!(test_points_fe_width(93), None);
+        assert_eq!(test_points_fe_width(94), Some(42));
+        assert_eq!(test_points_fe_width(140), Some(42));
+        assert_eq!(test_points_fe_width(200), Some(60));
+        assert_eq!(
+            test_points_fe_width(140),
+            ai_sidebar_width(140),
+            "Test Points FE matches the Explore/AI left band"
+        );
+    }
+
+    #[test]
+    fn test_explore_collapsed_features_give_the_row_to_content() {
+        let area = ratatui::layout::Rect::new(0, 0, 140, 30);
+        let [left, scenario, _, _] = explore_panes_with_details(area, 1, 1, false, true);
+        assert_eq!(left, ratatui::layout::Rect::default());
+        assert_eq!(scenario.x, area.x);
+        assert_eq!(scenario.width, area.width);
     }
 }
 
@@ -15643,10 +15717,18 @@ mod test_points_fe_sidebar_tests {
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
 
         assert!(app.test_points_ui.fe_visible);
-        assert!(
-            app.clickable_regions
-                .iter()
-                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 2, .. }))
+        let fe_width = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsPane { pane: 2, rect } => Some(rect.width),
+                _ => None,
+            })
+            .expect("FE pane is on screen");
+        assert_eq!(
+            fe_width,
+            super::left_pane_width(140),
+            "FE sidebar uses the shared Explore/AI left band"
         );
         assert!(
             app.clickable_regions.iter().any(|region| matches!(

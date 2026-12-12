@@ -500,8 +500,10 @@ pub enum Action {
     AiPageUp,
     /// Scroll a full viewport down (PageDown).
     AiPageDown,
-    /// Collapse or expand the AI tab conversation sidebar (b).
+    /// Collapse or expand the AI tab conversation sidebar (Ctrl+G / Chats chip).
     AiToggleSidebar,
+    /// Collapse or expand the left pane of the active main tab (`Ctrl+G`).
+    ToggleLeftPane,
     /// Insert pasted text into the AI input buffer in one shot.
     AiPaste(String),
     /// Insert a literal newline into the AI input (Shift+Enter).
@@ -796,6 +798,20 @@ impl Action {
             );
         }
         action
+    }
+
+    fn is_ctrl_g(event: KeyEvent) -> bool {
+        matches!(
+            (event.code, event.modifiers),
+            (KeyCode::Char('g'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{7}'), _)
+        )
+    }
+
+    fn given_keyword_owns_ctrl_g(context: &KeyContext) -> bool {
+        context.step_input_active
+            || (context.active_tab == MainTab::Explore && context.explore_edit_mode)
+            || (context.active_tab == MainTab::MindMap
+                && context.view_stage == ViewStage::EditorAndPanel)
     }
 
     fn from_key_event_exact(event: KeyEvent, context: KeyContext) -> Option<Self> {
@@ -1459,6 +1475,11 @@ impl Action {
         if matches!(event.code, KeyCode::Char('w' | 'W')) && event.modifiers == KeyModifiers::ALT {
             return Some(Self::WorkspacePanelOpen);
         }
+        // Ctrl+G collapses the left pane on every main tab. The Gherkin
+        // editor keeps the chord as Set Given.
+        if Self::is_ctrl_g(event) && !Self::given_keyword_owns_ctrl_g(&context) {
+            return Some(Self::ToggleLeftPane);
+        }
         if !text_input {
             // A blurred chat owns j/k/g/G for transcript scrolling; global
             // first/last navigation would otherwise steal the vim keys.
@@ -1565,10 +1586,6 @@ impl Action {
                 (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::AiSidebarToggleSettled),
                 (KeyCode::Char('u'), KeyModifiers::CONTROL) => Some(Self::AiHalfPageUp),
                 (KeyCode::Char('d'), KeyModifiers::CONTROL) => Some(Self::AiHalfPageDown),
-                // Raw-mode terminals deliver Ctrl+G as BEL with no modifiers.
-                (KeyCode::Char('g'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{7}'), _) => {
-                    Some(Self::AiToggleSidebar)
-                }
                 (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
@@ -1617,11 +1634,6 @@ impl Action {
                     Some(Self::AiScrollTop)
                 }
                 (KeyCode::Char('g'), KeyModifiers::NONE) => Some(Self::PendingChar('g')),
-                (KeyCode::Char('g'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{7}'), _)
-                    if context.active_tab == MainTab::Ai =>
-                {
-                    Some(Self::AiToggleSidebar)
-                }
                 (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE)
                     if context.ai_composer_button_focused =>
                 {
@@ -2400,13 +2412,6 @@ impl Action {
                 {
                     Some(Self::CopySelection)
                 }
-                // Ctrl+G toggles the conversation sidebar without leaving the
-                // composer; it is a control chord, not typable text.
-                (KeyCode::Char('g'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{7}'), _)
-                    if context.active_tab == MainTab::Ai =>
-                {
-                    Some(Self::AiToggleSidebar)
-                }
                 (KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(Self::AiHistorySearchOpen),
                 (KeyCode::Char('o'), KeyModifiers::CONTROL) => Some(Self::AiComposerEditorOpen),
                 (KeyCode::Char(ch), modifiers)
@@ -2854,12 +2859,12 @@ mod tests {
             }
         }
 
-        // The sidebar only exists on the AI tab, and Ctrl+G is its toggle in
-        // every AI tab mode. A bare `b` stays available to the surface.
+        // Ctrl+G toggles the left pane on every main tab, including while
+        // typing in the AI composer. A bare `b` stays available to the surface.
         let ai = chat_context(MainTab::Ai, MindMapFocus::Main, false);
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL), ai),
-            Some(Action::AiToggleSidebar)
+            Some(Action::ToggleLeftPane)
         );
         // Raw-mode input can surface Ctrl+G as BEL.
         assert_eq!(
@@ -2867,7 +2872,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('\u{7}'), KeyModifiers::NONE),
                 ai
             ),
-            Some(Action::AiToggleSidebar)
+            Some(Action::ToggleLeftPane)
         );
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), ai),
@@ -2879,7 +2884,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
                 mindmap
             ),
-            None
+            Some(Action::ToggleLeftPane)
         );
 
         // Typing keeps `b` literal, while Ctrl+G still toggles the sidebar.
@@ -2893,7 +2898,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
                 input
             ),
-            Some(Action::AiToggleSidebar)
+            Some(Action::ToggleLeftPane)
         );
     }
 
@@ -2938,7 +2943,7 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
                 context
             ),
-            Some(Action::AiToggleSidebar)
+            Some(Action::ToggleLeftPane)
         );
     }
 
@@ -4898,6 +4903,48 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_g_toggles_left_pane_on_every_main_tab() {
+        let base = requirements_tree_context();
+        for active_tab in [
+            MainTab::Requirements,
+            MainTab::TestPoints,
+            MainTab::Ai,
+            MainTab::Explore,
+            MainTab::MindMap,
+        ] {
+            let context = KeyContext {
+                active_tab,
+                mindmap_ai_panel_visible: active_tab == MainTab::MindMap,
+                ..base
+            };
+            for event in [
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('\u{7}'), KeyModifiers::NONE),
+            ] {
+                assert_eq!(
+                    Action::from_key_event(event, context),
+                    Some(Action::ToggleLeftPane),
+                    "{active_tab:?} {event:?}"
+                );
+            }
+        }
+
+        let gherkin = KeyContext {
+            active_tab: MainTab::Explore,
+            explore_edit_mode: true,
+            ..base
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+                gherkin
+            ),
+            Some(Action::SwitchKeyword("Given")),
+            "Explore source editor keeps Ctrl+G as Set Given"
+        );
+    }
+
+    #[test]
     fn requirements_overlay_intercepts_confirm_and_insert() {
         let mut context = requirements_tree_context();
         context.requirements_overlay_active = true;
@@ -5292,6 +5339,11 @@ mod tests {
             tree_key(KeyCode::Char('b'), KeyModifiers::NONE),
             Some(Action::TpToggleFeSidebar),
             "the sidebar toggle works from any Test Points pane"
+        );
+        assert_eq!(
+            tree_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            Some(Action::ToggleLeftPane),
+            "Ctrl+G also collapses the FE sidebar"
         );
     }
 

@@ -2406,10 +2406,14 @@ pub struct App {
     pub explore_details_expanded: HashSet<String>,
     /// Whether the Explore Run Details pane is collapsed.
     pub explore_details_collapsed: bool,
+    /// Whether the Explore Features column is hidden (`Ctrl+G`).
+    pub explore_features_collapsed: bool,
     pub explore_run_summary: Option<RunSummary>,
     // ── MindMap AI panel state ────────────────────────────────────────
     pub mindmap_focus: MindMapFocus,
     pub mindmap_ai_panel_visible: bool,
+    /// Whether the MindMap tree is hidden so the right panel can use the full row.
+    pub mindmap_tree_collapsed: bool,
     // ── Scenario location dropdown state ─────────────
     pub scenario_dropdown_open: bool,
     pub scenario_dropdown_selection: usize,
@@ -3481,6 +3485,8 @@ impl App {
         self.last_failed_explore_key = None;
         self.reset_mention_popup();
         self.explore_details_collapsed = false;
+        self.explore_features_collapsed = false;
+        self.mindmap_tree_collapsed = false;
         self.explore_run_summary = None;
         self.explore_state = None;
         self.generation_stage = teshi_agent::pipeline::GenerationStage::Idle;
@@ -5279,9 +5285,11 @@ impl App {
             explore_details_reveal: false,
             explore_details_expanded: HashSet::new(),
             explore_details_collapsed: false,
+            explore_features_collapsed: false,
             explore_run_summary: None,
             mindmap_focus: MindMapFocus::Main,
             mindmap_ai_panel_visible: true,
+            mindmap_tree_collapsed: false,
             scenario_dropdown_open: false,
             scenario_dropdown_selection: 0,
             agents: vec![AgentThread::new(0, "Agent 1")],
@@ -5628,9 +5636,11 @@ impl App {
             explore_details_reveal: false,
             explore_details_expanded: HashSet::new(),
             explore_details_collapsed: false,
+            explore_features_collapsed: false,
             explore_run_summary: None,
             mindmap_focus: MindMapFocus::Main,
             mindmap_ai_panel_visible: true,
+            mindmap_tree_collapsed: false,
             scenario_dropdown_open: false,
             scenario_dropdown_selection: 0,
             quit_pending_confirm: false,
@@ -5911,9 +5921,11 @@ impl App {
             explore_details_reveal: false,
             explore_details_expanded: HashSet::new(),
             explore_details_collapsed: false,
+            explore_features_collapsed: false,
             explore_run_summary: None,
             mindmap_focus: MindMapFocus::Main,
             mindmap_ai_panel_visible: true,
+            mindmap_tree_collapsed: false,
             scenario_dropdown_open: false,
             scenario_dropdown_selection: 0,
             quit_pending_confirm: false,
@@ -8500,7 +8512,10 @@ impl App {
             sidebar_collapsed: self.ai_sidebar_collapsed,
             settled_expanded: self.ai_sidebar_settled_expanded,
             explore_details_collapsed: self.explore_details_collapsed,
+            explore_features_collapsed: self.explore_features_collapsed,
+            requirements_tree_collapsed: self.authoring_ui.tree_collapsed,
             test_points_fe_collapsed: self.test_points_ui.fe_collapsed,
+            mindmap_tree_collapsed: self.mindmap_tree_collapsed,
         }
     }
 
@@ -8514,7 +8529,10 @@ impl App {
         self.ai_sidebar_collapsed.hash(&mut hasher);
         self.ai_sidebar_settled_expanded.hash(&mut hasher);
         self.explore_details_collapsed.hash(&mut hasher);
+        self.explore_features_collapsed.hash(&mut hasher);
+        self.authoring_ui.tree_collapsed.hash(&mut hasher);
         self.test_points_ui.fe_collapsed.hash(&mut hasher);
+        self.mindmap_tree_collapsed.hash(&mut hasher);
         self.ai_sidebar_collapsed_groups.len().hash(&mut hasher);
         // Order-independent hash over collapsed group keys.
         let mut group_xor = 0u64;
@@ -8588,8 +8606,8 @@ impl App {
         self.last_sidebar_save = Some(Instant::now());
     }
 
-    /// Restore only per-project/workspace UI collapse flags (Explore, Test Points)
-    /// without replacing the globally shared conversation list.
+    /// Restore only per-project/workspace UI collapse flags without replacing
+    /// the globally shared conversation list.
     fn restore_project_ui_flags(&mut self) {
         if !self.persist_sidebar_state {
             return;
@@ -8598,7 +8616,10 @@ impl App {
             crate::session::SidebarWorkspaceState::load_for_project(&self.project.root_dir)
         {
             self.explore_details_collapsed = state.explore_details_collapsed;
+            self.explore_features_collapsed = state.explore_features_collapsed;
+            self.authoring_ui.tree_collapsed = state.requirements_tree_collapsed;
             self.test_points_ui.fe_collapsed = state.test_points_fe_collapsed;
+            self.mindmap_tree_collapsed = state.mindmap_tree_collapsed;
         }
     }
 
@@ -8622,7 +8643,10 @@ impl App {
         }
         if let Some(ref state) = project_ui_opt {
             self.explore_details_collapsed = state.explore_details_collapsed;
+            self.explore_features_collapsed = state.explore_features_collapsed;
+            self.authoring_ui.tree_collapsed = state.requirements_tree_collapsed;
             self.test_points_ui.fe_collapsed = state.test_points_fe_collapsed;
+            self.mindmap_tree_collapsed = state.mindmap_tree_collapsed;
         }
         if let Some(ref global) = global_opt {
             self.ai_sidebar_collapsed = global.sidebar_collapsed;
@@ -14397,6 +14421,88 @@ impl App {
         }
     }
 
+    fn toggle_active_left_pane(&mut self) {
+        match self.active_tab {
+            MainTab::Ai => self.toggle_ai_sidebar(),
+            MainTab::TestPoints => self.toggle_test_points_fe_sidebar(),
+            MainTab::Requirements => self.toggle_requirements_tree(),
+            MainTab::Explore => self.toggle_explore_features(),
+            MainTab::MindMap => self.toggle_mindmap_tree(),
+        }
+    }
+
+    fn toggle_ai_sidebar(&mut self) {
+        self.ai_sidebar_collapsed = !self.ai_sidebar_collapsed;
+        if self.ai_sidebar_collapsed {
+            self.ai_sidebar_focused = false;
+            self.ai_sidebar_searching = false;
+        }
+        self.save_sidebar_workspace(true);
+        self.status = if self.ai_sidebar_collapsed {
+            crate::i18n::t("status.chat_sidebar_hidden").to_string()
+        } else {
+            crate::i18n::t("status.chat_sidebar_shown").to_string()
+        };
+        self.quit_pending_confirm = false;
+    }
+
+    fn toggle_test_points_fe_sidebar(&mut self) {
+        if self.active_tab != MainTab::TestPoints {
+            return;
+        }
+        self.test_points_ui.toggle_fe_sidebar();
+        self.save_sidebar_workspace(true);
+        self.set_left_pane_status(self.test_points_ui.fe_collapsed);
+        self.quit_pending_confirm = false;
+    }
+
+    fn toggle_requirements_tree(&mut self) {
+        self.authoring_ui.toggle_tree_pane();
+        self.save_sidebar_workspace(true);
+        self.set_left_pane_status(self.authoring_ui.tree_collapsed);
+        self.quit_pending_confirm = false;
+    }
+
+    fn toggle_explore_features(&mut self) {
+        if self.explore_edit_mode {
+            return;
+        }
+        self.explore_features_collapsed = !self.explore_features_collapsed;
+        if self.explore_features_collapsed && self.explore_focus == ColumnFocus::Feature {
+            self.explore_focus = ColumnFocus::Scenario;
+        }
+        self.save_sidebar_workspace(true);
+        self.set_left_pane_status(self.explore_features_collapsed);
+        self.quit_pending_confirm = false;
+    }
+
+    fn toggle_mindmap_tree(&mut self) {
+        if self.mindmap_tree_collapsed {
+            self.mindmap_tree_collapsed = false;
+        } else {
+            self.mindmap_tree_collapsed = true;
+            if !self.mindmap_ai_panel_visible {
+                self.mindmap_ai_panel_visible = true;
+            }
+            if self.mindmap_focus == MindMapFocus::Main {
+                self.mindmap_focus = MindMapFocus::AiPanel;
+                self.ai_input_focused = false;
+            }
+        }
+        self.save_sidebar_workspace(true);
+        self.set_left_pane_status(self.mindmap_tree_collapsed);
+        self.quit_pending_confirm = false;
+    }
+
+    fn set_left_pane_status(&mut self, collapsed: bool) {
+        self.status = crate::i18n::t(if collapsed {
+            "status.left_pane_hidden"
+        } else {
+            "status.left_pane_shown"
+        })
+        .to_string();
+    }
+
     fn explore_focus_next(&mut self) {
         if self.explore_focus == ColumnFocus::Details {
             // Focus stays in the pane; Tab now walks its inner families.
@@ -14429,6 +14535,7 @@ impl App {
         }
         self.explore_focus = match self.explore_focus {
             ColumnFocus::Feature => ColumnFocus::Feature,
+            ColumnFocus::Scenario if self.explore_features_collapsed => ColumnFocus::Scenario,
             ColumnFocus::Scenario => ColumnFocus::Feature,
             ColumnFocus::Step => ColumnFocus::Scenario,
             ColumnFocus::Details => ColumnFocus::Step,
@@ -16041,6 +16148,9 @@ impl App {
                 self.mindmap_ai_panel_visible = !self.mindmap_ai_panel_visible;
                 if !self.mindmap_ai_panel_visible {
                     self.mindmap_focus = MindMapFocus::Main;
+                    // Hiding the right panel would leave an empty tab if the
+                    // tree is also collapsed, so restore the primary tree.
+                    self.mindmap_tree_collapsed = false;
                 }
                 self.quit_pending_confirm = false;
             }
@@ -17678,11 +17788,7 @@ impl App {
                 }
             }
             Action::TpToggleFeSidebar => {
-                if self.active_tab == MainTab::TestPoints {
-                    self.test_points_ui.toggle_fe_sidebar();
-                    self.save_sidebar_workspace(true);
-                    self.quit_pending_confirm = false;
-                }
+                self.toggle_test_points_fe_sidebar();
             }
             Action::DeleteConfirm | Action::DeleteCancel => {}
             Action::TpApprove | Action::TpReject | Action::TpBatchApprove => {}
@@ -18361,19 +18467,11 @@ impl App {
             Action::AiHalfPageDown => self.scroll_chat_half_page(false),
             Action::AiPageUp => self.scroll_chat_page(true),
             Action::AiPageDown => self.scroll_chat_page(false),
+            Action::ToggleLeftPane => {
+                self.toggle_active_left_pane();
+            }
             Action::AiToggleSidebar => {
-                self.ai_sidebar_collapsed = !self.ai_sidebar_collapsed;
-                if self.ai_sidebar_collapsed {
-                    self.ai_sidebar_focused = false;
-                    self.ai_sidebar_searching = false;
-                }
-                self.save_sidebar_workspace(true);
-                self.status = if self.ai_sidebar_collapsed {
-                    crate::i18n::t("status.chat_sidebar_hidden").to_string()
-                } else {
-                    crate::i18n::t("status.chat_sidebar_shown").to_string()
-                };
-                self.quit_pending_confirm = false;
+                self.toggle_ai_sidebar();
             }
             Action::AiSlashPrev => {
                 self.slash_suggestion_selection = self.slash_suggestion_selection.saturating_sub(1);
@@ -19455,7 +19553,7 @@ impl App {
                     self.explore_focus_prev();
                 }
             }
-            MainTab::MindMap if self.mindmap_ai_panel_visible => {
+            MainTab::MindMap if self.mindmap_ai_panel_visible && !self.mindmap_tree_collapsed => {
                 if next && self.mindmap_focus == MindMapFocus::Main {
                     self.mindmap_focus = MindMapFocus::AiPanel;
                     self.ai_input_focused = false;
@@ -37632,6 +37730,56 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_g_collapses_left_panes_and_persists_per_project() {
+        crate::session::with_temp_session_dir(|_| {
+            let project_dir = tempfile::tempdir().unwrap();
+            let mut app = App::from_args().expect("app init");
+            app.project.root_dir = project_dir.path().to_path_buf();
+            app.persist_sidebar_state = true;
+
+            app.active_tab = MainTab::Requirements;
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(app.authoring_ui.tree_collapsed);
+            assert_eq!(
+                app.authoring_ui.focus,
+                crate::authoring_tab::RequirementsFocus::Editor
+            );
+
+            app.active_tab = MainTab::Explore;
+            app.explore_focus = ColumnFocus::Feature;
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(app.explore_features_collapsed);
+            assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+            app.handle_action(Action::ExploreLeft).unwrap();
+            assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+
+            app.active_tab = MainTab::TestPoints;
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(app.test_points_ui.fe_collapsed);
+
+            app.active_tab = MainTab::MindMap;
+            app.mindmap_ai_panel_visible = false;
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(app.mindmap_tree_collapsed);
+            assert!(app.mindmap_ai_panel_visible);
+
+            app.active_tab = MainTab::Ai;
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(app.ai_sidebar_collapsed);
+
+            let mut reopened = App::from_args().expect("reopened app init");
+            reopened.project.root_dir = project_dir.path().to_path_buf();
+            reopened.persist_sidebar_state = true;
+            reopened.restore_sidebar_workspace();
+            assert!(reopened.authoring_ui.tree_collapsed);
+            assert!(reopened.explore_features_collapsed);
+            assert!(reopened.test_points_ui.fe_collapsed);
+            assert!(reopened.mindmap_tree_collapsed);
+            assert!(reopened.ai_sidebar_collapsed);
+        });
+    }
+
+    #[test]
     fn deleted_feature_rows_participate_in_explore_keyboard_navigation() {
         let mut app = App::from_args().expect("app init should work");
         let current_path = PathBuf::from("current.feature");
@@ -38074,9 +38222,11 @@ mod tests {
             explore_details_reveal: false,
             explore_details_expanded: HashSet::new(),
             explore_details_collapsed: false,
+            explore_features_collapsed: false,
             explore_run_summary: None,
             mindmap_focus: MindMapFocus::Main,
             mindmap_ai_panel_visible: true,
+            mindmap_tree_collapsed: false,
             scenario_dropdown_open: false,
             scenario_dropdown_selection: 0,
             agents: vec![AgentThread::new(0, "Agent 1")],
@@ -38360,9 +38510,11 @@ Feature: B
             explore_details_reveal: false,
             explore_details_expanded: HashSet::new(),
             explore_details_collapsed: false,
+            explore_features_collapsed: false,
             explore_run_summary: None,
             mindmap_focus: MindMapFocus::Main,
             mindmap_ai_panel_visible: true,
+            mindmap_tree_collapsed: false,
             scenario_dropdown_open: false,
             scenario_dropdown_selection: 0,
             agents: vec![AgentThread::new(0, "Agent 1")],
