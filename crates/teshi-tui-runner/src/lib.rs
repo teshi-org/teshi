@@ -68,6 +68,11 @@ pub struct Frame {
 impl Terminal {
     /// Launches an application in a real pseudo-terminal.
     ///
+    /// Teshi launches default `TESHI_NO_CHAT_TITLES=1` and `TESHI_STANDALONE=1`
+    /// unless the caller already set those keys. Isolated fixtures count turns
+    /// and assert on `Agent N` labels; the user-level daemon would rename
+    /// sessions and park runtimes outside the PTY.
+    ///
     /// # Errors
     /// Returns an error for invalid dimensions, an empty program, or PTY/spawn failure.
     pub fn launch(config: Launch) -> Result<Self> {
@@ -107,6 +112,13 @@ impl Terminal {
             .any(|(key, _)| key == "TESHI_NO_CHAT_TITLES")
         {
             environment.push(("TESHI_NO_CHAT_TITLES".into(), "1".into()));
+        }
+        // Isolated PTY tests own the in-process ACP/Native runtime. The
+        // user-level agent daemon would mint `Session s-…` titles and park
+        // turns outside the fixture, so the harness stays standalone unless a
+        // test opts in with TESHI_STANDALONE=0.
+        if !environment.iter().any(|(key, _)| key == "TESHI_STANDALONE") {
+            environment.push(("TESHI_STANDALONE".into(), "1".into()));
         }
         let mut terminal = Self {
             session: Session::new("teshi-tui"),
