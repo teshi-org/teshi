@@ -189,6 +189,10 @@ impl Fixture {
     }
 
     /// Clicks `label` on the lowest screen row that carries it.
+    ///
+    /// The label must be unique enough that a lower pane cannot steal the click.
+    /// A linked-mindmap branch titled `Pointer` contains the substring ` Point`,
+    /// so create-point uses the full `Point [n]` chip text instead.
     fn click_control(&self, terminal: &Terminal, label: &str, stage: &str) {
         self.capture(terminal, &format!("{stage}-before"));
         let screen = terminal.screen().unwrap();
@@ -491,9 +495,9 @@ fn create_point(narrow: bool) {
     fixture.edit_alpha_source(&terminal);
     terminal.drag_text("alpha first", 1500).unwrap();
     fixture.capture(&terminal, "source-selection");
-    // Point lives on the editor pane action strip; the tab bar's "Points" tab
-    // shares the prefix, so target the lowest row that carries the chip.
-    fixture.click_control(&terminal, " Point", "create-point");
+    // Point lives on the editor pane action strip. Match the full chip so a
+    // linked-mindmap branch named Pointer cannot steal the lowest-row click.
+    fixture.click_control(&terminal, "Point [n]", "create-point");
     wait_until(|| fixture.points().test_points.len() == 3);
     let points = fixture.points();
     let created = points.test_points.last().unwrap();
@@ -555,11 +559,23 @@ fn dirty_modal(narrow: bool, save: bool) {
     fixture.finish(terminal);
 }
 
-fn selected_linked(screen: &str, title: &str) -> bool {
-    screen.lines().any(|line| {
-        line.rsplit('│')
-            .nth(1)
-            .is_some_and(|pane| pane.contains(title) && pane.contains('›'))
+/// Linked mindmap selection is a bold title plus selected fill, not the old `›` list marker.
+fn selected_linked(terminal: &Terminal, title: &str) -> bool {
+    let path = std::env::temp_dir().join(format!(
+        "teshi-req-linked-{}-{}.svg",
+        std::process::id(),
+        title.replace(' ', "-")
+    ));
+    terminal.screenshot(&path).unwrap();
+    let svg = fs::read_to_string(&path).unwrap();
+    svg.split("<text ").any(|part| {
+        part.split_once('>').is_some_and(|(attributes, content)| {
+            attributes.contains("font-weight=\"bold\"")
+                && content
+                    .split("</text>")
+                    .next()
+                    .is_some_and(|text| text.contains(title))
+        })
     })
 }
 
@@ -688,29 +704,17 @@ fn linked_point_pointer_selection_matches_keyboard_after_resize() {
     }
     fixture.capture(&terminal, "linked-keyboard-baseline");
     assert!(
-        selected_linked(&terminal.screen().unwrap(), "Linked point 1"),
-        "keyboard-selected linked row must be visibly highlighted before testing pointer parity"
+        selected_linked(&terminal, "Linked point 1"),
+        "keyboard-selected linked node must be visibly highlighted before testing pointer parity"
     );
     fixture.click(&terminal, "Linked point 2", "linked-second");
     fixture.capture(&terminal, "linked-second-selected");
-    assert!(selected_linked(
-        &terminal.screen().unwrap(),
-        "Linked point 2"
-    ));
-    assert!(!selected_linked(
-        &terminal.screen().unwrap(),
-        "Linked point 1"
-    ));
+    assert!(selected_linked(&terminal, "Linked point 2"));
+    assert!(!selected_linked(&terminal, "Linked point 1"));
     terminal.key("k").unwrap();
     fixture.capture(&terminal, "linked-keyboard-first");
-    assert!(selected_linked(
-        &terminal.screen().unwrap(),
-        "Linked point 1"
-    ));
-    assert!(!selected_linked(
-        &terminal.screen().unwrap(),
-        "Linked point 2"
-    ));
+    assert!(selected_linked(&terminal, "Linked point 1"));
+    assert!(!selected_linked(&terminal, "Linked point 2"));
     terminal.resize(55, 16).unwrap();
     // The narrow layout drops the wide detail pane, keeps the focused pane
     // full-width, and shortens the tab labels. Wait for that layout instead of
@@ -728,10 +732,7 @@ fn linked_point_pointer_selection_matches_keyboard_after_resize() {
     terminal.expect_text("Linked point 2", true, 5000).unwrap();
     fixture.click(&terminal, "Linked point 2", "linked-after-resize");
     fixture.capture(&terminal, "linked-restored-selection");
-    assert!(selected_linked(
-        &terminal.screen().unwrap(),
-        "Linked point 2"
-    ));
+    assert!(selected_linked(&terminal, "Linked point 2"));
     assert_eq!(fixture.points().test_points.len(), 2);
     fixture.finish(terminal);
 }

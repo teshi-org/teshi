@@ -22311,6 +22311,15 @@ impl App {
                 {
                     self.exit_requirements_linked_edit()?;
                 }
+                // Requirements returns before the generic click dispatcher, so
+                // linked-mindmap node hits must be applied here after pane focus.
+                if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+                    && pane == 2
+                    && let Some(region) = self.hit_test(&pos).cloned()
+                    && matches!(region, ClickableRegion::TestPointCanvasNode { .. })
+                {
+                    return self.handle_region_click(&region, &pos);
+                }
                 return Ok(());
             }
         }
@@ -37094,6 +37103,325 @@ mod tests {
             .map(|a| a.test_points.test_points.len())
             .unwrap_or(0);
         assert_eq!(count, 1);
+    }
+
+    /// Wide Requirements layouts show the linked mindmap beside the editor. A
+    /// branch titled Pointer must not steal the Point chip click.
+    #[test]
+    fn test_requirements_point_chip_click_creates_point_with_linked_mindmap_visible() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        for (number, title) in [(1, "Linked point 1"), (2, "Linked point 2")] {
+            points.test_points.push(teshi_core::authoring::TestPoint {
+                id: format!("tp-{number}"),
+                title: title.into(),
+                objective: title.into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Pointer".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: vec![
+                    teshi_core::authoring::create_requirement_link(
+                        app.authoring_ui
+                            .artifacts
+                            .as_ref()
+                            .and_then(|artifacts| artifacts.index.store_id.clone())
+                            .expect("requirement store is initialized"),
+                        &doc_id,
+                        app.authoring_ui
+                            .current_document_meta()
+                            .expect("selected document")
+                            .revision
+                            .as_str(),
+                        &body,
+                        teshi_core::authoring::TextRange::new(
+                            start as u32,
+                            (start + quote.len()) as u32,
+                        ),
+                    )
+                    .expect("link the seeded point"),
+                ],
+                scenario_refs: Vec::new(),
+            });
+        }
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.enter_edit_view();
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+        app.authoring_ui.selection_anchor = Some((0, 0));
+        app.authoring_ui.selection_end = Some((0, 3));
+        app.active_tab = MainTab::Requirements;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui
+                .placed_nodes
+                .iter()
+                .any(|node| node.label == "Pointer"),
+            "the wide layout must paint the Pointer branch that used to steal Point clicks"
+        );
+        let point_button = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: Action::ReqNewTestPoint,
+                    modal: false,
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("Point chip is clickable on the editor action strip");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            point_button.x + point_button.width / 2,
+            point_button.y,
+            KeyModifiers::NONE,
+        )
+        .expect("Point chip click should create a test point");
+        let saved = teshi_engine::load_authoring_artifacts(project.path(), store.path())
+            .unwrap()
+            .artifacts
+            .unwrap()
+            .test_points;
+        assert_eq!(saved.test_points.len(), 3);
+        assert_eq!(
+            app.authoring_ui.focus,
+            crate::authoring_tab::RequirementsFocus::Editor,
+            "clicking Point must not focus the linked mindmap"
+        );
+    }
+
+    #[test]
+    fn test_requirements_linked_mindmap_selected_leaf_title_is_bold() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let store_id = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.index.store_id.clone())
+            .expect("requirement store is initialized");
+        let revision = app
+            .authoring_ui
+            .current_document_meta()
+            .expect("selected document")
+            .revision
+            .as_str()
+            .to_string();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        for (number, title) in [(1, "Linked point 1"), (2, "Linked point 2")] {
+            points.test_points.push(teshi_core::authoring::TestPoint {
+                id: format!("tp-{number}"),
+                title: title.into(),
+                objective: title.into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Pointer".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: vec![
+                    teshi_core::authoring::create_requirement_link(
+                        store_id.clone(),
+                        &doc_id,
+                        &revision,
+                        &body,
+                        teshi_core::authoring::TextRange::new(
+                            start as u32,
+                            (start + quote.len()) as u32,
+                        ),
+                    )
+                    .expect("link the seeded point"),
+                ],
+                scenario_refs: Vec::new(),
+            });
+        }
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+        app.active_tab = MainTab::Requirements;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let selected = app
+            .linked_test_points_ui
+            .selected_node()
+            .map(|node| node.label.clone())
+            .expect("linked mindmap selects a node");
+        assert!(
+            title_is_bold(&terminal, &selected),
+            "selected linked node {selected:?} must render a bold title"
+        );
+        let other = if selected == "Linked point 1" {
+            "Linked point 2"
+        } else {
+            "Linked point 1"
+        };
+        assert!(
+            !title_is_bold(&terminal, other),
+            "unselected linked node {other:?} must not use the selected bold title"
+        );
+
+        let target = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, node_id }
+                    if app
+                        .linked_test_points_ui
+                        .placed_nodes
+                        .iter()
+                        .any(|node| node.id == *node_id && node.label == other) =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("unselected linked node is clickable");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            target.x + target.width / 2,
+            target.y + target.height / 2,
+            KeyModifiers::NONE,
+        )
+        .expect("linked node click should succeed");
+        assert_eq!(
+            app.linked_test_points_ui
+                .selected_node()
+                .map(|node| node.label.as_str()),
+            Some(other),
+            "clicking a linked mindmap node must select it"
+        );
+    }
+
+    /// Narrow Requirements layouts keep the focused linked mindmap, but the
+    /// canvas can clip leaf titles unless the selected node is scrolled into view.
+    #[test]
+    fn test_requirements_linked_mindmap_keeps_selected_leaf_visible_after_resize() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let store_id = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.index.store_id.clone())
+            .expect("requirement store is initialized");
+        let revision = app
+            .authoring_ui
+            .current_document_meta()
+            .expect("selected document")
+            .revision
+            .as_str()
+            .to_string();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        for (number, title) in [(1, "Linked point 1"), (2, "Linked point 2")] {
+            points.test_points.push(teshi_core::authoring::TestPoint {
+                id: format!("tp-{number}"),
+                title: title.into(),
+                objective: title.into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Pointer".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: vec![
+                    teshi_core::authoring::create_requirement_link(
+                        store_id.clone(),
+                        &doc_id,
+                        &revision,
+                        &body,
+                        teshi_core::authoring::TextRange::new(
+                            start as u32,
+                            (start + quote.len()) as u32,
+                        ),
+                    )
+                    .expect("link the seeded point"),
+                ],
+                scenario_refs: Vec::new(),
+            });
+        }
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+        app.active_tab = MainTab::Requirements;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let leaf_id = app
+            .linked_test_points_ui
+            .placed_nodes
+            .iter()
+            .find(|node| node.label == "Linked point 1")
+            .map(|node| node.id.clone())
+            .expect("linked leaf is placed");
+        assert!(
+            app.linked_test_points_ui
+                .select_node_by_id(&leaf_id, app.authoring_ui.artifacts.as_ref()),
+            "linked leaf {leaf_id:?} must be selectable"
+        );
+
+        terminal.backend_mut().resize(55, 16);
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let screen: String = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("Linked point 1"),
+            "resized linked mindmap must keep the selected leaf visible:\n{screen}"
+        );
+    }
+
+    fn title_is_bold(terminal: &Terminal<TestBackend>, title: &str) -> bool {
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer.content().chunks(width).any(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            text.find(title).is_some_and(|start| {
+                let col = text[..start].chars().count();
+                row.get(col)
+                    .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::BOLD))
+            })
+        })
     }
 
     #[test]

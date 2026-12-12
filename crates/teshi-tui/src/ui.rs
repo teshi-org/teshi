@@ -9022,13 +9022,20 @@ fn render_requirements_linked_mindmap(
         let ui = &mut app.linked_test_points_ui;
         let canvas_area = content_inner;
         app.linked_test_points_canvas_rect = Some(canvas_area);
-        ui.canvas_viewport = (canvas_area.width, canvas_area.height);
+        let viewport = (canvas_area.width, canvas_area.height);
+        let viewport_changed = ui.canvas_viewport != viewport;
+        ui.canvas_viewport = viewport;
         ui.canvas_scroll_x = ui
             .canvas_scroll_x
             .min(ui.canvas_width.saturating_sub(canvas_area.width));
         ui.canvas_scroll_y = ui
             .canvas_scroll_y
             .min(ui.canvas_height.saturating_sub(canvas_area.height));
+        // A 2D map can clip the selected leaf when the pane shrinks. Follow
+        // selection only on a viewport change so manual pan is not undone.
+        if viewport_changed {
+            ui.ensure_selected_visible(viewport.0, viewport.1);
+        }
 
         let scroll_x = ui.canvas_scroll_x;
         let scroll_y = ui.canvas_scroll_y;
