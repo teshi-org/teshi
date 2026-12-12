@@ -301,6 +301,12 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
         ("5", "MindMap [5]", "Preview"),
     ] {
         terminal.resize(150, 30).unwrap();
+        // Compact AI/Explore labels are substrings of the wide titles, so wait
+        // for a wide-only marker before clicking or the press lands on the
+        // previous 55-column layout.
+        terminal
+            .expect_text("Requirements [1]", true, 10000)
+            .unwrap();
         terminal.click_text(label, 10000).unwrap();
         terminal.expect_text(body, true, 10000).unwrap();
         prefix(&terminal, "l");
@@ -314,6 +320,7 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
             "4" => "Explore [4]",
             _ => "Map [5]",
         };
+        terminal.expect_text("Req [1]", true, 10000).unwrap();
         terminal.click_text(compact_label, 10000).unwrap();
         capture(&terminal, &format!("tab-{tab}-narrow"));
         let focused_body = match tab {
