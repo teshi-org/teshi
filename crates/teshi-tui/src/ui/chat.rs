@@ -161,18 +161,21 @@ struct CachedPartial {
     projection: ChatProjection,
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct ChatLayoutContext {
+    selected_agent: usize,
+    width: usize,
+    activity_details_expanded: bool,
+    has_pixels: bool,
+    font_size: Option<(u16, u16)>,
+    root_dir: std::path::PathBuf,
+    today: Option<chrono::NaiveDate>,
+}
+
 /// Cached immutable message layouts, shared by drawing and pointer projection.
 #[derive(Default)]
 pub(crate) struct ChatLayoutCache {
-    context: (
-        usize,
-        usize,
-        bool,
-        bool,
-        Option<(u16, u16)>,
-        std::path::PathBuf,
-        Option<chrono::NaiveDate>,
-    ),
+    context: ChatLayoutContext,
     activities: std::collections::HashMap<usize, CachedActivity>,
     entries: std::collections::HashMap<usize, CachedMessageEntry>,
     partial: Option<CachedPartial>,
@@ -2107,15 +2110,15 @@ fn build_chat_projection(
     // Every finished answer keeps its green rail for good: the mark records the
     // turn that ended, so later turns must not repaint it as a quiet guide.
     let mut cache = app.chat_layout_cache.borrow_mut();
-    let context = (
-        app.selected_agent,
+    let context = ChatLayoutContext {
+        selected_agent: app.selected_agent,
         width,
-        agent.activity_details_expanded,
-        app.inline_images.has_pixels(),
-        app.inline_images.font_size(),
-        app.project.root_dir.clone(),
-        Some(today),
-    );
+        activity_details_expanded: agent.activity_details_expanded,
+        has_pixels: app.inline_images.has_pixels(),
+        font_size: app.inline_images.font_size(),
+        root_dir: app.project.root_dir.clone(),
+        today: Some(today),
+    };
     if cache.context != context {
         cache.entries.clear();
         cache.activities.clear();
@@ -7703,6 +7706,7 @@ mod tests {
     fn message_headers_show_inline_copy_button_after_timestamp_and_keep_reasoning_separate() {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].activity_details_expanded = true;
         let now_ms = chrono::Local::now().timestamp_millis();
         let expected_ts =
             format_message_timestamp(Some(now_ms), chrono::Local::now().date_naive()).unwrap();
