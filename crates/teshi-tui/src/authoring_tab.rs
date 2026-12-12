@@ -341,6 +341,8 @@ pub struct AuthoringUiState {
     pub tree_items: Vec<TreeItem<'static, String>>,
     pub tree_state: TreeState<String>,
     pub focus: RequirementsFocus,
+    /// Whether the left requirement tree is hidden (`Ctrl+G`).
+    pub tree_collapsed: bool,
     /// Input mode independent of Explore.
     pub editor_mode: RequirementsEditorMode,
     /// Last rendered pane areas for mouse navigation and text selection.
@@ -1201,6 +1203,7 @@ impl AuthoringUiState {
             tree_items: Vec::new(),
             tree_state: TreeState::default(),
             focus: RequirementsFocus::Tree,
+            tree_collapsed: false,
             editor_mode: RequirementsEditorMode::Preview,
             pane_areas: [ratatui::layout::Rect::default(); 3],
             selection_dragging: false,
@@ -2543,9 +2546,19 @@ impl AuthoringUiState {
         self.exit_insert_mode();
         self.focus = match self.focus {
             RequirementsFocus::Tree => RequirementsFocus::Tree,
+            RequirementsFocus::Editor if self.tree_collapsed => RequirementsFocus::Editor,
             RequirementsFocus::Editor => RequirementsFocus::Tree,
             RequirementsFocus::LinkedTestPoints => RequirementsFocus::Editor,
         };
+    }
+
+    /// Show or hide the left requirement tree, moving focus off it when hidden.
+    pub fn toggle_tree_pane(&mut self) {
+        self.tree_collapsed = !self.tree_collapsed;
+        if self.tree_collapsed && self.focus == RequirementsFocus::Tree {
+            self.exit_insert_mode();
+            self.focus = RequirementsFocus::Editor;
+        }
     }
 
     /// Moves focus between the editor and the linked test points stacked

@@ -347,9 +347,18 @@ pub struct SidebarWorkspaceState {
     pub settled_expanded: bool,
     #[serde(default)]
     pub explore_details_collapsed: bool,
+    /// Explore Features column collapsed for this project.
+    #[serde(default)]
+    pub explore_features_collapsed: bool,
+    /// Requirements tree collapsed for this project.
+    #[serde(default)]
+    pub requirements_tree_collapsed: bool,
     /// Test Points FE requirement sidebar collapsed for this project.
     #[serde(default)]
     pub test_points_fe_collapsed: bool,
+    /// MindMap tree collapsed for this project.
+    #[serde(default)]
+    pub mindmap_tree_collapsed: bool,
 }
 
 impl SidebarWorkspaceState {
@@ -481,7 +490,10 @@ mod tests {
                 sidebar_collapsed: false,
                 settled_expanded: true,
                 explore_details_collapsed: true,
+                explore_features_collapsed: true,
+                requirements_tree_collapsed: true,
                 test_points_fe_collapsed: true,
+                mindmap_tree_collapsed: true,
             };
             super::SidebarWorkspaceState::save_for_project(proj_a.path(), &state_a).unwrap();
 
