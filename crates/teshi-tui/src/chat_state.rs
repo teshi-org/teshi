@@ -23,8 +23,10 @@ pub(crate) struct ChatState {
     pub queue_ready: bool,
     /// Most recent visible output or tool update, used by the inline wait indicator.
     pub last_activity: Option<Instant>,
-    /// Bounded recent estimates; provider billing usage remains separate.
-    pub rate: OutputRate,
+    /// Bounded recent estimates for live reasoning output; provider billing usage remains separate.
+    pub reasoning_rate: OutputRate,
+    /// Bounded recent estimates for live reply output; provider billing usage remains separate.
+    pub reply_rate: OutputRate,
     /// Sent-prompt recall position; `None` while the live draft is shown.
     pub recall: Option<Recall>,
 }
@@ -68,37 +70,113 @@ pub(crate) fn sent_prompts(messages: &[AiChatMessage]) -> Vec<&str> {
     prompts
 }
 
+impl ChatState {
+    /// Reset both live stream rate estimators at phase or turn boundaries.
+    pub fn clear_rates(&mut self) {
+        self.reasoning_rate.clear();
+        self.reply_rate.clear();
+    }
+}
+
+/// Rolling lookback window for live token-rate estimation.
+const RATE_WINDOW: Duration = Duration::from_secs(5);
+/// Hide a stale speed while the stream is silent (e.g. during a tool call).
+const RATE_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Require a measurable span before reporting speed so initial bursts do not spike.
+const RATE_MIN_SPAN: Duration = Duration::from_secs(1);
+/// Integer quarter-token units per token (ASCII = 1 unit, non-ASCII = 4 units).
+const TOKEN_UNITS_PER_TOKEN: u64 = 4;
+
+fn count_token_units(text: &str) -> u64 {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                1
+            } else {
+                TOKEN_UNITS_PER_TOKEN
+            }
+        })
+        .sum()
+}
+
+/// Estimate token count for a text slice without provider usage metadata.
+pub(crate) fn estimate_tokens(text: &str) -> usize {
+    (count_token_units(text) / TOKEN_UNITS_PER_TOKEN) as usize
+}
+
+/// Format a token count with compact human-friendly units (`42`, `1.2k`, `1.5m`).
+pub(crate) fn format_token_count(n: usize) -> String {
+    if n >= 999_950_000 {
+        format!("{:.1}b", n as f64 / 1_000_000_000.0)
+    } else if n >= 999_950 {
+        format!("{:.1}m", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 /// A rolling estimate based on visible text, never reported as provider usage.
 #[derive(Debug, Default)]
 pub(crate) struct OutputRate {
-    samples: VecDeque<(Instant, f64)>,
+    units: u64,
+    samples: VecDeque<(Instant, u64)>,
 }
 
 impl OutputRate {
     /// Record a text delta with a bounded sample count, coalescing bursts.
     pub fn record(&mut self, text: &str, now: Instant) {
-        let tokens = text
-            .chars()
-            .map(|c| if c.is_ascii() { 0.25 } else { 1.0 })
-            .sum();
-        if let Some((time, count)) = self.samples.back_mut()
+        if text.is_empty() {
+            return;
+        }
+        self.units = self.units.saturating_add(count_token_units(text));
+        if let Some((time, cumulative)) = self.samples.back_mut()
             && now.saturating_duration_since(*time) < Duration::from_millis(100)
         {
-            *count += tokens;
+            *cumulative = self.units;
         } else {
-            self.samples.push_back((now, tokens));
+            self.samples.push_back((now, self.units));
         }
         while self
             .samples
             .front()
-            .is_some_and(|(time, _)| now.saturating_duration_since(*time) > Duration::from_secs(3))
+            .is_some_and(|(time, _)| now.saturating_duration_since(*time) > RATE_WINDOW)
         {
             self.samples.pop_front();
         }
     }
 
+    /// Cumulative estimated token count since the last [`Self::clear`].
+    pub fn tokens(&self) -> usize {
+        (self.units / TOKEN_UNITS_PER_TOKEN) as usize
+    }
+
+    /// Estimated tokens per second over the recent window, or `None` while
+    /// ramping up (`< 1s`) or stalled (`> 3s` idle).
+    pub fn speed(&self, now: Instant) -> Option<usize> {
+        let (last_at, last_units) = self.samples.back().copied()?;
+        if now.saturating_duration_since(last_at) > RATE_IDLE_TIMEOUT {
+            return None;
+        }
+        let (first_at, first_units) = self
+            .samples
+            .iter()
+            .copied()
+            .find(|(time, _)| now.saturating_duration_since(*time) <= RATE_WINDOW)?;
+        let span = last_at.saturating_duration_since(first_at);
+        if span < RATE_MIN_SPAN {
+            return None;
+        }
+        let delta_tokens =
+            last_units.saturating_sub(first_units) as f64 / TOKEN_UNITS_PER_TOKEN as f64;
+        let rate = (delta_tokens / span.as_secs_f64()).round() as usize;
+        Some(rate.max(1))
+    }
+
     /// A new turn or tool execution starts a fresh measurement window.
     pub fn clear(&mut self) {
+        self.units = 0;
         self.samples.clear();
     }
 }
@@ -412,11 +490,28 @@ mod tests {
         let mut rate = OutputRate::default();
         let start = Instant::now();
         rate.record("abcd中文", start);
-        for n in 0..1000 {
+        assert_eq!(rate.tokens(), 3);
+        assert_eq!(rate.speed(start), None);
+        for n in 1..1000 {
             rate.record("a", start + Duration::from_millis(n * 10));
         }
-        assert!(rate.samples.len() <= 31);
+        assert!(rate.samples.len() <= 51);
+        let end = start + Duration::from_millis(999 * 10);
+        assert!(rate.speed(end).is_some());
+        assert_eq!(rate.speed(end + Duration::from_secs(4)), None);
         rate.clear();
         assert!(rate.samples.is_empty());
+        assert_eq!(rate.tokens(), 0);
+        assert_eq!(rate.speed(end), None);
+    }
+
+    #[test]
+    fn format_token_count_uses_compact_units() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(42), "42");
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(1_000), "1.0k");
+        assert_eq!(format_token_count(1_250), "1.2k");
+        assert_eq!(format_token_count(999_950), "1.0m");
     }
 }

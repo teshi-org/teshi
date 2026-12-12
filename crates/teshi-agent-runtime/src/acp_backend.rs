@@ -37,6 +37,9 @@ pub struct AcpBackendConfig {
     pub permission_host: Option<Arc<ChannelPermissionHost>>,
     /// Optional per-agent file for the last successfully selected model.
     pub model_preference_path: Option<PathBuf>,
+    /// Per-conversation confirmed model value, taking precedence over
+    /// `model_preference_path` when reconnecting or restoring a session.
+    pub preferred_model: Option<serde_json::Value>,
     /// Optional per-agent file for the other confirmed session options (mode,
     /// thinking level, agent-advertised approval), keyed by option id.
     pub option_preferences_path: Option<PathBuf>,
@@ -84,6 +87,7 @@ impl AcpBackendConfig {
             client: AcpClientConfig::default(),
             permission_host: None,
             model_preference_path: None,
+            preferred_model: None,
             option_preferences_path: None,
             tool_bridge: None,
             inject_prompt_sections: true,
@@ -399,8 +403,19 @@ impl AcpAgentBackend {
     /// Tear down the live session so the next `connect()` negotiates a fresh
     /// ACP session with the updated `mcpServers` list.
     fn reset_session_for_tool_bridge_change(&mut self) {
+        let current_model = self
+            .controls()
+            .config
+            .options
+            .iter()
+            .find(|o| is_model_option(o))
+            .map(|o| o.current.clone())
+            .filter(|v| !v.is_null());
         if let Some(config) = self.config.as_mut() {
             config.restore_session_id = None;
+            if let Some(model) = current_model {
+                config.preferred_model = Some(model);
+            }
         }
         self.stop();
         if let Ok(mut state) = self.controls.lock() {
@@ -500,6 +515,20 @@ impl AcpAgentBackend {
                 config.restore_session_id = Some(live_session_id.clone());
                 if let Some(stored) = self.config.as_mut() {
                     stored.restore_session_id = Some(live_session_id);
+                }
+            }
+            if should_reset_worker
+                && let Some(confirmed_model) = prev_controls
+                    .config
+                    .options
+                    .iter()
+                    .find(|o| is_model_option(o))
+                    .map(|o| o.current.clone())
+                    .filter(|v| !v.is_null())
+            {
+                config.preferred_model = Some(confirmed_model.clone());
+                if let Some(stored) = self.config.as_mut() {
+                    stored.preferred_model = Some(confirmed_model);
                 }
             }
             if config.connection_pool.is_none()
@@ -1226,6 +1255,25 @@ fn append_notice(target: &mut Option<String>, notice: String) {
     });
 }
 
+/// Read the model value to restore for a session, preferring the
+/// conversation's own remembered model over the agent-wide preference file.
+fn resolve_model_preference(
+    preferred_model: Option<&serde_json::Value>,
+    model_preference_path: Option<&std::path::Path>,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    if let Some(value) = preferred_model.filter(|v| !v.is_null()) {
+        return Ok(Some(value.clone()));
+    }
+    let Some(path) = model_preference_path else {
+        return Ok(None);
+    };
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(anyhow::Error::from(error)),
+    }
+}
+
 /// Read the saved option values; a missing file means nothing is remembered.
 fn read_option_preferences(
     path: &std::path::Path,
@@ -1881,6 +1929,7 @@ async fn run_session_body(
 ) {
     let cwd: PathBuf = config.command.cwd.clone();
     let model_preference_path = config.model_preference_path.clone();
+    let preferred_model = config.preferred_model.clone();
     let option_preferences_path = config.option_preferences_path.clone();
     let turn_retry = config.turn_retry.clone();
     let restore_session_id = config.restore_session_id.clone();
@@ -2085,14 +2134,15 @@ async fn run_session_body(
     };
 
     let mut preference_error = None;
-    if let Some(path) = &model_preference_path {
+    if preferred_model.is_some() || model_preference_path.is_some() {
         let restored = async {
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(anyhow::Error::from(error)),
+            let Some(value) = resolve_model_preference(
+                preferred_model.as_ref(),
+                model_preference_path.as_deref(),
+            )?
+            else {
+                return Ok(());
             };
-            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             let option = session
                 .config
                 .options

@@ -391,6 +391,9 @@ pub struct AuthoringUiState {
     pub pointer: Option<(u16, u16)>,
     pub selection_anchor: Option<(usize, usize)>,
     pub selection_end: Option<(usize, usize)>,
+    pub preview_selection_dragging: bool,
+    pub preview_selection_anchor: Option<(usize, usize)>,
+    pub preview_selection_end: Option<(usize, usize)>,
     pub iteration_filter: RequirementIterationFilter,
     /// Frontmatter status/type filter cycled with `f` (`Open` / `All` / `Bug`).
     pub issue_filter: IssueListFilter,
@@ -697,6 +700,12 @@ impl AuthoringUiState {
             after_image = true;
         }
         push_preview_markdown(&mut lines, &chunk, width, after_image);
+        if self.preview.document_id != self.selected_document_id
+            || self.preview.buffer_version != buffer_version
+            || self.preview.width != width
+        {
+            self.clear_preview_selection();
+        }
         self.preview = RequirementPreview {
             document_id: self.selected_document_id.clone(),
             buffer_version,
@@ -711,6 +720,119 @@ impl AuthoringUiState {
     /// The preview rendered by the last [`Self::refresh_preview`].
     pub fn preview(&self) -> &RequirementPreview {
         &self.preview
+    }
+
+    /// Clear any active mouse selection in the requirement preview pane.
+    pub fn clear_preview_selection(&mut self) {
+        self.preview_selection_anchor = None;
+        self.preview_selection_end = None;
+        self.preview_selection_dragging = false;
+    }
+
+    fn preview_line_text(&self, row: usize) -> String {
+        if self.preview.images.contains_key(&row) {
+            return String::new();
+        }
+        self.preview
+            .lines
+            .get(row)
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Map a viewport-relative cell (`rel_x`, `rel_y`) in the preview pane to
+    /// `(display_row, char_col)` within `self.preview.lines`.
+    pub fn preview_position_at(
+        &self,
+        rel_x: usize,
+        rel_y: usize,
+        clamp_row: bool,
+    ) -> Option<(usize, usize)> {
+        if !self.is_previewing() || self.preview.lines.is_empty() {
+            return None;
+        }
+        let mut row = self.preview_scroll + rel_y;
+        if row >= self.preview.lines.len() {
+            if !clamp_row {
+                return None;
+            }
+            row = self.preview.lines.len() - 1;
+        }
+        let text = self.preview_line_text(row);
+        let mut display_col = 0usize;
+        let mut char_col = 0usize;
+        for ch in text.chars() {
+            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if display_col + width > rel_x {
+                break;
+            }
+            display_col += width;
+            char_col += 1;
+        }
+        Some((row, char_col))
+    }
+
+    /// Return the currently selected plain text from the requirement preview.
+    pub fn preview_selected_text(&self) -> String {
+        let Some((anchor, end)) = self
+            .preview_selection_anchor
+            .zip(self.preview_selection_end)
+        else {
+            return String::new();
+        };
+        if anchor == end || self.preview.lines.is_empty() {
+            return String::new();
+        }
+        let (start, finish) = if anchor <= end {
+            (anchor, end)
+        } else {
+            (end, anchor)
+        };
+        let last_row = finish.0.min(self.preview.lines.len() - 1);
+        let mut out = Vec::new();
+        for row in start.0..=last_row {
+            if self.preview.images.contains_key(&row) {
+                continue;
+            }
+            let text = self.preview_line_text(row);
+            let line_len = text.chars().count();
+            let lo = if row == start.0 {
+                start.1.min(line_len)
+            } else {
+                0
+            };
+            let hi = if row == finish.0 {
+                finish.1.min(line_len)
+            } else {
+                line_len
+            };
+            if lo <= hi {
+                let slice: String = text.chars().skip(lo).take(hi - lo).collect();
+                out.push(slice);
+            }
+        }
+        out.join("\n")
+    }
+
+    /// Return the currently selected text from the source editor, if any.
+    pub fn source_selected_text(&self) -> Option<String> {
+        let (start, end) = self.selection_anchor.zip(self.selection_end)?;
+        let text = if self.editor_mode == RequirementsEditorMode::VisualLine {
+            let lo = start.0.min(end.0);
+            let hi = start.0.max(end.0);
+            (lo..=hi)
+                .map(|row| self.buffer.line(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            self.buffer.text_range(start, end)
+        };
+        (!text.is_empty()).then_some(text)
     }
 
     /// Image shown at cell (`col`, `row`) of the preview text area.
@@ -777,6 +899,7 @@ impl AuthoringUiState {
     /// Leaves the preview for Vim Normal mode over the source without starting an edit.
     pub fn enter_edit_view(&mut self) {
         if self.is_previewing() && self.selected_document_id.is_some() {
+            self.clear_preview_selection();
             self.editor_mode = RequirementsEditorMode::Browse;
             // Bring the cursor back into view, wherever the preview was scrolled.
             self.rendered_cursor = None;
@@ -792,6 +915,7 @@ impl AuthoringUiState {
         self.vertical_motion = None;
         self.selection_anchor = None;
         self.selection_end = None;
+        self.clear_preview_selection();
         self.editor_mode = RequirementsEditorMode::Preview;
     }
 
@@ -1106,6 +1230,9 @@ impl AuthoringUiState {
             pointer: None,
             selection_anchor: None,
             selection_end: None,
+            preview_selection_dragging: false,
+            preview_selection_anchor: None,
+            preview_selection_end: None,
             iteration_filter: RequirementIterationFilter::All,
             issue_filter: IssueListFilter::Open,
             project_filter: teshi_core::authoring::RequirementProjectFilter::All,
@@ -1568,6 +1695,7 @@ impl AuthoringUiState {
         self.draft_document_id = None;
         self.selection_anchor = None;
         self.selection_end = None;
+        self.clear_preview_selection();
         self.selected_linked_index = 0;
         self.highlight_test_point_id = None;
         self.focus = RequirementsFocus::Tree;
@@ -1954,6 +2082,7 @@ impl AuthoringUiState {
         self.highlight_test_point_id = None;
         self.selection_anchor = None;
         self.selection_end = None;
+        self.clear_preview_selection();
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.desired_col = 0;

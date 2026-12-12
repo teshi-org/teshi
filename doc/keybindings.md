@@ -292,7 +292,7 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
 | Ctrl+Shift+C | Copy the chat selection |
 | Esc (AI tab, request running) | Withdraw the newest queued follow-up, or ask before interrupting the turn |
-| Esc (AI tab, agent idle) | Ask to quit Teshi |
+| Esc (AI tab, agent idle) | Focus the left Chats sidebar when visible (or ask to quit Teshi if hidden); Esc in the Chats sidebar asks to quit Teshi |
 
 Only on the AI tab: `[`/`]` select the previous/next Agent conversation,
 `a` creates one, and `x` asks to close the current one (the Close button asks
@@ -310,7 +310,7 @@ ends; `Space` expands or collapses the focused shelf or workspace (or toggles
 into the first child when the parent is already expanded, or returns focus to the
 chat from a leaf card (collapsed parents are not auto-expanded); `Enter` toggles
 headers/`+N more` or opens the composer from a card; `i` jumps straight to the
-composer and `Esc` returns to the chat.
+composer and `Esc` asks to quit Teshi.
 Clicking a conversation, workspace header, or shelf header focuses the sidebar
 and aligns navigation to that row's level.
 
@@ -342,22 +342,27 @@ and aligns navigation to that row's level.
 | Esc | Return to Normal |
 | Ctrl+R | Search persisted prompt history for this project; Enter inserts, Esc restores the draft |
 | Ctrl+O | Open a fullscreen draft editor; Ctrl+S / Ctrl+Enter apply, Esc discards |
-| Right-click | Copy the composer selection when the pointer is over the input |
+| Right-click | Copy the composer selection when text is selected; otherwise paste clipboard text or image into the composer |
 
 In the AI tab, Esc from Input returns to Normal; Esc there withdraws the newest
 queued follow-up back into the composer, or opens an "Interrupt the current
 run?" confirmation when nothing is queued. Enter or `y` interrupts, `n` or Esc
 keeps the turn running, so a second Esc never stops the run by itself. A
 confirmed interrupt ends the turn and keeps the ACP process and session for the
-next message. With no run in progress, Esc opens the quit confirmation: Enter or
-`y` exits, `n` or Esc stays. Ctrl+Q exits from any mode, and `:` then `q` reaches
+next message. With no run in progress, Esc moves focus to the left Chats sidebar
+when visible; pressing Esc there (or from any idle top-level tab with nothing
+left to dismiss) opens the quit confirmation with Cancel (`[No]`) selected by
+default: `y` or Left/h + Enter exits, while Enter (on Cancel), `n`, or Esc
+stays. Ctrl+Q exits from any mode, and `:` then `q` reaches
 the same exit without a control chord; Ctrl+C copies the draft selection first,
 then the chat selection, and with neither selection matches Esc (blur, interrupt
 dismiss, or quit confirmation). Ctrl+K stays chat-history scrolling;
 delete-to-line-end is intentionally not bound.
 Terminal support is needed to distinguish
 Shift+Enter from Enter; Ctrl+J also works in terminals without that support.
-Full-width `／` `＃` `！` become `/` `#` `!` at the start of an empty draft;
+Full-width `／` `＃` `！` become `/` `#` `!` at the start of an empty draft,
+except `#` (or `＃`) on an otherwise empty draft, which opens the Installed ACP
+agents panel — the same picker as `/acp`; `#` anywhere else stays literal text.
 `＠` becomes `@` at mention boundaries. An empty composer stays blank; focus is
 shown by the border and block caret only (no placeholder copy or trigger chips).
 Sent prompts are stored per project under the app data directory and drive both
@@ -542,7 +547,7 @@ cancels/closes. Text forms preserve printable `j/k`.
 | Agent change review | Y accept, N reject, D diff, S change summary; Esc blurs input first, otherwise rejects |
 | Change Summary | List navigation; Enter jumps to the MindMap node |
 | ACP permission | List navigation; Enter submits the highlighted option (this time only); `w` remembers an allow for this workspace or folder; Esc rejects |
-| Quit confirmation | h/l or Left/Right select a button; Enter/q executes it; y/Y always exits; n/N/Esc cancels |
+| Quit confirmation | Defaults to Cancel (`[No]`) when opened via Esc; h/l or Left/Right select a button; Enter executes it; y/Y always exits; n/N/Esc cancels |
 | Interrupt confirmation | h/l or Left/Right select a button; Enter/y interrupts; n/N/Esc keeps the turn running; the prompt closes by itself when the turn ends |
 | Model/session deletion | Requested with dd, Delete, or the button; Enter/y confirms; Esc/n cancels; background input blocked |
 | Conversation close | Requested with `x` or the Close button on the AI tab; Enter/y closes; Esc/n cancels; the last conversation reports instead of asking |
@@ -590,6 +595,7 @@ with `-R` or Feature buffers are dirty.
 | `/resume` | Resume the current project's most recent session |
 | `/retry` | Continue an interrupted ACP task in the current session |
 | `/copy`, `/copy N` | Copy the latest / last N completed nonempty assistant answers |
+| `/paste` | Paste clipboard text or image into the composer |
 | `/copy-code [N]` | Copy block N (default 1) from the last assistant answer |
 | `/details` | Toggle full thinking and tool details |
 | `/rename <title>`, `/rename --clear` | Set a custom conversation title / drop it and resume automatic titles |
@@ -600,7 +606,7 @@ with `-R` or Feature buffers are dirty.
 | `/approval` | ACP agent approval settings; native backend approval modes |
 | `/approval local` | Teshi permission-response policy (Manual/Auto/Bypass) |
 | `/agent` | Session agent backend |
-| `/acp` | Installed ACP agents and registry |
+| `/acp` | Installed ACP agents and registry; `#` typed on an empty composer opens the same panel |
 | `/settings` | ACP model, mode, thinking, and other advertised settings |
 | `/preferences` | Teshi app settings: UI language and extra AI system-prompt sections |
 | `/agent-profile` | Native Agent Profile selection |

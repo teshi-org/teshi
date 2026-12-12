@@ -89,6 +89,8 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
     terminal.key("Enter").unwrap();
     terminal.write("Inspect the project").unwrap();
     terminal.key("Enter").unwrap();
+    terminal.expect_text("▸ Replying…", true, 15000).unwrap();
+    terminal.click_text("▸ Replying…", 5000).unwrap();
     terminal
         .expect_text("I will inspect the project", true, 15000)
         .unwrap();
@@ -105,6 +107,7 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
     let final_reply = screen.find("Inspection finished").unwrap();
     assert!(progress < tool && tool < final_reply, "{screen}");
     assert_eq!(screen.matches("Read project").count(), 1);
+    terminal.click_text("▾ 1 tool call", 5000).unwrap();
     std::fs::write(gate.with_extension("finish"), "continue").unwrap();
     // Completion folds the progress block, leaving only the green final header.
     assert_svg_headers(&terminal, &output.join("completed.svg"), 0, 1);
@@ -139,6 +142,8 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
     terminal.key("Enter").unwrap();
     terminal.write("Inspect this project").unwrap();
     terminal.key("Enter").unwrap();
+    terminal.expect_text("▸ Replying…", true, 15000).unwrap();
+    terminal.click_text("▸ Replying…", 5000).unwrap();
     terminal
         .expect_text("I will inspect the project", true, 15000)
         .unwrap();

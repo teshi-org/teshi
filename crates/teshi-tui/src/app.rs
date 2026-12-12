@@ -39,6 +39,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("resume", "Resume the most recent session"),
     ("retry", "Continue an interrupted ACP task"),
     ("copy", "Copy last N assistant responses to clipboard"),
+    ("paste", "Paste clipboard text or image into the composer"),
     ("details", "Expand or collapse thinking and tool details"),
     ("unqueue", "Restore the latest queued message for editing"),
     (
@@ -344,6 +345,8 @@ pub struct AgentThread {
     pub profile_id: Option<String>,
     /// Current conversation's ACP selection, also included in session snapshots.
     pub selected_acp_id: Option<String>,
+    /// Last confirmed ACP model value for this conversation, restored on reconnect.
+    pub(crate) acp_model: Option<serde_json::Value>,
     /// A remembered choice is a preselection, not permission to connect on display.
     pub(crate) backend_selected: bool,
     /// Approval mode remembered for this conversation's installed ACP agent,
@@ -669,6 +672,7 @@ impl AgentThread {
             task_elapsed: Duration::ZERO,
             profile_id: None,
             selected_acp_id: None,
+            acp_model: None,
             backend_selected: false,
             acp_approval: None,
             selection_root: None,
@@ -733,6 +737,7 @@ impl AgentThread {
         agent.selection_root = selection_root;
         *agent.messages_mut() = session.messages.clone();
         agent.selected_acp_id = session.acp_agent_id.clone();
+        agent.acp_model = session.acp_model.clone();
         // Keep each non-unassigned conversation explicitly bound to its own
         // directory so switching workspaces never shifts its working directory.
         // An archived worktree no longer exists on disk, so fall back to `None`.
@@ -783,6 +788,22 @@ impl AgentThread {
             .or_else(|| self.pending_acp_session_id.clone())
     }
 
+    pub(crate) fn current_acp_model(&self) -> Option<serde_json::Value> {
+        self.backend
+            .acp_controls()
+            .filter(|state| state.ready && state.error.is_none())
+            .and_then(|state| {
+                state
+                    .config
+                    .options
+                    .iter()
+                    .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
+                    .map(|o| o.current.clone())
+                    .filter(|v| !v.is_null())
+            })
+            .or_else(|| self.acp_model.clone())
+    }
+
     /// Checkpoint visible history, including an unfinished streamed reply.
     #[cfg(test)]
     fn save_session_to(
@@ -805,6 +826,7 @@ impl AgentThread {
         // can become ready without changing the transcript, and resume depends
         // on the id surviving the next restart.
         let acp_session_id = self.current_acp_session_id();
+        let acp_model = self.current_acp_model();
         let persist_empty_remote = self.saved_session.is_some() && acp_session_id.is_some();
         if self.messages().is_empty() && !persist_empty_remote {
             return Ok(());
@@ -822,6 +844,7 @@ impl AgentThread {
             project,
             model.as_deref(),
             acp_session_id.as_deref(),
+            acp_model.as_ref(),
             resolved_workspace.as_ref(),
         );
         if !self.last_session_snapshot.is_empty() && self.last_session_fast_key == Some(fast_key) {
@@ -831,6 +854,7 @@ impl AgentThread {
             project,
             model.as_deref(),
             acp_session_id.as_deref(),
+            acp_model.as_ref(),
             resolved_workspace.as_ref(),
         );
         if !self.last_session_snapshot.is_empty() && self.last_session_hash == Some(quick_hash) {
@@ -896,6 +920,7 @@ impl AgentThread {
             self.backend_kind(),
             &self.selected_acp_id,
             &acp_session_id,
+            &acp_model,
             &model,
             &owner_root,
             &persisted_member_dir,
@@ -934,6 +959,7 @@ impl AgentThread {
         session.backend_kind = Some(self.backend_kind());
         session.acp_agent_id = self.selected_acp_id.clone();
         session.acp_session_id = acp_session_id;
+        session.acp_model = acp_model;
         session.member_dir = persisted_member_dir;
         session.workspace_id = workspace_id;
         session.unassigned_dir = self.unassigned_dir;
@@ -967,6 +993,7 @@ impl AgentThread {
         project: &Path,
         model: Option<&str>,
         acp_session_id: Option<&str>,
+        acp_model: Option<&serde_json::Value>,
         resolved_workspace: Option<&teshi_engine::workspace::Workspace>,
     ) -> u64 {
         use std::collections::hash_map::DefaultHasher;
@@ -982,6 +1009,9 @@ impl AgentThread {
         std::mem::discriminant(&self.backend_kind()).hash(&mut hasher);
         self.selected_acp_id.hash(&mut hasher);
         acp_session_id.hash(&mut hasher);
+        acp_model
+            .map(serde_json::Value::to_string)
+            .hash(&mut hasher);
         model.hash(&mut hasher);
         project.hash(&mut hasher);
         self.member_dir.hash(&mut hasher);
@@ -1005,6 +1035,7 @@ impl AgentThread {
         project: &Path,
         model: Option<&str>,
         acp_session_id: Option<&str>,
+        acp_model: Option<&serde_json::Value>,
         resolved_workspace: Option<&teshi_engine::workspace::Workspace>,
     ) -> u64 {
         use std::collections::hash_map::DefaultHasher;
@@ -1084,6 +1115,12 @@ impl AgentThread {
         std::mem::discriminant(&self.backend_kind()).hash(&mut hasher);
         self.selected_acp_id.hash(&mut hasher);
         acp_session_id.hash(&mut hasher);
+        if let Some(val) = acp_model {
+            1u8.hash(&mut hasher);
+            hash_json_value(val, &mut hasher);
+        } else {
+            0u8.hash(&mut hasher);
+        }
         model.hash(&mut hasher);
         project.hash(&mut hasher);
         self.member_dir.hash(&mut hasher);
@@ -6675,6 +6712,7 @@ impl App {
                 // the worker.
                 config.restore_session_id = thread.current_acp_session_id();
                 config.model_preference_path = thread.acp_preference_path("model-preferences")?;
+                config.preferred_model = thread.current_acp_model();
                 config.option_preferences_path = thread.acp_preference_path("session-options")?;
                 let approval_path = thread.acp_preference_path("approval-preferences")?;
                 // Reload on every configuration so a conversation that switched
@@ -6767,6 +6805,11 @@ impl App {
     }
 
     fn focus_ai_input(&mut self) {
+        self.agent_mut().unseen_completion = false;
+        self.focus_ai_input_preserving_unseen();
+    }
+
+    fn focus_ai_input_preserving_unseen(&mut self) {
         self.ai_input_focused = true;
         self.ai_composer_button_focused = false;
         self.ai_sidebar_focused = false;
@@ -7868,7 +7911,7 @@ impl App {
         self.ai_sidebar_follow_selection = true;
         self.save_sidebar_workspace(false);
         if self.ai_input_focused {
-            self.focus_ai_input();
+            self.focus_ai_input_preserving_unseen();
         }
         let remaining = self
             .agents
@@ -8421,6 +8464,7 @@ impl App {
                 pending_acp_tabs.push(crate::session::PendingAcpWorkspaceTab {
                     acp_agent_id: agent.selected_acp_id.clone(),
                     acp_session_id,
+                    acp_model: agent.current_acp_model(),
                     member_dir: (!agent.unassigned_dir).then(|| self.agent_dir(idx).to_path_buf()),
                     agent_title: agent.agent_title.clone(),
                     custom_title: agent.custom_title.clone(),
@@ -8496,6 +8540,10 @@ impl App {
             {
                 agent.selected_acp_id.hash(&mut hasher);
                 agent.current_acp_session_id().hash(&mut hasher);
+                agent
+                    .current_acp_model()
+                    .map(|v| v.to_string())
+                    .hash(&mut hasher);
                 agent.agent_title.hash(&mut hasher);
                 agent.custom_title.hash(&mut hasher);
             }
@@ -8607,6 +8655,7 @@ impl App {
             thread.selection_root = selection_root.clone();
             thread.selected_acp_id = pending.acp_agent_id.clone();
             thread.pending_acp_session_id = Some(pending.acp_session_id.clone());
+            thread.acp_model = pending.acp_model.clone();
             thread.unassigned_dir = force_unassigned || pending.unassigned_dir;
             thread.member_dir = if thread.unassigned_dir {
                 None
@@ -9401,7 +9450,7 @@ impl App {
                                     | "max_turn_requests"
                             )
                         );
-                        self.agents[i].chat.rate.clear();
+                        self.agents[i].chat.clear_rates();
                         let completed_normally = !matches!(
                             finish_reason.as_deref(),
                             Some(
@@ -9476,6 +9525,7 @@ impl App {
                         assistant_message_index: assistant_msg_idx,
                         finish_reason,
                     })) => {
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].last_finish_reason = finish_reason;
                         let mut runtime = self.agents[i].backend.take_for_host_call();
                         let pending_queued = runtime.execute_tool_batch(
@@ -9609,6 +9659,7 @@ impl App {
                         }
                     }
                     Ok(Some(AgentBackendEvent::Failed(message))) => {
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].chat.queue_ready = false;
                         self.agents[i].tool_status = None;
                         self.agents[i].pending_acp_permission = None;
@@ -9641,7 +9692,7 @@ impl App {
                     })) => {
                         // The turn is still running; the waiting row shows the
                         // retry until the next attempt reports activity.
-                        self.agents[i].chat.rate.clear();
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].chat.last_activity = Some(Instant::now());
                         let notice = format!(
                             "Connection interrupted — retrying in {}s ({attempt}/{max_attempts})",
@@ -9653,7 +9704,7 @@ impl App {
                         self.agents[i].tool_status = Some(notice);
                     }
                     Ok(Some(AgentBackendEvent::ExternalToolActivity { title, status, .. })) => {
-                        self.agents[i].chat.rate.clear();
+                        self.agents[i].chat.clear_rates();
                         self.agents[i].chat.last_activity = Some(Instant::now());
                         self.agents[i].tool_status = if matches!(
                             status.as_deref(),
@@ -9712,13 +9763,17 @@ impl App {
                             .to_string();
                         }
                     }
-                    Ok(Some(
-                        AgentBackendEvent::MessageChunk { content }
-                        | AgentBackendEvent::ReasoningChunk { content },
-                    )) => {
+                    Ok(Some(AgentBackendEvent::MessageChunk { content })) => {
                         let now = Instant::now();
                         self.agents[i].chat.last_activity = Some(now);
-                        self.agents[i].chat.rate.record(&content, now);
+                        self.agents[i].chat.reasoning_rate.clear();
+                        self.agents[i].chat.reply_rate.record(&content, now);
+                    }
+                    Ok(Some(AgentBackendEvent::ReasoningChunk { content })) => {
+                        let now = Instant::now();
+                        self.agents[i].chat.last_activity = Some(now);
+                        self.agents[i].chat.reply_rate.clear();
+                        self.agents[i].chat.reasoning_rate.record(&content, now);
                     }
                     Ok(Some(AgentBackendEvent::Ignored))
                     | Ok(None)
@@ -10491,7 +10546,7 @@ impl App {
         self.agents[agent_idx].last_finish_reason = None;
         self.agents[agent_idx].last_stop_detail = None;
         self.agents[agent_idx].chat.queue_ready = false;
-        self.agents[agent_idx].chat.rate.clear();
+        self.agents[agent_idx].chat.clear_rates();
         self.agents[agent_idx].chat.last_activity = Some(Instant::now());
         self.agents[agent_idx].task_started = Some(Instant::now());
         self.agents[agent_idx].reset_scroll();
@@ -15332,6 +15387,7 @@ impl App {
         ) {
             self.clear_ai_sidebar_hover();
         }
+        let had_pending_char = self.pending_char.is_some();
         if !matches!(action, Action::PendingChar(_)) {
             self.pending_char = None;
         }
@@ -15484,11 +15540,11 @@ impl App {
         // Quit confirmation panel intercept (highest priority after prompts)
         if self.quit_pending_confirm {
             return match action {
-                Action::DeleteConfirm => {
+                Action::DeleteConfirm | Action::Quit => {
                     self.should_quit = true;
                     Ok(())
                 }
-                Action::Quit => {
+                Action::OverlayConfirm => {
                     if self.quit_panel_selection == 0 {
                         self.should_quit = true;
                     } else {
@@ -16421,6 +16477,7 @@ impl App {
                                     backend_kind: Some(teshi_agent::backend::AgentBackendKind::Acp),
                                     acp_agent_id: session.acp_agent_id.clone(),
                                     acp_session_id: Some(remote_id.clone()),
+                                    acp_model: session.acp_model.clone(),
                                     member_dir: session.member_dir.clone(),
                                     workspace_id: session.workspace_id.clone(),
                                     pending_messages: Default::default(),
@@ -17852,19 +17909,31 @@ impl App {
             }
             Action::AiSendChar(ch) => {
                 self.focus_ai_input();
-                self.active_composer_mut().insert_char(ch);
-                if self.composer_editor.is_none() {
-                    self.sync_composer_atoms();
-                    // Activate slash command suggestions when "/" is typed
-                    if self.agent().input.starts_with('/') && !self.slash_suggestion_active {
-                        self.slash_suggestion_active = true;
-                        self.slash_suggestion_selection = 0;
-                    }
-                    if self.slash_suggestion_active {
-                        self.slash_suggestion_selection = 0;
-                        self.reset_mention_popup();
-                    } else {
-                        self.sync_mention_popup();
+                // `#` (or its full-width form) typed on an empty composer opens
+                // the installed ACP agents panel, mirroring `/acp`. Anywhere
+                // else `#` stays literal text.
+                let opens_acp_panel = matches!(ch, '#' | '＃')
+                    && self.composer_editor.is_none()
+                    && self.agent().input.text().is_empty();
+                if opens_acp_panel {
+                    self.open_agent_backend_panel(AgentPanelMode::InstalledAcp);
+                } else {
+                    self.active_composer_mut().insert_char(ch);
+                    if self.composer_editor.is_none() {
+                        self.sync_composer_atoms();
+                        // Activate slash command suggestions when "/" is typed
+                        if self.agent().input.starts_with('/')
+                            && !self.slash_suggestion_active
+                        {
+                            self.slash_suggestion_active = true;
+                            self.slash_suggestion_selection = 0;
+                        }
+                        if self.slash_suggestion_active {
+                            self.slash_suggestion_selection = 0;
+                            self.reset_mention_popup();
+                        } else {
+                            self.sync_mention_popup();
+                        }
                     }
                 }
                 self.quit_pending_confirm = false;
@@ -18703,7 +18772,7 @@ impl App {
                     self.save_sidebar_workspace(false);
                     self.status = crate::i18n::fill(crate::i18n::t("status.switched_to"), &[("arg0", &crate::i18n::arg(&self.agent().title))]);
                     if self.ai_input_focused {
-                        self.focus_ai_input();
+                        self.focus_ai_input_preserving_unseen();
                     } else if self.ai_sidebar_visible {
                         self.ai_sidebar_focused = true;
                     }
@@ -18770,23 +18839,31 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::ClearInputState => {
+                let mut dismissed = had_pending_char
+                    || self.selection_anchor.is_some()
+                    || self.selection_end.is_some()
+                    || self.chat_selection.is_some()
+                    || self.scenario_dropdown_open;
                 self.selection_anchor = None;
                 self.selection_end = None;
                 self.clear_chat_selection();
                 self.scenario_dropdown_open = false;
                 if self.change_summary_visible {
                     self.change_summary_visible = false;
+                    dismissed = true;
                 } else if self.active_tab == MainTab::MindMap
                     && self.mindmap_focus == MindMapFocus::AiPanel
                 {
                     self.mindmap_focus = MindMapFocus::Main;
                     self.status = crate::i18n::t("status.focus_returned_to_tree").to_string();
+                    dismissed = true;
                 } else if self.active_tab == MainTab::MindMap
                     && self.mindmap_ai_panel_visible
                     && self.mindmap_focus == MindMapFocus::Main
                 {
                     self.mindmap_ai_panel_visible = false;
                     self.status = crate::i18n::t("status.ai_preview_panel_closed").to_string();
+                    dismissed = true;
                 } else if self.active_tab == MainTab::Ai {
                     // If AI is streaming, cancel the LLM request
                     if self.agent().status == AiStatus::Waiting
@@ -18808,24 +18885,35 @@ impl App {
                     self.agent_mut().status = AiStatus::Idle;
                     self.slash_suggestion_active = false;
                     self.slash_suggestion_selection = 0;
+                    dismissed = true;
                 } else {
                     if self.step_input_active || self.step_keyword_picker.is_some() {
                         self.clear_step_input_state();
                         self.clear_step_keyword_picker();
                         self.status = crate::i18n::t("status.input_state_cleared").to_string();
+                        dismissed = true;
                     } else if self.active_tab == MainTab::Explore && self.explore_edit_mode {
                         self.explore_exit_edit();
+                        dismissed = true;
                     } else if self.active_tab == MainTab::Explore
                         && self.explore_focus == ColumnFocus::Details
                     {
                         // Leave the fourth pane; narrow terminals then paint
                         // Scenarios again, and wide ones keep the same target.
                         self.explore_focus = ColumnFocus::Scenario;
-                    } else if self.view_stage != ViewStage::TreeOnly {
+                        dismissed = true;
+                    } else if self.active_tab == MainTab::MindMap
+                        && self.view_stage != ViewStage::TreeOnly
+                    {
                         self.stage_back();
+                        dismissed = true;
                     }
                 }
-                self.quit_pending_confirm = false;
+                if !dismissed {
+                    self.request_quit_confirmation();
+                } else {
+                    self.quit_pending_confirm = false;
+                }
             }
             // Agent panel actions are handled in the intercept above — unreachable here.
             Action::AgentPanelUp
@@ -19103,8 +19191,8 @@ impl App {
         Ok(())
     }
 
-    /// Open the quit confirmation without quitting: Esc on an idle chat asks to
-    /// leave, matching the host agent's Esc ladder.
+    /// Open the quit confirmation without quitting, defaulting focus to Cancel
+    /// (`[No]` / `[否]`) so an accidental Enter after Esc does not exit.
     fn request_quit_confirmation(&mut self) {
         if self
             .authoring_ui
@@ -19116,7 +19204,7 @@ impl App {
         }
         self.ai_interrupt_confirm = false;
         self.quit_pending_confirm = true;
-        self.quit_panel_selection = 0;
+        self.quit_panel_selection = 1;
     }
 
     /// Asks this process to exit because an installation update is waiting.
@@ -21388,6 +21476,13 @@ impl App {
         if chat_context && self.chat_selection.is_some() {
             return true;
         }
+        if self.active_tab == MainTab::Requirements {
+            return if self.authoring_ui.is_previewing() {
+                !self.authoring_ui.preview_selected_text().is_empty()
+            } else {
+                self.authoring_ui.source_selected_text().is_some()
+            };
+        }
         self.selection_anchor.is_some() && self.selection_end.is_some()
     }
 
@@ -21507,6 +21602,43 @@ impl App {
                 ),
             );
             self.clear_chat_selection();
+            return Ok(());
+        }
+        if self.active_tab == MainTab::Requirements {
+            let text = if self.authoring_ui.is_previewing() {
+                let text = self.authoring_ui.preview_selected_text();
+                (!text.is_empty()).then_some(text)
+            } else {
+                self.authoring_ui.source_selected_text()
+            };
+            let Some(text) = text else {
+                self.status = crate::i18n::t("status.no_selection_to_copy").to_string();
+                self.set_status_message(self.status.clone());
+                return Ok(());
+            };
+            self.clipboard = Some(text.clone());
+            if self.authoring_ui.is_previewing() {
+                self.authoring_ui.clear_preview_selection();
+            } else if matches!(
+                self.authoring_ui.editor_mode,
+                crate::authoring_tab::RequirementsEditorMode::VisualChar
+                    | crate::authoring_tab::RequirementsEditorMode::VisualLine
+            ) {
+                self.authoring_ui.exit_visual_mode();
+            } else {
+                self.authoring_ui.selection_anchor = None;
+                self.authoring_ui.selection_end = None;
+            }
+            let write = self.try_copy_to_clipboard(&text);
+            if write.ok() {
+                self.set_copy_status(
+                    write,
+                    crate::i18n::fill(
+                        crate::i18n::t("status.copied_character_s"),
+                        &[("arg0", &crate::i18n::arg(&text.chars().count()))],
+                    ),
+                );
+            }
             return Ok(());
         }
         let text = self.selection_text();
@@ -21973,9 +22105,18 @@ impl App {
             let pane = ui.pane_areas.iter().position(|area| area.contains(pos));
             if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
                 ui.selection_dragging = false;
+                ui.preview_selection_dragging = false;
                 if ui.scrollbar_grab.take().is_some() {
                     return Ok(());
                 }
+            }
+            if matches!(kind, MouseEventKind::Up(MouseButton::Right))
+                && pane == Some(1)
+                && ((ui.is_previewing() && !ui.preview_selected_text().is_empty())
+                    || (!ui.is_previewing() && ui.source_selected_text().is_some()))
+            {
+                self.handle_action(Action::CopySelection)?;
+                return Ok(());
             }
             if matches!(kind, MouseEventKind::Drag(MouseButton::Left))
                 && let Some((pane, axis, grab)) = ui.scrollbar_grab
@@ -21986,8 +22127,31 @@ impl App {
                 ui.set_pane_scroll(pane, axis, value);
                 return Ok(());
             }
+            if ui.preview_selection_dragging
+                && matches!(kind, MouseEventKind::Drag(MouseButton::Left))
+            {
+                let inner = ui.pane_areas[1].inner(ratatui::layout::Margin {
+                    horizontal: 1,
+                    vertical: 1,
+                });
+                if inner.width > 0 && inner.height > 0 {
+                    let clamped_x = pos.x.clamp(inner.x, inner.x + inner.width - 1);
+                    let clamped_y = pos.y.clamp(inner.y, inner.y + inner.height - 1);
+                    if let Some((row, col)) = ui.preview_position_at(
+                        (clamped_x - inner.x) as usize,
+                        (clamped_y - inner.y) as usize,
+                        true,
+                    ) {
+                        ui.preview_selection_end = Some((row, col));
+                    }
+                }
+                return Ok(());
+            }
             if let Some(pane) = pane {
                 if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+                    if pane != 1 {
+                        ui.clear_preview_selection();
+                    }
                     for axis in [0, 1] {
                         let Some(bar) = ui.pane_bars[pane][axis] else {
                             continue;
@@ -22089,6 +22253,28 @@ impl App {
                     }
                     if pane != 2 {
                         exit_linked_edit = true;
+                    }
+                }
+                if pane == 1
+                    && ui.is_previewing()
+                    && matches!(kind, MouseEventKind::Down(MouseButton::Left))
+                {
+                    let inner = ui.pane_areas[1].inner(ratatui::layout::Margin {
+                        horizontal: 1,
+                        vertical: 1,
+                    });
+                    if inner.contains(pos) {
+                        if let Some((row, col)) = ui.preview_position_at(
+                            (pos.x - inner.x) as usize,
+                            (pos.y - inner.y) as usize,
+                            false,
+                        ) {
+                            ui.preview_selection_anchor = Some((row, col));
+                            ui.preview_selection_end = Some((row, col));
+                            ui.preview_selection_dragging = true;
+                        } else {
+                            ui.clear_preview_selection();
+                        }
                     }
                 }
                 // The preview has no source cursor to place or select from.
@@ -22365,12 +22551,17 @@ impl App {
                 self.test_points_ui.canvas_drag = None;
             }
             MouseEventKind::Up(MouseButton::Right) => {
-                // Composer selection wins on a right-click inside the input
-                // (iCode), before region focus handlers can clear intent.
-                if matches!(self.hit_test(&pos), Some(ClickableRegion::ChatInput { .. }))
-                    && self.agent().input.has_selection()
+                // Inside the composer, right-click copies an active selection
+                // and otherwise pastes from the clipboard (text or image).
+                if let Some(region @ ClickableRegion::ChatInput { .. }) =
+                    self.hit_test(&pos).cloned()
                 {
-                    self.copy_selection_to_clipboard()?;
+                    if self.agent().input.has_selection() {
+                        self.copy_selection_to_clipboard()?;
+                    } else {
+                        self.handle_region_click(&region, &pos)?;
+                        self.handle_action(Action::AiClipboardPaste)?;
+                    }
                     return Ok(());
                 }
                 // Try clickable regions first (e.g. right-click on a tab/item)
@@ -24523,10 +24714,12 @@ impl App {
         thread.replace_backend(kind);
         *thread.messages_mut() = messages;
         thread.selected_acp_id = selected_id;
+        thread.acp_model = None;
         // A different agent (or Native) cannot resume the previous ACP session.
         thread.pending_acp_session_id = None;
         if let Some(session) = thread.saved_session.as_mut() {
             session.acp_session_id = None;
+            session.acp_model = None;
             session.acp_agent_id = thread.selected_acp_id.clone();
         }
         thread.backend_selected = true;
@@ -24798,6 +24991,9 @@ impl App {
         }
         if command == "copy" {
             return self.cmd_copy(None);
+        }
+        if command == "paste" {
+            return self.handle_action(Action::AiClipboardPaste);
         }
         if command == "copy-code" {
             return self.cmd_copy_code_block(None);
@@ -25616,6 +25812,7 @@ impl App {
                                     backend_kind: Some(teshi_agent::backend::AgentBackendKind::Acp),
                                     acp_agent_id: selected_acp_id.clone(),
                                     acp_session_id: Some(remote.session_id),
+                                    acp_model: None,
                                     member_dir: member_dir.clone(),
                                     workspace_id: remote_workspace_id.clone(),
                                     pending_messages: Default::default(),
@@ -28622,6 +28819,30 @@ mod tests {
         });
     }
 
+    /// Runs `f` with `TESHI_ACP_STORE_DIR` pointing at a temporary directory,
+    /// restoring the previous value even if `f` panics.
+    fn with_acp_store_dir(f: impl FnOnce(&Path)) {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: serialized by ENV_LOCK, which outlives this guard.
+                match self.0.take() {
+                    Some(value) => unsafe { std::env::set_var("TESHI_ACP_STORE_DIR", value) },
+                    None => unsafe { std::env::remove_var("TESHI_ACP_STORE_DIR") },
+                }
+            }
+        }
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempdir().unwrap();
+        let _restore = Restore(std::env::var_os("TESHI_ACP_STORE_DIR"));
+        // SAFETY: serialized by ENV_LOCK; restored by `_restore`.
+        unsafe { std::env::set_var("TESHI_ACP_STORE_DIR", dir.path()) };
+        f(dir.path());
+    }
+
     /// Runs `f` with `TESHI_APP_DATA_DIR` pointing at a temporary directory,
     /// restoring the previous value even if `f` panics.
     fn with_app_data_dir(f: impl FnOnce(&Path)) {
@@ -29363,6 +29584,34 @@ mod tests {
     }
 
     #[test]
+    fn focusing_ai_input_clears_unseen_completion() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agents[0] = AgentThread::new_with_backend(
+            0,
+            "First",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        app.agents.push(AgentThread::new_with_backend(
+            1,
+            "Second",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.agents[0].unseen_completion = true;
+        app.agents[1].unseen_completion = true;
+        app.selected_agent = 0;
+
+        app.focus_ai_input();
+        assert!(
+            !app.agents[0].unseen_completion,
+            "focusing the input box should clear the active conversation's completion mark"
+        );
+        assert!(
+            app.agents[1].unseen_completion,
+            "other conversations keep their completion marks"
+        );
+    }
+
+    #[test]
     fn esc_withdraws_a_queued_message_before_interrupting() {
         let (mut app, _project, _store) = slash_test_app();
         app.agents[0] = AgentThread::new_with_backend(
@@ -29418,16 +29667,80 @@ mod tests {
         app.handle_action(Action::RequestQuit).unwrap();
         assert!(app.quit_pending_confirm);
         assert!(!app.should_quit, "asking must not exit on its own");
-        assert_eq!(app.quit_panel_selection, 0);
+        assert_eq!(
+            app.quit_panel_selection, 1,
+            "quit confirmation defaults to Cancel"
+        );
 
-        // Esc again keeps the session; Enter executes the focused button.
+        // Enter while Cancel is selected dismisses without exiting.
+        app.handle_action(Action::OverlayConfirm).unwrap();
+        assert!(!app.quit_pending_confirm);
+        assert!(!app.should_quit);
+
+        // Esc again keeps the session.
+        app.handle_action(Action::RequestQuit).unwrap();
         app.handle_action(Action::ClearInputState).unwrap();
         assert!(!app.quit_pending_confirm);
         assert!(!app.should_quit);
 
+        // Selecting Yes and pressing Enter exits.
         app.handle_action(Action::RequestQuit).unwrap();
+        app.handle_action(Action::MoveLeft).unwrap();
+        assert_eq!(app.quit_panel_selection, 0);
+        app.handle_action(Action::OverlayConfirm).unwrap();
+        assert!(app.should_quit);
+
+        // Ctrl+Q (Action::Quit) exits immediately even when Cancel is selected.
+        let (mut app, _project, _store) = slash_test_app();
+        app.handle_action(Action::RequestQuit).unwrap();
+        assert_eq!(app.quit_panel_selection, 1);
         app.handle_action(Action::Quit).unwrap();
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn esc_opens_quit_confirmation_globally_when_nothing_to_dismiss() {
+        // Explore: Details steps back to Scenario first; idle browse asks to quit.
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.explore_edit_mode = false;
+        app.explore_focus = ColumnFocus::Details;
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+        assert!(!app.quit_pending_confirm);
+
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert!(app.quit_pending_confirm);
+        assert_eq!(app.quit_panel_selection, 1);
+
+        // Pending operator (`d`) is cancelled by Esc without opening quit confirm.
+        app.quit_pending_confirm = false;
+        app.pending_char = Some('d');
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert!(app.pending_char.is_none());
+        assert!(!app.quit_pending_confirm);
+
+        // MindMap: TreeAndEditor stages back first; TreeOnly asks to quit.
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_focus = MindMapFocus::Main;
+        app.mindmap_ai_panel_visible = false;
+        app.view_stage = ViewStage::TreeAndEditor;
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert_eq!(app.view_stage, ViewStage::TreeOnly);
+        assert!(!app.quit_pending_confirm);
+
+        app.handle_action(Action::ClearInputState).unwrap();
+        assert!(app.quit_pending_confirm);
+        assert_eq!(app.quit_panel_selection, 1);
+
+        // Requirements & TestPoints idle views ask to quit with Cancel selected.
+        for tab in [MainTab::Requirements, MainTab::TestPoints] {
+            app.quit_pending_confirm = false;
+            app.active_tab = tab;
+            app.handle_action(Action::ClearInputState).unwrap();
+            assert!(app.quit_pending_confirm, "{tab:?} must open quit confirm");
+            assert_eq!(app.quit_panel_selection, 1);
+        }
     }
 
     #[test]
@@ -31724,18 +32037,136 @@ mod tests {
     }
 
     #[test]
+    fn right_click_on_composer_without_selection_pastes_from_clipboard() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = false;
+        app.agent_mut().input.set_text("hello world".to_string());
+        app.clickable_regions = vec![ClickableRegion::ChatInput {
+            rect: ratatui::layout::Rect::new(0, 0, 20, 3),
+        }];
+        app.chat_input_text_rect = Some((ratatui::layout::Rect::new(1, 1, 18, 1), 0));
+
+        app.handle_mouse_event(
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Right),
+            6,
+            1,
+            crossterm::event::KeyModifiers::NONE,
+        )
+        .unwrap();
+
+        assert!(
+            app.ai_input_focused,
+            "right-click should focus the composer"
+        );
+        let pasted_something =
+            app.agent().input.text() != "hello world" || !app.agent().input_images.is_empty();
+        assert!(
+            pasted_something
+                || app.status == crate::i18n::t("status.the_clipboard_holds_no_text_or_image")
+                || app.status.to_lowercase().contains("clipboard"),
+            "right-click without selection should trigger clipboard paste: {}",
+            app.status
+        );
+        if !pasted_something {
+            assert_eq!(
+                app.agent().input.cursor(),
+                5,
+                "right-click should place the caret at the clicked column before pasting"
+            );
+        }
+    }
+
+    #[test]
+    fn paste_slash_command_is_suggested_and_triggers_clipboard_paste() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = false;
+
+        let matches = app.matching_slash_commands("paste");
+        assert!(
+            matches.iter().any(|cmd| cmd.name == "paste"),
+            "/paste should appear in slash command suggestions"
+        );
+
+        app.execute_slash_command("paste").unwrap();
+        assert!(app.ai_input_focused, "/paste should focus the composer");
+        let pasted_something =
+            !app.agent().input.is_empty() || !app.agent().input_images.is_empty();
+        assert!(
+            pasted_something
+                || app.status == crate::i18n::t("status.the_clipboard_holds_no_text_or_image")
+                || app.status.to_lowercase().contains("clipboard"),
+            "/paste should trigger clipboard paste instead of unknown command: {}",
+            app.status
+        );
+    }
+
+    #[test]
     fn composer_full_width_hash_and_bang_normalize_at_start() {
         let (mut app, _project, _store) = slash_test_app();
         app.active_tab = MainTab::Ai;
         app.ai_input_focused = true;
 
-        app.agent_mut().input.set_text(String::new());
-        app.handle_action(Action::AiSendChar('＃')).unwrap();
-        assert_eq!(app.agent().input.text(), "#");
-
+        // `！` still normalizes to `!` at the start of an empty draft.
         app.agent_mut().input.set_text(String::new());
         app.handle_action(Action::AiSendChar('！')).unwrap();
         assert_eq!(app.agent().input.text(), "!");
+
+        // A full-width `＃` normalizes to `#` at the caret of a non-empty
+        // draft; on an empty draft it opens the ACP panel instead (see
+        // `hash_on_empty_composer_opens_installed_acp_agents_panel`).
+        app.agent_mut().input.set_text("abc".to_string());
+        app.agent_mut().input.set_cursor(0);
+        app.handle_action(Action::AiSendChar('＃')).unwrap();
+        assert_eq!(app.agent().input.text(), "#abc");
+        assert!(!app.agent_profile_panel_active);
+    }
+
+    #[test]
+    fn hash_on_empty_composer_opens_installed_acp_agents_panel() {
+        with_acp_store_dir(|dir| {
+            let agent = crate::acp_agents::InstalledAgent {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                program: "fixture-acp".into(),
+                args: vec!["acp".into()],
+                env: HashMap::new(),
+                env_from: HashMap::new(),
+            };
+            teshi_acp::profile::upsert(dir, agent).unwrap();
+
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_input_focused = true;
+            app.agent_mut().input.set_text(String::new());
+
+            app.handle_action(Action::AiSendChar('#')).unwrap();
+
+            assert!(app.agent_profile_panel_active);
+            assert_eq!(app.agent_panel_mode, AgentPanelMode::InstalledAcp);
+            assert_eq!(app.installed_acp_agents.len(), 1);
+            // The trigger never lands in the draft.
+            assert_eq!(app.agent().input.text(), "");
+            assert!(app.status.contains("ACP"));
+
+            // The panel closes like `/acp`'s and typing resumes normally.
+            app.handle_action(Action::AgentPanelClose).unwrap();
+            assert!(!app.agent_profile_panel_active);
+        });
+    }
+
+    #[test]
+    fn hash_inside_a_non_empty_draft_stays_literal() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+
+        app.agent_mut().input.set_text("issue ".to_string());
+        app.handle_action(Action::AiSendChar('#')).unwrap();
+
+        assert!(!app.agent_profile_panel_active);
+        assert!(app.agent().input.text().contains("issue #"));
     }
 
     #[test]
@@ -32022,6 +32453,57 @@ mod tests {
                 .and_then(|session| session.acp_session_id.as_ref())
                 .is_none(),
             "switching backend must drop the previous ACP session id"
+        );
+    }
+
+    #[test]
+    fn restoring_history_preserves_acp_model_and_clears_on_backend_switch() {
+        let (mut app, _project, _store) = slash_test_app();
+        let mut session = crate::session::Session::from_messages(
+            vec![AiChatMessage {
+                role: AiRole::User,
+                content: "hello".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                source: None,
+                activity: None,
+            }],
+            None,
+        );
+        session.backend_kind = Some(teshi_agent::backend::AgentBackendKind::Acp);
+        session.acp_agent_id = Some("alpha".into());
+        session.acp_session_id = Some("saved-session".into());
+        session.acp_model = Some(serde_json::json!("b"));
+        session.project_root = Some(app.project.root_dir.clone());
+        stop_fixture_agents(&mut app);
+        assert!(app.restore_session(session, false));
+        assert_eq!(app.agent().acp_model, Some(serde_json::json!("b")));
+        assert_eq!(
+            app.agent().current_acp_model(),
+            Some(serde_json::json!("b"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = app.project.root_dir.clone();
+        app.agent_mut()
+            .save_session_to(dir.path(), &root_dir, None)
+            .unwrap();
+        let saved_id = app.agent().session_id().unwrap().to_string();
+        let on_disk =
+            crate::session::Session::load_from_file(&dir.path().join(format!("{saved_id}.json")))
+                .unwrap();
+        assert_eq!(on_disk.acp_model, Some(serde_json::json!("b")));
+
+        app.select_backend(None);
+        assert!(app.agent().acp_model.is_none());
+        assert!(
+            app.agent()
+                .saved_session
+                .as_ref()
+                .and_then(|session| session.acp_model.as_ref())
+                .is_none(),
+            "switching backend must drop the previous ACP model"
         );
     }
 
@@ -35341,6 +35823,154 @@ mod tests {
         ));
         assert!(app.authoring_ui.selected_document_id.is_none());
         assert!(project.path().join("testpoints/testpoints.json").exists());
+    }
+
+    #[test]
+    fn test_requirements_preview_mouse_selection_and_copy() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.enter_preview();
+        render_rows(&mut app, 120);
+        let inner = app.authoring_ui.pane_areas[1].inner(ratatui::layout::Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+        assert!(app.authoring_ui.is_previewing());
+        assert!(!app.authoring_ui.preview().lines.is_empty());
+
+        // Stale editor selection from another tab must not make Requirements report copyable.
+        app.selection_anchor = Some((0, 0));
+        app.selection_end = Some((0, 3));
+        assert!(!app.has_copyable_selection());
+
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.authoring_ui.preview_selection_dragging);
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x + 5,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 5,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.authoring_ui.preview_selection_dragging);
+        assert!(app.has_copyable_selection());
+
+        let selected = app.authoring_ui.preview_selected_text();
+        assert!(
+            !selected.is_empty(),
+            "preview mouse drag should select text"
+        );
+
+        app.handle_action(Action::CopySelection).unwrap();
+        assert_eq!(app.clipboard.as_deref(), Some(selected.as_str()));
+        assert!(app.authoring_ui.preview_selection_anchor.is_none());
+        assert!(app.authoring_ui.preview_selection_end.is_none());
+        assert!(!app.has_copyable_selection());
+    }
+
+    #[test]
+    fn test_requirements_preview_drag_into_adjacent_pane_clamps_selection() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.enter_preview();
+        render_rows(&mut app, 120);
+        let inner = app.authoring_ui.pane_areas[1].inner(ratatui::layout::Margin {
+            horizontal: 1,
+            vertical: 1,
+        });
+        let left_pane = app.authoring_ui.pane_areas[0];
+        let bottom_pane = app.authoring_ui.pane_areas[2];
+        assert!(left_pane.width > 0 && left_pane.height > 0);
+        assert!(bottom_pane.width > 0 && bottom_pane.height > 0);
+
+        // Drag from preview into the adjacent left pane (pane 0); selection end must still update.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 5,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.authoring_ui.preview_selection_dragging);
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            left_pane.x + 1,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            left_pane.x + 1,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.authoring_ui.preview_selected_text().is_empty(),
+            "dragging from preview into left pane should keep updating selection"
+        );
+
+        // Drag from preview down into the adjacent linked pane (pane 2).
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x,
+            inner.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            inner.x + 5,
+            bottom_pane.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            inner.x + 5,
+            bottom_pane.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.authoring_ui.preview_selected_text().is_empty(),
+            "dragging from preview into bottom pane should keep updating selection"
+        );
+    }
+
+    #[test]
+    fn test_requirements_visual_copy_exits_visual_mode() {
+        let (mut app, _project, _store) = requirements_test_app();
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.enter_edit_view();
+        app.authoring_ui.cursor_row = 0;
+        app.authoring_ui.cursor_col = 0;
+        app.authoring_ui.enter_visual_line();
+        assert!(app.has_copyable_selection());
+
+        app.handle_action(Action::CopySelection).unwrap();
+        assert!(app.clipboard.is_some());
+        assert_eq!(
+            app.authoring_ui.editor_mode,
+            crate::authoring_tab::RequirementsEditorMode::Browse
+        );
+        assert!(app.authoring_ui.selection_anchor.is_none());
+        assert!(app.authoring_ui.selection_end.is_none());
+        assert!(!app.has_copyable_selection());
     }
 
     #[test]
@@ -40003,6 +40633,7 @@ Feature: B
             backend_kind: Some(teshi_agent::backend::AgentBackendKind::Acp),
             acp_agent_id: Some("pooled-test".into()),
             acp_session_id: Some(sid.into()),
+            acp_model: None,
             member_dir: None,
             unassigned_dir: false,
             workspace_id: None,

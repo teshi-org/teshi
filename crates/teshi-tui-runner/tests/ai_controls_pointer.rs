@@ -646,7 +646,22 @@ fn permission(narrow: bool, allow: bool) {
     terminal.expect_text("Allow once", true, 5000).unwrap();
     fixture.background(&terminal);
     assert!(terminal.screen().unwrap().contains("Allow once"));
-    fixture.click(&terminal, "Allow always", "choose-always");
+    fixture.capture(&terminal, "choose-always-before");
+    terminal
+        .click_where("Allow always in modal", 2000, |screen| {
+            let lines: Vec<&str> = screen.lines().collect();
+            lines
+                .into_iter()
+                .enumerate()
+                .rev()
+                .find_map(|(row_idx, line)| {
+                    let byte_idx = line.find("Allow always")?;
+                    let col_idx = unicode_width::UnicodeWidthStr::width(&line[..byte_idx]);
+                    Some((row_idx + 1, col_idx + 1))
+                })
+        })
+        .unwrap();
+    fixture.capture(&terminal, "choose-always-after");
     assert!(!terminal.screen().unwrap().contains("PERMISSION_AFTER"));
     fixture.click(
         &terminal,

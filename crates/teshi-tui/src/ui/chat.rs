@@ -1947,12 +1947,24 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
         idx.hash(&mut hasher);
     }
     messages.len().hash(&mut hasher);
+    let now = std::time::Instant::now();
     let mut has_animated_tool = false;
     let mut has_live_thought = false;
+    let mut live_thought_text: &str = "";
     let active_status = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval);
     let last_user = messages
         .iter()
         .rposition(|message| message.role == AiRole::User);
+    let mut tool_result_ids = std::collections::HashSet::new();
+    if active_status {
+        for msg in messages {
+            if matches!(msg.role, AiRole::Tool)
+                && let Some(id) = msg.tool_call_id.as_deref()
+            {
+                tool_result_ids.insert(id);
+            }
+        }
+    }
     for (idx, msg) in messages.iter().enumerate() {
         std::mem::discriminant(&msg.role).hash(&mut hasher);
         hash_str_sample(&msg.content, &mut hasher);
@@ -1971,6 +1983,12 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
                 call.id.hash(&mut hasher);
                 call.name.hash(&mut hasher);
                 call.arguments.len().hash(&mut hasher);
+                if active_status
+                    && last_user.is_none_or(|lu| idx > lu)
+                    && !tool_result_ids.contains(call.id.as_str())
+                {
+                    has_animated_tool = true;
+                }
             }
         } else {
             0u8.hash(&mut hasher);
@@ -1985,7 +2003,10 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
         }
         if active_status
             && msg.source.as_deref() == Some("acp_activity")
-            && msg.reasoning_content.as_deref() == Some("in_progress")
+            && matches!(
+                msg.reasoning_content.as_deref(),
+                Some("in_progress" | "pending")
+            )
             && last_user.is_none_or(|lu| lu < idx + 1)
         {
             has_animated_tool = true;
@@ -1995,6 +2016,7 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
             && idx + 1 == messages.len()
         {
             has_live_thought = true;
+            live_thought_text = msg.reasoning_content.as_deref().unwrap_or_default();
         }
     }
     let partial = agent.partial_response();
@@ -2004,12 +2026,25 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     if has_animated_tool {
         tool_spinner_frame().hash(&mut hasher);
     }
-    if has_live_thought || !partial_reasoning.is_empty() {
-        frame_index(120, 520).hash(&mut hasher);
+    if partial.is_empty() && (has_live_thought || !partial_reasoning.is_empty()) {
+        let text = if !partial_reasoning.is_empty() {
+            partial_reasoning
+        } else {
+            live_thought_text
+        };
+        let progress = live_stream_metrics(&agent.chat.reasoning_rate, text, now);
+        progress.tokens.hash(&mut hasher);
+        progress.speed.hash(&mut hasher);
+    }
+    if active_status && !partial.is_empty() {
+        let progress = live_stream_metrics(&agent.chat.reply_rate, partial, now);
+        progress.tokens.hash(&mut hasher);
+        progress.speed.hash(&mut hasher);
     }
     if agent.status == AiStatus::Waiting
         && partial.is_empty()
         && !has_live_thought
+        && partial_reasoning.is_empty()
         && !has_animated_tool
     {
         let show_waiting = agent
@@ -2140,7 +2175,30 @@ fn build_chat_projection(
                 .or_insert_with(|| msg.content.starts_with("Error:"));
         }
     }
+    let now = std::time::Instant::now();
     let turns = crate::chat_state::turns(messages);
+    let active_turn_start = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
+        .then(|| turns.last())
+        .flatten()
+        .filter(|turn| {
+            !turn
+                .answer
+                .is_some_and(|answer| completed.contains(&answer))
+                && (turn.start + 1 < messages.len()
+                    || !agent.backend.partial_reasoning().is_empty()
+                    || !agent.partial_response().is_empty())
+        })
+        .map(|turn| turn.start);
+    let active_turn_expanded = active_turn_start.is_some_and(|start| {
+        agent
+            .chat
+            .turns
+            .get(&start)
+            .copied()
+            .unwrap_or(agent.activity_details_expanded)
+    });
+    let active_turn_folded = active_turn_start.is_some() && !active_turn_expanded;
+    let mut active_header_emitted = false;
     let mut turn_index = 0;
     let mut folded_answer = None;
     let mut message_index = 0;
@@ -2152,6 +2210,28 @@ fn build_chat_projection(
             turn_index += 1;
         }
         if let Some(turn) = turns.get(turn_index)
+            && Some(turn.start) == active_turn_start
+            && message_index == turn.start + 1
+        {
+            if active_turn_folded {
+                break;
+            }
+            let summary = crate::chat_state::process_summary(&messages[turn.start + 1..turn.end]);
+            let label = fit_activity_header("▾ ", &summary, rail_body_width(width) as usize);
+            out.push(std::rc::Rc::new(ChatProjectedLine {
+                line: Line::from(vec![
+                    Span::styled(QUIET_RAIL, fg(theme::BORDER)),
+                    Span::styled(label, muted()),
+                ]),
+                source: None,
+                action: Some(crate::keymap::Action::AiToggleTurn(turn.start)),
+                image: None,
+            }));
+            append_blank(&mut out);
+            active_header_emitted = true;
+        }
+        if let Some(turn) = turns.get(turn_index)
+            && Some(turn.start) != active_turn_start
             && message_index == turn.start + 1
             && let Some(answer) = turn.answer
             && (turn_index + 1 < turns.len()
@@ -2362,7 +2442,13 @@ fn build_chat_projection(
                 MessageDisplay {
                     expanded: entry_expanded,
                     show_reasoning: entry_show_reasoning,
-                    live: live_thought,
+                    live: live_thought.then(|| {
+                        live_stream_metrics(
+                            &agent.chat.reasoning_rate,
+                            msg.reasoning_content.as_deref().unwrap_or_default(),
+                            now,
+                        )
+                    }),
                     completed: entry_completed,
                 },
                 &tool_results,
@@ -2428,18 +2514,52 @@ fn build_chat_projection(
         message_index += 1;
     }
 
+    if let Some(start) = active_turn_start {
+        if active_turn_folded {
+            let line =
+                build_live_process_line(agent, &messages[start + 1..], &tool_results, width, now);
+            out.push(std::rc::Rc::new(ChatProjectedLine {
+                line,
+                source: None,
+                action: Some(crate::keymap::Action::AiToggleTurn(start)),
+                image: None,
+            }));
+            append_blank(&mut out);
+        } else if !active_header_emitted {
+            let summary = crate::chat_state::process_summary(&messages[start + 1..]);
+            let label = fit_activity_header("▾ ", &summary, rail_body_width(width) as usize);
+            out.push(std::rc::Rc::new(ChatProjectedLine {
+                line: Line::from(vec![
+                    Span::styled(QUIET_RAIL, fg(theme::BORDER)),
+                    Span::styled(label, muted()),
+                ]),
+                source: None,
+                action: Some(crate::keymap::Action::AiToggleTurn(start)),
+                image: None,
+            }));
+            append_blank(&mut out);
+        }
+    }
+
     let mut pending = Vec::new();
     push_pending_diff(&mut pending, app, width, view_height);
     append_unselectable(&mut out, pending);
 
-    if !agent.backend.partial_reasoning().is_empty() {
+    if !active_turn_folded && !agent.backend.partial_reasoning().is_empty() {
         let mut reasoning = Vec::new();
+        let live = agent.partial_response().is_empty().then(|| {
+            live_stream_metrics(
+                &agent.chat.reasoning_rate,
+                agent.backend.partial_reasoning(),
+                now,
+            )
+        });
         push_thinking_state(
             &mut reasoning,
             agent.backend.partial_reasoning(),
             width,
             agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX),
-            true,
+            live,
         );
         let first = out.len();
         append_unselectable(&mut out, reasoning);
@@ -2452,7 +2572,7 @@ fn build_chat_projection(
         }
     }
 
-    if !agent.partial_response().is_empty() {
+    if !active_turn_folded && !agent.partial_response().is_empty() {
         let partial = agent.partial_response();
         let partial_hash = fingerprint(partial);
         let is_waiting = agent.status == AiStatus::Waiting;
@@ -2535,7 +2655,8 @@ fn build_chat_projection(
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty() && *text != "Teshi is thinking...");
-    if agent.status == AiStatus::Waiting
+    if !active_turn_folded
+        && agent.status == AiStatus::Waiting
         && agent.partial_response().is_empty()
         && !shows_thought
         && !shows_tool
@@ -2729,13 +2850,254 @@ fn push_railed(
     starts
 }
 
+/// Live estimated token count and throughput for a streaming reasoning or reply block.
+#[derive(Clone, Copy, Default)]
+struct StreamProgress {
+    tokens: usize,
+    speed: Option<usize>,
+}
+
+fn live_stream_metrics(
+    rate: &crate::chat_state::OutputRate,
+    text: &str,
+    now: std::time::Instant,
+) -> StreamProgress {
+    let recorded = rate.tokens();
+    StreamProgress {
+        tokens: if recorded > 0 {
+            recorded
+        } else {
+            crate::chat_state::estimate_tokens(text)
+        },
+        speed: rate.speed(now),
+    }
+}
+
+fn stream_progress_suffix(progress: StreamProgress) -> String {
+    if progress.tokens == 0 {
+        return String::new();
+    }
+    let tokens = crate::chat_state::format_token_count(progress.tokens);
+    match progress.speed {
+        Some(speed) => {
+            let key = if progress.tokens == 1 {
+                "chat.stream.speed.one"
+            } else {
+                "chat.stream.speed.other"
+            };
+            let speed_text = speed.to_string();
+            crate::i18n::fill(
+                crate::i18n::t(key),
+                &[("tokens", tokens.as_str()), ("speed", speed_text.as_str())],
+            )
+        }
+        None => {
+            let key = if progress.tokens == 1 {
+                "chat.stream.tokens.one"
+            } else {
+                "chat.stream.tokens.other"
+            };
+            crate::i18n::fill(crate::i18n::t(key), &[("tokens", tokens.as_str())])
+        }
+    }
+}
+
+/// Build a single-row status body (`▸ <label><suffix>`) fitted to `available` cells.
+fn fitted_live_status_spans(
+    label: &str,
+    label_style: Style,
+    suffix: &str,
+    available: usize,
+) -> Vec<Span<'static>> {
+    let prefix = "▸ ";
+    let full_width = prefix.width() + label.width() + suffix.width();
+    if full_width <= available {
+        let mut spans = vec![
+            Span::styled(prefix, muted()),
+            Span::styled(label.to_owned(), label_style),
+        ];
+        if !suffix.is_empty() {
+            spans.push(Span::styled(suffix.to_owned(), muted()));
+        }
+        return spans;
+    }
+    let after_prefix = available.saturating_sub(prefix.width());
+    if label.width() <= after_prefix {
+        let suffix_room = after_prefix.saturating_sub(label.width());
+        let mut spans = vec![
+            Span::styled(prefix, muted()),
+            Span::styled(label.to_owned(), label_style),
+        ];
+        if suffix_room > 0 && !suffix.is_empty() {
+            spans.push(Span::styled(activity_summary(suffix, suffix_room), muted()));
+        }
+        return spans;
+    }
+    vec![Span::styled(
+        activity_summary(&format!("{prefix}{label}{suffix}"), available),
+        label_style,
+    )]
+}
+
+/// Render the single-line live status shown while the active turn's process is folded.
+fn build_live_process_line(
+    agent: &crate::app::AgentThread,
+    turn_messages: &[AiChatMessage],
+    tool_results: &std::collections::HashMap<&str, bool>,
+    width: usize,
+    now: std::time::Instant,
+) -> Line<'static> {
+    let available = rail_body_width(width) as usize;
+    let partial_reasoning = agent.backend.partial_reasoning();
+    let partial_response = agent.partial_response();
+
+    let running_acp_tool = turn_messages.iter().rev().find(|m| {
+        m.source.as_deref() == Some("acp_activity")
+            && matches!(
+                m.reasoning_content.as_deref(),
+                Some("in_progress" | "pending")
+            )
+    });
+    let running_native_tool = turn_messages.iter().rev().find_map(|m| {
+        m.tool_calls
+            .as_ref()?
+            .iter()
+            .rev()
+            .find(|tc| !tool_result_present(tool_results, &tc.id))
+    });
+    let has_running_tool = running_acp_tool.is_some() || running_native_tool.is_some();
+
+    let live_acp_reasoning = agent.status == AiStatus::Waiting
+        && partial_response.is_empty()
+        && !has_running_tool
+        && turn_messages
+            .last()
+            .is_some_and(|m| m.source.as_deref() == Some("acp_reasoning"));
+    let live_native_reasoning = agent.status == AiStatus::Waiting
+        && partial_response.is_empty()
+        && !has_running_tool
+        && !partial_reasoning.is_empty();
+
+    let mut spans = vec![Span::styled(QUIET_RAIL, fg(theme::BORDER))];
+
+    if live_native_reasoning || live_acp_reasoning {
+        let text = if live_native_reasoning {
+            partial_reasoning
+        } else {
+            turn_messages
+                .last()
+                .and_then(|m| m.reasoning_content.as_deref())
+                .unwrap_or_default()
+        };
+        let progress = live_stream_metrics(&agent.chat.reasoning_rate, text, now);
+        let suffix = stream_progress_suffix(progress);
+        spans.extend(fitted_live_status_spans(
+            crate::i18n::t("chat.thinking"),
+            fg(theme::PRIMARY),
+            &suffix,
+            available,
+        ));
+        return Line::from(spans);
+    }
+
+    if let Some(msg) = running_acp_tool {
+        let summary = crate::chat_state::external_summary(msg);
+        let prefix = format!("▸ {} ", tool_spinner_frame());
+        let room = available.saturating_sub(prefix.width());
+        spans.push(Span::styled(prefix, fg(theme::WARNING)));
+        spans.push(Span::styled(
+            activity_summary(&summary, room),
+            fg(theme::WARNING),
+        ));
+        return Line::from(spans);
+    }
+
+    if let Some(call) = running_native_tool {
+        let summary = crate::chat_state::native_summary(call);
+        let prefix = format!("▸ {} ", tool_spinner_frame());
+        let room = available.saturating_sub(prefix.width());
+        spans.push(Span::styled(prefix, fg(theme::WARNING)));
+        spans.push(Span::styled(
+            activity_summary(&summary, room),
+            fg(theme::WARNING),
+        ));
+        return Line::from(spans);
+    }
+
+    if !partial_response.is_empty() {
+        let progress = live_stream_metrics(&agent.chat.reply_rate, partial_response, now);
+        let suffix = stream_progress_suffix(progress);
+        spans.extend(fitted_live_status_spans(
+            crate::i18n::t("chat.replying"),
+            fg(theme::SUCCESS),
+            &suffix,
+            available,
+        ));
+        return Line::from(spans);
+    }
+
+    let custom_tool_status = agent
+        .tool_status
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && *text != "Teshi is thinking...");
+    if let Some(status) = custom_tool_status {
+        if agent.status == AiStatus::Waiting {
+            let prefix = format!("▸ {} ", thinking_pulse_frame());
+            let room = available.saturating_sub(prefix.width());
+            spans.push(Span::styled(prefix, fg(theme::PRIMARY)));
+            spans.push(Span::styled(activity_summary(status, room), muted()));
+        } else {
+            let prefix = "▸ ";
+            let room = available.saturating_sub(prefix.width());
+            spans.push(Span::styled(prefix, muted()));
+            spans.push(Span::styled(activity_summary(status, room), muted()));
+        }
+        return Line::from(spans);
+    }
+
+    let summary = crate::chat_state::process_summary(turn_messages);
+    let summary = if summary == "Activity" {
+        crate::i18n::t("chat.activity").to_owned()
+    } else {
+        summary
+    };
+    let pulsing = agent.status == AiStatus::Waiting
+        && agent
+            .chat
+            .last_activity
+            .is_some_and(|time| time.elapsed() >= std::time::Duration::from_millis(350));
+    if pulsing {
+        let prefix = format!("▸ {} ", thinking_pulse_frame());
+        let room = available.saturating_sub(prefix.width());
+        spans.push(Span::styled(prefix, fg(theme::PRIMARY)));
+        spans.push(Span::styled(
+            fit_activity_header("", &summary, room),
+            muted(),
+        ));
+    } else {
+        spans.push(Span::styled(
+            fit_activity_header("▸ ", &summary, available),
+            muted(),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn tool_result_present(
+    tool_results: &std::collections::HashMap<&str, bool>,
+    tool_call_id: &str,
+) -> bool {
+    tool_results.contains_key(tool_call_id)
+}
+
 /// How one message is drawn: its thinking open or folded, its reasoning shown, its
 /// stream still running, and whether it finished a turn.
 #[derive(Clone, Copy)]
 struct MessageDisplay {
     expanded: bool,
     show_reasoning: bool,
-    live: bool,
+    live: Option<StreamProgress>,
     completed: bool,
 }
 
@@ -2925,7 +3287,7 @@ fn fit_activity_header(prefix: &str, summary: &str, width: usize) -> String {
 
 #[cfg(test)]
 fn push_thinking(out: &mut Vec<Line<'static>>, text: &str, width: usize, expanded: bool) {
-    push_thinking_state(out, text, width, expanded, false);
+    push_thinking_state(out, text, width, expanded, None);
 }
 
 fn push_thinking_state(
@@ -2933,16 +3295,17 @@ fn push_thinking_state(
     text: &str,
     width: usize,
     expanded: bool,
-    live: bool,
+    live: Option<StreamProgress>,
 ) {
     let available = rail_body_width(width) as usize;
-    let header = if expanded {
-        "▾ Thinking"
-    } else {
-        "▸ Thinking: "
-    };
     if expanded {
-        let mut body = vec![Line::styled(activity_summary(header, available), muted())];
+        let label = if live.is_some() {
+            crate::i18n::t("chat.thinking")
+        } else {
+            crate::i18n::t("chat.thought")
+        };
+        let header = format!("▾ {label}");
+        let mut body = vec![Line::styled(activity_summary(&header, available), muted())];
         body.extend(
             text.lines()
                 .map(|line| Line::styled(line.to_owned(), muted())),
@@ -2950,77 +3313,30 @@ fn push_thinking_state(
         push_railed(out, body, RailKind::Guide, width);
         return;
     }
-    // Read only a bounded slice even when a provider streams a very long thought.
-    let preview = if live {
-        text.chars()
-            .rev()
-            .take(512)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<String>()
-    } else {
-        text.chars().take(512).collect()
-    };
+    if let Some(progress) = live {
+        let suffix = stream_progress_suffix(progress);
+        let spans = fitted_live_status_spans(
+            crate::i18n::t("chat.thinking"),
+            fg(theme::PRIMARY),
+            &suffix,
+            available,
+        );
+        push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
+        return;
+    }
+    // Completed thought: show a bounded static preview of the opening text.
+    let header = format!("▸ {}: ", crate::i18n::t("chat.thought"));
+    let preview: String = text.chars().take(512).collect();
     let room = available.saturating_sub(header.width());
     let normalized = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview = if live && normalized.width() > room && room > 0 {
-        let mut cells = 1;
-        let tail: String = normalized
-            .chars()
-            .rev()
-            .take_while(|ch| {
-                let size = ch.width().unwrap_or(0);
-                if cells + size > room {
-                    false
-                } else {
-                    cells += size;
-                    true
-                }
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("…{tail}")
-    } else {
-        activity_summary(&normalized, room)
-    };
-    let mut heading = activity_summary(header, available);
+    let preview = activity_summary(&normalized, room);
+    let mut heading = activity_summary(&header, available);
     if !preview.is_empty() {
         heading.push(' ');
     }
     let mut spans = vec![Span::styled(heading, muted())];
-    if !live {
-        if !preview.is_empty() {
-            spans.push(Span::styled(preview, muted()));
-        }
-    } else {
-        let count = preview.chars().count();
-        let phase = frame_index(120, count.max(1) + 8);
-        let mut run = String::new();
-        let mut run_accent: Option<bool> = None;
-        for (index, ch) in preview.chars().enumerate() {
-            let accent = index <= phase && phase - index < 6;
-            if run_accent.is_some_and(|prev| prev != accent) && !run.is_empty() {
-                let style = if run_accent == Some(true) {
-                    fg(theme::ACCENT)
-                } else {
-                    muted()
-                };
-                spans.push(Span::styled(std::mem::take(&mut run), style));
-            }
-            run_accent = Some(accent);
-            run.push(ch);
-        }
-        if !run.is_empty() {
-            let style = if run_accent == Some(true) {
-                fg(theme::ACCENT)
-            } else {
-                muted()
-            };
-            spans.push(Span::styled(run, style));
-        }
+    if !preview.is_empty() {
+        spans.push(Span::styled(preview, muted()));
     }
     push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
 }
@@ -4640,7 +4956,10 @@ mod tests {
                 "中文推理\nA second line with more detail",
                 width,
                 false,
-                true,
+                Some(StreamProgress {
+                    tokens: 128,
+                    speed: Some(45),
+                }),
             );
             assert_eq!(rows.len(), 1, "{width}: {rows:?}");
             assert!(rows[0].width() <= width);
@@ -4672,22 +4991,207 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_or_cancelled_processes_are_not_automatically_folded() {
+    fn error_processes_stay_open_while_running_turns_fold_until_expanded() {
         let (mut app, _project, _store) = activity_test_app();
-        for state in [
-            AiStatus::Waiting,
-            AiStatus::AwaitingApproval,
-            AiStatus::Error,
-        ] {
-            *app.agents[0].messages_mut() = vec![
-                message(AiRole::User, "Question", None),
-                message(AiRole::Assistant, "PROGRESS_DETAIL", Some("agent_progress")),
-                message(AiRole::Assistant, "incomplete", Some("agent_progress")),
-            ];
+        *app.agents[0].messages_mut() = vec![
+            message(AiRole::User, "Question", None),
+            message(AiRole::Assistant, "PROGRESS_DETAIL", Some("agent_progress")),
+            message(AiRole::Assistant, "incomplete", Some("agent_progress")),
+        ];
+        app.agents[0].status = AiStatus::Error;
+        let error_rows = row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            error_rows.contains("PROGRESS_DETAIL"),
+            "Error: {error_rows}"
+        );
+
+        for state in [AiStatus::Waiting, AiStatus::AwaitingApproval] {
+            app.agents[0].chat.turns.clear();
+            app.agents[0].chat.revision += 1;
             app.agents[0].status = state;
-            let rows = row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
-            assert!(rows.contains("PROGRESS_DETAIL"), "{state:?}: {rows}");
+            let folded = row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+            assert!(
+                !folded.contains("PROGRESS_DETAIL"),
+                "{state:?} should hide process by default: {folded}"
+            );
+            assert!(folded.contains("▸ "), "{state:?}: {folded}");
+
+            app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+                .unwrap();
+            let expanded =
+                row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+            assert!(
+                expanded.contains("PROGRESS_DETAIL"),
+                "{state:?} expanded should show process: {expanded}"
+            );
         }
+    }
+
+    #[test]
+    fn live_turn_folds_thinking_tools_and_provisional_reply_with_speed_and_i18n() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "Inspect project", None));
+        app.agents[0].status = AiStatus::Waiting;
+
+        // 1. Live thinking shows token count and speed instead of scrolling text.
+        let now = std::time::Instant::now();
+        app.agents[0].chat.reasoning_rate.record(
+            "a".repeat(200).as_str(),
+            now - std::time::Duration::from_secs(2),
+        );
+        app.agents[0]
+            .chat
+            .reasoning_rate
+            .record("b".repeat(200).as_str(), now);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.agents[0]
+            .backend
+            .attach_model_event_receiver_for_tests(rx);
+        app.agents[0].backend.start().unwrap();
+        tx.send(teshi_engine::llm::LlmEvent::ReasoningChunk {
+            content: "HIDDEN_THINKING_BODY".into(),
+        })
+        .unwrap();
+        app.poll_llm_events();
+
+        let thinking_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            thinking_rows.contains("▸ Thinking (") && thinking_rows.contains("tok/s)"),
+            "{thinking_rows}"
+        );
+        assert!(
+            !thinking_rows.contains("HIDDEN_THINKING_BODY"),
+            "{thinking_rows}"
+        );
+
+        // 2. Running tool replaces thinking on the single live row.
+        let mut tool = message(AiRole::Assistant, "Read src/main.rs", Some("acp_activity"));
+        tool.reasoning_content = Some("in_progress".into());
+        app.agents[0].messages_mut().push(tool);
+        app.agents[0].backend.take_partial_reasoning();
+        let tool_rows = row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            tool_rows.contains("Read src/main.rs") && tool_rows.contains("▸ "),
+            "{tool_rows}"
+        );
+
+        // 3. Provisional reply stays folded behind Replying… with token + speed.
+        app.agents[0].messages_mut()[1].reasoning_content = Some("completed".into());
+        app.agents[0].chat.clear_rates();
+        app.agents[0].chat.reply_rate.record(
+            "x".repeat(240).as_str(),
+            now - std::time::Duration::from_secs(2),
+        );
+        app.agents[0]
+            .chat
+            .reply_rate
+            .record("y".repeat(240).as_str(), now);
+        *app.agents[0].partial_response_mut() = "PROVISIONAL_STREAM_TEXT".into();
+
+        let replying_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            replying_rows.contains("▸ Replying… (") && replying_rows.contains("tok/s)"),
+            "{replying_rows}"
+        );
+        assert!(
+            !replying_rows.contains("PROVISIONAL_STREAM_TEXT"),
+            "{replying_rows}"
+        );
+
+        // 4. Expanding the active turn reveals tools and streaming reply.
+        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+            .unwrap();
+        let expanded_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            expanded_rows.contains("▾ ")
+                && expanded_rows.contains("Read src/main.rs")
+                && expanded_rows.contains("PROVISIONAL_STREAM_TEXT"),
+            "{expanded_rows}"
+        );
+
+        // 5. Collapsing again hides process details while keeping permission prompts visible.
+        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+            .unwrap();
+        app.agents[0].pending_acp_permission = Some(crate::app::AcpPermissionPrompt {
+            request_id: 1,
+            options: vec![teshi_agent::backend::PermissionChoice {
+                id: "allow".into(),
+                label: Some("Allow once".into()),
+                kind: Some("allow_once".into()),
+            }],
+            selected: 0,
+        });
+        app.agents[0].status = AiStatus::AwaitingApproval;
+        let approval_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            !approval_rows.contains("PROVISIONAL_STREAM_TEXT")
+                && approval_rows.contains("Allow once"),
+            "{approval_rows}"
+        );
+    }
+
+    #[test]
+    fn native_reasoning_transitions_to_replying_without_clearing_partial_reasoning() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "Explain the diff", None));
+        app.agents[0].status = AiStatus::Waiting;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.agents[0]
+            .backend
+            .attach_model_event_receiver_for_tests(rx);
+        app.agents[0].backend.start().unwrap();
+        tx.send(teshi_engine::llm::LlmEvent::ReasoningChunk {
+            content: "Inspecting the modified files".into(),
+        })
+        .unwrap();
+        app.poll_llm_events();
+
+        let thinking_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            thinking_rows.contains("▸ Thinking ("),
+            "Should show Thinking while reasoning streams: {thinking_rows}"
+        );
+
+        // Native runtime keeps partial_reasoning until Done; once reply chunks
+        // arrive, the folded live row must switch to Replying… and the expanded
+        // view must render the finished reasoning as Thought.
+        tx.send(teshi_engine::llm::LlmEvent::Chunk {
+            content: "Here is the summary of changes.".into(),
+        })
+        .unwrap();
+        app.poll_llm_events();
+        assert!(!app.agents[0].backend.partial_reasoning().is_empty());
+
+        let replying_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            replying_rows.contains("▸ Replying… ("),
+            "Folded live row must switch to Replying…: {replying_rows}"
+        );
+        assert!(
+            !replying_rows.contains("▸ Thinking"),
+            "Must not stay stuck on Thinking once reply streams: {replying_rows}"
+        );
+
+        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+            .unwrap();
+        let expanded_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            expanded_rows.contains("▸ Thought: Inspecting the modified files")
+                && expanded_rows.contains("Here is the summary of changes."),
+            "Expanded view should show completed Thought + streaming reply: {expanded_rows}"
+        );
     }
 
     #[test]
@@ -6410,14 +6914,35 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         for expected in [
-            "Thinking",
-            "Inspecting the project",
+            "Thought: Inspecting the project",
             "Answer",
             "Done Read project",
-            "Live reasoning before completion",
+            "Thinking (8 tokens)",
         ] {
             assert!(screen.contains(expected), "Missing {expected}: {screen}");
         }
+        assert!(
+            !screen.contains("Live reasoning before completion"),
+            "Collapsed live thinking should show token progress instead of raw tail: {screen}"
+        );
+        app.handle_action(crate::keymap::Action::AiToggleThought(usize::MAX))
+            .unwrap();
+        terminal
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let expanded_screen = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            expanded_screen.contains("Live reasoning before completion"),
+            "Expanded live thinking must show body: {expanded_screen}"
+        );
     }
 
     #[test]
