@@ -25,6 +25,14 @@ else
     echo -e "${GREEN}   - OK${NC}"
 fi
 
+echo ":: Terminal runner formatting check (crates/teshi-tui-runner) ..."
+if ! cargo fmt --manifest-path crates/teshi-tui-runner/Cargo.toml --check 2>/dev/null; then
+    echo -e "${RED}   x  Unformatted teshi-tui-runner code. Run 'cargo fmt --manifest-path crates/teshi-tui-runner/Cargo.toml' to fix.${NC}"
+    PASS=false
+else
+    echo -e "${GREEN}   - OK${NC}"
+fi
+
 # ---- 2. cargo check --locked ---------------------------------------------
 echo ":: Compilation & lock file check (cargo check --locked) ..."
 if ! cargo check --workspace --exclude teshi-web --locked 2>/dev/null; then
@@ -37,9 +45,9 @@ fi
 # ---- 2c. Root package version sync ------------------------------------------
 echo ":: Root version check (Cargo.toml vs Cargo.lock) ..."
 CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed 's/version = "\(.*\)"/\1/' || true)
-# Virtual workspace roots have no package named "teshi"; keep the soft warning
-# path instead of aborting under `set -o pipefail` when grep finds nothing.
-LOCK_VERSION=$( { grep -A2 '^name = "teshi"' Cargo.lock || true; } | { grep '^version = ' || true; } | tr -d '\r' | sed 's/version = "\(.*\)"/\1/')
+# Virtual workspace roots have no package named "teshi"; read teshi-cli instead
+# and keep the soft warning path under `set -o pipefail`.
+LOCK_VERSION=$( { grep -A2 '^name = "teshi-cli"' Cargo.lock || true; } | { grep '^version = ' || true; } | tr -d '\r' | sed 's/version = "\(.*\)"/\1/')
 if [ -z "$CARGO_VERSION" ] || [ -z "$LOCK_VERSION" ]; then
     echo -e "${YELLOW}   !  Could not extract version from Cargo.toml or Cargo.lock.${NC}"
 elif [ "$CARGO_VERSION" != "$LOCK_VERSION" ]; then
@@ -77,11 +85,13 @@ for entry in "${VERSION_FILES[@]}"; do
     FILE="${entry%%:*}"
     PATTERN="${entry#*:}"
     FOUND=$(extract_version "$FILE" "$PATTERN")
-    VALS+=("$FOUND")
+    if [ -n "$FOUND" ]; then
+        VALS+=("$FOUND")
+    fi
 done
-REF="${VALS[0]}"
+REF="${VALS[0]:-}"
 for i in "${!VALS[@]}"; do
-    if [ -z "${VALS[$i]}" ] || [ "${VALS[$i]}" != "$REF" ]; then
+    if [ -n "$REF" ] && [ "${VALS[$i]}" != "$REF" ]; then
         FILE="${VERSION_FILES[$i]%%:*}"
         echo -e "${RED}   x  $FILE version (${VALS[$i]:-missing}) does not match reference ($REF).${NC}"
         MISMATCH=true

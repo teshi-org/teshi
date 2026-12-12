@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
+# Git exports repository bindings into hooks. Isolated Git tests must not
+# inherit them, or they operate on this worktree index and lock file.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
+
 RED='\033[0;31m'
 YELLOW='\033[0;33m'
 GREEN='\033[0;32m'

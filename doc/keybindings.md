@@ -301,15 +301,18 @@ longer switch Agents.
 **Ctrl+W h** (or plain `h`/Left while the chat is in Normal mode) moves focus from
 the chat to the Chats sidebar and **Ctrl+W l** moves back (the chord stops at
 the edges like other pane rows). A focused sidebar shows a highlighted border
-and behaves as a collapsible workspace tree (each workspace shows up to 5 chats
-by default with a `+N more` toggle for the rest): `j/k` (Up/Down) moves across
-workspace headers, cards, and `+N more` rows; `Space` collapses or expands the
-focused workspace group (or `+N more`); `h`/Left climbs from a card to its
-workspace header and collapses an open header; `l`/Right expands a collapsed
-header, steps into its first card, or returns focus to the chat from a card;
-`Enter` toggles headers/`+N more` or opens the composer from a card; `i` jumps
-straight to the composer and `Esc` asks to quit Teshi.
-Clicking a conversation focuses the sidebar too.
+and behaves as a hierarchical workspace tree (each workspace shows up to 5 chats
+by default with a `+N more` toggle for the rest): `j/k` (Up/Down) move only among
+same-level siblings — sessions (skipping Settled), workspace headers (across
+Working/Settled shelves), or the Working/Settled shelf headers — and wrap at the
+ends; `Space` expands or collapses the focused shelf or workspace (or toggles
+`+N more`); `h`/Left climbs to the parent row without collapsing; `l`/Right drills
+into the first child when the parent is already expanded, or returns focus to the
+chat from a leaf card (collapsed parents are not auto-expanded); `Enter` toggles
+headers/`+N more` or opens the composer from a card; `i` jumps straight to the
+composer and `Esc` asks to quit Teshi.
+Clicking a conversation, workspace header, or shelf header focuses the sidebar
+and aligns navigation to that row's level.
 
 ### Input
 

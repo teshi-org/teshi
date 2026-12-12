@@ -299,6 +299,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         }
     }
 

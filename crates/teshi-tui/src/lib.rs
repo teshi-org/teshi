@@ -818,6 +818,7 @@ pub fn run() -> Result<()> {
                             agent_profile_panel_active: app.agent_profile_panel_active,
                             requirements_focus: app.authoring_ui.focus,
                             requirements_editor_mode: app.authoring_ui.editor_mode,
+                            requirements_linked_mode: app.requirements_linked_mode(),
                             test_points_focus: app.test_points_ui.focus,
                             test_points_editing: app.test_points_ui.editing,
                             delete_confirmation_active: app.pending_delete.is_some(),

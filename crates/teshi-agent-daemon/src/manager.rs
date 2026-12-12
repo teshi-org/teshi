@@ -476,6 +476,7 @@ impl ManagedSession {
                     .then(|| self.backend.partial_reasoning().to_string()),
                 source: Some("agent_progress".into()),
                 activity: None,
+                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
             });
         }
         let workspace_id = if self.unassigned_dir {
@@ -1599,6 +1600,7 @@ impl SessionManager {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
         };
 
         let projected = explicit_messages.unwrap_or_else(|| {
@@ -1735,6 +1737,7 @@ impl SessionManager {
                 reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                 source: Some("agent_progress".into()),
                 activity: None,
+                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
             };
             let msg_idx = self.sessions[idx].backend.messages().len();
             self.sessions[idx].backend.messages_mut().push(msg.clone());
