@@ -8,7 +8,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,8 @@ use teshi_engine::{ProjectIdentity, app_data_dir};
 
 /// Soft cap on retained prompts per project.
 const MAX_ENTRIES: usize = 500;
+// Amortize compaction across sends while keeping the recall window fixed.
+const COMPACT_AT: usize = MAX_ENTRIES * 2;
 
 /// One sent composer prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +32,7 @@ pub struct PromptHistory {
     /// Oldest → newest.
     entries: Vec<PromptEntry>,
     path: Option<PathBuf>,
+    disk_entries: usize,
 }
 
 impl PromptHistory {
@@ -43,6 +46,7 @@ impl PromptHistory {
         let mut history = Self {
             entries: Vec::new(),
             path: Some(path.clone()),
+            disk_entries: 0,
         };
         if path.exists() {
             let file = File::open(&path)?;
@@ -55,12 +59,9 @@ impl PromptHistory {
                 if let Ok(entry) = serde_json::from_str::<PromptEntry>(trimmed)
                     && !entry.text.is_empty()
                 {
-                    history.entries.push(entry);
+                    history.disk_entries += 1;
+                    history.push_entry(entry);
                 }
-            }
-            if history.entries.len() > MAX_ENTRIES {
-                let skip = history.entries.len() - MAX_ENTRIES;
-                history.entries.drain(..skip);
             }
         }
         Ok(history)
@@ -112,31 +113,42 @@ impl PromptHistory {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            let mut line = serde_json::to_vec(&entry).map_err(json_io_error)?;
+            line.push(b'\n');
             let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            serde_json::to_writer(&mut file, &entry).map_err(json_io_error)?;
-            file.write_all(b"\n")?;
+            file.write_all(&line)?;
+            self.disk_entries += 1;
         }
-        self.entries.push(entry);
-        if self.entries.len() > MAX_ENTRIES {
-            let skip = self.entries.len() - MAX_ENTRIES;
-            self.entries.drain(..skip);
-            self.rewrite()?;
+        self.push_entry(entry);
+        if self.disk_entries >= COMPACT_AT {
+            self.compact()?;
         }
         Ok(())
     }
 
-    fn rewrite(&self) -> std::io::Result<()> {
+    fn push_entry(&mut self, entry: PromptEntry) {
+        self.entries.push(entry);
+        if self.entries.len() > MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+    }
+
+    fn compact(&mut self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let parent = path.parent().expect("history path has a parent");
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        {
+            let mut writer = BufWriter::new(temporary.as_file_mut());
+            for entry in &self.entries {
+                serde_json::to_writer(&mut writer, entry).map_err(json_io_error)?;
+                writer.write_all(b"\n")?;
+            }
+            writer.flush()?;
         }
-        let mut file = File::create(path)?;
-        for entry in &self.entries {
-            serde_json::to_writer(&mut file, entry).map_err(json_io_error)?;
-            file.write_all(b"\n")?;
-        }
+        temporary.persist(path)?;
+        self.disk_entries = self.entries.len();
         Ok(())
     }
 }
@@ -242,6 +254,37 @@ mod tests {
         history.record("Alphabet").unwrap();
         assert_eq!(history.search("alp"), ["Alphabet", "Alpha"]);
         assert_eq!(history.search(""), ["Alphabet", "beta", "Alpha"]);
+    }
+
+    #[test]
+    fn history_compacts_in_batches_and_keeps_latest_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let mut history = PromptHistory {
+            path: Some(path.clone()),
+            ..PromptHistory::default()
+        };
+        for index in 0..COMPACT_AT - 1 {
+            history.record(&format!("prompt {index}")).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().lines().count(),
+            COMPACT_AT - 1
+        );
+        assert_eq!(history.prompts().len(), MAX_ENTRIES);
+
+        history.record("latest").unwrap();
+        let entries: Vec<PromptEntry> = fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries, history.prompts());
+        assert_eq!(
+            entries.first().unwrap().text,
+            format!("prompt {MAX_ENTRIES}")
+        );
+        assert_eq!(entries.last().unwrap().text, "latest");
     }
 
     #[test]

@@ -9,6 +9,7 @@ repository = "https://github.com/teshi-org/teshi"
 publish = false
 
 [dependencies]
+tempfile = "3"
 teshi-acp.workspace = true
 teshi-update.workspace = true
 anyhow.workspace = true
@@ -61,5 +62,4 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
-tempfile = "3"
 teshi-agent-runtime = { workspace = true, features = ["test-fixtures"] }
