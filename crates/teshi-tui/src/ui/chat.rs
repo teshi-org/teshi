@@ -102,9 +102,17 @@ struct ChatBlock {
 }
 
 #[derive(Clone)]
+struct UserMessageAnchor {
+    line_index: usize,
+    preview: String,
+    timestamp: Option<String>,
+}
+
+#[derive(Clone)]
 struct ChatProjection {
     lines: Vec<std::rc::Rc<ChatProjectedLine>>,
     blocks: Vec<ChatBlock>,
+    user_anchors: Vec<UserMessageAnchor>,
 }
 
 type CachedActivity = (
@@ -153,17 +161,21 @@ struct CachedPartial {
     projection: ChatProjection,
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct ChatLayoutContext {
+    selected_agent: usize,
+    width: usize,
+    activity_details_expanded: bool,
+    has_pixels: bool,
+    font_size: Option<(u16, u16)>,
+    root_dir: std::path::PathBuf,
+    today: Option<chrono::NaiveDate>,
+}
+
 /// Cached immutable message layouts, shared by drawing and pointer projection.
 #[derive(Default)]
 pub(crate) struct ChatLayoutCache {
-    context: (
-        usize,
-        usize,
-        bool,
-        bool,
-        Option<(u16, u16)>,
-        std::path::PathBuf,
-    ),
+    context: ChatLayoutContext,
     activities: std::collections::HashMap<usize, CachedActivity>,
     entries: std::collections::HashMap<usize, CachedMessageEntry>,
     partial: Option<CachedPartial>,
@@ -1455,16 +1467,158 @@ fn overlay_copy_label(line: &mut Line<'static>, width: u16, hovered: bool) {
     *line = rendered;
 }
 
+/// Computes the column offset and display width for an inline `[copy]` button
+/// placed immediately after the message's role/timestamp header.
+fn inline_copy_layout(line: &Line<'_>, width: u16) -> (u16, u16) {
+    let label_width = (crate::markdown::CODE_COPY_LABEL.width() as u16).min(width);
+    let trimmed_width = line_text(line).trim_end().width() as u16;
+    let x_offset = if trimmed_width.saturating_add(1).saturating_add(label_width) <= width {
+        trimmed_width.saturating_add(1)
+    } else {
+        width.saturating_sub(label_width)
+    };
+    (x_offset, label_width)
+}
+
+/// Overlays the inline `[copy]` affordance right after a message's role and
+/// timestamp, after selection mapping so dragging never copies the button text.
+fn overlay_inline_copy_label(line: &mut Line<'static>, width: u16, x_offset: u16, hovered: bool) {
+    let label_width = (crate::markdown::CODE_COPY_LABEL.width() as u16).min(width);
+    let row_bg = line.spans.last().and_then(|span| span.style.bg);
+    let mut rendered = std::mem::take(line);
+    let current = rendered.width() as u16;
+    if current > x_offset {
+        rendered = super::truncate_line_to_cols(rendered, x_offset);
+    } else if current < x_offset {
+        let pad_style = row_bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
+        rendered.spans.push(Span::styled(
+            " ".repeat((x_offset - current) as usize),
+            pad_style,
+        ));
+    }
+    let mut style = if hovered {
+        fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+    } else {
+        fg(theme::MUTED)
+    };
+    if let Some(bg) = row_bg {
+        style = style.bg(bg);
+    }
+    rendered
+        .spans
+        .push(Span::styled(crate::markdown::CODE_COPY_LABEL, style));
+    if let Some(bg) = row_bg {
+        let after = x_offset.saturating_add(label_width);
+        if after < width {
+            rendered.spans.push(Span::styled(
+                " ".repeat((width - after) as usize),
+                Style::default().bg(bg),
+            ));
+        }
+    }
+    *line = rendered;
+}
+
+/// Returns the most recent user message whose header has scrolled above `start`.
+fn sticky_user_message_anchor(
+    projection: &ChatProjection,
+    start: usize,
+) -> Option<&UserMessageAnchor> {
+    projection
+        .user_anchors
+        .iter()
+        .rev()
+        .find(|anchor| anchor.line_index < start)
+}
+
+/// Renders the Codex-style top sticky bar showing the scrolled-off user prompt;
+/// clicking it jumps the chat history back to that prompt's starting row.
+fn render_sticky_user_message_bar(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    rect: Rect,
+    anchor: &UserMessageAnchor,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let hovered = app
+        .mouse_position
+        .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
+    let bg = theme::CHAT_USER_BG;
+    let rail_style = Style::default()
+        .fg(if hovered {
+            theme::PRIMARY
+        } else {
+            theme::ACCENT
+        })
+        .bg(bg)
+        .add_modifier(Modifier::BOLD);
+    let prefix = "▌ ↑ ";
+    let mut used = prefix.width();
+    let mut spans = vec![Span::styled(prefix, rail_style)];
+    if let Some(ts) = &anchor.timestamp {
+        let ts_piece = format!("{ts} ");
+        if used + ts_piece.width() + 2 <= rect.width as usize {
+            used += ts_piece.width();
+            spans.push(Span::styled(ts_piece, muted().bg(bg)));
+        }
+    }
+    let remaining = (rect.width as usize).saturating_sub(used);
+    let preview = activity_summary(&anchor.preview, remaining);
+    let preview_width = preview.width();
+    let preview_style = if hovered {
+        Style::default()
+            .fg(theme::PRIMARY)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme::FG).bg(bg)
+    };
+    spans.push(Span::styled(preview, preview_style));
+    let tail_pad = (rect.width as usize).saturating_sub(used + preview_width);
+    if tail_pad > 0 {
+        spans.push(Span::styled(" ".repeat(tail_pad), Style::default().bg(bg)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), rect);
+    app.clickable_regions.push(ClickableRegion::ActionButton {
+        rect,
+        action: crate::keymap::Action::AiJumpToLine(anchor.line_index),
+        modal: false,
+    });
+}
+
 /// Renders the scrolled chat history plus a thin scrollbar on the right.
 fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement: ChatPlacement) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let [body, scrollbar] =
+    let [body_full, scrollbar_full] =
         Layout::horizontal([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let projection = build_chat_projection(
+        app,
+        body_full.width as usize,
+        body_full.height as usize,
+        placement,
+    );
+    let total = projection.lines.len();
+    let initial_max_start = total.saturating_sub(body_full.height as usize);
+    let initial_start = app.agent().chat_scroll_start(initial_max_start);
+    let sticky_anchor = (area.height >= 4 && body_full.width >= 12)
+        .then(|| sticky_user_message_anchor(&projection, initial_start).cloned())
+        .flatten();
+    let (body, scrollbar) = if let Some(anchor) = sticky_anchor.as_ref() {
+        let [sticky_row, history_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+        let sticky_rect = Rect::new(sticky_row.x, sticky_row.y, body_full.width, 1);
+        render_sticky_user_message_bar(frame, app, sticky_rect, anchor);
+        let [body, scrollbar] =
+            Layout::horizontal([Constraint::Min(1), Constraint::Length(1)]).areas(history_area);
+        (body, scrollbar)
+    } else {
+        (body_full, scrollbar_full)
+    };
     app.chat_history_rect = Some(body);
-    let projection =
-        build_chat_projection(app, body.width as usize, body.height as usize, placement);
     let raw_selection = app.chat_selection;
     let selection_is_valid = raw_selection.is_some_and(|selection| {
         selection.agent_id == app.selected_agent && projection.selection_valid(selection)
@@ -1481,7 +1635,6 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     // up, `scroll_anchor_top` locks the first visible row so streaming output
     // below never drifts or jitters the viewport, while `scroll_offset` stays
     // synchronized with `max_start - start`.
-    let total = projection.lines.len();
     let height = body.height as usize;
     let max_start = total.saturating_sub(height);
     app.chat_max_scroll = Some((app.selected_agent, max_start));
@@ -1499,12 +1652,25 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     for (row, projected) in projection.lines.iter().skip(start).take(height).enumerate() {
         if let Some(action) = &projected.action {
             let copy_block = matches!(action, crate::keymap::Action::AiCopyCodeBlock { .. });
+            let copy_message = matches!(action, crate::keymap::Action::AiCopyMessage(_));
             let continue_button = matches!(action, crate::keymap::Action::AiContinueTask);
+            let mut inline_copy_x = None;
             let rect = if copy_block {
                 Rect::new(
                     body.right().saturating_sub(copy_width),
                     body.y + row as u16,
                     copy_width,
+                    1,
+                )
+            } else if copy_message {
+                let (x_offset, label_w) = visible
+                    .get(row)
+                    .map_or((0, copy_width), |line| inline_copy_layout(line, body.width));
+                inline_copy_x = Some(x_offset);
+                Rect::new(
+                    body.x.saturating_add(x_offset),
+                    body.y + row as u16,
+                    label_w,
                     1,
                 )
             } else if continue_button {
@@ -1529,6 +1695,10 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                 .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
             if copy_block && let Some(line) = visible.get_mut(row) {
                 overlay_copy_label(line, body.width, hovered);
+            } else if let Some(x_offset) = inline_copy_x
+                && let Some(line) = visible.get_mut(row)
+            {
+                overlay_inline_copy_label(line, body.width, x_offset, hovered);
             } else if continue_button
                 && hovered
                 && let Some(line) = visible.get_mut(row)
@@ -1771,6 +1941,7 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     app.inline_images.has_pixels().hash(&mut hasher);
     app.inline_images.font_size().hash(&mut hasher);
     app.project.root_dir.hash(&mut hasher);
+    chrono::Local::now().date_naive().hash(&mut hasher);
     agent.completed_answers.len().hash(&mut hasher);
     for idx in &agent.completed_answers {
         idx.hash(&mut hasher);
@@ -1799,6 +1970,7 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
         hash_str_sample(&msg.content, &mut hasher);
         msg.source.hash(&mut hasher);
         msg.tool_call_id.hash(&mut hasher);
+        msg.timestamp_ms.hash(&mut hasher);
         if let Some(rc) = &msg.reasoning_content {
             1u8.hash(&mut hasher);
             hash_str_sample(rc, &mut hasher);
@@ -1914,6 +2086,8 @@ fn build_chat_projection(
     }
     let mut out: Vec<std::rc::Rc<ChatProjectedLine>> = Vec::new();
     let mut blocks = Vec::new();
+    let mut user_anchors = Vec::new();
+    let today = chrono::Local::now().date_naive();
     let agent = app.agent();
 
     if let Some(warning) = agent.selection_warning() {
@@ -1971,14 +2145,15 @@ fn build_chat_projection(
     // Every finished answer keeps its green rail for good: the mark records the
     // turn that ended, so later turns must not repaint it as a quiet guide.
     let mut cache = app.chat_layout_cache.borrow_mut();
-    let context = (
-        app.selected_agent,
+    let context = ChatLayoutContext {
+        selected_agent: app.selected_agent,
         width,
-        agent.activity_details_expanded,
-        app.inline_images.has_pixels(),
-        app.inline_images.font_size(),
-        app.project.root_dir.clone(),
-    );
+        activity_details_expanded: agent.activity_details_expanded,
+        has_pixels: app.inline_images.has_pixels(),
+        font_size: app.inline_images.font_size(),
+        root_dir: app.project.root_dir.clone(),
+        today: Some(today),
+    };
     if cache.context != context {
         cache.entries.clear();
         cache.activities.clear();
@@ -2190,6 +2365,7 @@ fn build_chat_projection(
                     ChatProjection {
                         lines: out[line_start..].to_vec(),
                         blocks: blocks[block_start..].to_vec(),
+                        user_anchors: Vec::new(),
                     },
                 ),
             );
@@ -2214,6 +2390,21 @@ fn build_chat_projection(
                 .map(|tc| tool_results.get(tc.id.as_str()).copied())
                 .collect(),
         };
+        let line_start = out.len();
+        if msg.role == AiRole::User
+            && !matches!(
+                msg.source.as_deref(),
+                Some("compacted" | "browser_visual_observation")
+            )
+            && !msg.content.trim().is_empty()
+        {
+            let preview = shown_content(msg, &app.project.root_dir).into_owned();
+            user_anchors.push(UserMessageAnchor {
+                line_index: line_start,
+                preview,
+                timestamp: format_message_timestamp(msg.timestamp_ms, today),
+            });
+        }
         let cacheable = !live_thought && tool_outcomes.is_some();
         if cacheable
             && let Some(outcomes) = tool_outcomes.as_deref()
@@ -2227,6 +2418,7 @@ fn build_chat_projection(
             && cached.message.source == msg.source
             && cached.message.reasoning_content == msg.reasoning_content
             && cached.message.tool_call_id == msg.tool_call_id
+            && cached.message.timestamp_ms == msg.timestamp_ms
             && tool_calls_equal(cached.message.tool_calls.as_ref(), msg.tool_calls.as_ref())
         {
             out.extend(cached.projection.lines.iter().cloned());
@@ -2234,19 +2426,19 @@ fn build_chat_projection(
             message_index += 1;
             continue;
         }
-        let line_start = out.len();
         let block_start = blocks.len();
         let mut chunk = Vec::new();
-        let copy_rows = match msg.role {
+        let (header_copy_row, copy_rows) = match msg.role {
             AiRole::Tool => {
                 push_tool_result(&mut chunk, msg, width);
-                Vec::new()
+                (None, Vec::new())
             }
             AiRole::User | AiRole::Assistant => push_message(
                 &mut chunk,
                 app,
                 msg,
                 width,
+                today,
                 MessageDisplay {
                     expanded: entry_expanded,
                     show_reasoning: entry_show_reasoning,
@@ -2268,6 +2460,12 @@ fn build_chat_projection(
             block_text_for_message(msg, &app.project.root_dir)
         };
         append_selectable_chunk(&mut out, &mut blocks, chunk, message_index, block_text);
+        if let Some(header_row) = header_copy_row
+            && let Some(line) = out.get_mut(line_start + header_row)
+        {
+            std::rc::Rc::make_mut(line).action =
+                Some(crate::keymap::Action::AiCopyMessage(message_index));
+        }
         for (row, block_index) in copy_rows {
             if let Some(line) = out.get_mut(line_start + row) {
                 std::rc::Rc::make_mut(line).action = Some(crate::keymap::Action::AiCopyCodeBlock {
@@ -2306,6 +2504,7 @@ fn build_chat_projection(
                     projection: ChatProjection {
                         lines: out[line_start..].to_vec(),
                         blocks: blocks[block_start..].to_vec(),
+                        user_anchors: Vec::new(),
                     },
                 },
             );
@@ -2394,6 +2593,7 @@ fn build_chat_projection(
                 AiRole::Assistant,
                 Some("agent_progress"),
                 false,
+                None,
             )];
             body.extend(render_markdown_width(partial, rail_body_width(width)));
             // The blinking cursor marks an actively running turn. A finished turn
@@ -2427,6 +2627,7 @@ fn build_chat_projection(
                 projection: ChatProjection {
                     lines: out[line_start..].to_vec(),
                     blocks: blocks[block_start..].to_vec(),
+                    user_anchors: Vec::new(),
                 },
             });
         }
@@ -2496,7 +2697,11 @@ fn build_chat_projection(
         append_blank(&mut out);
     }
     carry_rail_through_gaps(&mut out);
-    let projection = std::rc::Rc::new(ChatProjection { lines: out, blocks });
+    let projection = std::rc::Rc::new(ChatProjection {
+        lines: out,
+        blocks,
+        user_anchors,
+    });
     cache.full = full_key.map(|key| (key, std::rc::Rc::clone(&projection)));
     projection
 }
@@ -2547,13 +2752,31 @@ fn rail_body_width(width: usize) -> u16 {
     width.saturating_sub(RAIL.width()).min(u16::MAX as usize) as u16
 }
 
-fn role_header(role: AiRole, source: Option<&str>, completed: bool) -> Line<'static> {
+/// Formats a message's Unix millisecond timestamp in local time: `HH:MM` for
+/// today, or `MM-DD HH:MM` for earlier/other dates.
+fn format_message_timestamp(timestamp_ms: Option<i64>, today: chrono::NaiveDate) -> Option<String> {
+    let ms = timestamp_ms?;
+    let utc = chrono::DateTime::from_timestamp_millis(ms)?;
+    let local = utc.with_timezone(&chrono::Local);
+    if local.date_naive() == today {
+        Some(local.format("%H:%M").to_string())
+    } else {
+        Some(local.format("%m-%d %H:%M").to_string())
+    }
+}
+
+fn role_header(
+    role: AiRole,
+    source: Option<&str>,
+    completed: bool,
+    timestamp: Option<&str>,
+) -> Line<'static> {
     let (label, color) = match role {
         AiRole::User => (crate::i18n::t("chat.role.you"), theme::ACCENT),
         _ if source == Some("agent_progress") => (crate::i18n::t("chat.role.teshi"), theme::MUTED),
         _ => (crate::i18n::t("chat.role.teshi"), theme::SUCCESS),
     };
-    let mut spans = Vec::with_capacity(3);
+    let mut spans = Vec::with_capacity(4);
     if let Some(source) = source.filter(|source| *source != "agent_progress") {
         spans.push(Span::styled(format!("[{source}] "), muted()));
     }
@@ -2563,6 +2786,9 @@ fn role_header(role: AiRole, source: Option<&str>, completed: bool) -> Line<'sta
             " ✓",
             fg(theme::SUCCESS).add_modifier(Modifier::BOLD),
         ));
+    }
+    if let Some(ts) = timestamp {
+        spans.push(Span::styled(format!(" {ts}"), muted()));
     }
     Line::from(spans)
 }
@@ -2914,9 +3140,10 @@ fn push_message(
     app: &App,
     msg: &AiChatMessage,
     width: usize,
+    today: chrono::NaiveDate,
     display: MessageDisplay,
     tool_results: &std::collections::HashMap<&str, bool>,
-) -> Vec<(usize, usize)> {
+) -> (Option<usize>, Vec<(usize, usize)>) {
     let entry = out.len();
     if msg.source.as_deref() == Some("acp_reasoning") {
         push_thinking_state(
@@ -2926,11 +3153,11 @@ fn push_message(
             display.expanded,
             display.live,
         );
-        return Vec::new();
+        return (None, Vec::new());
     }
     if msg.source.as_deref() == Some("acp_plan") {
         push_plan_card(out, &msg.content, width);
-        return Vec::new();
+        return (None, Vec::new());
     }
     if let Some(reasoning) = &msg.reasoning_content
         && !reasoning.is_empty()
@@ -2943,6 +3170,7 @@ fn push_message(
             .tool_calls
             .as_ref()
             .is_some_and(|calls| !calls.is_empty());
+    let timestamp = format_message_timestamp(msg.timestamp_ms, today);
     let mut body = vec![role_header(
         msg.role,
         if progress {
@@ -2951,6 +3179,7 @@ fn push_message(
             msg.source.as_deref()
         },
         display.completed,
+        timestamp.as_deref(),
     )];
     let content = shown_content(msg, &app.project.root_dir);
     let mut code_blocks = Vec::new();
@@ -2980,8 +3209,11 @@ fn push_message(
         }
     }
     let starts = push_railed(out, body, rail, width);
+    let header_copy_row = (!msg.content.trim().is_empty())
+        .then(|| starts.first().map(|&row| row.saturating_sub(entry)))
+        .flatten();
     // The role header occupies body row 0; the markdown rows follow it.
-    code_blocks
+    let code_block_rows = code_blocks
         .into_iter()
         .enumerate()
         .filter(|(_, block)| block.copy_label && block.line + 1 < starts.len())
@@ -2989,7 +3221,8 @@ fn push_message(
             let row = starts[block.line + 1].saturating_sub(entry);
             (row, block_index)
         })
-        .collect()
+        .collect();
+    (header_copy_row, code_block_rows)
 }
 
 /// Fits compact activity labels in terminal cells, including wide Unicode.
@@ -4296,6 +4529,7 @@ mod tests {
             tool_calls: None,
             tool_call_id: None,
             activity: None,
+            timestamp_ms: None,
         }
     }
 
@@ -4972,6 +5206,7 @@ mod tests {
                 reasoning_content: Some("completed".into()),
                 source: Some("acp_activity".into()),
                 activity: None,
+                timestamp_ms: None,
             });
         }
         let started = std::time::Instant::now();
@@ -5007,6 +5242,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
         }
         let started = std::time::Instant::now();
@@ -5060,6 +5296,7 @@ mod tests {
             reasoning_content: None,
             source: Some("agent_progress".into()),
             activity: None,
+            timestamp_ms: None,
         });
         app.agents[0].messages_mut().push(AiChatMessage {
             role: AiRole::Tool,
@@ -5069,6 +5306,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         let first = build_chat_projection(&app, 80, 24, ChatPlacement::Tab);
         assert!(
@@ -5085,10 +5323,10 @@ mod tests {
 
     #[test]
     fn progress_header_is_muted_and_final_header_is_green() {
-        let progress = role_header(AiRole::Assistant, Some("agent_progress"), false);
+        let progress = role_header(AiRole::Assistant, Some("agent_progress"), false, None);
         assert_eq!(progress.spans.len(), 1);
         assert_eq!(progress.spans[0].style.fg, Some(theme::MUTED));
-        let final_reply = role_header(AiRole::Assistant, None, false);
+        let final_reply = role_header(AiRole::Assistant, None, false, None);
         assert_eq!(final_reply.spans[0].style.fg, Some(theme::SUCCESS));
         assert_eq!(
             final_reply.spans.len(),
@@ -6071,6 +6309,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
 
         let narrow = build_chat_projection(&app, 24, 20, ChatPlacement::Tab);
@@ -6131,6 +6370,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -6140,6 +6380,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
         ]);
 
@@ -6198,6 +6439,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -6207,6 +6449,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
         ]);
 
@@ -6285,11 +6528,12 @@ mod tests {
             Some(rail_color),
             "header rail colour"
         );
-        assert_eq!(
-            rows[header].spans.last().unwrap().style.fg,
-            Some(expected),
-            "header text"
-        );
+        let header_span = rows[header]
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Teshi"))
+            .expect("Teshi role header span");
+        assert_eq!(header_span.style.fg, Some(expected), "header text");
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 60)).unwrap();
         terminal
@@ -6582,6 +6826,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
 
         let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
@@ -6631,6 +6876,7 @@ mod tests {
             source: None,
             tool_calls: None,
             tool_call_id: None,
+            timestamp_ms: None,
         };
         let tool = AiChatMessage {
             activity: None,
@@ -6640,6 +6886,7 @@ mod tests {
             source: Some("acp_activity".into()),
             tool_calls: None,
             tool_call_id: Some("read-1".into()),
+            timestamp_ms: None,
         };
         app.agents[0].messages_mut().extend([thought, tool]);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6781,6 +7028,7 @@ mod tests {
             source: Some("acp_activity".into()),
             tool_calls: None,
             tool_call_id: Some("read".into()),
+            timestamp_ms: None,
         };
         let mut compact = Vec::new();
         push_activity_group(&mut compact, &[&tool], 34, false, false);
@@ -7856,14 +8104,17 @@ mod tests {
             .find_map(|region| match region {
                 crate::app::ClickableRegion::ActionButton {
                     rect,
-                    action: crate::keymap::Action::AiSidebarToggleGroupMore(key),
+                    action: crate::keymap::Action::AiSidebarToggleGroupMore { section, key },
                     ..
-                } => Some((*rect, key.clone())),
+                } => Some((*rect, *section, key.clone())),
                 _ => None,
             })
             .expect("show more clickable row");
-        app.handle_action(crate::keymap::Action::AiSidebarToggleGroupMore(more_btn.1))
-            .unwrap();
+        app.handle_action(crate::keymap::Action::AiSidebarToggleGroupMore {
+            section: more_btn.1,
+            key: more_btn.2,
+        })
+        .unwrap();
         assert!(more_btn.0.width > 0);
         draw_frame(&mut terminal, &mut app);
         let expanded_text = sidebar_text(terminal.backend().buffer());
@@ -7928,6 +8179,285 @@ mod tests {
         assert!(
             header_row.contains("… 1 + "),
             "truncated group label must leave a space before the count: {header_row:?}"
+        );
+    }
+
+    #[test]
+    fn message_timestamps_format_today_vs_other_day_and_omit_when_missing() {
+        use chrono::TimeZone;
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let same_day_ms = now.timestamp_millis();
+        let formatted_today = format_message_timestamp(Some(same_day_ms), today).unwrap();
+        assert_eq!(formatted_today.len(), 5, "same day should be HH:MM");
+        assert_eq!(&formatted_today[2..3], ":");
+
+        let yesterday = today - chrono::Duration::days(1);
+        let yesterday_dt = chrono::Local
+            .from_local_datetime(&yesterday.and_hms_opt(9, 5, 0).unwrap())
+            .earliest()
+            .unwrap();
+        let formatted_other =
+            format_message_timestamp(Some(yesterday_dt.timestamp_millis()), today).unwrap();
+        assert_eq!(
+            formatted_other,
+            format!("{} 09:05", yesterday.format("%m-%d"))
+        );
+        assert_eq!(format_message_timestamp(None, today), None);
+
+        // Legacy session messages without `timestamp_ms` deserialize cleanly and omit timestamps.
+        let legacy: AiChatMessage = serde_json::from_str(
+            r#"{"role":"User","content":"legacy","tool_calls":null,"tool_call_id":null,"reasoning_content":null,"source":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.timestamp_ms, None);
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(legacy);
+        let first = build_chat_projection(&app, 80, 20, ChatPlacement::Tab);
+        assert!(!line_text(&first.lines[0].line).contains(':'));
+
+        // Updating timestamp_ms invalidates cache and renders the formatted timestamp.
+        app.agents[0].messages_mut()[0].timestamp_ms = Some(same_day_ms);
+        let updated = build_chat_projection(&app, 80, 20, ChatPlacement::Tab);
+        assert!(
+            line_text(&updated.lines[0].line).contains(&formatted_today),
+            "header should show formatted timestamp: {}",
+            line_text(&updated.lines[0].line)
+        );
+    }
+
+    #[test]
+    fn message_headers_show_inline_copy_button_after_timestamp_and_keep_reasoning_separate() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].activity_details_expanded = true;
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let expected_ts =
+            format_message_timestamp(Some(now_ms), chrono::Local::now().date_naive()).unwrap();
+
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::User,
+            content: "Please check **this**".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: Some(now_ms),
+        });
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "Here is `raw` **markdown**.".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: Some("thinking step".into()),
+            source: None,
+            activity: None,
+            timestamp_ms: Some(now_ms),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+
+        let history = app.chat_history_rect.expect("chat history rect");
+        let user_copy = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiCopyMessage(0),
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("user message copy hitbox");
+        let assistant_copy = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiCopyMessage(1),
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("assistant message copy hitbox");
+        let thought_toggle = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiToggleThought(1),
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("reasoning toggle hitbox must remain intact");
+
+        assert_ne!(
+            thought_toggle.y, assistant_copy.y,
+            "message copy button must sit on role_header row, not overwrite reasoning toggle row"
+        );
+        // Copy button is placed immediately after role + timestamp, not right-aligned at the edge.
+        assert!(
+            user_copy.right() < history.right().saturating_sub(10),
+            "user copy button should sit inline right after timestamp: {user_copy:?} in {history:?}"
+        );
+        assert!(
+            assistant_copy.right() < history.right().saturating_sub(10),
+            "assistant copy button should sit inline right after timestamp: {assistant_copy:?} in {history:?}"
+        );
+
+        let buffer = terminal.backend().buffer();
+        let row_str = |y: u16| -> String {
+            (history.x..history.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        };
+        let user_row = row_str(user_copy.y);
+        assert!(
+            user_row.contains(&format!(
+                "{expected_ts} {}",
+                crate::markdown::CODE_COPY_LABEL
+            )),
+            "user header should show timestamp followed immediately by [copy]: {user_row:?}"
+        );
+        let assistant_row = row_str(assistant_copy.y);
+        assert!(
+            assistant_row.contains(&format!(
+                "{expected_ts} {}",
+                crate::markdown::CODE_COPY_LABEL
+            )),
+            "assistant header should show timestamp followed immediately by [copy]: {assistant_row:?}"
+        );
+
+        // Selection projection must never contain the overlaid [copy] label.
+        let projection = build_chat_projection(
+            &app,
+            history.width as usize,
+            history.height as usize,
+            ChatPlacement::Tab,
+        );
+        assert!(
+            projection
+                .lines
+                .iter()
+                .all(|line| !line_text(&line.line).contains(crate::markdown::CODE_COPY_LABEL)),
+            "[copy] must be overlaid after selection projection"
+        );
+    }
+
+    #[test]
+    fn sticky_previous_user_message_bar_appears_when_scrolled_past_and_jumps_on_click() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _project, _store) = activity_test_app();
+        let now_ms = chrono::Local::now().timestamp_millis();
+
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::User,
+            content: "First question line 1\nFirst question line 2".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: Some(now_ms),
+        });
+        let long_reply = (1..=30)
+            .map(|i| format!("Reply line {i} with enough text to scroll."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: long_reply,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: Some(now_ms),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).unwrap();
+
+        // At the bottom of a long reply, the user's question has scrolled off the top -> sticky bar shows.
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let jump = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiJumpToLine(target_line),
+                    ..
+                } => Some((*rect, *target_line)),
+                _ => None,
+            })
+            .expect("sticky top bar should register AiJumpToLine when user prompt scrolled off");
+        let (sticky_rect, target_line) = jump;
+        assert_eq!(target_line, 0);
+        let sticky_text: String = (sticky_rect.x..sticky_rect.right())
+            .map(|x| terminal.backend().buffer()[(x, sticky_rect.y)].symbol())
+            .collect();
+        assert!(
+            sticky_text.contains('↑') && sticky_text.contains("First question line 1"),
+            "sticky bar should show ↑ and single-line preview of previous user prompt: {sticky_text:?}"
+        );
+
+        // Clicking the sticky bar jumps directly to the user prompt's line.
+        app.handle_action(crate::keymap::Action::AiJumpToLine(target_line))
+            .unwrap();
+        assert_eq!(app.agent().scroll_anchor_top, Some(0));
+
+        // Re-rendering at line 0: user prompt is now visible -> sticky bar disappears.
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        assert!(
+            !app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: crate::keymap::Action::AiJumpToLine(_),
+                    ..
+                }
+            )),
+            "sticky bar must hide when the user prompt is already visible at the top"
+        );
+
+        // Also works in Embedded placement (MindMap side panel).
+        app.agent_mut().reset_scroll();
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Embedded);
+            })
+            .unwrap();
+        assert!(
+            app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: crate::keymap::Action::AiJumpToLine(0),
+                    ..
+                }
+            )),
+            "sticky bar should also appear in MindMap embedded placement"
         );
     }
 }

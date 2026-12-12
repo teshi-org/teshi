@@ -250,6 +250,18 @@ pub enum RequirementsFocus {
     LinkedTestPoints,
 }
 
+/// Interactive mode for the embedded Linked Test Points mindmap pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinkedMindMapMode {
+    /// Default non-editable view; mindmap shortcuts are not independently routed.
+    #[default]
+    Readonly,
+    /// Interactive mindmap mode entered with `e`; supports 2D navigation and CRUD.
+    Edit,
+    /// Inline text editing inside a mindmap node box.
+    InlineEdit,
+}
+
 /// Widest image box in a requirement document, in cells.
 const EDITOR_IMAGE_COLS: usize = 64;
 
@@ -2229,6 +2241,71 @@ impl AuthoringUiState {
         line_col_range_to_char_range(&body, anchor, end)
     }
 
+    /// Builds a valid [`teshi_core::authoring::RequirementLink`] for the currently selected
+    /// requirement document. Uses the active editor selection when non-empty; otherwise anchors
+    /// to the first non-empty line (typically the `# Title` H1 heading) in the stripped body.
+    pub fn build_requirement_link_for_current_document(
+        &self,
+    ) -> Option<teshi_core::authoring::RequirementLink> {
+        let doc_meta = self.current_document_meta()?.clone();
+        let body = self.buffer.as_string();
+        let stripped = strip_markdown_frontmatter(&body);
+
+        let range = if let Some(raw_range) = self.selection_char_range()
+            && let Some(body_range) = raw_range_to_body_range(&body, raw_range)
+        {
+            body_range
+        } else {
+            let mut offset = 0usize;
+            let mut found = None;
+            for line in stripped.split_inclusive('\n') {
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let line_chars = line.chars().count();
+                if !trimmed.trim().is_empty() {
+                    let trimmed_chars = trimmed.chars().count();
+                    let start = u32::try_from(offset).ok()?;
+                    let end = u32::try_from(offset + trimmed_chars).ok()?;
+                    found = Some(TextRange::new(start, end));
+                    break;
+                }
+                offset += line_chars;
+            }
+            found?
+        };
+
+        if let Some(store_id) = self
+            .artifacts
+            .as_ref()
+            .and_then(|a| a.index.store_id.clone())
+            && let Some(link) = create_requirement_link(
+                store_id,
+                doc_meta.id.clone(),
+                doc_meta.revision.as_str(),
+                &body,
+                range,
+            )
+        {
+            return Some(link);
+        }
+
+        let quote = teshi_core::authoring::slice_by_char_range(stripped, range)?;
+        if quote.trim().is_empty() {
+            return None;
+        }
+        Some(teshi_core::authoring::RequirementLink {
+            store_id: None,
+            document_id: doc_meta.id,
+            document_revision: doc_meta.revision.as_str().to_string(),
+            position: range,
+            quote: teshi_core::authoring::QuoteSelector {
+                quote,
+                prefix: String::new(),
+                suffix: String::new(),
+            },
+            resolution: ResolutionState::Resolved,
+        })
+    }
+
     /// Creates an immediately ready (`Approved`) test point from the current non-empty selection.
     pub fn create_test_point_from_selection(&mut self) -> Option<String> {
         let doc_meta = self.current_document_meta()?.clone();
@@ -2482,6 +2559,7 @@ impl AuthoringUiState {
         };
     }
 
+    #[allow(dead_code)]
     pub fn move_linked_selection(&mut self, delta: isize) {
         let count = self.filtered_linked_test_points().len();
         if count == 0 {

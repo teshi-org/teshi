@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{MainTab, MindMapFocus, ViewStage};
-use crate::authoring_tab::{RequirementsEditorMode, RequirementsFocus};
+use crate::app::{AiSidebarSection, MainTab, MindMapFocus, ViewStage};
+use crate::authoring_tab::{LinkedMindMapMode, RequirementsEditorMode, RequirementsFocus};
 use crate::test_points_tab::TestPointsFocus;
 
 /// Inputs for [`Action::from_key_event`] to resolve mode-specific bindings.
@@ -53,6 +53,8 @@ pub struct KeyContext {
     pub requirements_focus: RequirementsFocus,
     /// Independent Markdown editor mode.
     pub requirements_editor_mode: RequirementsEditorMode,
+    /// Interactive mode of the embedded Linked Test Points mindmap pane.
+    pub requirements_linked_mode: LinkedMindMapMode,
     /// Active pane when the Test Points tab is selected.
     pub test_points_focus: TestPointsFocus,
     /// Whether the active test-point field owns printable input.
@@ -138,6 +140,10 @@ pub enum Action {
         message_index: usize,
         block_index: usize,
     },
+    /// Copy one chat message's raw text to the clipboard.
+    AiCopyMessage(usize),
+    /// Jump chat history scroll so the target projected row sits at the top.
+    AiJumpToLine(usize),
     /// Rescan Feature files while preserving unsaved buffers.
     RefreshFeatures,
     /// Pan the focused Explore pane without moving keyboard focus.
@@ -197,6 +203,10 @@ pub enum Action {
     ReqEnterEditView,
     /// Return from Vim Normal mode to the rendered preview (`Esc`).
     ReqEnterPreview,
+    /// Enter interactive mindmap edit mode in the Requirements Linked Test Points pane (`e`).
+    ReqLinkedEnterEdit,
+    /// Exit interactive mindmap edit mode back to readonly in Linked Test Points (`Esc`).
+    ReqLinkedExitEdit,
     ReqNewDocument,
     /// Open confirmation to remove the selected document from the global library.
     ReqDeleteDocument,
@@ -533,18 +543,28 @@ pub enum Action {
     /// Start a conversation in a specific sidebar workspace group.
     AgentNewAnchored(NewChatAnchor),
     /// Collapse or expand one workspace group in the chat sidebar.
-    AiSidebarToggleGroup(String),
+    AiSidebarToggleGroup {
+        /// Shelf that owns the group header (Active / Working / Settled).
+        section: AiSidebarSection,
+        /// Stable [`crate::workspace_panel::SidebarGroup::key`].
+        key: String,
+    },
     /// Show all or cap to default count for one workspace group in the chat sidebar.
-    AiSidebarToggleGroupMore(String),
-    /// Move the focused AI sidebar cursor up across workspace headers, cards, and `+N more` rows.
+    AiSidebarToggleGroupMore {
+        /// Shelf that owns the `+N more` row.
+        section: AiSidebarSection,
+        /// Stable [`crate::workspace_panel::SidebarGroup::key`].
+        key: String,
+    },
+    /// Move the focused AI sidebar cursor to the previous same-level sibling (wraps).
     AiSidebarPrev,
-    /// Move the focused AI sidebar cursor down across workspace headers, cards, and `+N more` rows.
+    /// Move the focused AI sidebar cursor to the next same-level sibling (wraps).
     AiSidebarNext,
-    /// Collapse the focused workspace group or climb from a card to its group header.
+    /// Climb from the focused row to its parent shelf/workspace header (`h`).
     AiSidebarCollapse,
-    /// Expand the focused workspace group, step into its first card, or move focus to the chat.
+    /// Drill into the first child of the focused shelf/workspace, or leave a leaf card for the chat (`l`).
     AiSidebarExpand,
-    /// Toggle collapse/expand on the focused sidebar workspace group or `+N more` row.
+    /// Toggle collapse/expand on the focused shelf, workspace group, or `+N more` row (`Space`).
     AiSidebarToggleFocus,
     /// Activate the focused sidebar row (toggle group/`+N more`, or focus composer on a card).
     AiSidebarActivate,
@@ -1416,6 +1436,9 @@ impl Action {
                     context.requirements_editor_mode,
                     RequirementsEditorMode::Browse | RequirementsEditorMode::Preview
                 ))
+            || (context.active_tab == MainTab::Requirements
+                && context.requirements_focus == RequirementsFocus::LinkedTestPoints
+                && context.requirements_linked_mode == LinkedMindMapMode::InlineEdit)
             || (context.active_tab == MainTab::TestPoints && context.test_points_editing);
         // `:` opens the prompt only where printable keys are commands. Text
         // surfaces keep it literal, so typing a colon never leaves the buffer.
@@ -1500,10 +1523,11 @@ impl Action {
             }
         }
 
-        // A focused Chat sidebar is a grouped conversation tree: j/k walk
-        // workspace headers, cards, and `+N more` rows; Space toggles the
-        // focused group; h climbs/collapses; l expands/steps in or returns to
-        // the transcript; Enter activates headers/cards; i jumps to composer.
+        // A focused Chat sidebar is a hierarchical tree: j/k move among
+        // same-level siblings (shelf / workspace / session); Space expands or
+        // collapses children; h climbs to the parent row; l drills into the
+        // first child (or returns to the transcript from a leaf card); Enter
+        // activates headers/cards; i jumps to composer.
         if context.ai_sidebar_focused
             && !context.ai_input_focused
             && context.active_tab == MainTab::Ai
@@ -1880,6 +1904,96 @@ impl Action {
                     (KeyCode::Esc, _) => Some(Self::ReqEnterPreview),
                     _ => None,
                 };
+            }
+            if context.requirements_focus == RequirementsFocus::LinkedTestPoints {
+                match context.requirements_linked_mode {
+                    LinkedMindMapMode::InlineEdit => {
+                        return match (event.code, event.modifiers) {
+                            (KeyCode::Esc, _) | (KeyCode::Enter, KeyModifiers::NONE) => {
+                                Some(Self::TpExitInsert)
+                            }
+                            (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
+                            (KeyCode::Left, _) => Some(Self::MoveLeft),
+                            (KeyCode::Right, _) => Some(Self::MoveRight),
+                            (KeyCode::Home, _) => Some(Self::MoveHome),
+                            (KeyCode::End, _) => Some(Self::MoveEnd),
+                            (KeyCode::Backspace, _) => Some(Self::Backspace),
+                            (KeyCode::Delete, _) => Some(Self::Delete),
+                            (KeyCode::Char(ch), modifiers)
+                                if !ch.is_control()
+                                    && (modifiers.is_empty()
+                                        || modifiers == KeyModifiers::SHIFT) =>
+                            {
+                                Some(Self::Insert(ch))
+                            }
+                            _ => None,
+                        };
+                    }
+                    LinkedMindMapMode::Edit => {
+                        return match (event.code, event.modifiers) {
+                            (KeyCode::Esc, _) => Some(Self::ReqLinkedExitEdit),
+                            (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
+                            (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
+                            (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => {
+                                Some(Self::MoveLeft)
+                            }
+                            (KeyCode::Right, _) | (KeyCode::Char('l'), KeyModifiers::NONE) => {
+                                Some(Self::MoveRight)
+                            }
+                            (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
+                                Some(Self::MoveUp)
+                            }
+                            (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
+                                Some(Self::MoveDown)
+                            }
+                            (KeyCode::Char(' '), KeyModifiers::NONE) => {
+                                Some(Self::TpToggleCollapse)
+                            }
+                            (KeyCode::Char('i'), KeyModifiers::NONE)
+                            | (KeyCode::Char('e'), KeyModifiers::NONE)
+                            | (KeyCode::Enter, KeyModifiers::NONE) => Some(Self::TpInlineEdit),
+                            (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::TpAddChild),
+                            (KeyCode::Char('n'), KeyModifiers::NONE)
+                            | (KeyCode::Char('O'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                                Some(Self::TpAddSibling)
+                            }
+                            (KeyCode::Char('d'), KeyModifiers::NONE)
+                            | (KeyCode::Delete, KeyModifiers::NONE) => Some(Self::TpDeleteNode),
+                            (KeyCode::Char('u'), KeyModifiers::NONE) => Some(Self::TpUndo),
+                            (KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(Self::TpRedo),
+                            (KeyCode::Char('z'), KeyModifiers::NONE) => {
+                                Some(Self::TpToggleFullscreen)
+                            }
+                            (KeyCode::Char('1'), KeyModifiers::NONE) => {
+                                Some(Self::SelectTab(MainTab::Requirements))
+                            }
+                            (KeyCode::Char('2'), KeyModifiers::NONE) => {
+                                Some(Self::SelectTab(MainTab::TestPoints))
+                            }
+                            (KeyCode::Char('3'), KeyModifiers::NONE) => {
+                                Some(Self::SelectTab(MainTab::Ai))
+                            }
+                            (KeyCode::Char('4'), KeyModifiers::NONE) => {
+                                Some(Self::SelectTab(MainTab::Explore))
+                            }
+                            (KeyCode::Char('5'), KeyModifiers::NONE) => {
+                                Some(Self::SelectTab(MainTab::MindMap))
+                            }
+                            (KeyCode::Char('s'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
+                            (KeyCode::Char('m'), KeyModifiers::NONE) => Some(Self::ModelPanelOpen),
+                            _ => None,
+                        };
+                    }
+                    LinkedMindMapMode::Readonly => {
+                        if matches!(
+                            (event.code, event.modifiers),
+                            (KeyCode::Char('e'), KeyModifiers::NONE)
+                        ) {
+                            return Some(Self::ReqLinkedEnterEdit);
+                        }
+                    }
+                }
             }
             return match (event.code, event.modifiers) {
                 // The linked test point list has no horizontal motion, so h/l
@@ -2486,6 +2600,12 @@ fn pane_navigation_allowed(context: KeyContext) -> bool {
     {
         return false;
     }
+    if context.active_tab == MainTab::Requirements
+        && context.requirements_focus == RequirementsFocus::LinkedTestPoints
+        && context.requirements_linked_mode == LinkedMindMapMode::InlineEdit
+    {
+        return false;
+    }
     !(context.active_tab == MainTab::TestPoints && context.test_points_editing)
 }
 
@@ -2917,6 +3037,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3239,6 +3360,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3292,6 +3414,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3345,6 +3468,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3442,6 +3566,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3505,6 +3630,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3568,6 +3694,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3656,6 +3783,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3709,6 +3837,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3762,6 +3891,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3839,6 +3969,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -3912,6 +4043,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -4205,6 +4337,7 @@ mod tests {
             agent_profile_panel_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
+            requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
             test_points_focus: TestPointsFocus::Tree,
             test_points_editing: false,
             delete_confirmation_active: false,
@@ -5264,6 +5397,107 @@ mod tests {
                 ai_input
             ),
             Some(Action::AiSendChar('n'))
+        );
+    }
+
+    #[test]
+    fn requirements_linked_mindmap_two_mode_routing() {
+        use crate::authoring_tab::LinkedMindMapMode;
+
+        // Default Readonly mode: `e` enters edit mode, `Enter` does NOT, `h`/`l` still switch panes,
+        // and mindmap edit keys (`a`) are not independently routed.
+        let readonly = KeyContext {
+            active_tab: MainTab::Requirements,
+            requirements_focus: RequirementsFocus::LinkedTestPoints,
+            requirements_linked_mode: LinkedMindMapMode::Readonly,
+            ..requirements_tree_context()
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+                readonly
+            ),
+            Some(Action::ReqLinkedEnterEdit)
+        );
+        assert_ne!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), readonly),
+            Some(Action::ReqLinkedEnterEdit)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE),
+                readonly
+            ),
+            Some(Action::FocusPrevColumn)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+                readonly
+            ),
+            Some(Action::FocusNextColumn)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                readonly
+            ),
+            None
+        );
+
+        // Edit mode: mindmap navigation & CRUD keys are independently routed, `Esc` exits.
+        let edit = KeyContext {
+            requirements_linked_mode: LinkedMindMapMode::Edit,
+            ..readonly
+        };
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), edit),
+            Some(Action::MoveLeft)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), edit),
+            Some(Action::MoveRight)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), edit),
+            Some(Action::TpAddChild)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), edit),
+            Some(Action::TpAddSibling)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), edit),
+            Some(Action::TpDeleteNode)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), edit),
+            Some(Action::TpToggleFullscreen)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), edit),
+            Some(Action::ReqLinkedExitEdit)
+        );
+
+        // InlineEdit mode: printable chars insert into node buffer, Esc/Enter exit inline edit.
+        let inline = KeyContext {
+            requirements_linked_mode: LinkedMindMapMode::InlineEdit,
+            ..readonly
+        };
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                inline
+            ),
+            Some(Action::Insert('x'))
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), inline),
+            Some(Action::TpExitInsert)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), inline),
+            Some(Action::TpExitInsert)
         );
     }
 }

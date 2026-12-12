@@ -18,6 +18,13 @@ pub use acp_backend::AcpControls;
 pub use acp_backend::ChannelPermissionHost;
 pub use acp_retry::TurnRetryPolicy;
 
+/// Returns the current Unix timestamp in milliseconds.
+pub fn current_timestamp_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
 /// Conversation record shared with frontends and persisted sessions.
 /// ACP display records use `acp_reasoning` or `acp_activity` as their source.
 /// Activity records store the title in `content`, the latest status in
@@ -34,6 +41,9 @@ pub struct AiChatMessage {
     /// Structured external tool details; older sessions omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<teshi_agent::backend::ToolActivityInfo>,
+    /// Unix timestamp in milliseconds when the message was created; older sessions omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +311,7 @@ impl NativeAgentRuntime {
             reasoning_content,
             source: None,
             activity: None,
+            timestamp_ms: Some(current_timestamp_ms()),
         });
         self.complete();
     }
@@ -325,6 +336,7 @@ impl NativeAgentRuntime {
             reasoning_content,
             source: None,
             activity: None,
+            timestamp_ms: Some(current_timestamp_ms()),
         });
         Some(self.messages.len() - 1)
     }
@@ -338,6 +350,7 @@ impl NativeAgentRuntime {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: Some(current_timestamp_ms()),
         });
     }
 
@@ -389,6 +402,7 @@ impl NativeAgentRuntime {
                             reasoning_content: None,
                             source: Some("browser_visual_observation".into()),
                             activity: None,
+                            timestamp_ms: Some(current_timestamp_ms()),
                         });
                     }
                 }

@@ -497,6 +497,7 @@ impl AgentThread {
                 reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
                 source: Some("agent_progress".into()),
                 activity: None,
+                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
             });
         }
     }
@@ -871,6 +872,7 @@ impl AgentThread {
                     .then(|| self.backend.partial_reasoning().to_string()),
                 source: Some("agent_progress".into()),
                 activity: None,
+                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
             });
         }
         let preserve_legacy_unowned = !self.unassigned_dir
@@ -2136,8 +2138,17 @@ pub(crate) enum AiSidebarSection {
 }
 
 /// Focused row in the AI sidebar tree when keyboard-browsing (`h/j/k/l` + `Space`).
+///
+/// Navigation is hierarchical: `j`/`k` move only among siblings at the cursor's
+/// level, `h` climbs to the parent row, `l` drills into the first child, and
+/// `Space` expands or collapses children without changing level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AiSidebarCursor {
+    /// Working or Settled shelf header (`运行中` / `已收尾`).
+    ///
+    /// Only [`AiSidebarSection::Working`] and [`AiSidebarSection::Settled`] are
+    /// used; Active has no collapsible shelf chrome.
+    Shelf(AiSidebarSection),
     /// A workspace or directory group header row.
     GroupHeader {
         section: AiSidebarSection,
@@ -2607,6 +2618,12 @@ pub struct App {
     pub authoring_ui: crate::authoring_tab::AuthoringUiState,
     /// Test Points tab UI state.
     pub test_points_ui: crate::test_points_tab::TestPointsUiState,
+    /// Embedded 2D MindMap state pinned to the currently selected FE in the Requirements tab.
+    pub linked_test_points_ui: crate::test_points_tab::TestPointsUiState,
+    /// Whether the Requirements tab's Linked Test Points pane is in interactive edit mode (`e`).
+    pub linked_mindmap_edit_mode: bool,
+    /// Last rendered inner canvas rect of the embedded Linked Test Points mindmap.
+    pub linked_test_points_canvas_rect: Option<ratatui::layout::Rect>,
     /// Resolved user-level requirement store root for this process.
     pub requirements_root: PathBuf,
     /// Project identity and switch lifecycle state. Project-scoped async
@@ -2822,6 +2839,8 @@ pub(crate) fn is_chat_inline_control(action: &Action) -> bool {
             | Action::AiToggleThought(_)
             | Action::AiToggleTools(_)
             | Action::AiCopyCodeBlock { .. }
+            | Action::AiCopyMessage(_)
+            | Action::AiJumpToLine(_)
             | Action::OpenImageViewer(_)
             | Action::AiAttachSuggestedContext
             | Action::AiRemoveAttachedContext(_)
@@ -3477,6 +3496,11 @@ impl App {
         self.direct_authorization = None;
         self.authoring_ui = prepared.authoring_ui;
         self.test_points_ui = prepared.test_points_ui;
+        self.linked_test_points_ui = crate::test_points_tab::TestPointsUiState::empty();
+        self.linked_test_points_ui.fe_filter_pinned = true;
+        self.linked_test_points_ui.fe_visible = false;
+        self.linked_mindmap_edit_mode = false;
+        self.linked_test_points_canvas_rect = None;
         self.agent_registry = prepared.agent_registry;
         self.project_switch.mark_committing();
         self.project_switch.mark_committed(target.clone());
@@ -5376,6 +5400,14 @@ impl App {
                 &requirements_root,
             ),
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
+            linked_test_points_ui: {
+                let mut ui = crate::test_points_tab::TestPointsUiState::empty();
+                ui.fe_filter_pinned = true;
+                ui.fe_visible = false;
+                ui
+            },
+            linked_mindmap_edit_mode: false,
+            linked_test_points_canvas_rect: None,
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
             workspace_panel: Default::default(),
@@ -5666,6 +5698,14 @@ impl App {
                 &requirements_root,
             ),
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
+            linked_test_points_ui: {
+                let mut ui = crate::test_points_tab::TestPointsUiState::empty();
+                ui.fe_filter_pinned = true;
+                ui.fe_visible = false;
+                ui
+            },
+            linked_mindmap_edit_mode: false,
+            linked_test_points_canvas_rect: None,
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
             workspace_panel: Default::default(),
@@ -5933,6 +5973,14 @@ impl App {
                 &requirements_root,
             ),
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
+            linked_test_points_ui: {
+                let mut ui = crate::test_points_tab::TestPointsUiState::empty();
+                ui.fe_filter_pinned = true;
+                ui.fe_visible = false;
+                ui
+            },
+            linked_mindmap_edit_mode: false,
+            linked_test_points_canvas_rect: None,
             requirements_root,
             project_switch: crate::project_context::ProjectSwitchState::new(project_identity),
             workspace_panel: Default::default(),
@@ -7417,10 +7465,74 @@ impl App {
         }
     }
 
-    /// Flat list of focusable rows in the AI sidebar tree in visual order.
-    pub(crate) fn ai_sidebar_nav_items(&self) -> Vec<AiSidebarCursor> {
+    /// Working / Settled shelf headers currently present in the sidebar chrome.
+    fn ai_sidebar_shelf_items(&self) -> Vec<AiSidebarCursor> {
         let sections = self.agent_sidebar_sections();
         let mut items = Vec::new();
+        if !sections.working.is_empty() {
+            items.push(AiSidebarCursor::Shelf(AiSidebarSection::Working));
+        }
+        // Settled drawer chrome is always docked, even when empty.
+        items.push(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
+        items
+    }
+
+    /// Visible workspace group headers across Active / Working / Settled.
+    ///
+    /// Collapsed shelves omit their workspace headers (no auto-expand).
+    fn ai_sidebar_group_header_items(&self) -> Vec<AiSidebarCursor> {
+        let sections = self.agent_sidebar_sections();
+        let mut items = Vec::new();
+        for section in [
+            AiSidebarSection::Active,
+            AiSidebarSection::Working,
+            AiSidebarSection::Settled,
+        ] {
+            for group in self.sidebar_groups_for_section(&sections, section) {
+                if !group.label.is_empty() {
+                    items.push(AiSidebarCursor::GroupHeader {
+                        section,
+                        key: group.key.clone(),
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    /// Visible non-settled session cards (and their `+N more` rows) for session-level `j`/`k`.
+    ///
+    /// Settled (`已收尾`) sessions are excluded. Cards under collapsed workspaces or
+    /// collapsed shelves are omitted until the user expands them with `Space`.
+    fn ai_sidebar_session_items(&self) -> Vec<AiSidebarCursor> {
+        let sections = self.agent_sidebar_sections();
+        let mut items = Vec::new();
+        for section in [AiSidebarSection::Active, AiSidebarSection::Working] {
+            for group in self.sidebar_groups_for_section(&sections, section) {
+                let expanded = group.label.is_empty()
+                    || !self.ai_sidebar_collapsed_groups.contains(&group.key);
+                if !expanded {
+                    continue;
+                }
+                let limit = self.sidebar_group_visible_limit(&group.key, group.indices.len());
+                for &agent_idx in &group.indices[..limit] {
+                    items.push(AiSidebarCursor::Agent(agent_idx));
+                }
+                if group.indices.len() > crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS {
+                    items.push(AiSidebarCursor::GroupMore {
+                        section,
+                        key: group.key.clone(),
+                    });
+                }
+            }
+        }
+        items
+    }
+
+    /// Flat list of every focusable sidebar row (used to validate a stored cursor).
+    pub(crate) fn ai_sidebar_nav_items(&self) -> Vec<AiSidebarCursor> {
+        let sections = self.agent_sidebar_sections();
+        let mut items = self.ai_sidebar_shelf_items();
         for section in [
             AiSidebarSection::Active,
             AiSidebarSection::Working,
@@ -7453,6 +7565,17 @@ impl App {
         items
     }
 
+    /// Same-level siblings for hierarchical `j`/`k` movement from `cursor`.
+    fn ai_sidebar_siblings_for(&self, cursor: &AiSidebarCursor) -> Vec<AiSidebarCursor> {
+        match cursor {
+            AiSidebarCursor::Shelf(_) => self.ai_sidebar_shelf_items(),
+            AiSidebarCursor::GroupHeader { .. } => self.ai_sidebar_group_header_items(),
+            AiSidebarCursor::Agent(_) | AiSidebarCursor::GroupMore { .. } => {
+                self.ai_sidebar_session_items()
+            }
+        }
+    }
+
     fn sidebar_group_of_agent(&self, idx: usize) -> Option<(AiSidebarSection, String)> {
         let sections = self.agent_sidebar_sections();
         for section in [
@@ -7479,6 +7602,15 @@ impl App {
             let header = AiSidebarCursor::GroupHeader { section, key };
             if items.contains(&header) {
                 return Some(header);
+            }
+            if matches!(
+                section,
+                AiSidebarSection::Working | AiSidebarSection::Settled
+            ) {
+                let shelf = AiSidebarCursor::Shelf(section);
+                if items.contains(&shelf) {
+                    return Some(shelf);
+                }
             }
         }
         items.into_iter().next()
@@ -7510,26 +7642,7 @@ impl App {
         );
     }
 
-    fn step_ai_sidebar_cursor(&mut self, forward: bool) {
-        self.clear_ai_sidebar_hover();
-        self.clear_chat_selection();
-        self.reset_mention_popup();
-        let items = self.ai_sidebar_nav_items();
-        if items.is_empty() {
-            self.ai_sidebar_cursor = None;
-            return;
-        }
-        let current = self.effective_ai_sidebar_cursor();
-        let pos = current
-            .as_ref()
-            .and_then(|cursor| items.iter().position(|item| item == cursor))
-            .unwrap_or(0);
-        let next_pos = if forward {
-            (pos + 1) % items.len()
-        } else {
-            (pos + items.len() - 1) % items.len()
-        };
-        let next = items[next_pos].clone();
+    fn apply_ai_sidebar_cursor(&mut self, next: AiSidebarCursor) {
         self.ai_sidebar_cursor = Some(next.clone());
         self.ai_sidebar_follow_selection = true;
         if let AiSidebarCursor::Agent(idx) = next {
@@ -7537,9 +7650,141 @@ impl App {
         }
     }
 
+    fn step_ai_sidebar_cursor(&mut self, forward: bool) {
+        self.clear_ai_sidebar_hover();
+        self.clear_chat_selection();
+        self.reset_mention_popup();
+        let Some(current) = self.effective_ai_sidebar_cursor() else {
+            self.ai_sidebar_cursor = None;
+            return;
+        };
+        let items = self.ai_sidebar_siblings_for(&current);
+        if items.is_empty() {
+            return;
+        }
+        let next_pos = match items.iter().position(|item| item == &current) {
+            Some(pos) if forward => (pos + 1) % items.len(),
+            Some(pos) => (pos + items.len() - 1) % items.len(),
+            // Cursor is not in the sibling ring (e.g. a Settled card while session
+            // j/k excludes 已收尾): enter the ring from the near end.
+            None if forward => 0,
+            None => items.len() - 1,
+        };
+        self.apply_ai_sidebar_cursor(items[next_pos].clone());
+    }
+
+    fn climb_ai_sidebar_cursor(&mut self) {
+        self.clear_ai_sidebar_hover();
+        let parent = match self.effective_ai_sidebar_cursor() {
+            Some(AiSidebarCursor::Agent(idx)) => self
+                .sidebar_group_of_agent(idx)
+                .map(|(section, key)| AiSidebarCursor::GroupHeader { section, key }),
+            Some(AiSidebarCursor::GroupMore { section, key }) => {
+                Some(AiSidebarCursor::GroupHeader { section, key })
+            }
+            Some(AiSidebarCursor::GroupHeader { section, .. })
+                if matches!(
+                    section,
+                    AiSidebarSection::Working | AiSidebarSection::Settled
+                ) =>
+            {
+                Some(AiSidebarCursor::Shelf(section))
+            }
+            // Active has no shelf chrome; shelves are already the top level.
+            Some(AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::Shelf(_)) | None => None,
+        };
+        if let Some(parent) = parent {
+            self.ai_sidebar_cursor = Some(parent);
+            self.ai_sidebar_follow_selection = true;
+        }
+    }
+
+    fn drill_ai_sidebar_cursor(&mut self) {
+        self.clear_ai_sidebar_hover();
+        match self.effective_ai_sidebar_cursor() {
+            Some(AiSidebarCursor::Shelf(section)) => {
+                let expanded = match section {
+                    AiSidebarSection::Working => self.ai_sidebar_working_expanded,
+                    AiSidebarSection::Settled => self.ai_sidebar_settled_expanded,
+                    AiSidebarSection::Active => true,
+                };
+                if !expanded {
+                    return;
+                }
+                let sections = self.agent_sidebar_sections();
+                let first_child = self
+                    .sidebar_groups_for_section(&sections, section)
+                    .into_iter()
+                    .find_map(|group| {
+                        if group.label.is_empty() {
+                            group.indices.first().copied().map(AiSidebarCursor::Agent)
+                        } else {
+                            Some(AiSidebarCursor::GroupHeader {
+                                section,
+                                key: group.key,
+                            })
+                        }
+                    });
+                if let Some(child) = first_child {
+                    self.apply_ai_sidebar_cursor(child);
+                }
+            }
+            Some(AiSidebarCursor::GroupHeader { section, key }) => {
+                if self.ai_sidebar_collapsed_groups.contains(&key) {
+                    return;
+                }
+                let sections = self.agent_sidebar_sections();
+                let first_agent = self
+                    .sidebar_groups_for_section(&sections, section)
+                    .into_iter()
+                    .find(|group| group.key == key)
+                    .and_then(|group| group.indices.first().copied());
+                if let Some(first_idx) = first_agent {
+                    self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(first_idx));
+                }
+            }
+            Some(AiSidebarCursor::GroupMore { section, key }) => {
+                if !self.ai_sidebar_expanded_groups.contains(&key) {
+                    self.ai_sidebar_expanded_groups.insert(key.clone());
+                    let sections = self.agent_sidebar_sections();
+                    let revealed = self
+                        .sidebar_groups_for_section(&sections, section)
+                        .into_iter()
+                        .find(|group| group.key == key)
+                        .and_then(|group| {
+                            group
+                                .indices
+                                .get(crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS)
+                                .copied()
+                        });
+                    if let Some(agent_idx) = revealed {
+                        self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(agent_idx));
+                        return;
+                    }
+                }
+                self.focus_visible_pane(true);
+            }
+            Some(AiSidebarCursor::Agent(_)) | None => {
+                self.focus_visible_pane(true);
+            }
+        }
+    }
+
     fn toggle_ai_sidebar_focused_item(&mut self) {
         self.clear_ai_sidebar_hover();
         match self.effective_ai_sidebar_cursor() {
+            Some(AiSidebarCursor::Shelf(AiSidebarSection::Working)) => {
+                self.ai_sidebar_working_expanded = !self.ai_sidebar_working_expanded;
+                self.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Working));
+                self.ai_sidebar_follow_selection = true;
+            }
+            Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled)) => {
+                self.ai_sidebar_settled_expanded = !self.ai_sidebar_settled_expanded;
+                self.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
+                self.ai_sidebar_follow_selection = true;
+                self.save_sidebar_workspace(true);
+            }
+            Some(AiSidebarCursor::Shelf(AiSidebarSection::Active)) => {}
             Some(AiSidebarCursor::GroupHeader { section, key }) => {
                 if !self.ai_sidebar_collapsed_groups.remove(&key) {
                     self.ai_sidebar_collapsed_groups.insert(key.clone());
@@ -7555,15 +7800,8 @@ impl App {
                 self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
                 self.ai_sidebar_follow_selection = true;
             }
-            Some(AiSidebarCursor::Agent(idx)) => {
-                if let Some((section, key)) = self.sidebar_group_of_agent(idx) {
-                    self.ai_sidebar_collapsed_groups.insert(key.clone());
-                    self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader { section, key });
-                    self.ai_sidebar_follow_selection = true;
-                    self.save_sidebar_workspace(false);
-                }
-            }
-            None => {}
+            // Session cards are leaves: Space does not collapse their parent.
+            Some(AiSidebarCursor::Agent(_)) | None => {}
         }
     }
 
@@ -9252,6 +9490,7 @@ impl App {
                                 reasoning_content: None,
                                 source: Some("agent_progress".into()),
                                 activity: None,
+                                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
                             });
                         }
                         self.agents[i].status = AiStatus::Idle;
@@ -9352,6 +9591,9 @@ impl App {
                                         reasoning_content: None,
                                         source: None,
                                         activity: None,
+                                        timestamp_ms: Some(
+                                            teshi_agent_runtime::current_timestamp_ms(),
+                                        ),
                                     });
                                 }
                             }
@@ -10319,6 +10561,7 @@ impl App {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
         });
         // Until a title source exists, the first user line names the thread.
         self.agents[agent_idx].refresh_display_title();
@@ -10340,6 +10583,7 @@ impl App {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
             });
             self.agents[agent_idx].status = AiStatus::Idle;
             self.agents[agent_idx].partial_response_mut().clear();
@@ -10545,6 +10789,7 @@ impl App {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
                 });
                 self.status = crate::i18n::fill(
                     crate::i18n::t(
@@ -10825,6 +11070,7 @@ impl App {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
         });
         if self.has_agent_change_prompt() {
             return;
@@ -10920,6 +11166,7 @@ impl App {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
         });
 
         // An explicit exploration task may create the first backend connection.
@@ -11759,6 +12006,7 @@ impl App {
                     reasoning_content: None,
                     source: Some("compacted".into()),
                     activity: None,
+                    timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
                 },
             );
 
@@ -15639,6 +15887,21 @@ impl App {
         if !matches!(action, Action::PendingChar(_)) {
             self.pending_char = None;
         }
+        if self.active_tab == MainTab::Requirements
+            && matches!(
+                action,
+                Action::FocusNextColumn
+                    | Action::FocusPrevColumn
+                    | Action::FocusPaneUp
+                    | Action::FocusPaneDown
+                    | Action::SelectTab(_)
+                    | Action::NextTab
+                    | Action::PrevTab
+            )
+            && (self.linked_mindmap_edit_mode || self.linked_test_points_ui.inline_edit.is_some())
+        {
+            self.exit_requirements_linked_edit()?;
+        }
         if self.active_tab == MainTab::TestPoints
             && matches!(
                 action,
@@ -15716,6 +15979,7 @@ impl App {
                         reasoning_content: None,
                         source: Some("MindMap".into()),
                         activity: None,
+                        timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
                     });
                     self.active_tab = MainTab::Ai;
                     self.agent_mut().settled = false;
@@ -15739,6 +16003,7 @@ impl App {
                                 reasoning_content: None,
                                 source: None,
                                 activity: None,
+                                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
                             });
                         self.agent_mut().status = AiStatus::Idle;
                         self.agent_mut().partial_response_mut().clear();
@@ -16414,7 +16679,12 @@ impl App {
                             self.authoring_ui.move_tree_selection(-1);
                         }
                         crate::authoring_tab::RequirementsFocus::LinkedTestPoints => {
-                            self.authoring_ui.move_linked_selection(-1);
+                            self.sync_linked_test_points_ui();
+                            self.linked_test_points_ui.navigate_spatial(
+                                crate::test_points_tab::SpatialDir::Up,
+                                self.authoring_ui.artifacts.as_ref(),
+                            );
+                            self.sync_linked_highlight();
                         }
                         crate::authoring_tab::RequirementsFocus::Editor
                             if self.authoring_ui.is_previewing() =>
@@ -16471,7 +16741,12 @@ impl App {
                             self.authoring_ui.move_tree_selection(1);
                         }
                         crate::authoring_tab::RequirementsFocus::LinkedTestPoints => {
-                            self.authoring_ui.move_linked_selection(1);
+                            self.sync_linked_test_points_ui();
+                            self.linked_test_points_ui.navigate_spatial(
+                                crate::test_points_tab::SpatialDir::Down,
+                                self.authoring_ui.artifacts.as_ref(),
+                            );
+                            self.sync_linked_highlight();
                         }
                         crate::authoring_tab::RequirementsFocus::Editor
                             if self.authoring_ui.is_previewing() =>
@@ -16533,7 +16808,18 @@ impl App {
             }
             Action::MoveLeft => {
                 if self.active_tab == MainTab::Requirements {
-                    if self.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Editor {
+                    if self.is_requirements_linked_inline_edit_active() {
+                        self.linked_test_points_ui.move_field_cursor(-1);
+                    } else if self.is_requirements_linked_edit_active() {
+                        self.sync_linked_test_points_ui();
+                        self.linked_test_points_ui.navigate_spatial(
+                            crate::test_points_tab::SpatialDir::Left,
+                            self.authoring_ui.artifacts.as_ref(),
+                        );
+                        self.sync_linked_highlight();
+                    } else if self.authoring_ui.focus
+                        == crate::authoring_tab::RequirementsFocus::Editor
+                    {
                         self.authoring_ui.move_cursor_left();
                         self.authoring_ui.extend_visual_selection();
                     }
@@ -16560,7 +16846,18 @@ impl App {
             }
             Action::MoveRight => {
                 if self.active_tab == MainTab::Requirements {
-                    if self.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Editor {
+                    if self.is_requirements_linked_inline_edit_active() {
+                        self.linked_test_points_ui.move_field_cursor(1);
+                    } else if self.is_requirements_linked_edit_active() {
+                        self.sync_linked_test_points_ui();
+                        self.linked_test_points_ui.navigate_spatial(
+                            crate::test_points_tab::SpatialDir::Right,
+                            self.authoring_ui.artifacts.as_ref(),
+                        );
+                        self.sync_linked_highlight();
+                    } else if self.authoring_ui.focus
+                        == crate::authoring_tab::RequirementsFocus::Editor
+                    {
                         self.authoring_ui.move_cursor_right();
                         self.authoring_ui.extend_visual_selection();
                     }
@@ -16586,7 +16883,9 @@ impl App {
                 }
             }
             Action::MoveHome => {
-                if self.active_tab == MainTab::TestPoints
+                if self.is_requirements_linked_inline_edit_active() {
+                    self.linked_test_points_ui.field_line_boundary(false);
+                } else if self.active_tab == MainTab::TestPoints
                     && (self.test_points_ui.editing || self.is_test_points_details_active())
                 {
                     self.test_points_ui.field_line_boundary(false);
@@ -16602,7 +16901,9 @@ impl App {
                 }
             }
             Action::MoveEnd => {
-                if self.active_tab == MainTab::TestPoints
+                if self.is_requirements_linked_inline_edit_active() {
+                    self.linked_test_points_ui.field_line_boundary(true);
+                } else if self.active_tab == MainTab::TestPoints
                     && (self.test_points_ui.editing || self.is_test_points_details_active())
                 {
                     self.test_points_ui.field_line_boundary(true);
@@ -16687,6 +16988,9 @@ impl App {
                         self.authoring_ui.insert_char(ch);
                     }
                     self.quit_pending_confirm = false;
+                } else if self.is_requirements_linked_inline_edit_active() {
+                    self.linked_test_points_ui.insert_char(ch);
+                    self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints && self.test_points_ui.editing {
                     self.test_points_ui.insert_char(ch);
                     self.quit_pending_confirm = false;
@@ -16725,6 +17029,9 @@ impl App {
                 if self.is_requirements_editor_active() {
                     self.authoring_ui.backspace();
                     self.quit_pending_confirm = false;
+                } else if self.is_requirements_linked_inline_edit_active() {
+                    self.linked_test_points_ui.backspace();
+                    self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints && self.test_points_ui.editing {
                     self.test_points_ui.backspace();
                     self.quit_pending_confirm = false;
@@ -16750,6 +17057,9 @@ impl App {
                 if self.is_requirements_editor_active() {
                     self.authoring_ui.delete_forward();
                     self.quit_pending_confirm = false;
+                } else if self.is_requirements_linked_inline_edit_active() {
+                    self.linked_test_points_ui.delete_forward();
+                    self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints && self.test_points_ui.editing {
                     self.test_points_ui.delete_forward();
                     self.quit_pending_confirm = false;
@@ -16766,6 +17076,8 @@ impl App {
             Action::ReqNewTestPoint => {
                 if self.active_tab == MainTab::Requirements {
                     if let Some(id) = self.authoring_ui.create_test_point_from_selection() {
+                        self.linked_test_points_ui.clear_history();
+                        self.test_points_ui.clear_history();
                         if let Some(artifacts) = self.authoring_ui.artifacts.as_ref() {
                             teshi_engine::save_test_points(
                                 &self.project.root_dir,
@@ -16847,6 +17159,27 @@ impl App {
             Action::ReqEnterPreview => {
                 if self.is_requirements_editor_active() {
                     self.authoring_ui.enter_preview();
+                }
+            }
+            Action::ReqLinkedEnterEdit => {
+                if self.active_tab == MainTab::Requirements {
+                    if self.authoring_ui.selected_document_id.is_none() {
+                        self.status = "Select a requirement document first".to_string();
+                    } else {
+                        self.authoring_ui.exit_insert_mode();
+                        self.authoring_ui.focus =
+                            crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                        self.sync_linked_test_points_ui();
+                        self.linked_mindmap_edit_mode = true;
+                        self.sync_linked_highlight();
+                    }
+                    self.quit_pending_confirm = false;
+                }
+            }
+            Action::ReqLinkedExitEdit => {
+                if self.active_tab == MainTab::Requirements {
+                    self.exit_requirements_linked_edit()?;
+                    self.quit_pending_confirm = false;
                 }
             }
             Action::ReqVimAppend => {
@@ -17075,10 +17408,21 @@ impl App {
                 }
             }
             Action::TpExitInsert => {
-                if self.test_points_ui.inline_edit.is_some() {
+                if self.active_tab == MainTab::Requirements
+                    && self.linked_test_points_ui.inline_edit.is_some()
+                {
+                    if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                        && self.linked_test_points_ui.commit_inline_edit(artifacts, false)
+                    {
+                        self.persist_linked_test_points_mutation()?;
+                    }
+                    self.sync_linked_test_points_ui();
+                    self.sync_linked_highlight();
+                } else if self.test_points_ui.inline_edit.is_some() {
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && self.test_points_ui.commit_inline_edit(artifacts, false)
                     {
+                        self.linked_test_points_ui.clear_history();
                         crate::test_points_tab::TestPointsUiState::save_test_points(
                             &self.project.root_dir,
                             artifacts,
@@ -17092,13 +17436,28 @@ impl App {
                 }
             }
             Action::TpAddChild => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    self.sync_linked_test_points_ui();
+                    let link = self.authoring_ui.build_requirement_link_for_current_document();
+                    if link.is_none() {
+                        self.status =
+                            "Requirement needs a non-empty title or body to link test points"
+                                .to_string();
+                    } else if self
+                        .linked_test_points_ui
+                        .start_add_child_with_link(&mut self.authoring_ui.artifacts, link)
+                    {
+                        self.sync_linked_highlight();
+                    }
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if self
                         .test_points_ui
                         .start_add_child(&mut self.authoring_ui.artifacts)
                         && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
                     {
+                        self.linked_test_points_ui.clear_history();
                         crate::test_points_tab::TestPointsUiState::save_test_points(
                             &self.project.root_dir,
                             artifacts,
@@ -17108,13 +17467,28 @@ impl App {
                 }
             }
             Action::TpAddSibling => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    self.sync_linked_test_points_ui();
+                    let link = self.authoring_ui.build_requirement_link_for_current_document();
+                    if link.is_none() {
+                        self.status =
+                            "Requirement needs a non-empty title or body to link test points"
+                                .to_string();
+                    } else if self
+                        .linked_test_points_ui
+                        .start_add_sibling_with_link(&mut self.authoring_ui.artifacts, link)
+                    {
+                        self.sync_linked_highlight();
+                    }
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if self
                         .test_points_ui
                         .start_add_sibling(&mut self.authoring_ui.artifacts)
                         && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
                     {
+                        self.linked_test_points_ui.clear_history();
                         crate::test_points_tab::TestPointsUiState::save_test_points(
                             &self.project.root_dir,
                             artifacts,
@@ -17124,7 +17498,16 @@ impl App {
                 }
             }
             Action::TpInlineEdit => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    self.sync_linked_test_points_ui();
+                    if !self
+                        .linked_test_points_ui
+                        .start_inline_edit(self.authoring_ui.artifacts.as_ref())
+                    {
+                        self.status = "Select a branch or test point node to edit".to_string();
+                    }
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
                     if !self
@@ -17137,11 +17520,22 @@ impl App {
                 }
             }
             Action::TpDeleteNode => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    self.sync_linked_test_points_ui();
+                    if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                        && let Some(removed) = self.linked_test_points_ui.delete_selected(artifacts)
+                    {
+                        self.persist_linked_test_points_mutation()?;
+                        self.sync_linked_highlight();
+                        self.status = format!("Deleted test point node '{removed}' ([u] undo)");
+                    }
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && let Some(removed) = self.test_points_ui.delete_selected(artifacts)
                     {
+                        self.linked_test_points_ui.clear_history();
                         crate::test_points_tab::TestPointsUiState::save_test_points(
                             &self.project.root_dir,
                             artifacts,
@@ -17153,11 +17547,21 @@ impl App {
                 }
             }
             Action::TpUndo => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                        && self.linked_test_points_ui.undo(artifacts)
+                    {
+                        self.persist_linked_test_points_mutation()?;
+                        self.sync_linked_highlight();
+                        self.status = "Undid Test Points edit ([Ctrl+R] redo)".to_string();
+                    }
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && self.test_points_ui.undo(artifacts)
                     {
+                        self.linked_test_points_ui.clear_history();
                         crate::test_points_tab::TestPointsUiState::save_test_points(
                             &self.project.root_dir,
                             artifacts,
@@ -17169,11 +17573,21 @@ impl App {
                 }
             }
             Action::TpRedo => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                        && self.linked_test_points_ui.redo(artifacts)
+                    {
+                        self.persist_linked_test_points_mutation()?;
+                        self.sync_linked_highlight();
+                        self.status = "Redid Test Points edit".to_string();
+                    }
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && self.test_points_ui.redo(artifacts)
                     {
+                        self.linked_test_points_ui.clear_history();
                         crate::test_points_tab::TestPointsUiState::save_test_points(
                             &self.project.root_dir,
                             artifacts,
@@ -17185,7 +17599,12 @@ impl App {
                 }
             }
             Action::TpToggleCollapse => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    self.linked_test_points_ui
+                        .toggle_collapse_selected(self.authoring_ui.artifacts.as_ref());
+                    self.sync_linked_highlight();
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.test_points_ui
                         .toggle_collapse_selected(self.authoring_ui.artifacts.as_ref());
                     self.quit_pending_confirm = false;
@@ -17210,7 +17629,11 @@ impl App {
                 }
             }
             Action::TpToggleFullscreen => {
-                if self.active_tab == MainTab::TestPoints {
+                if self.is_requirements_linked_edit_active() {
+                    self.linked_test_points_ui.fullscreen_canvas =
+                        !self.linked_test_points_ui.fullscreen_canvas;
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
                     self.test_points_ui.fullscreen_canvas = !self.test_points_ui.fullscreen_canvas;
                     if self.test_points_ui.fullscreen_canvas {
                         self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
@@ -17886,6 +18309,42 @@ impl App {
                     }
                 }
             }
+            Action::AiCopyMessage(message_index) => {
+                let content = self
+                    .agent()
+                    .messages()
+                    .get(message_index)
+                    .map(|message| message.content.clone())
+                    .filter(|text| !text.is_empty());
+                match content {
+                    Some(text) => {
+                        let write = self.try_copy_to_clipboard(&text);
+                        if write.ok() {
+                            let lines = text.lines().count().max(1);
+                            self.set_copy_status(
+                                write,
+                                crate::i18n::fill(
+                                    crate::i18n::t("status.copied_message"),
+                                    &[("lines", &crate::i18n::arg(&lines))],
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        self.status =
+                            crate::i18n::t("status.message_is_no_longer_available").to_string();
+                        self.set_status_message(self.status.clone());
+                    }
+                }
+            }
+            Action::AiJumpToLine(line_index) => {
+                if let Some(max_start) = self.chat_max_scroll() {
+                    self.set_chat_scroll_start(line_index, max_start);
+                } else {
+                    self.agent_mut().scroll_anchor_top = Some(line_index);
+                }
+                self.clear_chat_selection();
+            }
             Action::AiScrollUp => self.scroll_chat_up(5),
             Action::AiScrollDown => self.scroll_chat_down(5),
             Action::AiScrollLeft => {
@@ -18128,27 +18587,23 @@ impl App {
                 };
                 self.open_or_reuse_blank_agent(member_dir, unassigned);
             }
-            Action::AiSidebarToggleGroup(key) => {
+            Action::AiSidebarToggleGroup { section, key } => {
                 if !self.ai_sidebar_collapsed_groups.remove(&key) {
                     self.ai_sidebar_collapsed_groups.insert(key.clone());
-                    if matches!(
-                        self.ai_sidebar_cursor.as_ref(),
-                        Some(AiSidebarCursor::GroupMore { key: cursor_key, .. }) if cursor_key == &key
-                    ) || matches!(
-                        self.ai_sidebar_cursor,
-                        Some(AiSidebarCursor::Agent(idx))
-                            if self.sidebar_group_of_agent(idx).is_some_and(|(_, group_key)| group_key == key)
-                    ) {
-                        self.ai_sidebar_cursor = None;
-                    }
                 }
+                // Clicking a workspace header focuses that row so j/k stay at workspace level.
+                self.ai_sidebar_focused = true;
+                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader { section, key });
+                self.ai_sidebar_follow_selection = true;
                 self.save_sidebar_workspace(false);
                 self.quit_pending_confirm = false;
             }
-            Action::AiSidebarToggleGroupMore(key) => {
+            Action::AiSidebarToggleGroupMore { section, key } => {
                 if !self.ai_sidebar_expanded_groups.remove(&key) {
-                    self.ai_sidebar_expanded_groups.insert(key);
+                    self.ai_sidebar_expanded_groups.insert(key.clone());
                 }
+                self.ai_sidebar_focused = true;
+                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
                 self.ai_sidebar_follow_selection = true;
                 self.quit_pending_confirm = false;
             }
@@ -18165,95 +18620,19 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarCollapse => {
-                self.clear_ai_sidebar_hover();
-                match self.effective_ai_sidebar_cursor() {
-                    Some(AiSidebarCursor::GroupHeader { section, key }) => {
-                        self.ai_sidebar_collapsed_groups.insert(key.clone());
-                        self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader { section, key });
-                        self.ai_sidebar_follow_selection = true;
-                        self.save_sidebar_workspace(false);
-                    }
-                    Some(AiSidebarCursor::Agent(idx)) => {
-                        if let Some((section, key)) = self.sidebar_group_of_agent(idx) {
-                            self.ai_sidebar_cursor =
-                                Some(AiSidebarCursor::GroupHeader { section, key });
-                            self.ai_sidebar_follow_selection = true;
-                        }
-                    }
-                    Some(AiSidebarCursor::GroupMore { section, key }) => {
-                        if self.ai_sidebar_expanded_groups.remove(&key) {
-                            self.ai_sidebar_cursor =
-                                Some(AiSidebarCursor::GroupMore { section, key });
-                        } else {
-                            self.ai_sidebar_cursor =
-                                Some(AiSidebarCursor::GroupHeader { section, key });
-                        }
-                        self.ai_sidebar_follow_selection = true;
-                    }
-                    None => {}
-                }
+                self.climb_ai_sidebar_cursor();
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarExpand => {
-                self.clear_ai_sidebar_hover();
-                match self.effective_ai_sidebar_cursor() {
-                    Some(AiSidebarCursor::GroupHeader { section, key }) => {
-                        if self.ai_sidebar_collapsed_groups.remove(&key) {
-                            self.ai_sidebar_cursor =
-                                Some(AiSidebarCursor::GroupHeader { section, key });
-                            self.ai_sidebar_follow_selection = true;
-                            self.save_sidebar_workspace(false);
-                        } else {
-                            let sections = self.agent_sidebar_sections();
-                            let first_agent = self
-                                .sidebar_groups_for_section(&sections, section)
-                                .into_iter()
-                                .find(|group| group.key == key)
-                                .and_then(|group| group.indices.first().copied());
-                            if let Some(first_idx) = first_agent {
-                                self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(first_idx));
-                                self.select_sidebar_agent_from_cursor(first_idx);
-                            } else {
-                                self.focus_visible_pane(true);
-                            }
-                        }
-                    }
-                    Some(AiSidebarCursor::GroupMore { section, key }) => {
-                        if !self.ai_sidebar_expanded_groups.contains(&key) {
-                            self.ai_sidebar_expanded_groups.insert(key.clone());
-                            let sections = self.agent_sidebar_sections();
-                            let revealed = self
-                                .sidebar_groups_for_section(&sections, section)
-                                .into_iter()
-                                .find(|group| group.key == key)
-                                .and_then(|group| {
-                                    group
-                                        .indices
-                                        .get(crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS)
-                                        .copied()
-                                });
-                            if let Some(agent_idx) = revealed {
-                                self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(agent_idx));
-                                self.select_sidebar_agent_from_cursor(agent_idx);
-                            } else {
-                                self.ai_sidebar_cursor =
-                                    Some(AiSidebarCursor::GroupMore { section, key });
-                                self.ai_sidebar_follow_selection = true;
-                            }
-                        } else {
-                            self.focus_visible_pane(true);
-                        }
-                    }
-                    Some(AiSidebarCursor::Agent(_)) | None => {
-                        self.focus_visible_pane(true);
-                    }
-                }
+                self.drill_ai_sidebar_cursor();
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarActivate => {
                 match self.effective_ai_sidebar_cursor() {
                     Some(
-                        AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::GroupMore { .. },
+                        AiSidebarCursor::Shelf(_)
+                        | AiSidebarCursor::GroupHeader { .. }
+                        | AiSidebarCursor::GroupMore { .. },
                     ) => {
                         self.toggle_ai_sidebar_focused_item();
                     }
@@ -18410,11 +18789,15 @@ impl App {
             }
             Action::AiSidebarToggleWorking => {
                 self.ai_sidebar_working_expanded = !self.ai_sidebar_working_expanded;
+                self.ai_sidebar_focused = true;
+                self.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Working));
                 self.ai_sidebar_follow_selection = true;
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarToggleSettled => {
                 self.ai_sidebar_settled_expanded = !self.ai_sidebar_settled_expanded;
+                self.ai_sidebar_focused = true;
+                self.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
                 self.ai_sidebar_follow_selection = true;
                 self.save_sidebar_workspace(true);
                 self.quit_pending_confirm = false;
@@ -18625,8 +19008,134 @@ impl App {
         Ok(())
     }
 
+    pub fn requirements_linked_mode(&self) -> crate::authoring_tab::LinkedMindMapMode {
+        if self.active_tab != MainTab::Requirements
+            || self.authoring_ui.focus != crate::authoring_tab::RequirementsFocus::LinkedTestPoints
+        {
+            return crate::authoring_tab::LinkedMindMapMode::Readonly;
+        }
+        if self.linked_test_points_ui.inline_edit.is_some() {
+            crate::authoring_tab::LinkedMindMapMode::InlineEdit
+        } else if self.linked_mindmap_edit_mode {
+            crate::authoring_tab::LinkedMindMapMode::Edit
+        } else {
+            crate::authoring_tab::LinkedMindMapMode::Readonly
+        }
+    }
+
+    pub fn is_requirements_linked_edit_active(&self) -> bool {
+        self.active_tab == MainTab::Requirements
+            && self.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::LinkedTestPoints
+            && self.linked_mindmap_edit_mode
+    }
+
+    pub fn is_requirements_linked_inline_edit_active(&self) -> bool {
+        self.active_tab == MainTab::Requirements
+            && self.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::LinkedTestPoints
+            && self.linked_test_points_ui.inline_edit.is_some()
+    }
+
+    pub fn exit_requirements_linked_edit(&mut self) -> Result<()> {
+        if self.linked_test_points_ui.inline_edit.is_some() {
+            if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                && self
+                    .linked_test_points_ui
+                    .commit_inline_edit(artifacts, false)
+            {
+                self.persist_linked_test_points_mutation()?;
+            }
+            self.sync_linked_test_points_ui();
+            self.sync_linked_highlight();
+        }
+        self.linked_mindmap_edit_mode = false;
+        self.linked_test_points_ui.editing = false;
+        self.linked_test_points_ui.fullscreen_canvas = false;
+        Ok(())
+    }
+
+    pub fn sync_linked_test_points_ui(&mut self) {
+        self.linked_test_points_ui.fe_filter_pinned = true;
+        self.linked_test_points_ui.fe_visible = false;
+        let doc_id = self.authoring_ui.selected_document_id.clone();
+        if self.linked_test_points_ui.fe_filter != doc_id {
+            if self.linked_test_points_ui.inline_edit.is_some()
+                && let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+            {
+                self.linked_test_points_ui
+                    .commit_inline_edit(artifacts, true);
+            }
+            self.linked_test_points_ui.fe_filter = doc_id;
+            self.linked_test_points_ui.inline_edit = None;
+            self.linked_test_points_ui.editing = false;
+            self.linked_mindmap_edit_mode = false;
+            self.linked_test_points_ui.fullscreen_canvas = false;
+            self.linked_test_points_ui.selected_node_id = None;
+            self.linked_test_points_ui.selected_test_point_id = None;
+            self.linked_test_points_ui.canvas_scroll_x = 0;
+            self.linked_test_points_ui.canvas_scroll_y = 0;
+            self.linked_test_points_ui.clear_history();
+        }
+        let root_label = self
+            .authoring_ui
+            .current_document_meta()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| crate::i18n::t("req.linked.title").to_string());
+        self.linked_test_points_ui.compute_exec_statuses(
+            &self.project,
+            &self.explore_case_status,
+            self.runner_rx.is_some(),
+            self.authoring_ui.artifacts.as_ref(),
+        );
+        self.linked_test_points_ui
+            .rebuild_canvas_layout(self.authoring_ui.artifacts.as_ref(), &root_label);
+    }
+
+    pub fn sync_linked_highlight(&mut self) {
+        self.authoring_ui.highlight_test_point_id =
+            self.linked_test_points_ui.selected_test_point_id.clone();
+    }
+
+    fn persist_linked_test_points_mutation(&mut self) -> Result<()> {
+        self.test_points_ui.clear_history();
+        if let Some(artifacts) = self.authoring_ui.artifacts.as_ref() {
+            crate::test_points_tab::TestPointsUiState::save_test_points(
+                &self.project.root_dir,
+                artifacts,
+            )?;
+            self.test_points_ui.rebuild_tree(Some(artifacts));
+        }
+        self.refresh_test_points_exec_statuses();
+        Ok(())
+    }
+
     fn save(&mut self) -> Result<()> {
         if self.active_tab == MainTab::Requirements {
+            if self.linked_test_points_ui.inline_edit.is_some() {
+                if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                    && self
+                        .linked_test_points_ui
+                        .commit_inline_edit(artifacts, false)
+                {
+                    self.persist_linked_test_points_mutation()?;
+                }
+                self.sync_linked_test_points_ui();
+                self.sync_linked_highlight();
+                self.status = crate::i18n::t("status.saved_test_points").to_string();
+                self.set_status_message(self.status.clone());
+                return Ok(());
+            }
+            if self.is_requirements_linked_edit_active()
+                && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
+            {
+                crate::test_points_tab::TestPointsUiState::save_test_points(
+                    &self.project.root_dir,
+                    artifacts,
+                )?;
+                self.status = crate::i18n::t("status.saved_test_points").to_string();
+                self.set_status_message(self.status.clone());
+                return Ok(());
+            }
             if self.authoring_ui.buffer_dirty {
                 match self
                     .authoring_ui
@@ -20128,7 +20637,9 @@ impl App {
                     self.authoring_ui.select_document_boundary(end)
                 }
                 crate::authoring_tab::RequirementsFocus::LinkedTestPoints => {
-                    self.authoring_ui.move_linked_selection(delta)
+                    self.sync_linked_test_points_ui();
+                    self.linked_test_points_ui.move_canvas_boundary(end);
+                    self.sync_linked_highlight();
                 }
                 crate::authoring_tab::RequirementsFocus::Editor
                     if self.authoring_ui.is_previewing() =>
@@ -21671,6 +22182,25 @@ impl App {
                         | MouseEventKind::ScrollLeft
                         | MouseEventKind::ScrollRight
                 ) {
+                    if pane == 2 {
+                        let (dx, dy) = match kind {
+                            MouseEventKind::ScrollUp if modifiers.contains(KeyModifiers::SHIFT) => {
+                                (-4, 0)
+                            }
+                            MouseEventKind::ScrollDown
+                                if modifiers.contains(KeyModifiers::SHIFT) =>
+                            {
+                                (4, 0)
+                            }
+                            MouseEventKind::ScrollLeft => (-4, 0),
+                            MouseEventKind::ScrollRight => (4, 0),
+                            MouseEventKind::ScrollUp => (0, -3),
+                            MouseEventKind::ScrollDown => (0, 3),
+                            _ => (0, 0),
+                        };
+                        self.linked_test_points_ui.pan_canvas(dx, dy);
+                        return Ok(());
+                    }
                     let axis = usize::from(
                         !modifiers.contains(KeyModifiers::SHIFT)
                             && !matches!(
@@ -21693,6 +22223,7 @@ impl App {
                     ui.set_pane_scroll(pane, axis, value);
                     return Ok(());
                 }
+                let mut exit_linked_edit = false;
                 if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
                     let focus = [
                         RequirementsFocus::Tree,
@@ -21720,15 +22251,8 @@ impl App {
                             }
                         }
                     }
-                    if pane == 2 {
-                        let inner = ui.pane_areas[2].inner(ratatui::layout::Margin {
-                            horizontal: 1,
-                            vertical: 1,
-                        });
-                        let index = ui.linked_scroll + pos.y.saturating_sub(inner.y) as usize;
-                        if inner.contains(pos) && index < ui.filtered_linked_test_points().len() {
-                            ui.selected_linked_index = index;
-                        }
+                    if pane != 2 {
+                        exit_linked_edit = true;
                     }
                 }
                 if pane == 1
@@ -21780,6 +22304,21 @@ impl App {
                         ui.cursor_col = col;
                         ui.desired_col = col;
                     }
+                }
+                if exit_linked_edit
+                    && (self.linked_mindmap_edit_mode
+                        || self.linked_test_points_ui.inline_edit.is_some())
+                {
+                    self.exit_requirements_linked_edit()?;
+                }
+                // Requirements returns before the generic click dispatcher, so
+                // linked-mindmap node hits must be applied here after pane focus.
+                if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+                    && pane == 2
+                    && let Some(region) = self.hit_test(&pos).cloned()
+                    && matches!(region, ClickableRegion::TestPointCanvasNode { .. })
+                {
+                    return self.handle_region_click(&region, &pos);
                 }
                 return Ok(());
             }
@@ -22668,6 +23207,48 @@ impl App {
                 }
             }
             ClickableRegion::TestPointCanvasNode { node_id, .. } => {
+                if self.active_tab == MainTab::Requirements {
+                    self.authoring_ui.exit_insert_mode();
+                    self.authoring_ui.focus =
+                        crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                    if self.linked_test_points_ui.inline_edit.is_some()
+                        && let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                        && self
+                            .linked_test_points_ui
+                            .commit_inline_edit(artifacts, false)
+                    {
+                        self.persist_linked_test_points_mutation()?;
+                    }
+                    let now = Instant::now();
+                    let is_double = self.linked_test_points_ui.last_click.as_ref().is_some_and(
+                        |(prev_id, at)| {
+                            prev_id == node_id
+                                && now.duration_since(*at) < Duration::from_millis(450)
+                        },
+                    );
+                    self.linked_test_points_ui.last_click = Some((node_id.clone(), now));
+                    self.linked_test_points_ui
+                        .select_node_by_id(node_id, self.authoring_ui.artifacts.as_ref());
+                    self.sync_linked_highlight();
+                    if is_double {
+                        self.linked_mindmap_edit_mode = true;
+                        match self.linked_test_points_ui.selected_node().map(|n| &n.kind) {
+                            Some(
+                                crate::test_points_tab::TpNodeKind::Root
+                                | crate::test_points_tab::TpNodeKind::Branch { .. },
+                            ) => {
+                                self.linked_test_points_ui
+                                    .toggle_collapse_selected(self.authoring_ui.artifacts.as_ref());
+                            }
+                            Some(crate::test_points_tab::TpNodeKind::Leaf { .. }) => {
+                                self.linked_test_points_ui
+                                    .start_inline_edit(self.authoring_ui.artifacts.as_ref());
+                            }
+                            None => {}
+                        }
+                    }
+                    return Ok(());
+                }
                 self.commit_test_point_field_edit()?;
                 self.test_points_ui.editing = false;
                 self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
@@ -25440,13 +26021,13 @@ mod tests {
     use anyhow::Context;
 
     use super::{
-        AgentPanelMode, AgentThread, AgentTitleRenameOrigin, AiChatMessage, AiRole, AiStatus, App,
-        BddFocusSlot, ChatAnchor, ChatSelection, ClickableRegion, ColumnFocus,
-        GitStatusRefreshResult, MainTab, MindMapFocus, ModelPanelMode, RunDetailTab, RunStatus,
-        ScrollbarBar, VerticalScrollTarget, ViewStage, attach_prompt_images,
-        completed_assistant_responses, content_wheel_step, current_step_keyword_index,
-        default_persist_sidebar_state, half_page_scroll_step, interrupted_acp_message,
-        page_scroll_step, replace_step_keyword_line,
+        AgentPanelMode, AgentThread, AgentTitleRenameOrigin, AiChatMessage, AiRole,
+        AiSidebarCursor, AiSidebarSection, AiStatus, App, BddFocusSlot, ChatAnchor, ChatSelection,
+        ClickableRegion, ColumnFocus, GitStatusRefreshResult, MainTab, MindMapFocus,
+        ModelPanelMode, RunDetailTab, RunStatus, ScrollbarBar, VerticalScrollTarget, ViewStage,
+        attach_prompt_images, completed_assistant_responses, content_wheel_step,
+        current_step_keyword_index, default_persist_sidebar_state, half_page_scroll_step,
+        interrupted_acp_message, page_scroll_step, replace_step_keyword_line,
     };
     use crate::bdd_nav::step_edit_start_col;
     use crate::editor_buffer::EditorBuffer;
@@ -25518,6 +26099,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         let followup = app.ai_system_prompt(None, 0);
         assert!(
@@ -25543,6 +26125,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         app.generation_stage = GenerationStage::Complete;
         let finished = app.ai_system_prompt(None, 0);
@@ -25586,6 +26169,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
 
         // Every extra section is eligible on this turn.
@@ -25647,6 +26231,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
 
         let enabled = app.build_chat_messages_for_agent(0);
@@ -26429,6 +27014,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -26438,6 +27024,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -26447,6 +27034,7 @@ mod tests {
                 reasoning_content: None,
                 source: Some("agent_progress".into()),
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -26456,6 +27044,7 @@ mod tests {
                 reasoning_content: Some("thinking only".into()),
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -26465,6 +27054,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
         ];
 
@@ -26501,6 +27091,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -26510,6 +27101,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             AiChatMessage {
                 role: AiRole::Assistant,
@@ -26519,6 +27111,7 @@ mod tests {
                 reasoning_content: None,
                 source: Some("agent_progress".into()),
                 activity: None,
+                timestamp_ms: None,
             },
         ];
         assert_eq!(super::latest_answer_index(&messages), Some(1));
@@ -26563,6 +27156,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         app.execute_slash_command("copy-code 1").unwrap();
         assert_eq!(app.status, "No code block 1 in the last assistant response");
@@ -26957,6 +27551,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.agents[0].set_custom_title("Alpha Scoped".into());
 
@@ -26980,6 +27575,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.agents[1].set_custom_title("Global Scratch".into());
 
@@ -27046,6 +27642,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.agent_mut().set_custom_title("Beta Scoped".into());
 
@@ -27286,6 +27883,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
             let prev_project_root = app.project.root_dir.clone();
             app.execute_slash_command(&format!("dir {}", standalone.path().display()))
@@ -27652,6 +28250,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.save_sessions(true).unwrap();
                 let saved_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
@@ -27688,6 +28287,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.save_sessions(true).unwrap();
                 let id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
@@ -27726,6 +28326,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 restored
                     .save_session_to(
@@ -27771,6 +28372,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
 
                 let mut pending_acp = AgentThread::new_with_backend(
@@ -27853,6 +28455,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.save_sessions(true).unwrap();
                 let saved_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
@@ -27957,6 +28560,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.save_sessions(true).unwrap();
 
@@ -27972,6 +28576,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.agents.push(beta_thread);
                 app.save_sessions(true).unwrap();
@@ -28030,6 +28635,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.save_sessions(true).unwrap();
                 let alpha_session_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
@@ -28338,8 +28944,11 @@ mod tests {
             .find(|group| !group.is_unspecified)
             .expect("project group")
             .key;
-        app.handle_action(Action::AiSidebarToggleGroup(key.clone()))
-            .unwrap();
+        app.handle_action(Action::AiSidebarToggleGroup {
+            section: AiSidebarSection::Active,
+            key: key.clone(),
+        })
+        .unwrap();
         assert!(
             app.agent_sidebar_visible_order().is_empty(),
             "collapsed workspace cards leave the keyboard order"
@@ -28349,14 +28958,16 @@ mod tests {
             .iter()
             .any(|group| group.key == "unspecified" && group.indices.is_empty());
         assert!(still_listed, "the unspecified group stays available");
-        app.handle_action(Action::AiSidebarToggleGroup(key))
-            .unwrap();
+        app.handle_action(Action::AiSidebarToggleGroup {
+            section: AiSidebarSection::Active,
+            key,
+        })
+        .unwrap();
         assert_eq!(app.agent_sidebar_visible_order().len(), 2);
     }
 
     #[test]
     fn sidebar_group_caps_visible_cards_at_five_with_expand_more_and_keyboard_tree() {
-        use super::{AiSidebarCursor, AiSidebarSection};
         crate::session::with_temp_session_dir(|_| {
             let (mut app, _project, _store) = slash_test_app();
             app.active_tab = MainTab::Ai;
@@ -28388,7 +28999,8 @@ mod tests {
             assert!(app.ai_sidebar_focused);
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(6)));
 
-            // `h` climbs from card to its workspace header; second `h` collapses it.
+            // `h` climbs from card to its workspace header; second `h` on Active is a no-op
+            // (Active has no Working/Settled shelf parent). Collapse uses Space.
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             let header_key = match app.ai_sidebar_cursor.clone() {
                 Some(AiSidebarCursor::GroupHeader {
@@ -28399,14 +29011,23 @@ mod tests {
             };
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
             app.handle_action(Action::AiSidebarCollapse).unwrap();
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    key: header_key.clone(),
+                })
+            );
+            assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
+
+            // `Space` on the header collapses it; collapsed state persists.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
             assert_eq!(
                 app.agent_sidebar_visible_order(),
                 vec![7],
                 "only the unassigned chat remains visible when active group is collapsed"
             );
-
-            // Collapsed group persists into GlobalSidebarState.
             let saved = crate::session::GlobalSidebarState::load().expect("global sidebar saved");
             assert!(saved.collapsed_groups.contains(&header_key));
 
@@ -28421,7 +29042,7 @@ mod tests {
             assert!(!app.ai_sidebar_focused);
             assert!(app.ai_sidebar_cursor.is_none());
 
-            // Re-enter sidebar and walk down past the 5 visible cards onto `+2 more`.
+            // Re-enter sidebar: session-level j/k walks cards (and +N more), skipping headers.
             app.handle_action(Action::FocusPrevColumn).unwrap();
             for _ in 0..5 {
                 app.handle_action(Action::AiSidebarNext).unwrap();
@@ -28441,9 +29062,11 @@ mod tests {
             assert_eq!(app.selected_agent, 1);
             assert_eq!(app.agent_sidebar_visible_order().len(), 8);
 
-            // `Space` while on a card collapses its workspace group and lands on the header.
+            // `Space` on a session card is a no-op; climb with `h` then Space to collapse.
             app.handle_action(Action::AiSidebarToggleFocus).unwrap();
-            assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
+            assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
+            app.handle_action(Action::AiSidebarCollapse).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::GroupHeader {
@@ -28451,6 +29074,8 @@ mod tests {
                     key: header_key.clone(),
                 })
             );
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
 
             // Selecting an older hidden card (index 0) auto-expands both the group and `+more`.
             app.ai_sidebar_expanded_groups.remove(&header_key);
@@ -28458,6 +29083,121 @@ mod tests {
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
             assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
             assert_eq!(app.selected_agent, 0);
+        });
+    }
+
+    #[test]
+    fn sidebar_jk_moves_same_level_siblings_and_hl_climb_drill() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+
+            // Seed one Active card, one Working card, and one Settled card across two groups.
+            app.agents[0].input.set_text("draft".to_string());
+            app.agents[0].last_activity_at = SystemTime::now() - Duration::from_secs(30);
+            let mut working = AgentThread::new(1, "Working chat");
+            working.status = AiStatus::Waiting;
+            working.task_started = Some(Instant::now());
+            working.last_activity_at = SystemTime::now() - Duration::from_secs(10);
+            app.agents.push(working);
+            let mut settled = AgentThread::new(2, "Settled chat");
+            settled.settled = true;
+            settled.last_activity_at = SystemTime::now() - Duration::from_secs(5);
+            app.agents.push(settled);
+            let mut unassigned = AgentThread::new(3, "Scratch");
+            unassigned.unassigned_dir = true;
+            unassigned.last_activity_at = SystemTime::now();
+            app.agents.push(unassigned);
+
+            app.ai_sidebar_settled_expanded = true;
+            app.selected_agent = 0;
+            app.handle_action(Action::FocusPrevColumn).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(0)));
+
+            // Session-level j/k skips Settled and can cross workspaces (Active → unassigned).
+            app.handle_action(Action::AiSidebarNext).unwrap();
+            // Working shelf cards are also non-settled siblings when the shelf is expanded.
+            let session_ring = app.ai_sidebar_session_items();
+            assert!(
+                session_ring.contains(&AiSidebarCursor::Agent(0))
+                    && session_ring.contains(&AiSidebarCursor::Agent(1))
+                    && session_ring.contains(&AiSidebarCursor::Agent(3))
+                    && !session_ring.contains(&AiSidebarCursor::Agent(2)),
+                "session ring includes Active/Working only: {session_ring:?}"
+            );
+
+            // Climb to workspace, then j/k among workspace headers across shelves.
+            app.handle_action(Action::AiSidebarCollapse).unwrap();
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    ..
+                })
+            ));
+            let workspace_ring = app.ai_sidebar_group_header_items();
+            assert!(
+                workspace_ring.len() >= 2,
+                "expected multiple workspace headers, got {workspace_ring:?}"
+            );
+            app.handle_action(Action::AiSidebarNext).unwrap();
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader { .. })
+            ));
+
+            // From a Working/Settled workspace header, h climbs to the shelf; Space toggles it.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
+                section: AiSidebarSection::Settled,
+                key: app
+                    .ai_sidebar_group_header_items()
+                    .into_iter()
+                    .find_map(|item| match item {
+                        AiSidebarCursor::GroupHeader {
+                            section: AiSidebarSection::Settled,
+                            key,
+                        } => Some(key),
+                        _ => None,
+                    })
+                    .expect("settled workspace header"),
+            });
+            app.handle_action(Action::AiSidebarCollapse).unwrap();
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+            );
+            assert!(app.ai_sidebar_settled_expanded);
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            // Collapsed shelf: l does not auto-expand.
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+            );
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(app.ai_sidebar_settled_expanded);
+            // Shelf-level j/k wraps between Working and Settled when Working exists.
+            app.handle_action(Action::AiSidebarNext).unwrap();
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Working))
+            );
+            app.handle_action(Action::AiSidebarNext).unwrap();
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+            );
+            // l drills into the first child workspace of the expanded shelf.
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Settled,
+                    ..
+                })
+            ));
         });
     }
 
@@ -28527,6 +29267,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
 
             app.handle_action(Action::WorkspaceNextMember).unwrap();
@@ -29199,6 +29940,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             }],
             None,
         );
@@ -29235,6 +29977,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 }],
                 None,
             );
@@ -29262,6 +30005,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.agents[0].set_custom_title("Alpha First".into());
                 app.handle_action(Action::AgentNew).unwrap();
@@ -29273,6 +30017,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 });
                 app.agents[1].set_custom_title("Alpha Settled".into());
                 app.agents[1].settled = true;
@@ -29364,6 +30109,7 @@ mod tests {
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 }],
                 None,
             );
@@ -29594,6 +30340,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         app.agents[0]
             .chat
@@ -29643,6 +30390,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
         }
         app.agents[0].chat.turns.insert(0, true);
@@ -29745,6 +30493,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             }],
             None,
         );
@@ -30446,6 +31195,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         agent.partial_response_mut().push_str("unfinished");
         // The partial reply becomes assistant message 1; the mark must survive
@@ -30534,6 +31284,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
         }
         agent
@@ -30580,6 +31331,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         let blocked = root.path().join("file");
         fs::write(&blocked, "not a directory").unwrap();
@@ -30609,6 +31361,7 @@ mod tests {
             tool_call_id: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         agent
             .save_session_to(root.path(), project.path(), None)
@@ -30669,6 +31422,7 @@ mod tests {
                 tool_call_id: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
             agent
                 .partial_response_mut()
@@ -31683,6 +32437,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             }],
             None,
         );
@@ -31722,6 +32477,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             }],
             None,
         );
@@ -32451,6 +33207,7 @@ mod tests {
                 reasoning_content: None,
                 source: source.map(str::to_string),
                 activity: None,
+                timestamp_ms: None,
             });
         }
         (app, project, store)
@@ -32604,7 +33361,7 @@ mod tests {
         .unwrap();
         // Headless CI may lack a clipboard; either outcome proves the click dispatched.
         assert!(
-            app.status == "Copied session ID 18a3f2c9b1d04e5f"
+            app.status.starts_with("Copied session ID 18a3f2c9b1d04e5f")
                 || app.status.starts_with("Could not copy to clipboard"),
             "{}",
             app.status
@@ -33149,6 +33906,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         app.agents[0].backend.start().unwrap();
         let messages = app.build_chat_messages_for_agent(0);
@@ -33338,6 +34096,7 @@ mod tests {
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         app.agents[0].backend.start().unwrap();
         let messages = app.build_chat_messages_for_agent(0);
@@ -33398,6 +34157,7 @@ mod tests {
                 reasoning_content: Some("inspect the page".into()),
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             super::AiChatMessage {
                 role: super::AiRole::Tool,
@@ -33407,6 +34167,7 @@ mod tests {
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             },
             super::AiChatMessage {
                 role: super::AiRole::User,
@@ -33416,6 +34177,7 @@ mod tests {
                 reasoning_content: None,
                 source: Some("browser_visual_observation".into()),
                 activity: None,
+                timestamp_ms: None,
             },
         ];
         app.agents[0].latest_visual_observation = Some(teshi_engine::BrowserScreenshot {
@@ -33454,6 +34216,7 @@ mod tests {
                 reasoning_content: None,
                 source: Some("browser_visual_observation".into()),
                 activity: None,
+                timestamp_ms: None,
             });
             app.agents[0].latest_visual_observation = Some(teshi_engine::BrowserScreenshot {
                 observation_id: format!("visual-{round}"),
@@ -36342,6 +37105,424 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    /// Wide Requirements layouts show the linked mindmap beside the editor. A
+    /// branch titled Pointer must not steal the Point chip click.
+    #[test]
+    fn test_requirements_point_chip_click_creates_point_with_linked_mindmap_visible() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        for (number, title) in [(1, "Linked point 1"), (2, "Linked point 2")] {
+            points.test_points.push(teshi_core::authoring::TestPoint {
+                id: format!("tp-{number}"),
+                title: title.into(),
+                objective: title.into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Pointer".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: vec![
+                    teshi_core::authoring::create_requirement_link(
+                        app.authoring_ui
+                            .artifacts
+                            .as_ref()
+                            .and_then(|artifacts| artifacts.index.store_id.clone())
+                            .expect("requirement store is initialized"),
+                        &doc_id,
+                        app.authoring_ui
+                            .current_document_meta()
+                            .expect("selected document")
+                            .revision
+                            .as_str(),
+                        &body,
+                        teshi_core::authoring::TextRange::new(
+                            start as u32,
+                            (start + quote.len()) as u32,
+                        ),
+                    )
+                    .expect("link the seeded point"),
+                ],
+                scenario_refs: Vec::new(),
+            });
+        }
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.enter_edit_view();
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+        app.authoring_ui.selection_anchor = Some((0, 0));
+        app.authoring_ui.selection_end = Some((0, 3));
+        app.active_tab = MainTab::Requirements;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui
+                .placed_nodes
+                .iter()
+                .any(|node| node.label == "Pointer"),
+            "the wide layout must paint the Pointer branch that used to steal Point clicks"
+        );
+        let point_button = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: Action::ReqNewTestPoint,
+                    modal: false,
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("Point chip is clickable on the editor action strip");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            point_button.x + point_button.width / 2,
+            point_button.y,
+            KeyModifiers::NONE,
+        )
+        .expect("Point chip click should create a test point");
+        let saved = teshi_engine::load_authoring_artifacts(project.path(), store.path())
+            .unwrap()
+            .artifacts
+            .unwrap()
+            .test_points;
+        assert_eq!(saved.test_points.len(), 3);
+        assert_eq!(
+            app.authoring_ui.focus,
+            crate::authoring_tab::RequirementsFocus::Editor,
+            "clicking Point must not focus the linked mindmap"
+        );
+    }
+
+    #[test]
+    fn test_requirements_linked_mindmap_selected_leaf_title_is_bold() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let store_id = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.index.store_id.clone())
+            .expect("requirement store is initialized");
+        let revision = app
+            .authoring_ui
+            .current_document_meta()
+            .expect("selected document")
+            .revision
+            .as_str()
+            .to_string();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        for (number, title) in [(1, "Linked point 1"), (2, "Linked point 2")] {
+            points.test_points.push(teshi_core::authoring::TestPoint {
+                id: format!("tp-{number}"),
+                title: title.into(),
+                objective: title.into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Pointer".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: vec![
+                    teshi_core::authoring::create_requirement_link(
+                        store_id.clone(),
+                        &doc_id,
+                        &revision,
+                        &body,
+                        teshi_core::authoring::TextRange::new(
+                            start as u32,
+                            (start + quote.len()) as u32,
+                        ),
+                    )
+                    .expect("link the seeded point"),
+                ],
+                scenario_refs: Vec::new(),
+            });
+        }
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+        app.active_tab = MainTab::Requirements;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let selected = app
+            .linked_test_points_ui
+            .selected_node()
+            .map(|node| node.label.clone())
+            .expect("linked mindmap selects a node");
+        assert!(
+            title_is_bold(&terminal, &selected),
+            "selected linked node {selected:?} must render a bold title"
+        );
+        let other = if selected == "Linked point 1" {
+            "Linked point 2"
+        } else {
+            "Linked point 1"
+        };
+        assert!(
+            !title_is_bold(&terminal, other),
+            "unselected linked node {other:?} must not use the selected bold title"
+        );
+
+        let target = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, node_id }
+                    if app
+                        .linked_test_points_ui
+                        .placed_nodes
+                        .iter()
+                        .any(|node| node.id == *node_id && node.label == other) =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("unselected linked node is clickable");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            target.x + target.width / 2,
+            target.y + target.height / 2,
+            KeyModifiers::NONE,
+        )
+        .expect("linked node click should succeed");
+        assert_eq!(
+            app.linked_test_points_ui
+                .selected_node()
+                .map(|node| node.label.as_str()),
+            Some(other),
+            "clicking a linked mindmap node must select it"
+        );
+    }
+
+    /// Narrow Requirements layouts keep the focused linked mindmap, but the
+    /// canvas can clip leaf titles unless the selected node is scrolled into view.
+    #[test]
+    fn test_requirements_linked_mindmap_keeps_selected_leaf_visible_after_resize() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let store_id = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.index.store_id.clone())
+            .expect("requirement store is initialized");
+        let revision = app
+            .authoring_ui
+            .current_document_meta()
+            .expect("selected document")
+            .revision
+            .as_str()
+            .to_string();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        for (number, title) in [(1, "Linked point 1"), (2, "Linked point 2")] {
+            points.test_points.push(teshi_core::authoring::TestPoint {
+                id: format!("tp-{number}"),
+                title: title.into(),
+                objective: title.into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Pointer".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: vec![
+                    teshi_core::authoring::create_requirement_link(
+                        store_id.clone(),
+                        &doc_id,
+                        &revision,
+                        &body,
+                        teshi_core::authoring::TextRange::new(
+                            start as u32,
+                            (start + quote.len()) as u32,
+                        ),
+                    )
+                    .expect("link the seeded point"),
+                ],
+                scenario_refs: Vec::new(),
+            });
+        }
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+        app.active_tab = MainTab::Requirements;
+
+        let mut terminal = Terminal::new(TestBackend::new(150, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let leaf_id = app
+            .linked_test_points_ui
+            .placed_nodes
+            .iter()
+            .find(|node| node.label == "Linked point 1")
+            .map(|node| node.id.clone())
+            .expect("linked leaf is placed");
+        assert!(
+            app.linked_test_points_ui
+                .select_node_by_id(&leaf_id, app.authoring_ui.artifacts.as_ref()),
+            "linked leaf {leaf_id:?} must be selectable"
+        );
+
+        terminal.backend_mut().resize(55, 16);
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let screen: String = buffer
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("Linked point 1"),
+            "resized linked mindmap must keep the selected leaf visible:\n{screen}"
+        );
+    }
+
+    fn title_is_bold(terminal: &Terminal<TestBackend>, title: &str) -> bool {
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer.content().chunks(width).any(|row| {
+            let text: String = row.iter().map(|cell| cell.symbol()).collect();
+            text.find(title).is_some_and(|start| {
+                let col = text[..start].chars().count();
+                row.get(col)
+                    .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::BOLD))
+            })
+        })
+    }
+
+    #[test]
+    fn test_requirements_linked_mindmap_edit_cancel_and_history_isolation() {
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        let feature = project.path().join("sample.feature");
+        fs::write(
+            &feature,
+            "Feature: Sample\n  Scenario: placeholder\n    Given noop\n",
+        )
+        .unwrap();
+        let mut app = App::from_file(
+            &feature,
+            crate::config::load_config().unwrap(),
+            store.path().to_path_buf(),
+        )
+        .expect("app init should work");
+        let doc_a = app
+            .authoring_ui
+            .create_document("doc-a.md", "Doc A")
+            .unwrap();
+        app.authoring_ui
+            .save_current_document(project.path())
+            .unwrap();
+        let doc_b = app
+            .authoring_ui
+            .create_document("doc-b.md", "Doc B")
+            .unwrap();
+        app.authoring_ui
+            .save_current_document(project.path())
+            .unwrap();
+        app.authoring_ui
+            .select_tree_node(&format!("req-doc:{doc_a}"));
+        app.active_tab = MainTab::Requirements;
+
+        // 1. Clicking `[e] Edit` from Editor focus must focus LinkedTestPoints and enter edit mode.
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+        app.handle_action(Action::ReqLinkedEnterEdit)
+            .expect("enter linked edit from editor focus");
+        assert_eq!(
+            app.authoring_ui.focus,
+            crate::authoring_tab::RequirementsFocus::LinkedTestPoints
+        );
+        assert!(app.linked_mindmap_edit_mode);
+
+        // 2. Adding a child then cancelling (empty inline edit) must not leave a ghost node on disk.
+        app.handle_action(Action::TpAddChild)
+            .expect("start add child");
+        assert!(app.linked_test_points_ui.inline_edit.is_some());
+        app.handle_action(Action::TpExitInsert)
+            .expect("cancel empty new node");
+        assert!(app.linked_test_points_ui.inline_edit.is_none());
+        let saved = teshi_engine::load_authoring_artifacts(project.path(), store.path())
+            .unwrap()
+            .artifacts
+            .unwrap()
+            .test_points;
+        assert!(
+            saved.test_points.is_empty(),
+            "cancelled new test point must not be persisted to disk"
+        );
+
+        // 3. Add a real node in Doc A, switch to Doc B, and verify Undo does not revert Doc A.
+        app.handle_action(Action::TpAddChild)
+            .expect("start add child");
+        for ch in "Real point A".chars() {
+            app.handle_action(Action::Insert(ch)).expect("insert char");
+        }
+        app.handle_action(Action::TpExitInsert)
+            .expect("commit new node");
+        assert_eq!(
+            teshi_engine::load_authoring_artifacts(project.path(), store.path())
+                .unwrap()
+                .artifacts
+                .unwrap()
+                .test_points
+                .test_points
+                .len(),
+            1
+        );
+
+        app.authoring_ui
+            .select_tree_node(&format!("req-doc:{doc_b}"));
+        app.handle_action(Action::ReqLinkedEnterEdit)
+            .expect("enter edit on doc B");
+        app.handle_action(Action::TpUndo)
+            .expect("undo on doc B should be a no-op");
+        let after = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .map(|a| a.test_points.test_points.len())
+            .unwrap_or(0);
+        assert_eq!(
+            after, 1,
+            "switching documents must clear undo history so Undo cannot wipe another doc's test points"
+        );
+    }
+
     #[test]
     fn test_explore_focus_clamps_at_edges() {
         let mut app = App::from_args().expect("app init should work");
@@ -37004,6 +38185,14 @@ mod tests {
             direct_authorization: None,
             authoring_ui: crate::authoring_tab::AuthoringUiState::empty(),
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
+            linked_test_points_ui: {
+                let mut ui = crate::test_points_tab::TestPointsUiState::empty();
+                ui.fe_filter_pinned = true;
+                ui.fe_visible = false;
+                ui
+            },
+            linked_mindmap_edit_mode: false,
+            linked_test_points_canvas_rect: None,
             requirements_root: teshi_engine::requirements_data_dir(None).unwrap_or_default(),
             project_switch: crate::project_context::ProjectSwitchState::new(
                 teshi_engine::ProjectIdentity::from_root("."),
@@ -37282,6 +38471,14 @@ Feature: B
             direct_authorization: None,
             authoring_ui: crate::authoring_tab::AuthoringUiState::empty(),
             test_points_ui: crate::test_points_tab::TestPointsUiState::empty(),
+            linked_test_points_ui: {
+                let mut ui = crate::test_points_tab::TestPointsUiState::empty();
+                ui.fe_filter_pinned = true;
+                ui.fe_visible = false;
+                ui
+            },
+            linked_mindmap_edit_mode: false,
+            linked_test_points_canvas_rect: None,
             requirements_root: teshi_engine::requirements_data_dir(None).unwrap_or_default(),
             project_switch: crate::project_context::ProjectSwitchState::new(
                 teshi_engine::ProjectIdentity::from_root("."),
@@ -39041,6 +40238,7 @@ Feature: B
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         render_test_app(&mut app, 100);
         let rect = app.chat_history_rect.expect("chat history rect");
@@ -39108,6 +40306,7 @@ Feature: B
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         render_test_app(&mut app, 120);
         let rect = app
@@ -39146,6 +40345,7 @@ Feature: B
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         render_test_app(&mut app, 120);
         let rect = app.chat_history_rect.expect("chat history rect");
@@ -39181,6 +40381,7 @@ Feature: B
             reasoning_content: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
         render_test_app(&mut app, 100);
         let rect = app.chat_history_rect.expect("chat history rect");
@@ -39707,6 +40908,7 @@ Feature: B
             tool_call_id: None,
             source: None,
             activity: None,
+            timestamp_ms: None,
         });
 
         assert!(
@@ -40068,6 +41270,7 @@ Feature: B
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
             reopened.save_sessions(true).unwrap();
             let saved = app.project_sessions();
@@ -40250,6 +41453,7 @@ Feature: B
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
             app.request_project_switch(project_c.path()).unwrap();
             assert_eq!(
@@ -40312,6 +41516,7 @@ Feature: B
                     reasoning_content: None,
                     source: None,
                     activity: None,
+                    timestamp_ms: None,
                 }],
                 None,
             );
@@ -40330,6 +41535,7 @@ Feature: B
                 reasoning_content: None,
                 source: None,
                 activity: None,
+                timestamp_ms: None,
             });
             app.agents[app.selected_agent]
                 .save_session_to(sessions_dir.path(), project.path(), None)

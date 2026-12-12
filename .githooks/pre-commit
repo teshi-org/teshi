@@ -45,7 +45,7 @@ fi
 # ---- 2c. Root package version sync ------------------------------------------
 echo ":: Root version check (Cargo.toml vs Cargo.lock) ..."
 CARGO_VERSION=$(grep -m1 '^version = ' Cargo.toml | tr -d '\r' | sed 's/version = "\(.*\)"/\1/' || true)
-LOCK_VERSION=$(grep -A2 '^name = "teshi"' Cargo.lock | grep '^version = ' | tr -d '\r' | sed 's/version = "\(.*\)"/\1/' || true)
+LOCK_VERSION=$(grep -A2 '^name = "teshi-cli"' Cargo.lock | grep '^version = ' | tr -d '\r' | sed 's/version = "\(.*\)"/\1/' || true)
 if [ -z "$CARGO_VERSION" ] || [ -z "$LOCK_VERSION" ]; then
     echo -e "${YELLOW}   !  Could not extract version from Cargo.toml or Cargo.lock.${NC}"
 elif [ "$CARGO_VERSION" != "$LOCK_VERSION" ]; then
@@ -59,7 +59,7 @@ fi
 echo ":: Component version sync check ..."
 MISMATCH=false
 VERSION_FILES=(
-  "apps/teshi-cli/Cargo.toml:^version = "
+  "Cargo.toml:^version = "
   "extension/teshi-bridge/manifest.json:\"version\": "
 )
 for entry in "${VERSION_FILES[@]}"; do

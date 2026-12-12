@@ -14,6 +14,21 @@ use std::process::{Command, Stdio};
 
 use crate::gherkin::{BddFeature, BddProject, BddScenario, parse_feature};
 
+/// Builds a Git command that inspects an explicit working directory.
+///
+/// Git hooks export `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE`. Those
+/// bindings would otherwise make a path-scoped Git call operate on the hook
+/// repository instead of the project under inspection.
+fn git_command(command: impl AsRef<OsStr>) -> Command {
+    let mut git = Command::new(command.as_ref());
+    git.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_PREFIX");
+    git
+}
+
 /// Working-tree status of a Feature file relative to `HEAD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileGitStatus {
@@ -238,7 +253,7 @@ impl GitCliRepository {
         } else {
             path
         };
-        let output = Command::new(command.as_ref())
+        let output = git_command(command.as_ref())
             .current_dir(working_dir)
             .args(["rev-parse", "--show-toplevel"])
             .output()
@@ -268,7 +283,7 @@ impl GitCliRepository {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(&self.command);
+        let mut command = git_command(&self.command);
         command.current_dir(&self.root);
         command
     }
@@ -1901,6 +1916,25 @@ mod tests {
     }
 
     #[test]
+    fn git_command_strips_hook_repository_overrides() {
+        let command = git_command("git");
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_PREFIX",
+        ] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "{key} must be removed so a path-scoped Git call cannot inherit hook bindings"
+            );
+        }
+    }
+
+    #[test]
     fn non_git_project_keeps_unmodified_feature_view() {
         let root = tempfile::tempdir().expect("temp root");
         let feature_path = root.path().join("plain.feature");
@@ -2062,7 +2096,7 @@ mod tests {
 
     #[test]
     fn cli_adapter_reads_modified_untracked_and_deleted_features() {
-        let probe = Command::new("git").arg("--version").output();
+        let probe = git_command("git").arg("--version").output();
         if probe.as_ref().is_err() || !probe.as_ref().is_ok_and(|output| output.status.success()) {
             return;
         }
@@ -2074,7 +2108,7 @@ mod tests {
         std::fs::write(root.path().join("old.feature"), old).expect("old");
         std::fs::write(root.path().join("rename-source.feature"), renamed).expect("rename source");
         let run = |args: &[&str]| {
-            let output = Command::new("git")
+            let output = git_command("git")
                 .current_dir(root.path())
                 .args(args)
                 .output()

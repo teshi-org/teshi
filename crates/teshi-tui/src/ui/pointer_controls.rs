@@ -38,6 +38,7 @@ impl ShelfKind {
 
 #[derive(Clone)]
 struct GroupHeaderRow {
+    section: AiSidebarSection,
     key: String,
     label: String,
     count: usize,
@@ -51,6 +52,7 @@ struct GroupHeaderRow {
 
 #[derive(Clone)]
 struct GroupMoreRow {
+    section: AiSidebarSection,
     key: String,
     hidden_count: usize,
     expanded_all: bool,
@@ -289,6 +291,7 @@ fn build_grouped_section_card_rows(
                 cursor_span = Some((header_idx, 1));
             }
             rows.push(SidebarRow::GroupHeader(GroupHeaderRow {
+                section,
                 key: group.key.clone(),
                 label: group.label.clone(),
                 count: group.indices.len(),
@@ -345,6 +348,7 @@ fn build_grouped_section_card_rows(
                 cursor_span = Some((more_idx, 1));
             }
             rows.push(SidebarRow::GroupMore(GroupMoreRow {
+                section,
                 key: group.key.clone(),
                 hidden_count: total - cap,
                 expanded_all: show_all,
@@ -421,17 +425,24 @@ fn render_shelf_header_row(
     if area.is_empty() {
         return;
     }
-    let (label, expanded) = match kind {
+    let (label, expanded, section) = match kind {
         ShelfKind::Working => (
             crate::i18n::t("chat.sidebar.working"),
             app.ai_sidebar_working_expanded,
+            AiSidebarSection::Working,
         ),
         ShelfKind::Settled => (
             crate::i18n::t("chat.sidebar.settled"),
             app.ai_sidebar_settled_expanded,
+            AiSidebarSection::Settled,
         ),
     };
-    let line = shelf_header_line(label, count, awaiting_count, expanded, area.width);
+    let focused = app.ai_sidebar_focused
+        && matches!(
+            app.effective_ai_sidebar_cursor(),
+            Some(AiSidebarCursor::Shelf(s)) if s == section
+        );
+    let line = shelf_header_line(label, count, awaiting_count, expanded, focused, area.width);
     frame.render_widget(Paragraph::new(line), area);
     app.clickable_regions.push(ClickableRegion::ActionButton {
         rect: area,
@@ -445,6 +456,7 @@ fn shelf_header_line(
     count: usize,
     awaiting_count: usize,
     expanded: bool,
+    focused: bool,
     width: u16,
 ) -> Line<'static> {
     let chevron = if expanded { "⌄" } else { ">" };
@@ -463,11 +475,34 @@ fn shelf_header_line(
             0
         };
     let gap = content_w.saturating_sub(left_w + right_w);
-    let label_style = Style::default()
-        .fg(theme::MUTED)
-        .add_modifier(Modifier::BOLD);
-    let right_style = Style::default().fg(theme::MUTED);
-    let mut spans = vec![Span::raw(" "), Span::styled(label, label_style)];
+    let label_style = if focused {
+        Style::default()
+            .fg(theme::PRIMARY)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::BOLD)
+    };
+    let right_style = if focused {
+        Style::default().fg(theme::PRIMARY)
+    } else {
+        Style::default().fg(theme::MUTED)
+    };
+    let rail = if focused { "▎" } else { " " };
+    let mut spans = vec![
+        Span::styled(
+            rail,
+            if focused {
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            },
+        ),
+        Span::styled(label, label_style),
+    ];
     if show_awaiting && let Some(text) = awaiting_text {
         spans.push(Span::styled(
             text,
@@ -486,7 +521,11 @@ fn sidebar_focus_on_other_row(app: &App) -> bool {
     app.ai_sidebar_focused
         && matches!(
             app.ai_sidebar_cursor,
-            Some(AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::GroupMore { .. })
+            Some(
+                AiSidebarCursor::Shelf(_)
+                    | AiSidebarCursor::GroupHeader { .. }
+                    | AiSidebarCursor::GroupMore { .. }
+            )
         )
 }
 
@@ -941,7 +980,10 @@ fn register_group_header_clicks(app: &mut App, header: &GroupHeaderRow, row: Rec
     if toggle_width > 0 {
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect: Rect::new(row.x, row.y, toggle_width, 1),
-            action: Action::AiSidebarToggleGroup(header.key.clone()),
+            action: Action::AiSidebarToggleGroup {
+                section: header.section,
+                key: header.key.clone(),
+            },
             modal: false,
         });
     }
@@ -1106,7 +1148,10 @@ fn render_card_list_region(
             SidebarRow::GroupMore(more) => {
                 app.clickable_regions.push(ClickableRegion::ActionButton {
                     rect: line1_rect,
-                    action: Action::AiSidebarToggleGroupMore(more.key.clone()),
+                    action: Action::AiSidebarToggleGroupMore {
+                        section: more.section,
+                        key: more.key.clone(),
+                    },
                     modal: false,
                 });
                 group_more_line(more, list_area.width)
