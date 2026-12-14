@@ -113,8 +113,19 @@ fn explicit_acp_selection_survives_new_and_restart() {
     terminal.expect_text("/exit", true, 5000).unwrap();
     terminal.key("Enter").unwrap();
     terminal.expect_exit(0, 15000).unwrap();
+    assert!(!store.join("last-selection.json").exists());
+    let mut entries = std::fs::read_dir(store.join("directory-selections"))
+        .unwrap()
+        .map(|entry| entry.map(|entry| entry.path()))
+        .filter(|path| {
+            path.as_ref()
+                .is_ok_and(|path| path.extension().is_some_and(|ext| ext == "json"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
     let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(store.join("last-selection.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(entries.pop().unwrap()).unwrap()).unwrap();
     assert_eq!(saved["agent_id"], "fake-alpha");
     let terminal = launch();
     terminal.expect_text("Explore", true, 15000).unwrap();
