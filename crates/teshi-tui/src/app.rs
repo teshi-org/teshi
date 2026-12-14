@@ -605,11 +605,17 @@ impl AgentThread {
         }
     }
 
+    #[cfg(test)]
     pub fn new(id: usize, title: &str) -> Self {
-        Self::new_with_selection(id, title, Self::default_acp_selection_root())
+        Self::new_with_selection(id, title, Self::default_acp_selection_root(), None)
     }
 
-    fn new_with_selection(id: usize, title: &str, root: Option<std::path::PathBuf>) -> Self {
+    pub(crate) fn new_with_selection(
+        id: usize,
+        title: &str,
+        root: Option<PathBuf>,
+        directory: Option<&Path>,
+    ) -> Self {
         let kind = match std::env::var("TESHI_AGENT_BACKEND").as_deref() {
             Ok("acp") => teshi_agent::backend::AgentBackendKind::Acp,
             _ => teshi_agent::backend::AgentBackendKind::Native,
@@ -623,7 +629,7 @@ impl AgentThread {
         let Some(root) = thread.selection_root.as_ref() else {
             return thread;
         };
-        let choice = crate::agent_selection::load(root).and_then(|choice| {
+        let choice = crate::agent_selection::load(root, directory).and_then(|choice| {
             if let Some(crate::agent_selection::Selection::Acp { agent_id }) = &choice
                 && !crate::acp_agents::load(root)?
                     .iter()
@@ -3722,7 +3728,7 @@ impl App {
         }
     }
 
-    fn acp_selection_root(&self) -> Option<PathBuf> {
+    pub(crate) fn acp_selection_root(&self) -> Option<PathBuf> {
         self.agents
             .get(self.selected_agent)
             .and_then(|agent| agent.selection_root.clone())
@@ -3764,12 +3770,17 @@ impl App {
         if let Some(blank_idx) = self.agents.iter().position(Self::is_blank_untouched_agent) {
             self.agents[blank_idx].member_dir = Some(target_root);
             self.selected_agent = blank_idx;
+            self.refresh_blank_agent_selection();
         } else {
             let id = self.next_agent_id;
             self.next_agent_id += 1;
             let selection_root = self.acp_selection_root();
-            let mut blank =
-                AgentThread::new_with_selection(id, &format!("Agent {}", id + 1), selection_root);
+            let mut blank = AgentThread::new_with_selection(
+                id,
+                &format!("Agent {}", id + 1),
+                selection_root,
+                Some(&target_root),
+            );
             blank.member_dir = Some(target_root);
             self.agents.push(blank);
             self.selected_agent = self.agents.len() - 1;
@@ -4454,7 +4465,12 @@ impl App {
         if self.agents.is_empty() {
             let id = self.next_agent_id;
             self.next_agent_id += 1;
-            let mut blank = AgentThread::new(id, &format!("Agent {}", id + 1));
+            let mut blank = AgentThread::new_with_selection(
+                id,
+                &format!("Agent {}", id + 1),
+                self.acp_selection_root(),
+                Some(&self.project.root_dir),
+            );
             blank.member_dir = Some(self.project.root_dir.clone());
             self.agents.push(blank);
             self.selected_agent = 0;
@@ -5323,7 +5339,12 @@ impl App {
             mindmap_tree_collapsed: false,
             scenario_dropdown_open: false,
             scenario_dropdown_selection: 0,
-            agents: vec![AgentThread::new(0, "Agent 1")],
+            agents: vec![AgentThread::new_with_selection(
+                0,
+                "Agent 1",
+                AgentThread::default_acp_selection_root(),
+                Some(&project_root),
+            )],
             selected_agent: 0,
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
@@ -5544,7 +5565,12 @@ impl App {
             active_tab: MainTab::Explore,
             dirty: false,
             status: "Opened file".to_string(),
-            agents: vec![AgentThread::new(0, "Agent 1")],
+            agents: vec![AgentThread::new_with_selection(
+                0,
+                "Agent 1",
+                AgentThread::default_acp_selection_root(),
+                Some(&project_root),
+            )],
             selected_agent: 0,
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
@@ -5837,7 +5863,12 @@ impl App {
             active_tab: MainTab::Explore,
             dirty: false,
             status: "New buffer".to_string(),
-            agents: vec![AgentThread::new(0, "Agent 1")],
+            agents: vec![AgentThread::new_with_selection(
+                0,
+                "Agent 1",
+                AgentThread::default_acp_selection_root(),
+                Some(&project_root),
+            )],
             selected_agent: 0,
             next_agent_id: 1,
             closed_agent_backends: Vec::new(),
@@ -7217,16 +7248,21 @@ impl App {
     fn start_new_agent(&mut self, member_dir: Option<PathBuf>, unassigned: bool) {
         self.clear_chat_selection();
         self.reset_mention_popup();
+        let directory =
+            (!unassigned).then(|| member_dir.as_deref().unwrap_or(&self.project.root_dir));
+        let root = self.acp_selection_root();
+        let id = self.next_agent_id;
+        let display_id = id + 1;
+        let mut thread =
+            AgentThread::new_with_selection(id, &format!("Agent {display_id}"), root, directory);
         if self.is_daemon_mode() {
-            let root = self.agent().selection_root.clone();
-            let probe = AgentThread::new_with_selection(self.next_agent_id, "New", root);
             self.daemon_create_session(
                 Some(self.project.root_dir.clone()),
                 if unassigned { None } else { member_dir },
                 unassigned,
-                probe.backend_kind(),
-                probe.backend_selected,
-                probe.selected_acp_id,
+                thread.backend_kind(),
+                thread.backend_selected,
+                thread.selected_acp_id,
                 None,
             );
             self.ai_sidebar_follow_selection = true;
@@ -7234,13 +7270,7 @@ impl App {
             self.quit_pending_confirm = false;
             return;
         }
-        let id = self.next_agent_id;
         self.next_agent_id += 1;
-        let root = self.agent().selection_root.clone();
-        // Display names are 1-based so the first card stays "Agent 1"
-        // and each new card continues Agent 2, Agent 3, ...
-        let display_id = id + 1;
-        let mut thread = AgentThread::new_with_selection(id, &format!("Agent {display_id}"), root);
         thread.member_dir = if unassigned { None } else { member_dir };
         thread.unassigned_dir = unassigned;
         self.agents.push(thread);
@@ -7340,6 +7370,7 @@ impl App {
                 }
             }
             self.selected_agent = idx;
+            self.refresh_blank_agent_selection();
             self.expand_sidebar_group_for_agent(idx);
             self.ai_sidebar_follow_selection = true;
             let title = self.agents[idx].title.clone();
@@ -7386,6 +7417,32 @@ impl App {
 
     /// Points one agent at `member` (or the project root) and restarts a
     /// connected backend, which was spawned in the previous directory.
+    fn refresh_blank_agent_selection(&mut self) {
+        let agent = self.agent();
+        let preferred = AgentThread::new_with_selection(
+            agent.id,
+            &agent.title,
+            self.acp_selection_root(),
+            self.agent_selection_directory(self.selected_agent),
+        );
+        let kind = preferred.backend_kind();
+        let changed =
+            agent.backend_kind() != kind || agent.selected_acp_id != preferred.selected_acp_id;
+        let agent = self.agent_mut();
+        agent.selection_warning = preferred.selection_warning;
+        agent.backend_selected = preferred.backend_selected;
+        if changed {
+            agent.replace_backend(kind);
+            agent.selected_acp_id = preferred.selected_acp_id.clone();
+            agent.acp_model = None;
+            agent.acp_controls_ui = Default::default();
+            agent.status = AiStatus::Idle;
+            if self.is_daemon_mode() {
+                self.daemon_switch_backend(self.selected_agent, kind, preferred.selected_acp_id);
+            }
+        }
+    }
+
     fn bind_agent_member(&mut self, idx: usize, member: Option<PathBuf>) {
         if self.agents[idx].member_dir != member {
             self.agents[idx].pending_acp_session_id = None;
@@ -7412,6 +7469,10 @@ impl App {
             .get(agent_idx)
             .and_then(|agent| agent.member_dir.as_deref())
             .unwrap_or(&self.project.root_dir)
+    }
+
+    pub(crate) fn agent_selection_directory(&self, agent_idx: usize) -> Option<&Path> {
+        (!self.agents[agent_idx].unassigned_dir).then(|| self.agent_dir(agent_idx))
     }
 
     /// Whether `agent_idx` is allowed to invoke Teshi host tools that read or
@@ -25326,12 +25387,16 @@ impl App {
                 crate::i18n::t("status.selected_teshi_native_remembered_for_new_sessions").into()
             }
         };
-        if let Some(root) = self.agent().selection_root.as_ref() {
+        if let Some(root) = self.acp_selection_root() {
             let selection = match self.agent().selected_acp_id.clone() {
                 Some(agent_id) => crate::agent_selection::Selection::Acp { agent_id },
                 None => crate::agent_selection::Selection::Native,
             };
-            if let Err(error) = crate::agent_selection::save(root, &selection) {
+            if let Err(error) = crate::agent_selection::save(
+                &root,
+                self.agent_selection_directory(self.selected_agent),
+                &selection,
+            ) {
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.agent_selected_but_preference_could_not_be_saved"),
                     &[("error", &crate::i18n::arg(&error))],
@@ -26184,10 +26249,13 @@ impl App {
         // A new session starts unnamed: the previous title described a
         // conversation this one does not continue.
         self.agent_mut().cancel_title_job();
-        let old = std::mem::replace(
-            self.agent_mut(),
-            AgentThread::new_with_selection(id, &format!("Agent {}", id + 1), root),
+        let replacement = AgentThread::new_with_selection(
+            id,
+            &format!("Agent {}", id + 1),
+            root,
+            self.agent_selection_directory(self.selected_agent),
         );
+        let old = std::mem::replace(self.agent_mut(), replacement);
         self.closed_agent_backends.extend(old.into_live_backends());
         self.agent_mut().profile_id = profile_id;
         self.agent_mut().member_dir = member_dir;
@@ -32949,15 +33017,32 @@ mod tests {
         app.handle_action(Action::AgentNew).unwrap();
         assert_eq!(app.agents.len(), 2);
         assert_eq!(app.agent().selected_acp_id.as_deref(), Some("fixture"));
-        let restarted =
-            AgentThread::new_with_selection(9, "Restarted", Some(preferences.path().into()));
+        let restarted = AgentThread::new_with_selection(
+            9,
+            "Restarted",
+            Some(preferences.path().into()),
+            Some(&app.project.root_dir),
+        );
         assert_eq!(restarted.selected_acp_id.as_deref(), Some("fixture"));
         assert!(restarted.messages().is_empty());
         assert!(restarted.backend_selected);
         assert!(!restarted.backend.is_connected());
+
+        let other_directory = tempdir().unwrap();
+        app.start_new_agent(Some(other_directory.path().into()), false);
+        assert_eq!(app.agent().selected_acp_id, None);
         app.select_backend(None);
-        let restarted =
-            AgentThread::new_with_selection(10, "Native", Some(preferences.path().into()));
+
+        // The Native choice for another directory must not change this one.
+        app.open_or_reuse_blank_agent(None, false);
+        assert_eq!(app.agent().selected_acp_id.as_deref(), Some("fixture"));
+        app.select_backend(None);
+        let restarted = AgentThread::new_with_selection(
+            10,
+            "Native",
+            Some(preferences.path().into()),
+            Some(&app.project.root_dir),
+        );
         assert_eq!(
             restarted.backend_kind(),
             teshi_agent::backend::AgentBackendKind::Native
@@ -32967,13 +33052,18 @@ mod tests {
         assert!(!restarted.backend.is_connected());
         crate::agent_selection::save(
             preferences.path(),
+            Some(&app.project.root_dir),
             &crate::agent_selection::Selection::Acp {
                 agent_id: "removed".into(),
             },
         )
         .unwrap();
-        let restarted =
-            AgentThread::new_with_selection(11, "Removed", Some(preferences.path().into()));
+        let restarted = AgentThread::new_with_selection(
+            11,
+            "Removed",
+            Some(preferences.path().into()),
+            Some(&app.project.root_dir),
+        );
         assert_eq!(
             restarted.backend_kind(),
             teshi_agent::backend::AgentBackendKind::Native
@@ -33160,6 +33250,7 @@ mod tests {
         app.agent_mut().selection_root = Some(root.path().into());
         crate::agent_selection::save(
             root.path(),
+            Some(&app.project.root_dir),
             &crate::agent_selection::Selection::Acp {
                 agent_id: "beta".into(),
             },
@@ -33177,14 +33268,14 @@ mod tests {
         assert!(!app.agent().backend.is_connected());
         assert!(app.agent().backend_selected);
         assert_eq!(
-            crate::agent_selection::load(root.path()).unwrap(),
+            crate::agent_selection::load(root.path(), Some(&app.project.root_dir)).unwrap(),
             Some(crate::agent_selection::Selection::Acp {
                 agent_id: "beta".into()
             })
         );
         app.select_backend(None);
         assert_eq!(
-            crate::agent_selection::load(root.path()).unwrap(),
+            crate::agent_selection::load(root.path(), Some(&app.project.root_dir)).unwrap(),
             Some(crate::agent_selection::Selection::Native)
         );
     }
@@ -42019,13 +42110,18 @@ Feature: B
             teshi_acp::profile::upsert(store.path(), profile).unwrap();
             crate::agent_selection::save(
                 store.path(),
+                Some(&app.project.root_dir),
                 &crate::agent_selection::Selection::Acp {
                     agent_id: "fixture".into(),
                 },
             )
             .unwrap();
-            app.agents[0] =
-                AgentThread::new_with_selection(0, "Agent 1", Some(store.path().to_path_buf()));
+            app.agents[0] = AgentThread::new_with_selection(
+                0,
+                "Agent 1",
+                Some(store.path().to_path_buf()),
+                Some(&app.project.root_dir),
+            );
 
             app.active_tab = MainTab::Ai;
             app.focus_ai_input();
@@ -42108,15 +42204,22 @@ Feature: B
                 env_from: std::collections::HashMap::new(),
             };
             teshi_acp::profile::upsert(store.path(), profile.clone()).unwrap();
-            crate::agent_selection::save(
-                store.path(),
-                &crate::agent_selection::Selection::Acp {
-                    agent_id: "fixture".into(),
-                },
-            )
-            .unwrap();
-            app.agents[0] =
-                AgentThread::new_with_selection(0, "Agent 1", Some(store.path().to_path_buf()));
+            for directory in [project_b.path(), project_c.path()] {
+                crate::agent_selection::save(
+                    store.path(),
+                    Some(directory),
+                    &crate::agent_selection::Selection::Acp {
+                        agent_id: "fixture".into(),
+                    },
+                )
+                .unwrap();
+            }
+            app.agents[0] = AgentThread::new_with_selection(
+                0,
+                "Agent 1",
+                Some(store.path().to_path_buf()),
+                Some(&app.project.root_dir),
+            );
 
             // Case 1: switching while the initial thread is blank and untouched reuses it
             // without overwriting its ACP selection_root with the target project directory.
