@@ -49,12 +49,20 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.rstrip("\r\n")
 
 
+def _write_lf(path: Path, text: str) -> None:
+    path.write_bytes(text.encode("utf-8"))
+
+
 def _init_repo(repo: Path) -> None:
     _git(repo, "init")
     _git(repo, "config", "user.email", "test@example.com")
     _git(repo, "config", "user.name", "Test User")
-    (repo / ".gitignore").write_text("ignored.tmp\n", encoding="utf-8")
-    (repo / "src.txt").write_text("hello\n", encoding="utf-8")
+    # Pin line-ending settings locally so Windows system autocrlf does not
+    # diverge from GIT_CONFIG_NOSYSTEM=1 used by _git().
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "core.safecrlf", "false")
+    _write_lf(repo / ".gitignore", "ignored.tmp\n")
+    _write_lf(repo / "src.txt", "hello\n")
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "initial")
 
@@ -76,8 +84,8 @@ class PreflightStampTests(unittest.TestCase):
             _init_repo(repo)
 
             objects_before = _list_object_files(repo)
-            (repo / "src.txt").write_text("hello updated\n", encoding="utf-8")
-            (repo / "new_untracked.txt").write_text("untracked payload\n", encoding="utf-8")
+            _write_lf(repo / "src.txt", "hello updated\n")
+            _write_lf(repo / "new_untracked.txt", "untracked payload\n")
             status_before = _git(repo, "status", "--porcelain")
             self.assertEqual(status_before, " M src.txt\n?? new_untracked.txt")
 
@@ -97,6 +105,22 @@ class PreflightStampTests(unittest.TestCase):
             # Committing the exact same contents keeps the working-tree SHA identical.
             _git(repo, "add", "-A")
             _git(repo, "commit", "-m", "update src")
+            matched_after_commit, _ = stamp.check_stamp(repo, "full", env={}, env_fp=FAKE_ENV_FP)
+            self.assertTrue(matched_after_commit)
+
+    def test_autocrlf_true_with_crlf_files_stays_consistent_after_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            _init_repo(repo)
+            _git(repo, "config", "core.autocrlf", "true")
+
+            (repo / "src.txt").write_bytes(b"hello\r\ncrlf\r\n")
+            ok, recorded_tree, _ = stamp.record_stamp(repo, "full", env_fp=FAKE_ENV_FP)
+            self.assertTrue(ok, recorded_tree)
+
+            _git(repo, "add", "src.txt")
+            _git(repo, "commit", "-m", "commit crlf under autocrlf")
             matched_after_commit, _ = stamp.check_stamp(repo, "full", env={}, env_fp=FAKE_ENV_FP)
             self.assertTrue(matched_after_commit)
 
