@@ -5,10 +5,19 @@
 # formatting and lint commands. teshi-web is wasm32-only and must stay out of
 # native workspace commands.
 [CmdletBinding()]
-param([switch]$NoTests)
+param(
+    [switch]$NoTests,
+    [switch]$Force
+)
 
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
+
+# Git hooks export repository bindings. Quality gates must inspect this
+# checkout on disk, not the caller's GIT_DIR or index lock.
+foreach ($gitVar in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_PREFIX')) {
+    Remove-Item "Env:$gitVar" -ErrorAction SilentlyContinue
+}
 
 function Invoke-Gate {
     param([Parameter(Mandatory)][string[]]$Command)
@@ -36,7 +45,55 @@ function Resolve-Python {
     throw 'preflight: python not found on PATH'
 }
 
+function Invoke-StampCommand {
+    param([Parameter(Mandatory)][string[]]$StampArgs)
+    $previousEap = $ErrorActionPreference
+    $hasNativePref = Test-Path variable:PSNativeCommandUseErrorActionPreference
+    if ($hasNativePref) {
+        $previousNativePref = $PSNativeCommandUseErrorActionPreference
+        $PSNativeCommandUseErrorActionPreference = $false
+    }
+    $ErrorActionPreference = 'Continue'
+    try {
+        $cmd = $pythonCmd + @('scripts/preflight_stamp.py') + $StampArgs
+        $output = & $cmd[0] @($cmd[1..($cmd.Length - 1)]) 2>$null
+        $exitCode = $LASTEXITCODE
+        return @{
+            ExitCode = $exitCode
+            Output   = (($output | Out-String).Trim())
+        }
+    }
+    catch {
+        return @{
+            ExitCode = 1
+            Output   = ''
+        }
+    }
+    finally {
+        $ErrorActionPreference = $previousEap
+        if ($hasNativePref) {
+            $PSNativeCommandUseErrorActionPreference = $previousNativePref
+        }
+    }
+}
+
 [string[]]$pythonCmd = Resolve-Python
+$preflightMode = if ($NoTests) { 'no-tests' } else { 'full' }
+
+$checkArgs = @('check', '--mode', $preflightMode)
+if ($Force) {
+    $checkArgs += '--force'
+}
+$checkResult = Invoke-StampCommand $checkArgs
+if ($checkResult.ExitCode -eq 0) {
+    if ($checkResult.Output) {
+        Write-Host $checkResult.Output
+    }
+    exit 0
+}
+
+$treeResult = Invoke-StampCommand @('tree')
+$startTree = if ($treeResult.ExitCode -eq 0) { $treeResult.Output } else { '' }
 
 Invoke-Gate @('cargo', 'fmt', '--all', '--check')
 Invoke-Gate @('cargo', 'fmt', '--manifest-path', 'crates/teshi-tui-runner/Cargo.toml', '--check')
@@ -60,4 +117,15 @@ if (-not $NoTests) {
 Invoke-Gate @('cargo', 'clippy', '--workspace', '--exclude', 'teshi-web', '--locked', '--all-targets', '--all-features', '--', '-D', 'warnings')
 Invoke-Gate @('cargo', 'clippy', '--manifest-path', 'crates/teshi-tui-runner/Cargo.toml', '--locked', '--all-targets', '--', '-D', 'warnings')
 
+if ($startTree) {
+    $recordResult = Invoke-StampCommand @('record', '--mode', $preflightMode, '--expected-tree', $startTree)
+    if ($recordResult.Output) {
+        Write-Host $recordResult.Output
+    }
+}
+else {
+    Write-Host 'preflight: note: start tree snapshot unavailable; skipping stamp update'
+}
+
 Write-Host 'preflight: OK'
+exit 0
