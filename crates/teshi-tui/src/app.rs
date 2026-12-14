@@ -6625,6 +6625,10 @@ impl App {
         };
         self.restore_ai_draft(self.selected_agent, &joined);
         self.ai_input_focused = true;
+        self.ai_composer_button_focused = false;
+        self.ai_sidebar_focused = false;
+        self.ai_sidebar_cursor = None;
+        self.ai_sidebar_searching = false;
         self.status = crate::i18n::t("status.queued_message_restored_for_editing").to_string();
     }
 
@@ -30361,8 +30365,11 @@ mod tests {
         app.agents[0].status = AiStatus::Waiting;
         app.agents[0].chat.queue.push_back("first queued".into());
         app.agents[0].chat.queue.push_back("second queued".into());
+        app.ai_sidebar_focused = true;
 
         app.handle_action(Action::AiInterruptRequest).unwrap();
+        assert!(app.ai_input_focused);
+        assert!(!app.ai_sidebar_focused);
         assert_eq!(app.agent().input.text(), "second queued");
         assert_eq!(
             app.agent()
