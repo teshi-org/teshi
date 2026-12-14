@@ -280,9 +280,8 @@ fn cancelling_a_turn_keeps_its_followup_available_for_editing() {
     terminal.key("Enter").unwrap();
     terminal.expect_text("Queued 1:", true, 10000).unwrap();
     // Esc withdraws the queued follow-up into the composer and keeps the run
-    // going. The first press only blurs a focused composer, so press until the
-    // withdrawal reports itself.
-    for _ in 0..2 {
+    // going. Blur the composer and focus the visible sidebar before withdrawing.
+    for _ in 0..3 {
         terminal.key("Escape").unwrap();
         if terminal
             .probe_text("Queued message restored for editing", true, 2000)
@@ -297,7 +296,8 @@ fn cancelling_a_turn_keeps_its_followup_available_for_editing() {
     terminal
         .expect_text("Enter queues it", false, 10000)
         .unwrap();
-    // The withdrawal focused the composer, so blur it and then ask to stop.
+    // The withdrawal focused the composer, so blur it, focus the sidebar, and ask to stop.
+    terminal.key("Escape").unwrap();
     terminal.key("Escape").unwrap();
     terminal.key("Escape").unwrap();
     terminal

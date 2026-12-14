@@ -185,6 +185,7 @@ pub fn collect_switch_targets(
 pub struct PendingProjectSwitch {
     pub target: ProjectIdentity,
     pub dirty: Vec<DirtyProjectObject>,
+    pub select_chat_directory: bool,
 }
 
 /// State shared by the switch UI and project-scoped event guards.
@@ -246,6 +247,7 @@ impl ProjectSwitchState {
         self.pending = Some(PendingProjectSwitch {
             target: target.clone(),
             dirty,
+            select_chat_directory: false,
         });
         self.quiesce_deadline = None;
         self.overlay = if busy {
@@ -479,7 +481,14 @@ mod tests {
             SwitchDecision::NeedsConfirmation
         );
         assert_eq!(state.phase, SwitchPhase::ResolveDirty);
-        assert_eq!(state.pending, Some(PendingProjectSwitch { target, dirty }));
+        assert_eq!(
+            state.pending,
+            Some(PendingProjectSwitch {
+                target,
+                dirty,
+                select_chat_directory: false
+            })
+        );
         assert!(matches!(state.overlay, SwitchOverlay::Dirty { .. }));
         state.cancel();
         assert!(state.is_active());

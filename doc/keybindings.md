@@ -294,8 +294,9 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | `i` / Enter | Focus input |
 | `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
 | Ctrl+Shift+C | Copy the chat selection |
-| Esc (AI tab, request running) | Withdraw the newest queued follow-up, or ask before interrupting the turn |
-| Esc (AI tab, agent idle) | Focus the left Chats sidebar when visible (or ask to quit Teshi if hidden); Esc in the Chats sidebar asks to quit Teshi |
+| Esc (AI tab, request running, sidebar focused or hidden) | Withdraw the newest queued follow-up, or ask before interrupting the turn |
+| Esc (AI tab, transcript focused, sidebar visible) | Focus the left Chats sidebar |
+| Esc (AI tab, agent idle, sidebar focused or hidden) | Open the quit confirmation |
 
 Only on the AI tab: `[`/`]` select the previous/next Agent conversation,
 `a` creates one, and `x` asks to close the current one (the Close button asks
@@ -347,19 +348,19 @@ and aligns navigation to that row's level.
 | Ctrl+O | Open a fullscreen draft editor; Ctrl+S / Ctrl+Enter apply, Esc discards |
 | Right-click | Copy the composer selection when text is selected; otherwise paste clipboard text or image into the composer |
 
-In the AI tab, Esc from Input returns to Normal; Esc there withdraws the newest
-queued follow-up back into the composer, or opens an "Interrupt the current
-run?" confirmation when nothing is queued. Enter or `y` interrupts, `n` or Esc
-keeps the turn running, so a second Esc never stops the run by itself. A
-confirmed interrupt ends the turn and keeps the ACP process and session for the
-next message. With no run in progress, Esc moves focus to the left Chats sidebar
-when visible; pressing Esc there (or from any idle top-level tab with nothing
-left to dismiss) opens the quit confirmation with Cancel (`[No]`) selected by
+In the AI tab, Esc from Input returns to Normal. From the transcript, Esc
+moves focus to the left Chats sidebar when visible. While a turn is running,
+Esc in the sidebar (or in the transcript when the sidebar is hidden) withdraws
+the newest queued follow-up into the composer or opens the "Interrupt the
+current run?" confirmation. Enter or `y` interrupts and keeps the ACP process
+and session. Press `n` or Esc to keep the turn running. Once the turn ends,
+Esc in the sidebar (or in the transcript when the sidebar is hidden) opens the
+quit confirmation with Cancel (`[No]`) selected by
 default: `y` or Left/h + Enter exits, while Enter (on Cancel), `n`, or Esc
 stays. Ctrl+Q exits from any mode, and `:` then `q` reaches
 the same exit without a control chord; Ctrl+C copies the draft selection first,
-then the chat selection, and with neither selection matches Esc (blur, interrupt
-dismiss, or quit confirmation). Ctrl+K stays chat-history scrolling;
+then the chat selection, and follows the Esc binding when neither is selected.
+Ctrl+K stays chat-history scrolling;
 delete-to-line-end is intentionally not bound.
 Terminal support is needed to distinguish
 Shift+Enter from Enter; Ctrl+J also works in terminals without that support.

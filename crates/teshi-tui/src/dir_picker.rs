@@ -1,8 +1,7 @@
 //! Lightweight directory picker opened from the AI composer toolbar directory.
 //!
-//! Selecting a directory changes only the conversation's working directory
-//! (or opens a new conversation in that directory when the active one already
-//! has history), leaving the workspace and existing chat transcripts intact.
+//! Selecting a directory opens it as the active project and sets the chat
+//! directory. A conversation with history stays in its original directory.
 
 use std::path::{Path, PathBuf};
 
