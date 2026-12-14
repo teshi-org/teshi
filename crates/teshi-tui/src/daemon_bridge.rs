@@ -1507,17 +1507,20 @@ impl App {
             agent.member_dir.clone()
         };
         let unassigned_dir = agent.unassigned_dir;
-        let backend_kind = agent.backend_kind();
-        let backend_selected = agent.backend_selected;
-        let acp_agent_id = agent.selected_acp_id.clone();
+        let preferred = AgentThread::new_with_selection(
+            agent.id,
+            &agent.title,
+            self.acp_selection_root(),
+            self.agent_selection_directory(agent_idx),
+        );
         let profile_id = agent.profile_id.clone();
         self.daemon_create_session(
             project_root,
             member_dir,
             unassigned_dir,
-            backend_kind,
-            backend_selected,
-            acp_agent_id,
+            preferred.backend_kind(),
+            preferred.backend_selected,
+            preferred.selected_acp_id,
             profile_id,
         );
         if let Some(client) = &self.daemon_client {
