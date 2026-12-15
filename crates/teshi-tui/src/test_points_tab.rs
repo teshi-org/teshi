@@ -718,8 +718,6 @@ pub struct TestPointsUiState {
     pub fe_collapsed: bool,
     /// Whether the renderer currently shows the FE sidebar; drives the focus ring.
     pub fe_visible: bool,
-    /// FE cursor index from the previous frame; scroll only follows selection when this changes.
-    pub rendered_fe_cursor: Option<usize>,
     pub selected_excerpt_index: usize,
     pub selected_scenario_ref_index: usize,
     pub scroll_offsets: [usize; 3],
@@ -769,7 +767,6 @@ impl TestPointsUiState {
             fe_search_active: false,
             fe_collapsed: false,
             fe_visible: true,
-            rendered_fe_cursor: None,
             selected_excerpt_index: 0,
             selected_scenario_ref_index: 0,
             scroll_offsets: [0; 3],
@@ -2225,16 +2222,6 @@ impl TestPointsUiState {
     pub fn clear_fe_search(&mut self) {
         self.fe_search = LineInput::default();
         self.fe_search_active = false;
-    }
-
-    pub fn toggle_fe_sidebar(&mut self) {
-        self.fe_collapsed = !self.fe_collapsed;
-        if self.fe_collapsed {
-            self.fe_search_active = false;
-            if self.focus == TestPointsFocus::FeList {
-                self.focus = TestPointsFocus::Tree;
-            }
-        }
     }
 
     pub fn page_canvas(&mut self, down: bool) {

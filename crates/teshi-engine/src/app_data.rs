@@ -80,6 +80,9 @@ pub struct AppSettings {
     /// upgrade never silently changes what the agent receives.
     #[serde(default = "default_inject_prompt_sections")]
     pub inject_prompt_sections: bool,
+    /// Apply the selected requirement to the other authoring views.
+    #[serde(default = "default_requirement_linkage")]
+    pub requirement_linkage: bool,
     /// TUI display language preference (`system` / `en` / `zh-CN`).
     ///
     /// Also drives which `features/<locale>/` directory opens when language
@@ -96,9 +99,14 @@ impl Default for AppSettings {
             last_project_parent: None,
             requirements_views: HashMap::new(),
             inject_prompt_sections: default_inject_prompt_sections(),
+            requirement_linkage: default_requirement_linkage(),
             ui_locale: UiLocalePreference::default(),
         }
     }
+}
+
+fn default_requirement_linkage() -> bool {
+    true
 }
 
 fn default_inject_prompt_sections() -> bool {

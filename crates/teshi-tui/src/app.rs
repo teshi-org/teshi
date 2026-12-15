@@ -2587,6 +2587,11 @@ pub struct App {
     /// loaded by the interactive loop, not by the library constructors, so
     /// unit tests never read the user's real settings file.
     pub inject_prompt_sections: bool,
+    /// Whether selecting a requirement locates its test point and filters Explore and MindMap.
+    ///
+    /// Mirrors [`teshi_engine::AppSettings::requirement_linkage`] and is loaded
+    /// by the interactive loop so unit tests stay isolated from user settings.
+    pub requirement_linkage: bool,
     /// Persisted UI locale preference (`system` / `en` / `zh-CN`).
     ///
     /// `App::from_project_directory` reads it once because Feature discovery
@@ -5444,6 +5449,7 @@ impl App {
             config,
             auth_panel_active: false,
             inject_prompt_sections: true,
+            requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
@@ -5754,6 +5760,7 @@ impl App {
             config,
             auth_panel_active: false,
             inject_prompt_sections: true,
+            requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
@@ -6052,6 +6059,7 @@ impl App {
             config,
             auth_panel_active: false,
             inject_prompt_sections: true,
+            requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
@@ -6161,6 +6169,14 @@ impl App {
             .map(|view| view.deleted_scenarios().count())
             .unwrap_or(0);
         current_count + deleted_count
+    }
+
+    fn explore_requirement_allows_scenario(&self) -> bool {
+        self.authoring_ui.requirement_filter.is_none()
+            || (self.catalog_selection_ready()
+                && self
+                    .explore_visible_scenario_indices()
+                    .contains(&self.explore_selected_scenario))
     }
 
     fn explore_current_scenario_count(&self) -> usize {
@@ -6318,6 +6334,9 @@ impl App {
                     self.select_catalog_feature(index);
                 } else {
                     self.explore_set_feature(index);
+                    if self.authoring_ui.requirement_filter.is_some() {
+                        self.normalize_explore_selection();
+                    }
                 }
             }
             None => {}
@@ -6360,7 +6379,7 @@ impl App {
         }
         // Tag filter: visible scenario indices are the source of truth. An
         // empty match must not leave Steps bound to a filtered-out scenario.
-        if self.filter_active() {
+        if self.filter_active() || self.authoring_ui.requirement_filter.is_some() {
             let visible = self.explore_visible_scenario_indices();
             let Some(&first) = visible.first() else {
                 self.explore_selected_scenario = 0;
@@ -8820,10 +8839,13 @@ impl App {
             crate::session::SidebarWorkspaceState::load_for_project(&self.project.root_dir)
         {
             self.explore_details_collapsed = state.explore_details_collapsed;
-            self.explore_features_collapsed = state.explore_features_collapsed;
+            // Explore Features and the MindMap tree are no longer individually
+            // collapsible (`Ctrl+G` controls the shared Requirements tree); keep
+            // them visible so legacy saved flags cannot trap those panes hidden.
+            self.explore_features_collapsed = false;
             self.authoring_ui.tree_collapsed = state.requirements_tree_collapsed;
             self.test_points_ui.fe_collapsed = state.test_points_fe_collapsed;
-            self.mindmap_tree_collapsed = state.mindmap_tree_collapsed;
+            self.mindmap_tree_collapsed = false;
         }
     }
 
@@ -8847,10 +8869,10 @@ impl App {
         }
         if let Some(ref state) = project_ui_opt {
             self.explore_details_collapsed = state.explore_details_collapsed;
-            self.explore_features_collapsed = state.explore_features_collapsed;
+            self.explore_features_collapsed = false;
             self.authoring_ui.tree_collapsed = state.requirements_tree_collapsed;
             self.test_points_ui.fe_collapsed = state.test_points_fe_collapsed;
-            self.mindmap_tree_collapsed = state.mindmap_tree_collapsed;
+            self.mindmap_tree_collapsed = false;
         }
         if let Some(ref global) = global_opt {
             self.ai_sidebar_collapsed = global.sidebar_collapsed;
@@ -11805,9 +11827,8 @@ impl App {
         let Some(state) = self.lazy_features.as_mut() else {
             return changed;
         };
-        if state.poll_catalog() {
-            changed = true;
-        }
+        let catalog_changed = state.poll_catalog();
+        changed |= catalog_changed;
         // A launch still shows the first Feature as eager loading did, but only
         // that file is read and parsed. Never replace edits or pending work.
         if !busy
@@ -11829,7 +11850,13 @@ impl App {
                 changed = true;
             }
         }
+        let follow_catalog = catalog_changed
+            && self.authoring_ui.selected_document_id.is_some()
+            && matches!(self.active_tab, MainTab::Explore | MainTab::MindMap);
         let Some((feature, source, modified, len)) = content else {
+            if follow_catalog {
+                self.follow_requirement_selection();
+            }
             return changed;
         };
         // A user may start editing or running the old selection while IO is in flight.
@@ -11851,6 +11878,9 @@ impl App {
             modified: Some(modified),
             len,
         })];
+        if follow_catalog {
+            self.follow_requirement_selection();
+        }
         true
     }
 
@@ -11939,6 +11969,7 @@ impl App {
                         crate::i18n::t("status.requirement_library_refreshed").to_string()
                     };
                 self.set_status_message(self.status.clone());
+                self.follow_requirement_selection();
                 true
             }
             Ok(false) => false,
@@ -13204,9 +13235,21 @@ impl App {
         let mut nodes = 0usize;
         let mut path_entries = 0usize;
         let mut path_bytes = 0usize;
-        for feature in &self.project.features {
+        for feature in &self.mindmap_project().features {
             let background = feature.background.as_ref().map_or(0, |b| b.steps.len());
-            for scenario in feature.all_scenarios() {
+            for (index, scenario) in feature.all_scenarios().into_iter().enumerate() {
+                if self
+                    .authoring_ui
+                    .requirement_filter
+                    .as_ref()
+                    .is_some_and(|matching| {
+                        !matching
+                            .get(&feature.file_path)
+                            .is_some_and(|set| set.contains(&index))
+                    })
+                {
+                    continue;
+                }
                 let depth = background.saturating_add(scenario.steps.len());
                 if depth > 256 {
                     return false;
@@ -13241,21 +13284,31 @@ impl App {
             || self.active_tab == MainTab::MindMap
             || !self.pending_agent_changes.is_empty())
             && self.mindmap_within_budget();
-        let map_project = if build_map {
-            &self.project
-        } else {
-            &BddProject {
-                root_dir: self.project.root_dir.clone(),
-                features: Vec::new(),
+        // Loading a source for the filtered lazy map must not replace its index.
+        if self.authoring_ui.mindmap_source.is_none() {
+            if self.active_tab == MainTab::MindMap && self.authoring_ui.requirement_filter.is_some()
+            {
+                self.rebuild_requirement_mindmap();
+            } else {
+                let map_project = if build_map {
+                    &self.project
+                } else {
+                    &BddProject {
+                        root_dir: self.project.root_dir.clone(),
+                        features: Vec::new(),
+                    }
+                };
+                self.mindmap_index = mindmap::build_index(map_project);
+                self.tree_state = mindmap::init_tree_state(&mut self.mindmap_index);
+                self.mindmap_location_selection.clear();
             }
-        };
-        self.mindmap_index = mindmap::build_index(map_project);
-        self.tree_state = mindmap::init_tree_state(&mut self.mindmap_index);
-        self.mindmap_location_selection.clear();
+        }
         self.normalize_explore_selection();
         self.sync_test_point_scenario_refs();
 
-        if let Some((feature_idx, line_number)) = selected_tree_location {
+        if self.authoring_ui.mindmap_source.is_none()
+            && let Some((feature_idx, line_number)) = selected_tree_location
+        {
             self.restore_tree_selection_from_line(feature_idx, line_number);
         }
 
@@ -13865,13 +13918,22 @@ impl App {
         };
         match self.explore_focus {
             ColumnFocus::Feature => {
+                let matching = self
+                    .authoring_ui
+                    .requirement_filter
+                    .as_ref()
+                    .and_then(|filter| filter.get(&feature.file_path));
                 for (si, scenario) in feature.all_scenarios().into_iter().enumerate() {
-                    cases.push(build_case(
-                        self.explore_selected_feature,
-                        si,
-                        feature,
-                        scenario,
-                    ));
+                    if self.authoring_ui.requirement_filter.is_none()
+                        || matching.is_some_and(|indices| indices.contains(&si))
+                    {
+                        cases.push(build_case(
+                            self.explore_selected_feature,
+                            si,
+                            feature,
+                            scenario,
+                        ));
+                    }
                 }
             }
             ColumnFocus::Scenario | ColumnFocus::Step | ColumnFocus::Details => {
@@ -14850,12 +14912,28 @@ impl App {
     }
 
     fn toggle_active_left_pane(&mut self) {
-        match self.active_tab {
-            MainTab::Ai => self.toggle_ai_sidebar(),
-            MainTab::TestPoints => self.toggle_test_points_fe_sidebar(),
-            MainTab::Requirements => self.toggle_requirements_tree(),
-            MainTab::Explore => self.toggle_explore_features(),
-            MainTab::MindMap => self.toggle_mindmap_tree(),
+        if self.active_tab == MainTab::Ai {
+            self.toggle_ai_sidebar();
+            return;
+        }
+        let was_enabled = self.authoring_ui.shared_tree_enabled;
+        if self.active_tab != MainTab::Requirements
+            && !self.authoring_ui.shared_tree_enabled
+            && !self.authoring_ui.tree_collapsed
+        {
+            self.authoring_ui.shared_tree_enabled = true;
+            self.set_left_pane_status(false);
+        } else {
+            self.authoring_ui.shared_tree_enabled = true;
+            self.toggle_requirements_tree();
+        }
+        self.authoring_ui.shared_tree_focused =
+            self.active_tab != MainTab::Requirements && !self.authoring_ui.tree_collapsed;
+        if self.authoring_ui.tree_collapsed && self.authoring_ui.search_active {
+            self.authoring_ui.confirm_search();
+        }
+        if !was_enabled && self.authoring_ui.shared_tree_enabled {
+            self.follow_requirement_selection();
         }
     }
 
@@ -14874,51 +14952,10 @@ impl App {
         self.quit_pending_confirm = false;
     }
 
-    fn toggle_test_points_fe_sidebar(&mut self) {
-        if self.active_tab != MainTab::TestPoints {
-            return;
-        }
-        self.test_points_ui.toggle_fe_sidebar();
-        self.save_sidebar_workspace(true);
-        self.set_left_pane_status(self.test_points_ui.fe_collapsed);
-        self.quit_pending_confirm = false;
-    }
-
     fn toggle_requirements_tree(&mut self) {
         self.authoring_ui.toggle_tree_pane();
         self.save_sidebar_workspace(true);
         self.set_left_pane_status(self.authoring_ui.tree_collapsed);
-        self.quit_pending_confirm = false;
-    }
-
-    fn toggle_explore_features(&mut self) {
-        if self.explore_edit_mode {
-            return;
-        }
-        self.explore_features_collapsed = !self.explore_features_collapsed;
-        if self.explore_features_collapsed && self.explore_focus == ColumnFocus::Feature {
-            self.explore_focus = ColumnFocus::Scenario;
-        }
-        self.save_sidebar_workspace(true);
-        self.set_left_pane_status(self.explore_features_collapsed);
-        self.quit_pending_confirm = false;
-    }
-
-    fn toggle_mindmap_tree(&mut self) {
-        if self.mindmap_tree_collapsed {
-            self.mindmap_tree_collapsed = false;
-        } else {
-            self.mindmap_tree_collapsed = true;
-            if !self.mindmap_ai_panel_visible {
-                self.mindmap_ai_panel_visible = true;
-            }
-            if self.mindmap_focus == MindMapFocus::Main {
-                self.mindmap_focus = MindMapFocus::AiPanel;
-                self.ai_input_focused = false;
-            }
-        }
-        self.save_sidebar_workspace(true);
-        self.set_left_pane_status(self.mindmap_tree_collapsed);
         self.quit_pending_confirm = false;
     }
 
@@ -15056,6 +15093,9 @@ impl App {
         self.explore_edit_mode = false;
         self.editor_focus_scenario_row = None;
         self.status = crate::i18n::t("status.explore_mode").to_string();
+        if self.authoring_ui.requirement_filter.is_some() {
+            self.follow_requirement_selection();
+        }
     }
 
     // ── Stage transitions ───────────────────────────────────────────
@@ -15108,7 +15148,18 @@ impl App {
         if *entry >= locations.len() {
             *entry = 0;
         }
-        locations.get(*entry).copied()
+        let mut location = locations.get(*entry).copied()?;
+        if let Some(source) = &self.authoring_ui.mindmap_source {
+            let path = source
+                .features
+                .get(location.feature_idx)?
+                .file_path
+                .to_string_lossy()
+                .into_owned();
+            self.ensure_tool_feature(&path).ok()?;
+            location.feature_idx = self.find_feature_idx_for_file(&path)?;
+        }
+        Some(location)
     }
 
     /// Returns `(feature_idx, line_number)` for the currently selected tree node.
@@ -15327,15 +15378,25 @@ impl App {
     /// itself decides whether a rebuild is needed.
     fn refresh_capture_index(&mut self) {
         self.capture_index = crate::image_view::CaptureIndex::scan(&self.project);
-        self.explore_captures = self.captured_scenarios();
-        let counts = self
-            .explore_captures
+        self.explore_captures = self.captured_scenarios(&self.project);
+        self.update_mindmap_captures();
+        // A new run can change the captures and the runs backing Run Details.
+        self.explore_history.invalidate();
+    }
+
+    fn update_mindmap_captures(&mut self) {
+        let scoped;
+        let captures = if let Some(source) = &self.authoring_ui.mindmap_source {
+            scoped = self.captured_scenarios(source);
+            &scoped
+        } else {
+            &self.explore_captures
+        };
+        let counts = captures
             .iter()
             .map(|(key, entry)| (*key, entry.count))
             .collect();
         self.mindmap_index.set_captured_scenarios(counts);
-        // A new run can change the captures and the runs backing Run Details.
-        self.explore_history.invalidate();
     }
 
     /// Replaces a finished live view with the run it was persisted as.
@@ -15363,19 +15424,22 @@ impl App {
     ///
     /// Entries whose scenario could not be resolved are left out; marking a
     /// whole Feature would point at nodes with no capture of their own.
-    fn captured_scenarios(&self) -> HashMap<(usize, usize), crate::image_view::CaptureEntry> {
+    fn captured_scenarios(
+        &self,
+        project: &BddProject,
+    ) -> HashMap<(usize, usize), crate::image_view::CaptureEntry> {
         let mut captured = HashMap::new();
         for entry in &self.capture_index.entries {
             if entry.scenario.is_empty() {
                 continue;
             }
-            let Some(feature_idx) = self.project.features.iter().position(|feature| {
-                crate::image_view::relative_feature_path(&self.project.root_dir, &feature.file_path)
+            let Some(feature_idx) = project.features.iter().position(|feature| {
+                crate::image_view::relative_feature_path(&project.root_dir, &feature.file_path)
                     == entry.feature
             }) else {
                 continue;
             };
-            let Some(feature) = self.project.features.get(feature_idx) else {
+            let Some(feature) = project.features.get(feature_idx) else {
                 continue;
             };
             let Some(scenario_idx) = feature
@@ -15778,7 +15842,7 @@ impl App {
         }
         *entry = next as usize;
 
-        if let Some((fi, line)) = mindmap::parse_node_line_number(id, &self.mindmap_index, *entry) {
+        if let Some((fi, line)) = self.selected_tree_location() {
             if self.active_buffer_idx != Some(fi) {
                 self.switch_to_buffer(fi);
             }
@@ -16585,7 +16649,7 @@ impl App {
                 }
             }
             Action::RunScenario => {
-                if self.active_tab == MainTab::Explore {
+                if self.active_tab == MainTab::Explore && self.explore_requirement_allows_scenario() {
                     self.start_explore_run();
                     self.quit_pending_confirm = false;
                 }
@@ -17210,6 +17274,9 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::EnterEdit => {
+                if self.active_tab == MainTab::Explore && !self.explore_requirement_allows_scenario() {
+                    return Ok(());
+                }
                 if !self.ensure_selected_feature() {
                     self.status = crate::i18n::t("status.select_a_feature_and_wait_for_it_to_load_before_editing").into();
                     return Ok(());
@@ -17756,6 +17823,9 @@ impl App {
                 }
             }
             Action::ReqNewDocument => {
+                if self.authoring_ui.shared_tree_focused {
+                    self.select_tab(MainTab::Requirements);
+                }
                 if self.active_tab == MainTab::Requirements {
                     if self.authoring_ui.guard_unsaved(
                         crate::authoring_tab::RequirementsPendingAction::Action(
@@ -17930,13 +18000,13 @@ impl App {
                 };
             }
             Action::ReqFilterOverlay => {
-                if self.active_tab == MainTab::Requirements {
+                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
                     self.authoring_ui.open_filter_picker();
                     self.quit_pending_confirm = false;
                 }
             }
             Action::ReqIssueFilter => {
-                if self.active_tab == MainTab::Requirements {
+                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
                     let filter = self.authoring_ui.cycle_issue_filter();
                     self.status = crate::i18n::fill(
                         crate::i18n::t("status.issue_filter"),
@@ -17946,13 +18016,16 @@ impl App {
                 }
             }
             Action::ReqGroupToggle => {
-                if self.active_tab == MainTab::Requirements {
+                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
                     self.authoring_ui.toggle_group_mode();
                     self.status = crate::i18n::fill(crate::i18n::t("status.view"), &[("arg0", &crate::i18n::arg(&self.authoring_ui.view_label()))]);
                     self.quit_pending_confirm = false;
                 }
             }
             Action::ReqActionMenu => {
+                if self.authoring_ui.shared_tree_focused {
+                    self.select_tab(MainTab::Requirements);
+                }
                 if self.active_tab == MainTab::Requirements
                     && self.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Tree
                     && let Err(error) = self.authoring_ui.open_action_menu()
@@ -17961,7 +18034,7 @@ impl App {
                 }
             }
             Action::ReqCompletedToggle => {
-                if self.active_tab == MainTab::Requirements {
+                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
                     self.status = match self.authoring_ui.toggle_completed() {
                         Ok(true) => crate::i18n::t("status.showing_implemented_and_verified_requirements").into(),
                         Ok(false) => crate::i18n::t("status.showing_pending_requirements_only").into(),
@@ -18338,9 +18411,6 @@ impl App {
                     self.test_points_ui.clear_fe_search();
                     self.quit_pending_confirm = false;
                 }
-            }
-            Action::TpToggleFeSidebar => {
-                self.toggle_test_points_fe_sidebar();
             }
             Action::DeleteConfirm | Action::DeleteCancel => {}
             Action::TpApprove | Action::TpReject | Action::TpBatchApprove => {}
@@ -19651,6 +19721,7 @@ impl App {
         match pending {
             RequirementsPendingAction::Document(id) => {
                 self.authoring_ui.select_tree_node(&format!("req-doc:{id}"));
+                self.follow_requirement_selection();
             }
             RequirementsPendingAction::ProjectFilter(filter) => {
                 self.authoring_ui.set_project_filter(filter);
@@ -20096,6 +20167,16 @@ impl App {
 
     /// Move focus through the panes visible in the active tab.
     fn focus_visible_pane(&mut self, next: bool) {
+        if self.authoring_ui.shared_tree_focused {
+            if next {
+                if self.authoring_ui.search_active {
+                    self.authoring_ui.confirm_search();
+                }
+                self.authoring_ui.shared_tree_focused = false;
+            }
+            self.quit_pending_confirm = false;
+            return;
+        }
         match self.active_tab {
             MainTab::Requirements => {
                 if next {
@@ -20614,7 +20695,22 @@ impl App {
         }
         self.quit_pending_confirm = false;
         self.explore_history.close_menu();
+        if self.authoring_ui.discovered
+            && (self.active_tab == MainTab::Requirements || tab == MainTab::Requirements)
+        {
+            self.authoring_ui.shared_tree_enabled = true;
+        }
+        if self.authoring_ui.search_active {
+            self.authoring_ui.confirm_search();
+        }
+        let leaving_filtered_map =
+            self.active_tab == MainTab::MindMap && self.authoring_ui.requirement_filter.is_some();
         self.active_tab = tab;
+        if leaving_filtered_map {
+            self.authoring_ui.mindmap_source = None;
+            self.rebuild_project_views(None);
+        }
+        self.authoring_ui.shared_tree_focused = false;
         if self.active_tab == MainTab::MindMap {
             if self.lazy_features.is_some() {
                 self.rebuild_project_views(None);
@@ -20655,6 +20751,157 @@ impl App {
             MainTab::TestPoints => crate::i18n::t("status.switched_to_test_points_tab"),
         }
         .to_string();
+        self.follow_requirement_selection();
+    }
+
+    pub(crate) fn follow_requirement_selection(&mut self) {
+        use crate::test_points_tab::TestPointsFocus;
+        let active_filter = self.requirement_linkage
+            && self.authoring_ui.shared_tree_enabled
+            && self.authoring_ui.current_document_meta().is_some();
+        let had_filter = self.authoring_ui.requirement_filter.is_some();
+        self.authoring_ui.requirement_filter = None;
+        self.authoring_ui.requirement_filter_revision = self
+            .authoring_ui
+            .requirement_filter_revision
+            .wrapping_add(1);
+        if !active_filter {
+            if self.active_tab == MainTab::MindMap && had_filter {
+                let highlights = self.mindmap_index.highlights.clone();
+                let filter = self.mindmap_index.filter.clone();
+                self.authoring_ui.mindmap_source = None;
+                self.rebuild_project_views(None);
+                self.mindmap_index.highlights = highlights;
+                self.mindmap_index.filter = filter;
+                self.tree_state = mindmap::init_tree_state(&mut self.mindmap_index);
+                self.update_mindmap_captures();
+            } else if self.active_tab == MainTab::Explore && had_filter {
+                self.normalize_explore_selection();
+            }
+            return;
+        }
+        let points = self.authoring_ui.linked_test_points_for_document();
+        if self.active_tab == MainTab::TestPoints {
+            let Some(point) = points.first() else {
+                return;
+            };
+            let target = format!("tp:{}", point.id);
+            // Reveal the linked leaf in the full canvas, even after browsing another FE.
+            self.test_points_ui.set_fe_filter(None);
+            self.test_points_ui.review_filter = crate::test_points_tab::StatusFilter::All;
+            self.test_points_ui.collapsed_dirs.remove("root");
+            let mut branch = String::new();
+            for segment in point.hierarchy_path.as_slice() {
+                if !branch.is_empty() {
+                    branch.push('/');
+                }
+                branch.push_str(segment);
+                self.test_points_ui
+                    .collapsed_dirs
+                    .remove(&format!("dir:{branch}"));
+            }
+            let artifacts = self.authoring_ui.artifacts.as_ref();
+            self.test_points_ui.rebuild_tree(artifacts);
+            self.test_points_ui.select_node_by_id(&target, artifacts);
+            self.test_points_ui.focus = TestPointsFocus::Tree;
+            return;
+        }
+        if !matches!(self.active_tab, MainTab::Explore | MainTab::MindMap) {
+            return;
+        }
+        let point_ids: HashSet<_> = points.iter().map(|point| point.id.as_str()).collect();
+        let mut matching = HashMap::new();
+        let mut sources = Vec::new();
+        if !points.is_empty() {
+            for feature in self.feature_scope(None).filter_map(Result::ok) {
+                let path = feature
+                    .file_path
+                    .strip_prefix(&self.project.root_dir)
+                    .unwrap_or(&feature.file_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let scenarios: HashSet<_> = feature
+                    .all_scenarios()
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, scenario)| {
+                        let tags = teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags);
+                        tags.iter().any(|id| point_ids.contains(id.as_str()))
+                            || (tags.is_empty()
+                                && points.iter().any(|point| {
+                                    point.scenario_refs.iter().any(|reference| {
+                                        reference.feature_path.replace('\\', "/") == path
+                                            && (reference.scenario_line
+                                                == Some(scenario.line_number)
+                                                || reference.scenario_name.as_deref()
+                                                    == Some(&scenario.name))
+                                    })
+                                }))
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if !scenarios.is_empty() {
+                    matching.insert(feature.file_path.clone(), scenarios);
+                    if self.active_tab == MainTab::MindMap && self.lazy_features.is_some() {
+                        sources.push(feature.into_owned());
+                    }
+                }
+            }
+        }
+        self.authoring_ui.requirement_filter = Some(matching);
+        if self.active_tab == MainTab::MindMap {
+            self.authoring_ui.mindmap_source = self.lazy_features.is_some().then(|| BddProject {
+                root_dir: self.project.root_dir.clone(),
+                features: sources,
+            });
+            self.rebuild_requirement_mindmap();
+            return;
+        }
+        self.explore_selected_deleted_feature = None;
+        let rows = self.feature_browser_rows();
+        let current_is_visible = self.explore_selected_feature_row().is_some()
+            && self.explore_selected_deleted_feature.is_none()
+            && self.feature_browser.directory.is_none();
+        if !current_is_visible
+            && let Some(row) = rows
+                .iter()
+                .position(|row| matches!(row, crate::feature_browser::Row::File(..)))
+        {
+            self.explore_set_feature_row(row);
+            self.ensure_selected_feature();
+        }
+        self.normalize_explore_selection();
+    }
+
+    pub(crate) fn mindmap_project(&self) -> &BddProject {
+        self.authoring_ui
+            .mindmap_source
+            .as_ref()
+            .unwrap_or(&self.project)
+    }
+
+    fn rebuild_requirement_mindmap(&mut self) {
+        let Some(matching) = &self.authoring_ui.requirement_filter else {
+            return;
+        };
+        let highlights = self.mindmap_index.highlights.clone();
+        let filter = self.mindmap_index.filter.clone();
+        self.mindmap_index = if self.mindmap_within_budget() {
+            mindmap::build_index_where(self.mindmap_project(), |path, scenario| {
+                matching
+                    .get(path)
+                    .is_some_and(|indices| indices.contains(&scenario))
+            })
+        } else {
+            mindmap::build_index_where(self.mindmap_project(), |_, _| false)
+        };
+        self.mindmap_index.highlights = highlights;
+        self.mindmap_index.filter = filter;
+        self.tree_state = mindmap::init_tree_state(&mut self.mindmap_index);
+        self.update_mindmap_captures();
+        self.mindmap_location_selection.clear();
+        self.scenario_dropdown_open = false;
+        self.set_empty_preview();
     }
 
     fn is_requirements_editor_active(&self) -> bool {
@@ -21352,7 +21599,7 @@ impl App {
         Ok(())
     }
 
-    fn commit_test_point_field_edit(&mut self) -> Result<()> {
+    pub(crate) fn commit_test_point_field_edit(&mut self) -> Result<()> {
         if !self.test_points_ui.field_dirty {
             return Ok(());
         }
@@ -22740,12 +22987,40 @@ impl App {
             return Ok(());
         }
 
-        if self.active_tab == MainTab::Requirements {
+        let shared_tree_hit = self.active_tab != MainTab::Requirements
+            && self.active_tab != MainTab::Ai
+            && self.authoring_ui.pane_areas[0].contains(pos);
+        let shared_tree_grab = self.active_tab != MainTab::Requirements
+            && self.active_tab != MainTab::Ai
+            && self.authoring_ui.scrollbar_grab.is_some();
+        if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+            && self.active_tab != MainTab::Requirements
+        {
+            if !shared_tree_hit
+                && self.authoring_ui.shared_tree_focused
+                && self.authoring_ui.search_active
+            {
+                self.authoring_ui.confirm_search();
+            }
+            self.authoring_ui.shared_tree_focused = shared_tree_hit;
+        }
+        if shared_tree_hit
+            && self.active_tab == MainTab::TestPoints
+            && matches!(kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            self.commit_test_point_field_edit()?;
+            self.test_points_ui.editing = false;
+        }
+        if self.active_tab == MainTab::Requirements || shared_tree_hit || shared_tree_grab {
             // Header metadata controls share a pane's border; dispatch them
             // before pane focus/scroll handling consumes the pointer event.
             if matches!(kind, MouseEventKind::Down(MouseButton::Left))
-                && let Some(region @ ClickableRegion::ActionButton { .. }) =
-                    self.hit_test(&pos).cloned()
+                && let Some(
+                    region @ (ClickableRegion::ActionButton { .. }
+                    | ClickableRegion::ReqSearchTrigger { .. }
+                    | ClickableRegion::ReqSearchConfirm { .. }
+                    | ClickableRegion::ReqSearchClear { .. }),
+                ) = self.hit_test(&pos).cloned()
             {
                 return self.handle_region_click(&region, &pos);
             }
@@ -22913,6 +23188,12 @@ impl App {
                             if ui.overlay_active() {
                                 ui.tree_state.select(previous);
                             }
+                        }
+                        if shared_tree_hit {
+                            if !self.authoring_ui.overlay_active() {
+                                self.follow_requirement_selection();
+                            }
+                            return Ok(());
                         }
                     }
                     if pane != 2 {
@@ -24204,8 +24485,24 @@ impl App {
             ClickableRegion::ExploreSearchConfirm { .. } => self.confirm_feature_search(),
             ClickableRegion::ExploreSearchClear { .. } => self.clear_feature_search(),
             ClickableRegion::ReqSearchTrigger { .. } => self.authoring_ui.begin_search(),
-            ClickableRegion::ReqSearchConfirm { .. } => self.authoring_ui.confirm_search(),
-            ClickableRegion::ReqSearchClear { .. } => self.authoring_ui.clear_search(),
+            ClickableRegion::ReqSearchConfirm { .. } => {
+                let before = self.authoring_ui.selected_document_id.clone();
+                self.authoring_ui.confirm_search();
+                if self.active_tab != MainTab::Requirements
+                    && self.authoring_ui.selected_document_id != before
+                {
+                    self.follow_requirement_selection();
+                }
+            }
+            ClickableRegion::ReqSearchClear { .. } => {
+                let before = self.authoring_ui.selected_document_id.clone();
+                self.authoring_ui.clear_search();
+                if self.active_tab != MainTab::Requirements
+                    && self.authoring_ui.selected_document_id != before
+                {
+                    self.follow_requirement_selection();
+                }
+            }
             ClickableRegion::ExploreTagScroll { down, .. } => {
                 let page = self.feature_tags.visible_rows.max(1);
                 self.scroll_feature_tags(*down, page);
@@ -24846,8 +25143,8 @@ impl App {
 
     /// Number of rows in the app Settings overlay.
     ///
-    /// 0 = inject prompt sections, 1 = UI language.
-    pub(crate) const SETTINGS_ROWS: usize = 2;
+    /// 0 = inject prompt sections, 1 = UI language, 2 = requirement linkage.
+    pub(crate) const SETTINGS_ROWS: usize = 3;
 
     /// Whether any prompt or overlay already owns keyboard input.
     ///
@@ -24909,7 +25206,22 @@ impl App {
         match self.settings_panel_selection {
             0 => self.toggle_inject_prompt_sections(),
             1 => self.cycle_ui_locale(),
+            2 => self.toggle_requirement_linkage(),
             _ => {}
+        }
+    }
+
+    fn toggle_requirement_linkage(&mut self) {
+        self.requirement_linkage = !self.requirement_linkage;
+        self.follow_requirement_selection();
+        if let Err(error) = teshi_engine::load_settings().and_then(|mut settings| {
+            settings.requirement_linkage = self.requirement_linkage;
+            teshi_engine::save_settings(&settings)
+        }) {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.settings_applied_but_not_saved"),
+                &[("error", &crate::i18n::arg(&error))],
+            );
         }
     }
 
@@ -25106,6 +25418,7 @@ impl App {
         if let Ok(settings) = teshi_engine::load_settings() {
             self.set_inject_prompt_sections(settings.inject_prompt_sections);
             self.set_ui_locale(settings.ui_locale);
+            self.requirement_linkage = settings.requirement_linkage;
         } else {
             crate::i18n::apply_preference(self.ui_locale);
         }
@@ -27152,6 +27465,21 @@ mod tests {
                 app.feature_discovery_root.as_deref(),
                 Some(root.path().join("features/zh-CN").as_path())
             );
+        });
+    }
+
+    #[test]
+    fn settings_panel_persists_requirement_linkage() {
+        with_app_data_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            assert!(app.requirement_linkage);
+            app.open_settings_panel();
+            app.handle_action(Action::SettingsPanelActivate(2)).unwrap();
+            assert!(!app.requirement_linkage);
+            assert!(!teshi_engine::load_settings().unwrap().requirement_linkage);
+            let (mut reopened, _project, _store) = slash_test_app();
+            reopened.load_app_preferences();
+            assert!(!reopened.requirement_linkage);
         });
     }
 
@@ -37898,6 +38226,134 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    #[test]
+    fn selected_requirement_locates_test_points_and_filters_native_views() {
+        verify_requirement_filters(false);
+    }
+
+    #[test]
+    fn requirement_filters_include_unloaded_features_and_keep_source_preview() {
+        verify_requirement_filters(true);
+    }
+
+    fn verify_requirement_filters(lazy: bool) {
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        for (file, name, step) in [
+            ("a-unlinked.feature", "Unlinked", "ignored step"),
+            ("b-linked.feature", "First linked", "first step"),
+            ("c-linked.feature", "Second linked", "second step"),
+        ] {
+            let tag = if name == "Unlinked" {
+                ""
+            } else {
+                "  @teshi-tp:linked\n"
+            };
+            let other = if file == "b-linked.feature" {
+                "  Scenario: Unlinked inside linked file\n    Given an unrelated scenario\n"
+            } else {
+                ""
+            };
+            fs::write(
+                project.path().join(file),
+                format!("Feature: {name}\n{tag}  Scenario: {name}\n    Given {step}\n{other}"),
+            )
+            .unwrap();
+        }
+        let config = crate::config::load_config().unwrap();
+        let mut app = if lazy {
+            let mut app = App::from_project_directory(
+                project.path(),
+                config,
+                true,
+                false,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+            await_launch_selection(&mut app);
+            app
+        } else {
+            App::from_directory(project.path(), config, true, store.path().to_path_buf()).unwrap()
+        };
+        app.authoring_ui.create_document("req.md", "Req").unwrap();
+        app.authoring_ui
+            .save_current_document(project.path())
+            .unwrap();
+        app.authoring_ui.selection_anchor = Some((0, 0));
+        app.authoring_ui.selection_end = Some((0, 4));
+        app.authoring_ui.create_test_point_from_selection().unwrap();
+        app.authoring_ui
+            .artifacts
+            .as_mut()
+            .unwrap()
+            .test_points
+            .test_points[0]
+            .id = "linked".into();
+        app.active_tab = MainTab::Requirements;
+
+        app.select_tab(MainTab::TestPoints);
+        assert_eq!(
+            app.test_points_ui.selected_test_point_id.as_deref(),
+            Some("linked")
+        );
+        app.select_tab(MainTab::Explore);
+        assert_eq!(app.project.features.len(), if lazy { 1 } else { 3 });
+        assert_eq!(app.explore_visible_scenario_indices(), vec![0]);
+        app.explore_focus = ColumnFocus::Feature;
+        assert_eq!(app.build_explore_cases().len(), 1);
+
+        assert!(
+            app.project.features[app.explore_selected_feature]
+                .file_path
+                .ends_with("b-linked.feature")
+        );
+        assert_eq!(
+            app.feature_browser_rows()
+                .iter()
+                .filter(|row| { matches!(row, crate::feature_browser::Row::File(..)) })
+                .count(),
+            2
+        );
+
+        app.select_tab(MainTab::MindMap);
+        let labels = &app.mindmap_index.node_labels;
+        for label in ["first step", "second step"] {
+            assert!(
+                labels.values().any(|value| value == label),
+                "missing {label}"
+            );
+        }
+        assert!(!labels.values().any(|value| value == "ignored step"));
+        let second_id = labels
+            .iter()
+            .find(|(_, label)| *label == "second step")
+            .unwrap()
+            .0;
+        app.tree_state
+            .select(app.mindmap_index.path_for(second_id).unwrap().to_vec());
+        app.rebuild_preview();
+        assert!(
+            app.preview_buffer
+                .as_ref()
+                .unwrap()
+                .as_string()
+                .contains("Given second step")
+        );
+        app.requirement_linkage = false;
+        app.follow_requirement_selection();
+        assert!(app.authoring_ui.requirement_filter.is_none());
+        assert!(app.authoring_ui.mindmap_source.is_none());
+        app.select_tab(MainTab::Explore);
+        assert_eq!(
+            app.feature_browser_rows()
+                .iter()
+                .filter(|row| { matches!(row, crate::feature_browser::Row::File(..)) })
+                .count(),
+            3
+        );
+    }
+
     /// Wide Requirements layouts show the linked mindmap beside the editor. A
     /// branch titled Pointer must not steal the Point chip click.
     #[test]
@@ -38440,23 +38896,19 @@ mod tests {
                 crate::authoring_tab::RequirementsFocus::Editor
             );
 
-            app.active_tab = MainTab::Explore;
-            app.explore_focus = ColumnFocus::Feature;
+            app.select_tab(MainTab::Explore);
+            assert!(app.authoring_ui.tree_collapsed);
             app.handle_action(Action::ToggleLeftPane).unwrap();
-            assert!(app.explore_features_collapsed);
-            assert_eq!(app.explore_focus, ColumnFocus::Scenario);
-            app.handle_action(Action::ExploreLeft).unwrap();
-            assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+            assert!(!app.authoring_ui.tree_collapsed);
+            assert!(app.authoring_ui.shared_tree_focused);
 
-            app.active_tab = MainTab::TestPoints;
+            app.select_tab(MainTab::TestPoints);
+            assert!(!app.authoring_ui.tree_collapsed);
             app.handle_action(Action::ToggleLeftPane).unwrap();
-            assert!(app.test_points_ui.fe_collapsed);
+            assert!(app.authoring_ui.tree_collapsed);
 
-            app.active_tab = MainTab::MindMap;
-            app.mindmap_ai_panel_visible = false;
-            app.handle_action(Action::ToggleLeftPane).unwrap();
-            assert!(app.mindmap_tree_collapsed);
-            assert!(app.mindmap_ai_panel_visible);
+            app.select_tab(MainTab::MindMap);
+            assert!(app.authoring_ui.tree_collapsed);
 
             app.active_tab = MainTab::Ai;
             app.handle_action(Action::ToggleLeftPane).unwrap();
@@ -38467,11 +38919,115 @@ mod tests {
             reopened.persist_sidebar_state = true;
             reopened.restore_sidebar_workspace();
             assert!(reopened.authoring_ui.tree_collapsed);
-            assert!(reopened.explore_features_collapsed);
-            assert!(reopened.test_points_ui.fe_collapsed);
-            assert!(reopened.mindmap_tree_collapsed);
             assert!(reopened.ai_sidebar_collapsed);
         });
+    }
+
+    #[test]
+    fn legacy_sidebar_state_does_not_trap_explore_or_mindmap_collapsed() {
+        crate::session::with_temp_session_dir(|_| {
+            let project_dir = tempfile::tempdir().unwrap();
+            let legacy = crate::session::SidebarWorkspaceState {
+                explore_features_collapsed: true,
+                mindmap_tree_collapsed: true,
+                requirements_tree_collapsed: true,
+                ..Default::default()
+            };
+            crate::session::SidebarWorkspaceState::save_for_project(project_dir.path(), &legacy)
+                .unwrap();
+
+            let mut app = App::from_args().expect("app init");
+            app.project.root_dir = project_dir.path().to_path_buf();
+            app.persist_sidebar_state = true;
+            app.restore_sidebar_workspace();
+            assert!(app.authoring_ui.tree_collapsed);
+            assert!(!app.explore_features_collapsed);
+            assert!(!app.mindmap_tree_collapsed);
+        });
+    }
+
+    #[test]
+    fn shared_tree_focus_handoff_and_search_navigation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        fs::write(
+            project.path().join("only.feature"),
+            "Feature: Only\n  Scenario: S1\n    Given a step\n",
+        )
+        .unwrap();
+        let config = crate::config::load_config().unwrap();
+        let mut app =
+            App::from_directory(project.path(), config, true, store.path().to_path_buf()).unwrap();
+        app.authoring_ui
+            .create_document("alpha.md", "Alpha")
+            .unwrap();
+        app.authoring_ui
+            .save_current_document(project.path())
+            .unwrap();
+        app.authoring_ui.create_document("beta.md", "Beta").unwrap();
+        app.authoring_ui
+            .save_current_document(project.path())
+            .unwrap();
+
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Scenario;
+        app.authoring_ui.shared_tree_enabled = false;
+        app.authoring_ui.tree_collapsed = false;
+
+        // Enabling the shared tree via Ctrl+G focuses it and applies linkage immediately.
+        app.handle_action(Action::ToggleLeftPane).unwrap();
+        assert!(app.authoring_ui.shared_tree_enabled);
+        assert!(app.authoring_ui.shared_tree_focused);
+        assert!(app.authoring_ui.requirement_filter.is_some());
+
+        // FocusPrevColumn stays at the left edge without shifting Explore behind it.
+        app.handle_action(Action::FocusPrevColumn).unwrap();
+        assert!(app.authoring_ui.shared_tree_focused);
+        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+
+        // FocusNextColumn leaves the shared tree without advancing Explore's column.
+        app.handle_action(Action::FocusNextColumn).unwrap();
+        assert!(!app.authoring_ui.shared_tree_focused);
+        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+
+        // Inside shared-tree search, Up/Down navigate the tree and Esc clears query before unfocus.
+        app.authoring_ui.shared_tree_focused = true;
+        assert!(
+            app.handle_requirement_search_key(KeyEvent::new(
+                KeyCode::Char('/'),
+                KeyModifiers::NONE,
+            ))
+        );
+        assert!(app.authoring_ui.search_active);
+        assert!(
+            app.handle_requirement_search_key(KeyEvent::new(
+                KeyCode::Char('a'),
+                KeyModifiers::NONE,
+            ))
+        );
+        assert!(
+            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE,))
+        );
+        assert!(
+            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE,))
+        );
+        assert!(!app.authoring_ui.search_active);
+        assert_eq!(app.authoring_ui.search_query.text(), "a");
+
+        // First Esc clears the retained query while keeping focus in the shared tree.
+        assert!(
+            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
+        );
+        assert!(app.authoring_ui.search_query.text().is_empty());
+        assert!(app.authoring_ui.shared_tree_focused);
+
+        // Second Esc leaves the shared tree once the query is empty.
+        assert!(
+            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
+        );
+        assert!(!app.authoring_ui.shared_tree_focused);
     }
 
     #[test]
@@ -38997,6 +39553,7 @@ mod tests {
             config: crate::config::load_config().unwrap(),
             auth_panel_active: false,
             inject_prompt_sections: true,
+            requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
@@ -39293,6 +39850,7 @@ Feature: B
             config: crate::config::load_config().unwrap(),
             auth_panel_active: false,
             inject_prompt_sections: true,
+            requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),

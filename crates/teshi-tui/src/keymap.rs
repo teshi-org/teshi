@@ -323,8 +323,6 @@ pub enum Action {
     TpFeSearchConfirm,
     /// Clear the FE search query (`Esc` / `✗`).
     TpFeSearchClear,
-    /// Show or hide the FE requirement sidebar (`b`).
-    TpToggleFeSidebar,
     /// Confirm a pending model/session deletion.
     DeleteConfirm,
     /// Cancel a pending model/session deletion.
@@ -1475,7 +1473,7 @@ impl Action {
         if matches!(event.code, KeyCode::Char('w' | 'W')) && event.modifiers == KeyModifiers::ALT {
             return Some(Self::WorkspacePanelOpen);
         }
-        // Ctrl+G collapses the left pane on every main tab. The Gherkin
+        // Ctrl+G controls the shared requirement tree and the AI sidebar. The Gherkin
         // editor keeps the chord as Set Given.
         if Self::is_ctrl_g(event) && !Self::given_keyword_owns_ctrl_g(&context) {
             return Some(Self::ToggleLeftPane);
@@ -2110,7 +2108,7 @@ impl Action {
                         Some(Self::MoveDown)
                     }
                     (KeyCode::Char('/'), KeyModifiers::NONE) => Some(Self::TpFeSearchStart),
-                    (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::TpToggleFeSidebar),
+                    (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::ToggleLeftPane),
                     (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::TpReviewFilter),
                     (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::TpToggleFullscreen),
                     (KeyCode::Char('1'), KeyModifiers::NONE) => {
@@ -2142,7 +2140,7 @@ impl Action {
                 }
                 (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
                 (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
-                (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::TpToggleFeSidebar),
+                (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::ToggleLeftPane),
                 (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE)
                     if context.test_points_focus == TestPointsFocus::Excerpts =>
                 {
@@ -5299,7 +5297,7 @@ mod tests {
         );
         assert_eq!(
             key(KeyCode::Char('b'), KeyModifiers::NONE),
-            Some(Action::TpToggleFeSidebar)
+            Some(Action::ToggleLeftPane)
         );
         assert_eq!(
             key(KeyCode::Left, KeyModifiers::NONE),
@@ -5352,13 +5350,13 @@ mod tests {
         );
         assert_eq!(
             tree_key(KeyCode::Char('b'), KeyModifiers::NONE),
-            Some(Action::TpToggleFeSidebar),
-            "the sidebar toggle works from any Test Points pane"
+            Some(Action::ToggleLeftPane),
+            "the shared sidebar toggle works from any Test Points pane"
         );
         assert_eq!(
             tree_key(KeyCode::Char('g'), KeyModifiers::CONTROL),
             Some(Action::ToggleLeftPane),
-            "Ctrl+G also collapses the FE sidebar"
+            "Ctrl+G controls the shared requirement tree"
         );
     }
 

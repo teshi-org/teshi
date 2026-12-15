@@ -770,10 +770,10 @@ pub fn run() -> Result<()> {
                     if app.handle_feature_tag_key(key_event) {
                         continue;
                     }
-                    if app.handle_feature_browser_key(key_event) {
+                    if app.handle_requirement_search_key(key_event) {
                         continue;
                     }
-                    if app.handle_requirement_search_key(key_event) {
+                    if app.handle_feature_browser_key(key_event) {
                         continue;
                     }
                     if app.handle_test_points_fe_search_key(key_event) {
@@ -914,7 +914,8 @@ pub fn run() -> Result<()> {
                     }
                 }
                 Event::Paste(text)
-                    if app.active_tab == crate::app::MainTab::Requirements
+                    if (app.active_tab == crate::app::MainTab::Requirements
+                        || app.authoring_ui.shared_tree_focused)
                         && app.authoring_ui.search_active =>
                 {
                     app.paste_requirement_search(&text);
