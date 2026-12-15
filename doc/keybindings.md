@@ -28,7 +28,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `m` | Open model settings in Normal mode |
 | `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (same as the top-bar Workspaces chip / `/workspace` / `:workspace`). Active modals keep ownership of input |
-| `Ctrl+G` | Show or hide the left pane of the active tab (Requirements tree, Test Points FE sidebar, AI Chats, Explore Features, MindMap tree). The Gherkin source editor keeps `Ctrl+G` as Set Given |
+| `Ctrl+G` | Show or hide the shared Requirements tree in Requirements, Test Points, Explore, and MindMap. In AI, toggle Chats. The Gherkin source editor keeps `Ctrl+G` as Set Given |
 | `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
 
 Pane chords do not steal text input or Requirements visual selections. Existing
@@ -103,7 +103,7 @@ work while the prompt is open, and a left click closes it.
 | `p` | Toggle plaintext for redacted HTTP inspector fields |
 | `a` | Request an AI suggestion |
 | `e` | Open the selected file editor |
-| Ctrl+G | Show or hide the Features column |
+| Ctrl+G | Show or hide the shared Requirements tree |
 | Esc | Clear the current interaction state |
 
 Features occupy the left column. In the right column, Scenarios sit above the
@@ -216,7 +216,7 @@ Ctrl+7, Ctrl+underscore, and Ctrl+Shift+minus.
 | `[` / `]` | Previous/next associated location |
 | `a` | Send the selected node to AI |
 | `p` | Show/hide the AI panel |
-| Ctrl+G | Show or hide the tree when the right panel is visible |
+| Ctrl+G | Show or hide the shared Requirements tree |
 | Enter | Focus the visible AI panel |
 | `o` | Open the scenario-location dropdown |
 
@@ -502,9 +502,9 @@ Markdown source.
 
 ## Test Points
 
-Test Points opens an FE Requirement sidebar on the left (`b` toggles it, hidden
-below 90 columns except when focused below 70 columns), a 2D left-to-right
-MindMap canvas in the center, and a Linked Inspector on the right. Every node
+Test Points uses the shared Requirements tree, a 2D left-to-right MindMap canvas,
+and a Linked Inspector. **F10 → Requirement linkage** controls whether selecting
+a requirement locates a test point and filters Explore and MindMap. Every node
 displays its live coverage/execution status: `○` Uncovered, `◐` Linked, `⠋`
 Running, `✔` Passed, `✖` Failed.
 
@@ -512,14 +512,14 @@ Running, `✔` Passed, `✖` Failed.
 
 | Key | Action |
 |-----|--------|
-| `h/j/k/l`, Left/Down/Up/Right | Navigate spatially across canvas nodes (parent, child, siblings); in FE sidebar move FE filter selection; in Inspector Details move field selection/cursor |
-| Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between FE Sidebar, Canvas, Inspector Fields, and Requirement Links |
-| `/` | Filter FE requirements by title or ID (when FE sidebar is focused; Enter keeps query, Esc clears) |
-| `b` / Ctrl+G | Show or hide the FE Requirement sidebar (persisted per project) |
+| `h/j/k/l`, Left/Down/Up/Right | Navigate spatially across canvas nodes (parent, child, siblings); in Inspector Details move field selection/cursor |
+| Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between Canvas, Inspector Fields, and Requirement Links |
+| `/` | Search the shared Requirements tree when it is focused |
+| `b` / Ctrl+G | Show or hide the shared Requirements tree |
 | `Space` | Collapse or expand the selected branch |
 | `a` | Add child test point under the selected branch/node and edit inline (use `Sub / Title` with `/` to create nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |
-| `i` / `e` / Enter | Edit selected node title or branch name inline (or edit active field in Inspector; follow link in Requirement Links; jump from FE sidebar to Canvas on Enter) |
+| `i` / `e` / Enter | Edit selected node title or branch name inline (or edit active field in Inspector; follow link in Requirement Links) |
 | `d` / Delete | Delete the selected test point or branch subtree |
 | `u` / Ctrl+R | Undo / redo Test Points edits |
 | `g` | Scaffold and link a `@teshi-tp:<id>` Scenario in a matching `.feature` file |
@@ -577,7 +577,7 @@ cancels/closes. Text forms preserve printable `j/k`.
 | ACP registry | List navigation; Enter installs the selected agent |
 | Native Agent Profiles | List navigation; Enter selects; no active add/edit/delete form |
 | ACP settings | List navigation; h/Left/Backspace returns; l/Right/Enter opens/applies; a opens Agent selection; p opens approvals |
-| App Settings | List navigation; Enter/Space toggles the prompt switch or cycles UI language; Esc or the bottom-right Close control closes; changes save as you make them |
+| App Settings | List navigation; Enter/Space toggles switches or cycles UI language; Esc or the bottom-right Close control closes; changes save as you make them |
 | Authentication panel | Esc closes |
 
 Ctrl+comma or `/settings` opens ACP settings. Other active modals keep ownership
@@ -589,8 +589,11 @@ Teshi's extra prompt context (project context, authoring pipeline, generation
 status, exploration, ACP task instructions, and the `teshi-authoring` MCP
 bridge); it is on by default, and turning it off isolates ACP sessions so they
 receive raw user prompts with no Teshi MCP server attached. The second
-row cycles the UI language (System → English → 简体中文). Both are persisted in
-the user settings file and save as you change them. A UI language change also
+row cycles the UI language (System → English → 简体中文). The third row toggles
+**Link requirement views** (on by default), controlling whether selecting a
+requirement in the shared tree locates its test point and filters Explore and
+MindMap. All three are persisted in the user settings file and save as you
+change them. A UI language change also
 retargets `features/<locale>/` in the open session unless the project was opened
 with `-R` or Feature buffers are dirty.
 
@@ -616,7 +619,7 @@ with `-R` or Feature buffers are dirty.
 | `/agent` | Session agent backend |
 | `/acp` | Installed ACP agents and registry; `#` typed on an empty composer opens the same panel |
 | `/settings` | ACP model, mode, thinking, and other advertised settings |
-| `/preferences` | Teshi app settings: UI language and extra AI system-prompt sections |
+| `/preferences` | Teshi app settings: extra AI system-prompt sections, UI language, and requirement linkage |
 | `/agent-profile` | Native Agent Profile selection |
 | `/generate` | Start requirements → test points → scenarios generation |
 | `/continue` | Continue generation after the human test-point review gate |

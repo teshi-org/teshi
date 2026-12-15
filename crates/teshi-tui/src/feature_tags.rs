@@ -558,6 +558,11 @@ impl App {
         let Some(feature) = self.project.features.get(self.explore_selected_feature) else {
             return Vec::new();
         };
+        let requirement_filter = self.authoring_ui.requirement_filter.as_ref();
+        let matching = requirement_filter.and_then(|filter| filter.get(&feature.file_path));
+        let matches_requirement = |index: &usize| {
+            requirement_filter.is_none() || matching.is_some_and(|set| set.contains(index))
+        };
         let current_count = feature.scenario_count();
         if self.filter_active() {
             // Borrow-based filter: walk scenarios with their Rule context and
@@ -585,7 +590,11 @@ impl App {
                     )
                 })
                 .map(|(index, _)| index)
+                .filter(matches_requirement)
                 .collect();
+        }
+        if requirement_filter.is_some() {
+            return (0..current_count).filter(matches_requirement).collect();
         }
         let deleted_count = self
             .git_status

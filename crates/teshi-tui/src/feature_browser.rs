@@ -128,6 +128,7 @@ impl App {
         let files_key = key.finish();
         self.feature_browser_filter_query().hash(&mut key);
         self.feature_browser.expanded.hash(&mut key);
+        self.authoring_ui.requirement_filter_revision.hash(&mut key);
         self.feature_tags.selected.hash(&mut key);
         // Progressive parsing and loaded-AST edits change visibility under a filter.
         if self.filter_active() {
@@ -279,6 +280,14 @@ impl App {
             absolute,
         } in files
         {
+            if self
+                .authoring_ui
+                .requirement_filter
+                .as_ref()
+                .is_some_and(|matching| *deleted || !matching.contains_key(absolute))
+            {
+                continue;
+            }
             if self.filter_active() && !self.feature_path_matches_filter(absolute) {
                 continue;
             }
@@ -295,7 +304,10 @@ impl App {
                 if emitted.insert(directory.clone()) {
                     rows.push(Row::Directory(directory.clone(), depth));
                 }
-                if query.is_empty() && !self.feature_browser.expanded.contains(&directory) {
+                if query.is_empty()
+                    && self.authoring_ui.requirement_filter.is_none()
+                    && !self.feature_browser.expanded.contains(&directory)
+                {
                     hidden = true;
                     break;
                 }
@@ -354,6 +366,7 @@ impl App {
 
     pub(crate) fn feature_directory_collapsed(&self, path: &str) -> bool {
         self.feature_browser_filter_query().is_empty()
+            && self.authoring_ui.requirement_filter.is_none()
             && !self.feature_browser.expanded.contains(path)
     }
 

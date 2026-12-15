@@ -279,6 +279,14 @@ pub fn parse_color(s: &str) -> Option<HighlightColor> {
 /// The returned index has an empty `items` vector — the TUI crate
 /// must call its tree-item builder afterwards.
 pub fn build_index(project: &BddProject) -> MindMapIndex {
+    build_index_where(project, |_, _| true)
+}
+
+/// Build the step trie from the included scenarios, retaining source indices.
+pub fn build_index_where(
+    project: &BddProject,
+    include: impl Fn(&std::path::Path, usize) -> bool,
+) -> MindMapIndex {
     let root_label = project
         .root_dir
         .file_name()
@@ -311,6 +319,9 @@ pub fn build_index(project: &BddProject) -> MindMapIndex {
             .unwrap_or_default();
 
         for (sci, scenario) in feature.all_scenarios().into_iter().enumerate() {
+            if !include(&feature.file_path, sci) {
+                continue;
+            }
             let mut node_idx = 0usize;
 
             for (text, loc) in &bg_steps {

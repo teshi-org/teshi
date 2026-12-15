@@ -59,6 +59,11 @@ fn en(key: &str) -> Option<&'static str> {
         "tab.explore.compact" => "Explore [4]",
         "tab.mindmap.compact" => "Map [5]",
         "settings.title" => " Settings ",
+        "settings.section.requirements" => " Requirements ",
+        "settings.requirement_linkage" => "Link requirement views",
+        "settings.requirement_linkage.hint" => {
+            "Locate test points and filter Explore and MindMap by the selected requirement."
+        }
         "settings.tab.general" => " General ",
         "settings.subtitle" => "Control what Teshi adds to every AI conversation.",
         "settings.section.ai_chat" => " AI Chat ",
@@ -367,6 +372,7 @@ fn en(key: &str) -> Option<&'static str> {
         "features.empty.indexing" => "Indexing tags...",
         "features.empty.tags_search" => "No files match both tags and search",
         "features.empty.tags" => "No files match the selected tags",
+        "features.empty.requirement" => "No Features linked to the selected requirement.",
         "features.empty.search" => "No files match the search",
         "scenarios.title" => "Scenarios ({count})",
         "scenarios.empty.select" => "Select a Feature; content loads on demand",
@@ -1479,6 +1485,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "tab.explore.compact" => "探索 [4]",
         "tab.mindmap.compact" => "导图 [5]",
         "settings.title" => " 设置 ",
+        "settings.section.requirements" => " 需求 ",
+        "settings.requirement_linkage" => "需求联动",
+        "settings.requirement_linkage.hint" => "用所选需求定位测试点，并筛选探索和思维导图。",
         "settings.tab.general" => " 通用 ",
         "settings.subtitle" => "控制 Teshi 向每次 AI 对话附加的内容。",
         "settings.section.ai_chat" => " AI 对话 ",
@@ -1776,6 +1785,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "features.empty.indexing" => "正在索引标签...",
         "features.empty.tags_search" => "没有文件同时匹配标签与搜索",
         "features.empty.tags" => "没有文件匹配所选标签",
+        "features.empty.requirement" => "所选需求没有关联的 Feature。",
         "features.empty.search" => "没有文件匹配搜索",
         "scenarios.title" => "场景（{count}）",
         "scenarios.empty.select" => "选择一个功能；内容按需加载",

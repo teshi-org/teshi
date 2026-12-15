@@ -14,7 +14,7 @@ use tui_tree_widget::TreeItem;
 pub use teshi_core::mindmap::{
     HighlightCategory, HighlightRule, LocationContext, MatchCondition, MindMapContext,
     MindMapFilter, NodeLocation, evaluate_condition, find_closest_node, matches_filter,
-    node_id_to_path, parse_color, parse_node_line_number,
+    node_id_to_path, parse_color,
 };
 
 pub use tui_tree_widget::TreeState;
@@ -22,7 +22,16 @@ pub use tui_tree_widget::TreeState;
 /// Build a TUI [`MindMapIndex`] from a parsed project.
 /// Wraps the core `build_index` with TreeItem construction.
 pub fn build_index(project: &teshi_core::gherkin::BddProject) -> MindMapIndex {
-    let mut index = MindMapIndex::new(teshi_core::mindmap::build_index(project));
+    build_index_where(project, |_, _| true)
+}
+
+/// Build a TUI [`MindMapIndex`] from scenarios accepted by `include`.
+/// Wraps the core `build_index_where` with TreeItem construction.
+pub fn build_index_where(
+    project: &teshi_core::gherkin::BddProject,
+    include: impl Fn(&std::path::Path, usize) -> bool,
+) -> MindMapIndex {
+    let mut index = MindMapIndex::new(teshi_core::mindmap::build_index_where(project, include));
     index.base_styles = index
         .node_locations
         .iter()
