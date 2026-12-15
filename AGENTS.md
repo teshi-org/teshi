@@ -111,5 +111,8 @@ Without `dist`, the daemon errors with "GPUI WASM dist not found". The daemon au
 
 ### Git hooks / preflight
 
-`scripts/preflight.sh` (or `pwsh scripts/preflight.ps1`) runs the CI quality gates locally. The
-`.githooks/` delegate to it; enable them once with `git config core.hooksPath .githooks`.
+`scripts/preflight.sh` (or `pwsh scripts/preflight.ps1`) runs the CI quality gates locally and
+records a verified working-tree stamp in Git's common directory so a subsequent `.githooks/pre-push`
+on the same tree skips repeating the full suite (use `--force` / `-Force` or
+`TESHI_PREFLIGHT_FORCE=1` to re-run). The `.githooks/` delegate to it; enable them once with
+`git config core.hooksPath .githooks`.

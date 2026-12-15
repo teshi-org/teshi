@@ -43,6 +43,35 @@ if [[ -z "$PYTHON_BIN" ]]; then
     exit 1
 fi
 
+NO_TESTS=0
+FORCE=0
+for arg in "$@"; do
+    case "$arg" in
+        --no-tests) NO_TESTS=1 ;;
+        --force) FORCE=1 ;;
+        *)
+            echo "preflight: unknown argument: $arg" >&2
+            echo "usage: bash scripts/preflight.sh [--no-tests] [--force]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+PREFLIGHT_MODE="full"
+if [[ "$NO_TESTS" -eq 1 ]]; then
+    PREFLIGHT_MODE="no-tests"
+fi
+
+CHECK_ARGS=(scripts/preflight_stamp.py check --mode "$PREFLIGHT_MODE")
+if [[ "$FORCE" -eq 1 ]]; then
+    CHECK_ARGS+=(--force)
+fi
+if "$PYTHON_BIN" "${CHECK_ARGS[@]}"; then
+    exit 0
+fi
+
+START_TREE="$("$PYTHON_BIN" scripts/preflight_stamp.py tree 2>/dev/null || true)"
+
 run() {
     echo ":: $*"
     "$@"
@@ -69,7 +98,7 @@ else
     echo ":: Skipping test_update_manifest.py (requires Python >= 3.11)"
 fi
 
-if [[ "${1:-}" != "--no-tests" ]]; then
+if [[ "$NO_TESTS" -eq 0 ]]; then
     run cargo test --workspace --exclude teshi-web --locked
     run cargo test --manifest-path crates/teshi-tui-runner/Cargo.toml --locked
 fi
@@ -77,5 +106,11 @@ fi
 # Run --all-features clippy after default-feature tests (matching CI) to avoid feature-flip rebuilds.
 run cargo clippy --workspace --exclude teshi-web --locked --all-targets --all-features -- -D warnings
 run cargo clippy --manifest-path crates/teshi-tui-runner/Cargo.toml --locked --all-targets -- -D warnings
+
+if [[ -n "$START_TREE" ]]; then
+    "$PYTHON_BIN" scripts/preflight_stamp.py record --mode "$PREFLIGHT_MODE" --expected-tree "$START_TREE" || true
+else
+    echo "preflight: note: start tree snapshot unavailable; skipping stamp update"
+fi
 
 echo "preflight: OK"

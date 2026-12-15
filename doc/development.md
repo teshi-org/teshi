@@ -168,10 +168,14 @@ cargo fmt --all --check                                           # check format
 `scripts/preflight.sh` (POSIX) and `scripts/preflight.ps1` (Windows) run the same
 fast and Rust checks CI enforces: workspace and terminal-runner formatting, fast
 Python catalog/partition/workflow contract checks, both test suites (`--no-tests` /
-`-NoTests` skips the Rust test runs), and both clippy runs. Enable the
-optional hooks once with `git config core.hooksPath .githooks`; `pre-commit`
-keeps the formatting, compilation, version, and `dbg!` checks, and `pre-push` runs
-the preflight before the release-tag gate.
+`-NoTests` skips the Rust test runs), and both clippy runs. Successful runs record
+a content-addressed pass stamp (working-tree Git SHA plus toolchain versions) inside
+Git's common directory via `scripts/preflight_stamp.py`, so running `git push` after
+a manual preflight on the same tree does not repeat the suite; pass `--force` /
+`-Force` or set `TESHI_PREFLIGHT_FORCE=1` to bypass the cache. Enable the optional
+hooks once with `git config core.hooksPath .githooks`; `pre-commit` keeps the
+formatting, compilation, version, and `dbg!` checks, and `pre-push` runs the
+preflight before the release-tag gate.
 
 ### Test layout
 
