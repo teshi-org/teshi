@@ -556,11 +556,21 @@ fn testpoint_excerpt_and_realized_scenario_rows_select_before_navigation() {
     terminal.resize(150, 30).unwrap();
     terminal.click_text("Test Points [2]", 1000).unwrap();
     terminal.expect_text("Inspector", true, 1000).unwrap();
+    let wide = terminal
+        .expect_screen("wide 3-pane Test Points layout", 2000, |screen| {
+            screen
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.chars().count() == 150)
+                && pane_columns(screen).len() >= 2
+        })
+        .unwrap();
+    let inspector_x = (right_column(&wide) + 5) as u16;
     for _ in 0..20 {
         if terminal.screen().unwrap().contains("REFERENCE_05") {
             break;
         }
-        terminal.scroll_at(120, 10, true, false).unwrap();
+        terminal.scroll_at(inspector_x, 10, true, false).unwrap();
         std::thread::sleep(Duration::from_millis(50));
     }
     terminal.expect_text("REFERENCE_05", true, 1000).unwrap();

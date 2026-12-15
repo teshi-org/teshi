@@ -309,6 +309,12 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
             .unwrap();
         terminal.click_text(label, 10000).unwrap();
         terminal.expect_text(body, true, 10000).unwrap();
+        if tab == "4" {
+            // Visiting Requirements enables the shared tree with linkage filtering;
+            // collapse it with Ctrl+G so Explore displays the unlinked sample fixture.
+            terminal.key("Ctrl+g").unwrap();
+            terminal.expect_text("Scenarios (30)", true, 10000).unwrap();
+        }
         prefix(&terminal, "l");
         prefix(&terminal, "h");
         capture(&terminal, &format!("tab-{tab}-normal"));

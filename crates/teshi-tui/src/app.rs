@@ -11827,8 +11827,9 @@ impl App {
         let Some(state) = self.lazy_features.as_mut() else {
             return changed;
         };
+        let was_loading = state.is_loading();
         let catalog_changed = state.poll_catalog();
-        changed |= catalog_changed;
+        changed |= catalog_changed || (was_loading && !state.is_loading());
         // A launch still shows the first Feature as eager loading did, but only
         // that file is read and parsed. Never replace edits or pending work.
         if !busy
@@ -14916,7 +14917,6 @@ impl App {
             self.toggle_ai_sidebar();
             return;
         }
-        let was_enabled = self.authoring_ui.shared_tree_enabled;
         if self.active_tab != MainTab::Requirements
             && !self.authoring_ui.shared_tree_enabled
             && !self.authoring_ui.tree_collapsed
@@ -14932,9 +14932,7 @@ impl App {
         if self.authoring_ui.tree_collapsed && self.authoring_ui.search_active {
             self.authoring_ui.confirm_search();
         }
-        if !was_enabled && self.authoring_ui.shared_tree_enabled {
-            self.follow_requirement_selection();
-        }
+        self.follow_requirement_selection();
     }
 
     fn toggle_ai_sidebar(&mut self) {
@@ -20758,6 +20756,7 @@ impl App {
         use crate::test_points_tab::TestPointsFocus;
         let active_filter = self.requirement_linkage
             && self.authoring_ui.shared_tree_enabled
+            && !self.authoring_ui.tree_collapsed
             && self.authoring_ui.current_document_meta().is_some();
         let had_filter = self.authoring_ui.requirement_filter.is_some();
         self.authoring_ui.requirement_filter = None;
@@ -39028,6 +39027,16 @@ mod tests {
             app.handle_requirement_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
         );
         assert!(!app.authoring_ui.shared_tree_focused);
+
+        // Collapsing the shared tree via Ctrl+G clears the requirement filter,
+        // and reopening it restores the filter.
+        assert!(app.authoring_ui.requirement_filter.is_some());
+        app.handle_action(Action::ToggleLeftPane).unwrap();
+        assert!(app.authoring_ui.tree_collapsed);
+        assert!(app.authoring_ui.requirement_filter.is_none());
+        app.handle_action(Action::ToggleLeftPane).unwrap();
+        assert!(!app.authoring_ui.tree_collapsed);
+        assert!(app.authoring_ui.requirement_filter.is_some());
     }
 
     #[test]
