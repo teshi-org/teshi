@@ -1578,6 +1578,7 @@ impl Action {
                 (KeyCode::BackTab, _) if context.active_tab == MainTab::Ai => {
                     Some(Self::AiFocusCyclePrev)
                 }
+                (KeyCode::Esc, _) if context.ai_status_waiting => Some(Self::AiInterruptRequest),
                 (KeyCode::Esc, _) => Some(Self::RequestQuit),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::AgentNew),
                 (KeyCode::Char('x'), KeyModifiers::NONE) => Some(Self::AgentClose),
@@ -1686,17 +1687,14 @@ impl Action {
                     Some(Self::ToggleScenarioDropdown)
                 }
                 (KeyCode::Esc, _)
-                    if context.active_tab == MainTab::Ai && context.ai_status_waiting =>
-                {
-                    Some(Self::AiInterruptRequest)
-                }
-                // An idle AI chat steps back to the left chat sidebar when it is
-                // visible; pressing Esc there (or when the sidebar is hidden) asks
-                // to quit Teshi.
-                (KeyCode::Esc, _)
                     if context.active_tab == MainTab::Ai && context.ai_sidebar_visible =>
                 {
                     Some(Self::FocusPrevColumn)
+                }
+                (KeyCode::Esc, _)
+                    if context.active_tab == MainTab::Ai && context.ai_status_waiting =>
+                {
+                    Some(Self::AiInterruptRequest)
                 }
                 (KeyCode::Esc, _) if context.active_tab == MainTab::Ai => Some(Self::RequestQuit),
                 (KeyCode::Esc, _) if context.active_tab == MainTab::MindMap => {
@@ -4996,13 +4994,30 @@ mod tests {
             Some(Action::AiInterruptRequest),
             "Esc must ask before cutting a running turn"
         );
-        // The focused-input rung still only blurs, so the documented
-        // blur-then-confirm order is unchanged.
-        let mut focused = chat_context(MainTab::Ai, MindMapFocus::Main, true);
-        focused.ai_status_waiting = true;
+        context.ai_sidebar_visible = true;
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        context.ai_input_focused = true;
         assert_eq!(
-            Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), focused),
+            Action::from_key_event(esc, context),
             Some(Action::AiBlurInput)
+        );
+
+        context.ai_input_focused = false;
+        assert_eq!(
+            Action::from_key_event(esc, context),
+            Some(Action::FocusPrevColumn)
+        );
+
+        context.ai_sidebar_focused = true;
+        assert_eq!(
+            Action::from_key_event(esc, context),
+            Some(Action::AiInterruptRequest)
+        );
+
+        context.ai_status_waiting = false;
+        assert_eq!(
+            Action::from_key_event(esc, context),
+            Some(Action::RequestQuit)
         );
     }
 

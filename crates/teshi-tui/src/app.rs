@@ -2677,6 +2677,13 @@ pub struct App {
     pub(crate) workspace_init_rx: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectSwitchOrigin {
+    ProjectPicker,
+    Workspace,
+    ChatDirectory,
+}
+
 struct PreparedProjectContext {
     lazy_features: Option<crate::lazy_features::LazyFeatures>,
     project: BddProject,
@@ -3269,7 +3276,7 @@ impl App {
     /// Start a safe project switch. Preparation is detached from the active
     /// fields; failures leave the current project and its edits untouched.
     pub fn request_project_switch(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        self.request_project_switch_with(path.as_ref(), false)
+        self.request_project_switch_with(path.as_ref(), ProjectSwitchOrigin::ProjectPicker)
     }
 
     /// Switch the TUI onto a workspace directory without the project Dirty/Busy
@@ -3277,12 +3284,16 @@ impl App {
     /// drafts are saved first when possible.
     fn request_workspace_switch(&mut self, path: impl AsRef<Path>) -> Result<()> {
         self.dir_picker.close();
-        self.request_project_switch_with(path.as_ref(), true)
+        self.request_project_switch_with(path.as_ref(), ProjectSwitchOrigin::Workspace)
     }
 
-    /// Resolve `path` and either commit immediately or, for `/project`, show
-    /// the Dirty/Busy cards. Workspace switches pass `skip_confirm`.
-    fn request_project_switch_with(&mut self, path: &Path, skip_confirm: bool) -> Result<()> {
+    /// Resolve the target and route project-owned edits and tasks through the
+    /// switch confirmation cards when required.
+    fn request_project_switch_with(
+        &mut self,
+        path: &Path,
+        origin: ProjectSwitchOrigin,
+    ) -> Result<()> {
         if !self.project_switch.is_active()
             && matches!(
                 self.project_switch.overlay,
@@ -3317,16 +3328,23 @@ impl App {
         let dirty = self.project_dirty_objects();
         let busy = self.project_tasks_busy();
         let decision = self.project_switch.begin(target.clone(), dirty, busy);
+        let select_chat_directory = origin == ProjectSwitchOrigin::ChatDirectory;
+        if let Some(request) = &mut self.project_switch.pending {
+            request.select_chat_directory = select_chat_directory;
+        }
         match decision {
+            crate::project_context::SwitchDecision::Noop if select_chat_directory => {
+                self.select_chat_directory(target.root());
+            }
             crate::project_context::SwitchDecision::Noop => {
                 self.status =
                     crate::i18n::t("status.already_on_that_project_active_work_was_preserved")
                         .to_string();
             }
-            crate::project_context::SwitchDecision::NeedsConfirmation if skip_confirm => {
-                self.finish_workspace_switch(target)?;
-            }
-            crate::project_context::SwitchDecision::Ready if skip_confirm => {
+            crate::project_context::SwitchDecision::NeedsConfirmation
+            | crate::project_context::SwitchDecision::Ready
+                if origin == ProjectSwitchOrigin::Workspace =>
+            {
                 self.finish_workspace_switch(target)?;
             }
             crate::project_context::SwitchDecision::NeedsConfirmation => {
@@ -3545,6 +3563,11 @@ impl App {
         self.linked_mindmap_edit_mode = false;
         self.linked_test_points_canvas_rect = None;
         self.agent_registry = prepared.agent_registry;
+        let select_chat_directory = self
+            .project_switch
+            .pending
+            .as_ref()
+            .is_some_and(|request| request.select_chat_directory);
         self.project_switch.mark_committing();
         self.project_switch.mark_committed(target.clone());
         self.session_panel_legacy = false;
@@ -3581,7 +3604,11 @@ impl App {
         }
         self.restore_generation_session_from_disk();
         self.restore_project_ui_flags();
-        self.select_first_agent_for_active_workspace();
+        if select_chat_directory {
+            self.select_chat_directory(target.root());
+        } else {
+            self.select_first_agent_for_active_workspace();
+        }
         self.save_sidebar_workspace(true);
         self.show_selection_warning();
         Ok(())
@@ -6598,6 +6625,10 @@ impl App {
         };
         self.restore_ai_draft(self.selected_agent, &joined);
         self.ai_input_focused = true;
+        self.ai_composer_button_focused = false;
+        self.ai_sidebar_focused = false;
+        self.ai_sidebar_cursor = None;
+        self.ai_sidebar_searching = false;
         self.status = crate::i18n::t("status.queued_message_restored_for_editing").to_string();
     }
 
@@ -26079,19 +26110,22 @@ impl App {
 
     fn apply_dir_selection(&mut self, chosen_dir: PathBuf) -> Result<()> {
         self.dir_picker.close();
+        self.request_project_switch_with(&chosen_dir, ProjectSwitchOrigin::ChatDirectory)
+    }
+
+    fn select_chat_directory(&mut self, chosen_dir: &Path) {
         let idx = self.selected_agent;
         let can_rebind_current = Self::can_rebind_agent_dir(&self.agents[idx]);
         if can_rebind_current {
             self.agents[idx].unassigned_dir = false;
-            self.bind_agent_member(idx, Some(chosen_dir.clone()));
+            self.bind_agent_member(idx, Some(chosen_dir.to_path_buf()));
             self.expand_sidebar_group_for_agent(idx);
             self.ai_sidebar_follow_selection = true;
         } else {
-            self.start_new_agent(Some(chosen_dir.clone()), false);
+            self.start_new_agent(Some(chosen_dir.to_path_buf()), false);
         }
         self.save_sidebar_workspace(false);
         self.workspace_context = None;
-        let _ = teshi_engine::add_recent_project(&chosen_dir);
         let status_key = if can_rebind_current {
             "status.dir_selected"
         } else {
@@ -26101,8 +26135,6 @@ impl App {
             crate::i18n::t(status_key),
             &[("path", &crate::i18n::arg(&chosen_dir.display()))],
         );
-        self.set_status_message(self.status.clone());
-        Ok(())
     }
 
     fn apply_unassigned_selection(&mut self) -> Result<()> {
@@ -28472,7 +28504,7 @@ mod tests {
     }
 
     #[test]
-    fn topbar_workspace_button_opens_overlay_across_tabs_and_badge_switches_member() {
+    fn topbar_workspace_button_opens_overlay_and_directory_picker_switches_project() {
         with_workspaces_dir(|registry| {
             let (mut app, project, _store) = slash_test_app();
             let sibling = tempdir().unwrap();
@@ -28566,11 +28598,11 @@ mod tests {
             assert_eq!(
                 app.agent().member_dir.as_deref(),
                 Some(workspace.members[1].path.as_path()),
-                "selecting a directory in the picker updates the agent directory without changing project.root_dir"
+                "the conversation follows the selected project directory"
             );
             assert!(teshi_engine::workspace::path_matches(
                 &app.project.root_dir,
-                project.path()
+                sibling.path()
             ));
 
             // Selecting an arbitrary local folder when the conversation already has
@@ -28589,7 +28621,6 @@ mod tests {
                     activity: None,
                     timestamp_ms: None,
                 });
-            let prev_project_root = app.project.root_dir.clone();
             app.execute_slash_command(&format!("dir {}", standalone.path().display()))
                 .unwrap();
             assert_eq!(app.agents.len(), 2);
@@ -28599,12 +28630,11 @@ mod tests {
                 app.agent_dir(1),
                 standalone.path()
             ));
-            assert_eq!(app.project.root_dir, prev_project_root);
-            render_test_app(&mut app, 160);
-            assert_eq!(
-                app.sidebar_workspace().map(|ws| ws.name),
-                Some("demo".to_string())
-            );
+            assert!(teshi_engine::workspace::path_matches(
+                &app.project.root_dir,
+                standalone.path()
+            ));
+            assert!(app.sidebar_workspace().is_none());
         });
     }
 
@@ -30335,8 +30365,11 @@ mod tests {
         app.agents[0].status = AiStatus::Waiting;
         app.agents[0].chat.queue.push_back("first queued".into());
         app.agents[0].chat.queue.push_back("second queued".into());
+        app.ai_sidebar_focused = true;
 
         app.handle_action(Action::AiInterruptRequest).unwrap();
+        assert!(app.ai_input_focused);
+        assert!(!app.ai_sidebar_focused);
         assert_eq!(app.agent().input.text(), "second queued");
         assert_eq!(
             app.agent()
@@ -31512,6 +31545,39 @@ mod tests {
         assert_eq!(app.current_project_stamp(), before);
         assert_eq!(app.project.root_dir, project_a.path());
         assert!(app.status.contains("does not exist"));
+    }
+
+    #[test]
+    fn chat_directory_switch_waits_for_unsaved_project_edits() {
+        let (mut app, project_a, project_b, _store) = project_switch_app();
+        app.buffer_dirty[0] = true;
+        app.buffer = EditorBuffer::from_string("Feature: unsaved A\n".to_string());
+        let original_agent = app.agent().id;
+
+        app.apply_dir_selection(project_b.path().to_path_buf())
+            .unwrap();
+        assert!(matches!(
+            app.project_switch.overlay,
+            crate::project_context::SwitchOverlay::Dirty { .. }
+        ));
+        assert_eq!(app.agent_dir(app.selected_agent), project_a.path());
+        app.project_switch_action(Action::OverlayCancel).unwrap();
+        assert_eq!(app.project.root_dir, project_a.path());
+        assert_eq!(app.agent().id, original_agent);
+        assert!(app.buffer_dirty[0]);
+
+        app.apply_dir_selection(project_b.path().to_path_buf())
+            .unwrap();
+        app.project_switch_action(Action::OverlayInsert('d'))
+            .unwrap();
+        assert_eq!(app.project.root_dir, project_b.path());
+        assert_eq!(app.agent_dir(app.selected_agent), project_b.path());
+        await_catalog(&mut app, 1);
+        load_catalog_file(&mut app, 0);
+        assert_eq!(
+            app.project.features[0].file_path,
+            project_b.path().join("b.feature")
+        );
     }
 
     #[test]
