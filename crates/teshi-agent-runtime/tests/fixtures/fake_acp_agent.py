@@ -631,6 +631,18 @@ for line in sys.stdin:
                 },
             })
             send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+        elif mode == "long_thought":
+            for update in [
+                {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Inspecting "}},
+                {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "the workspace files and configuration.\n"}},
+                {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "SECOND_THOUGHT_LINE: verifying daemon stream\n"}},
+                {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "THIRD_THOUGHT_LINE: full reasoning content"}},
+                {"sessionUpdate": "tool_call", "toolCallId": "read-1", "title": "Read project", "status": "in_progress", "kind": "read", "rawInput": {"path": "src/sample.rs"}, "locations": [{"path": "src/sample.rs"}]},
+                {"sessionUpdate": "tool_call_update", "toolCallId": "read-1", "status": "completed"},
+                {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Inspection finished"}},
+            ]:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "fake-session", "update": update}})
+            send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
         else:
             if mode == "activity":
                 for update in [

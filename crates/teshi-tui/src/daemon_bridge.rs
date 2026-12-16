@@ -2055,4 +2055,278 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn test_daemon_acp_image_prompt_sends_when_ready_and_renders_reply() {
+        crate::app::tests::with_acp_store_dir(|acp_dir| {
+            crate::session::with_temp_session_dir(|sessions| {
+                let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+                let agent = crate::acp_agents::InstalledAgent {
+                    id: "fixture-images".into(),
+                    name: "Fixture Images".into(),
+                    program: if cfg!(windows) { "python" } else { "python3" }.into(),
+                    args: vec![script.display().to_string(), "images".into()],
+                    env: std::collections::HashMap::new(),
+                    env_from: std::collections::HashMap::new(),
+                    ..Default::default()
+                };
+                teshi_acp::profile::upsert(acp_dir, agent).unwrap();
+
+                let project = tempfile::tempdir().unwrap();
+                let store = tempfile::tempdir().unwrap();
+                teshi_engine::initialize_requirement_store(store.path()).unwrap();
+                let daemon = LocalDaemonFixture::start(sessions);
+
+                let mut app = test_app_in_dir(project.path(), store.path());
+                let client = DaemonClient::connect(
+                    daemon.manifest.clone(),
+                    Some(project.path().to_path_buf()),
+                )
+                .unwrap();
+                app.attach_daemon_client(client, false);
+                assert!(app.is_daemon_mode());
+
+                app.daemon_switch_backend(0, AgentBackendKind::Acp, Some("fixture-images".into()));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !app
+                    .agent()
+                    .effective_acp_controls()
+                    .is_some_and(|c| c.ready && c.image_prompts)
+                    && Instant::now() < deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert!(
+                    app.agent()
+                        .effective_acp_controls()
+                        .is_some_and(|c| c.ready && c.image_prompts),
+                    "daemon ACP session must report ready image support"
+                );
+                assert_eq!(app.agent().status, AiStatus::Idle);
+
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([9, 9, 9, 255]))
+                    .save(app.project.root_dir.join("shot.png"))
+                    .unwrap();
+                app.active_tab = crate::app::MainTab::Ai;
+                app.agent_mut()
+                    .input
+                    .set_text("what is on @shot.png".to_string());
+
+                let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+
+                app.handle_action(crate::keymap::Action::AiSendMessage)
+                    .unwrap();
+
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let rendered_after_send = buffer_text(&terminal);
+                assert!(
+                    !rendered_after_send.contains("Connecting to the agent to check image support"),
+                    "ready daemon ACP session must not render the connecting-for-image-support error:\n{rendered_after_send}"
+                );
+                assert!(
+                    app.agent().input.is_empty(),
+                    "draft must be submitted and cleared, got status: {}",
+                    app.status
+                );
+
+                let reply_deadline = Instant::now() + Duration::from_secs(10);
+                while !(app.agent().status == AiStatus::Idle
+                    && app
+                        .agent()
+                        .messages()
+                        .iter()
+                        .any(|m| m.content.contains("image/png:")))
+                    && Instant::now() < reply_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let rendered_reply = buffer_text(&terminal);
+                assert!(
+                    rendered_reply.contains("image/png:"),
+                    "expected daemon ACP agent reply with image block summary on screen:\n{rendered_reply}"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_daemon_acp_thought_retains_full_streamed_content_when_unfolded_and_expanded() {
+        // KNOWN DEFECT (doc/known-defects.md): in daemon mode, `acp_backend` creates
+        // the `acp_reasoning` message on the first `agent_thought_chunk` and appends
+        // subsequent chunks in place. `manager.rs` emits `MessageAppended` only once
+        // (with the first chunk) and subsequent `ReasoningChunk`s emit `StreamDelta`
+        // without `MessageUpdated`, so `daemon_bridge` clears `mirrored_partial_reasoning`
+        // and leaves `acp_reasoning` truncated to the first few words even though the
+        // persisted session log keeps the full reasoning.
+        if std::env::var_os("TESHI_RUN_KNOWN_DEFECT_ACP_THOUGHT").is_none() {
+            eprintln!("skipping known defect: daemon ACP thought truncates after first chunk");
+            return;
+        }
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+
+        crate::app::tests::with_acp_store_dir(|acp_dir| {
+            crate::session::with_temp_session_dir(|sessions| {
+                let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+                let agent = crate::acp_agents::InstalledAgent {
+                    id: "fixture-long-thought".into(),
+                    name: "Fixture Long Thought".into(),
+                    program: if cfg!(windows) { "python" } else { "python3" }.into(),
+                    args: vec![script.display().to_string(), "long_thought".into()],
+                    env: std::collections::HashMap::new(),
+                    env_from: std::collections::HashMap::new(),
+                    ..Default::default()
+                };
+                teshi_acp::profile::upsert(acp_dir, agent).unwrap();
+
+                let project = tempfile::tempdir().unwrap();
+                let store = tempfile::tempdir().unwrap();
+                teshi_engine::initialize_requirement_store(store.path()).unwrap();
+                let daemon = LocalDaemonFixture::start(sessions);
+
+                let mut app = test_app_in_dir(project.path(), store.path());
+                let client = DaemonClient::connect(
+                    daemon.manifest.clone(),
+                    Some(project.path().to_path_buf()),
+                )
+                .unwrap();
+                app.attach_daemon_client(client, false);
+                assert!(app.is_daemon_mode());
+
+                app.daemon_switch_backend(
+                    0,
+                    AgentBackendKind::Acp,
+                    Some("fixture-long-thought".into()),
+                );
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !app
+                    .agent()
+                    .effective_acp_controls()
+                    .is_some_and(|c| c.ready)
+                    && Instant::now() < deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert!(
+                    app.agent()
+                        .effective_acp_controls()
+                        .is_some_and(|c| c.ready),
+                    "daemon ACP session must report ready"
+                );
+
+                app.active_tab = crate::app::MainTab::Ai;
+                app.agent_mut().input.set_text("check project".to_string());
+                app.handle_action(crate::keymap::Action::AiSendMessage)
+                    .unwrap();
+
+                let reply_deadline = Instant::now() + Duration::from_secs(10);
+                while !(app.agent().status == AiStatus::Idle
+                    && app
+                        .agent()
+                        .messages()
+                        .iter()
+                        .any(|m| m.content.contains("Inspection finished")))
+                    && Instant::now() < reply_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+
+                // Verify the daemon's persisted session log (`sessions/*.json`) recorded the full reasoning.
+                let persisted_logs: String = std::fs::read_dir(sessions)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+                    .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+                    .collect();
+                assert!(
+                    persisted_logs.contains("THIRD_THOUGHT_LINE: full reasoning content"),
+                    "daemon session log must contain full reasoning:\n{persisted_logs}"
+                );
+
+                let mut terminal = Terminal::new(TestBackend::new(120, 32)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let folded = buffer_text(&terminal);
+                assert!(
+                    folded.contains("Inspection finished") && !folded.contains("Inspecting"),
+                    "turn should start folded:\n{folded}"
+                );
+
+                // Unfold the completed turn by clicking its toggle row.
+                let turn_rect = app
+                    .clickable_regions
+                    .iter()
+                    .find_map(|region| match region {
+                        crate::app::ClickableRegion::ActionButton {
+                            rect,
+                            action: crate::keymap::Action::AiToggleTurn(_),
+                            ..
+                        } => Some(*rect),
+                        _ => None,
+                    })
+                    .expect("folded turn must register AiToggleTurn hitbox");
+                app.handle_mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    turn_rect.x + 2,
+                    turn_rect.y,
+                    KeyModifiers::NONE,
+                )
+                .unwrap();
+
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let unfolded_turn = buffer_text(&terminal);
+                assert!(
+                    unfolded_turn.contains("Inspecting"),
+                    "unfolded turn must show the thought row:\n{unfolded_turn}"
+                );
+
+                // Click the thought row to expand full reasoning content.
+                let thought_rect = app
+                    .clickable_regions
+                    .iter()
+                    .find_map(|region| match region {
+                        crate::app::ClickableRegion::ActionButton {
+                            rect,
+                            action: crate::keymap::Action::AiToggleThought(_),
+                            ..
+                        } => Some(*rect),
+                        _ => None,
+                    })
+                    .expect("thought row must register AiToggleThought hitbox");
+                app.handle_mouse_event(
+                    MouseEventKind::Down(MouseButton::Left),
+                    thought_rect.x + 2,
+                    thought_rect.y,
+                    KeyModifiers::NONE,
+                )
+                .unwrap();
+
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let expanded_thought = buffer_text(&terminal);
+                assert!(
+                    expanded_thought.contains("SECOND_THOUGHT_LINE")
+                        && expanded_thought.contains("THIRD_THOUGHT_LINE"),
+                    "expanded thought must display full streamed reasoning instead of only the first chunk:\n{expanded_thought}"
+                );
+            });
+        });
+    }
 }

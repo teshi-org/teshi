@@ -9627,13 +9627,13 @@ impl App {
         if mentions.is_empty() {
             return Ok(Vec::new());
         }
-        let backend = &self.agents[agent_idx].backend;
-        if backend.kind() != teshi_agent::backend::AgentBackendKind::Acp {
+        let thread = &self.agents[agent_idx];
+        if thread.backend_kind() != teshi_agent::backend::AgentBackendKind::Acp {
             return Err(
                 "Images need an ACP agent; switch agents with /agent or remove the images".into(),
             );
         }
-        let controls = backend.acp_controls().unwrap_or_default();
+        let controls = thread.effective_acp_controls().unwrap_or_default();
         // The capability arrives with the session; sending earlier would only
         // fail after the draft had left the input.
         if !controls.ready {
@@ -10808,6 +10808,24 @@ impl App {
             let images = match self.prepare_prompt_images(agent_idx, user_text) {
                 Ok(images) => images,
                 Err(reason) => {
+                    // Match standalone mode's `start_agent_backend` before
+                    // `prepare_prompt_images`: if the daemon ACP session has not
+                    // started connecting yet, trigger discovery so the "Connecting
+                    // to the agent..." guidance actually resolves.
+                    let thread = &self.agents[agent_idx];
+                    if thread.daemon_session_id.is_some()
+                        && thread.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
+                        && !thread.acp_controls_ui.discovery_started
+                        && thread
+                            .effective_acp_controls()
+                            .is_some_and(|c| !c.ready && !c.pending && c.error.is_none())
+                    {
+                        self.agents[agent_idx].acp_controls_ui.begin_connection();
+                        if !self.daemon_connect_acp(agent_idx) {
+                            self.agents[agent_idx].acp_controls_ui.discovery_error =
+                                Some("Agent daemon session is not ready".into());
+                        }
+                    }
                     self.status = reason;
                     self.set_status_message(self.status.clone());
                     if restore_draft {
@@ -27255,7 +27273,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::io::{Read, Write};
@@ -30092,7 +30110,7 @@ mod tests {
 
     /// Runs `f` with `TESHI_ACP_STORE_DIR` pointing at a temporary directory,
     /// restoring the previous value even if `f` panics.
-    fn with_acp_store_dir(f: impl FnOnce(&Path)) {
+    pub(crate) fn with_acp_store_dir(f: impl FnOnce(&Path)) {
         static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct Restore(Option<std::ffi::OsString>);
         impl Drop for Restore {
