@@ -2219,6 +2219,11 @@ struct PendingRemoteSessionDelete {
 }
 
 /// Application state shared by the terminal views and input handlers.
+pub(crate) enum AcpInstallEvent {
+    Progress(String),
+    Finished(std::result::Result<crate::acp_agents::InstalledAgent, String>),
+}
+
 pub struct App {
     // ── Multi-file project ──────────────────────────────────────────
     pub project: BddProject,
@@ -2637,14 +2642,18 @@ pub struct App {
     pub agent_registry: teshi_agent::registry::AgentRegistry,
     pub agent_profile_panel_active: bool,
     pub agent_profile_panel_selection: usize,
+    pub(crate) agent_panel_search_active: bool,
+    pub(crate) agent_panel_search_query: String,
     // ── Agent profile form state ────────────────────────
     pub agent_panel_mode: AgentPanelMode,
     pub installed_acp_agents: Vec<crate::acp_agents::InstalledAgent>,
     pub acp_registry_agents: Vec<teshi_acp::registry::RegistryAgent>,
     pub(crate) acp_registry_rx:
         Option<Receiver<std::result::Result<Vec<teshi_acp::registry::RegistryAgent>, String>>>,
-    acp_install_rx:
-        Option<Receiver<std::result::Result<crate::acp_agents::InstalledAgent, String>>>,
+    acp_install_rx: Option<Receiver<AcpInstallEvent>>,
+    pub(crate) acp_installing_id: Option<String>,
+    pub(crate) acp_install_progress: Option<String>,
+    acp_auto_update_rx: Option<Receiver<Vec<crate::acp_agents::UpdateOutcome>>>,
     // ── Generation pipeline state ───────────────────────
     pub generation_stage: teshi_agent::pipeline::GenerationStage,
     pub pipeline_requirement: Option<teshi_agent::pipeline::Requirement>,
@@ -5476,6 +5485,8 @@ impl App {
             agent_registry: teshi_agent::registry::AgentRegistry::load(Some(dir)),
             agent_profile_panel_active: false,
             agent_profile_panel_selection: 0,
+            agent_panel_search_active: false,
+            agent_panel_search_query: String::new(),
             agent_panel_mode: AgentPanelMode::List,
             installed_acp_agents: if cfg!(test) {
                 Vec::new()
@@ -5488,6 +5499,9 @@ impl App {
             acp_registry_agents: Vec::new(),
             acp_registry_rx: None,
             acp_install_rx: None,
+            acp_installing_id: None,
+            acp_install_progress: None,
+            acp_auto_update_rx: Self::spawn_acp_auto_update(),
             generation_stage: teshi_agent::pipeline::GenerationStage::Idle,
             pipeline_requirement: None,
             pipeline_plan: None,
@@ -5790,6 +5804,8 @@ impl App {
             },
             agent_profile_panel_active: false,
             agent_profile_panel_selection: 0,
+            agent_panel_search_active: false,
+            agent_panel_search_query: String::new(),
             agent_panel_mode: AgentPanelMode::List,
             installed_acp_agents: if cfg!(test) {
                 Vec::new()
@@ -5802,6 +5818,9 @@ impl App {
             acp_registry_agents: Vec::new(),
             acp_registry_rx: None,
             acp_install_rx: None,
+            acp_installing_id: None,
+            acp_install_progress: None,
+            acp_auto_update_rx: Self::spawn_acp_auto_update(),
             generation_stage: teshi_agent::pipeline::GenerationStage::Idle,
             pipeline_requirement: None,
             pipeline_plan: None,
@@ -6086,11 +6105,16 @@ impl App {
             agent_registry: teshi_agent::registry::AgentRegistry::load(None),
             agent_profile_panel_active: false,
             agent_profile_panel_selection: 0,
+            agent_panel_search_active: false,
+            agent_panel_search_query: String::new(),
             agent_panel_mode: AgentPanelMode::List,
             installed_acp_agents: Vec::new(),
             acp_registry_agents: Vec::new(),
             acp_registry_rx: None,
             acp_install_rx: None,
+            acp_installing_id: None,
+            acp_install_progress: None,
+            acp_auto_update_rx: None,
             generation_stage: teshi_agent::pipeline::GenerationStage::Idle,
             pipeline_requirement: None,
             pipeline_plan: None,
@@ -6824,7 +6848,19 @@ impl App {
                     crate::acp_agents::load(&root)?
                         .into_iter()
                         .find(|item| &item.id == id)
-                        .map(|item| item.command(cwd))
+                        .map(|item| {
+                            let resolved =
+                                teshi_acp::RuntimeResolver::default().resolve(&item, cwd)?;
+                            if let Some(reason) = &resolved.fallback_reason {
+                                tracing::warn!(
+                                    agent_id = %item.id,
+                                    runtime = %resolved.source,
+                                    %reason,
+                                    "ACP system runtime unavailable; using managed runtime"
+                                );
+                            }
+                            Ok::<_, anyhow::Error>(resolved.command)
+                        })
                         .transpose()?
                         .ok_or_else(|| anyhow::anyhow!("ACP Agent {id} is not installed"))
                 })
@@ -19655,6 +19691,10 @@ impl App {
             | Action::AgentPanelAdd
             | Action::AgentPanelEdit
             | Action::AgentPanelDelete
+            | Action::AgentPanelSearchStart
+            | Action::AgentPanelSearchChar(_)
+            | Action::AgentPanelSearchBackspace
+            | Action::AgentPanelSearchClear
             | Action::AgentPanelFormNext
             | Action::AgentPanelFormPrev
             | Action::AgentPanelFormTabPrev
@@ -25578,6 +25618,8 @@ impl App {
         };
         self.agent_panel_mode = mode;
         self.agent_profile_panel_selection = 0;
+        self.agent_panel_search_active = false;
+        self.agent_panel_search_query.clear();
         self.agent_profile_panel_active = true;
         self.status = match mode {
             AgentPanelMode::SelectBackend => {
@@ -25617,37 +25659,116 @@ impl App {
         });
     }
 
+    fn spawn_acp_auto_update() -> Option<Receiver<Vec<crate::acp_agents::UpdateOutcome>>> {
+        if cfg!(test) {
+            return None;
+        }
+        let root = crate::acp_agents::store_dir().ok()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            match crate::acp_agents::auto_update_if_stale(
+                &root,
+                std::time::Duration::from_secs(6 * 3600),
+            ) {
+                Ok(outcomes) => {
+                    let _ = tx.send(outcomes);
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "ACP background auto-update check failed");
+                }
+            }
+        });
+        Some(rx)
+    }
+
     pub fn poll_acp_registry(&mut self) -> bool {
         let mut changed = false;
-        if let Some(rx) = &self.acp_install_rx {
+        if let Some(rx) = &self.acp_auto_update_rx {
             match rx.try_recv() {
-                Ok(Ok(installed)) => {
-                    changed = true;
-                    self.acp_install_rx = None;
-                    self.status = crate::i18n::fill(
-                        crate::i18n::t("status.installed_use_agent_to_select_it"),
-                        &[("arg0", &crate::i18n::arg(&installed.name))],
-                    );
-                    if let Ok(root) = crate::acp_agents::store_dir()
-                        && let Ok(agents) = crate::acp_agents::load(&root)
-                    {
-                        self.installed_acp_agents = agents;
+                Ok(outcomes) => {
+                    self.acp_auto_update_rx = None;
+                    let updated: Vec<String> = outcomes
+                        .into_iter()
+                        .filter(|o| o.status == crate::acp_agents::UpdateStatus::Updated)
+                        .map(|o| {
+                            format!(
+                                "{} ({})",
+                                o.id,
+                                o.current_version.as_deref().unwrap_or("latest")
+                            )
+                        })
+                        .collect();
+                    if !updated.is_empty() {
+                        changed = true;
+                        if let Ok(root) = crate::acp_agents::store_dir()
+                            && let Ok(agents) = crate::acp_agents::load(&root)
+                        {
+                            self.installed_acp_agents = agents;
+                        }
+                        let summary = updated.join(", ");
+                        tracing::info!(updated = %summary, "ACP agents auto-updated in background");
+                        self.status = format!(
+                            "ACP updated in background: {summary} (takes effect on new sessions)"
+                        );
                     }
                 }
-                Ok(Err(error)) => {
-                    changed = true;
-                    self.acp_install_rx = None;
-                    self.status = crate::i18n::fill(
-                        crate::i18n::t("status.acp_install_failed"),
-                        &[("error", &crate::i18n::arg(&error))],
-                    );
-                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    changed = true;
-                    self.acp_install_rx = None;
-                    self.status = crate::i18n::t("status.acp_install_failed_worker_stopped").into();
+                    self.acp_auto_update_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let install_rx = self.acp_install_rx.take();
+        if let Some(rx) = install_rx {
+            let mut keep_rx = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(AcpInstallEvent::Progress(progress)) => {
+                        changed = true;
+                        self.status = progress.clone();
+                        self.acp_install_progress = Some(progress);
+                    }
+                    Ok(AcpInstallEvent::Finished(Ok(installed))) => {
+                        changed = true;
+                        keep_rx = false;
+                        self.acp_installing_id = None;
+                        self.acp_install_progress = None;
+                        self.status = crate::i18n::fill(
+                            crate::i18n::t("status.installed_use_agent_to_select_it"),
+                            &[("arg0", &crate::i18n::arg(&installed.name))],
+                        );
+                        if let Ok(root) = crate::acp_agents::store_dir()
+                            && let Ok(agents) = crate::acp_agents::load(&root)
+                        {
+                            self.installed_acp_agents = agents;
+                        }
+                        break;
+                    }
+                    Ok(AcpInstallEvent::Finished(Err(error))) => {
+                        changed = true;
+                        keep_rx = false;
+                        self.acp_installing_id = None;
+                        self.acp_install_progress = None;
+                        self.status = crate::i18n::fill(
+                            crate::i18n::t("status.acp_install_failed"),
+                            &[("error", &crate::i18n::arg(&error))],
+                        );
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        changed = true;
+                        keep_rx = false;
+                        self.acp_installing_id = None;
+                        self.acp_install_progress = None;
+                        self.status =
+                            crate::i18n::t("status.acp_install_failed_worker_stopped").into();
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if keep_rx {
+                self.acp_install_rx = Some(rx);
             }
         }
         let Some(rx) = &self.acp_registry_rx else {
@@ -25757,14 +25878,65 @@ impl App {
         }
     }
 
+    pub(crate) fn filtered_registry_agents(&self) -> Vec<&teshi_acp::registry::RegistryAgent> {
+        let query = self.agent_panel_search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return self.acp_registry_agents.iter().collect();
+        }
+        self.acp_registry_agents
+            .iter()
+            .filter(|agent| {
+                agent.id.to_ascii_lowercase().contains(&query)
+                    || agent
+                        .name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+                    || agent
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub(crate) fn filtered_installed_acp_agents(&self) -> Vec<&crate::acp_agents::InstalledAgent> {
+        let query = self.agent_panel_search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return self.installed_acp_agents.iter().collect();
+        }
+        self.installed_acp_agents
+            .iter()
+            .filter(|agent| {
+                agent.id.to_ascii_lowercase().contains(&query)
+                    || agent.name.to_ascii_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
     fn handle_acp_panel_action(&mut self, action: Action) -> Result<()> {
         let count = match self.agent_panel_mode {
-            AgentPanelMode::SelectBackend => self.installed_acp_agents.len() + 1,
-            AgentPanelMode::InstalledAcp => self.installed_acp_agents.len(),
-            AgentPanelMode::Registry => self.acp_registry_agents.len(),
+            AgentPanelMode::SelectBackend => self.filtered_installed_acp_agents().len() + 1,
+            AgentPanelMode::InstalledAcp => self.filtered_installed_acp_agents().len(),
+            AgentPanelMode::Registry => self.filtered_registry_agents().len(),
             AgentPanelMode::List => 0,
         };
         match action {
+            Action::AgentPanelSearchStart => {
+                self.agent_panel_search_active = true;
+            }
+            Action::AgentPanelSearchChar(ch) => {
+                self.agent_panel_search_query.push(ch);
+                self.agent_profile_panel_selection = 0;
+            }
+            Action::AgentPanelSearchBackspace => {
+                self.agent_panel_search_query.pop();
+                self.agent_profile_panel_selection = 0;
+            }
+            Action::AgentPanelSearchClear => {
+                self.agent_panel_search_active = false;
+                self.agent_panel_search_query.clear();
+                self.agent_profile_panel_selection = 0;
+            }
             Action::AgentPanelUp => {
                 self.agent_profile_panel_selection =
                     self.agent_profile_panel_selection.saturating_sub(1)
@@ -25779,8 +25951,9 @@ impl App {
                     let item = if self.agent_profile_panel_selection == 0 {
                         None
                     } else {
-                        self.installed_acp_agents
+                        self.filtered_installed_acp_agents()
                             .get(self.agent_profile_panel_selection - 1)
+                            .copied()
                             .cloned()
                     };
                     self.select_backend(item);
@@ -25788,24 +25961,36 @@ impl App {
                 AgentPanelMode::InstalledAcp => {
                     // Rows start at the first installed agent (no Native row).
                     if let Some(agent) = self
-                        .installed_acp_agents
+                        .filtered_installed_acp_agents()
                         .get(self.agent_profile_panel_selection)
+                        .copied()
                         .cloned()
                     {
                         self.select_backend(Some(agent));
                     }
                 }
-                AgentPanelMode::Registry if self.acp_install_rx.is_none() => {
+                AgentPanelMode::Registry => {
+                    if let Some(in_progress) = &self.acp_installing_id {
+                        self.status = format!("Installing/updating {in_progress}, please wait...");
+                        return Ok(());
+                    }
                     if let Some(agent) = self
-                        .acp_registry_agents
+                        .filtered_registry_agents()
                         .get(self.agent_profile_panel_selection)
+                        .copied()
                         .cloned()
                     {
-                        if self
+                        let installed = self
                             .installed_acp_agents
                             .iter()
-                            .any(|item| item.id == agent.id)
-                        {
+                            .find(|item| item.id == agent.id);
+                        let has_update = installed.is_some_and(|inst| {
+                            agent
+                                .version
+                                .as_deref()
+                                .is_some_and(|v| inst.managed_version.as_deref() != Some(v))
+                        });
+                        if installed.is_some() && !has_update {
                             self.status = crate::i18n::fill(
                                 crate::i18n::t(
                                     "status.is_already_installed_use_agent_to_select_it",
@@ -25820,17 +26005,31 @@ impl App {
                         let root = crate::acp_agents::store_dir()?;
                         let (tx, rx) = std::sync::mpsc::channel();
                         self.acp_install_rx = Some(rx);
-                        self.status = crate::i18n::fill(
-                            crate::i18n::t("status.installing"),
-                            &[(
-                                "arg0",
-                                &crate::i18n::arg(&agent.name.as_deref().unwrap_or(&agent.id)),
-                            )],
-                        );
+                        self.acp_installing_id = Some(agent.id.clone());
+                        let display_name = agent.name.as_deref().unwrap_or(&agent.id);
+                        let initial_progress = if has_update {
+                            format!(
+                                "Updating {display_name} to v{}...",
+                                agent.version.as_deref().unwrap_or("latest")
+                            )
+                        } else {
+                            crate::i18n::fill(
+                                crate::i18n::t("status.installing"),
+                                &[("arg0", &crate::i18n::arg(display_name))],
+                            )
+                        };
+                        self.acp_install_progress = Some(initial_progress.clone());
+                        self.status = initial_progress;
                         std::thread::spawn(move || {
-                            let result = crate::acp_agents::install(&root, &agent)
-                                .map_err(|error| error.to_string());
-                            let _ = tx.send(result);
+                            let result = crate::acp_agents::install_with_progress(
+                                &root,
+                                &agent,
+                                |progress| {
+                                    let _ = tx.send(AcpInstallEvent::Progress(progress.to_owned()));
+                                },
+                            )
+                            .map_err(|error| error.to_string());
+                            let _ = tx.send(AcpInstallEvent::Finished(result));
                         });
                     }
                 }
@@ -25840,7 +26039,9 @@ impl App {
                 self.open_acp_registry()
             }
             Action::AgentPanelClose | Action::ClearInputState => {
-                self.agent_profile_panel_active = false
+                self.agent_profile_panel_active = false;
+                self.agent_panel_search_active = false;
+                self.agent_panel_search_query.clear();
             }
             _ => {}
         }
@@ -33239,6 +33440,7 @@ mod tests {
                 args: vec!["acp".into()],
                 env: HashMap::new(),
                 env_from: HashMap::new(),
+                ..Default::default()
             };
             teshi_acp::profile::upsert(dir, agent).unwrap();
 
@@ -33386,6 +33588,7 @@ mod tests {
             args: vec![],
             env: Default::default(),
             env_from: Default::default(),
+            ..Default::default()
         }];
         teshi_acp::profile::upsert(preferences.path(), app.installed_acp_agents[0].clone())
             .unwrap();
@@ -33485,6 +33688,7 @@ mod tests {
                     args: vec![],
                     env: Default::default(),
                     env_from: Default::default(),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -33688,6 +33892,7 @@ mod tests {
             args: vec![],
             env: Default::default(),
             env_from: Default::default(),
+            ..Default::default()
         }];
         let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal
@@ -33705,6 +33910,88 @@ mod tests {
     }
 
     #[test]
+    fn registry_panel_shows_version_update_badge_and_installing_progress() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agent_panel_mode = AgentPanelMode::Registry;
+        app.agent_profile_panel_active = true;
+        app.acp_registry_agents = teshi_acp::registry::Registry::parse(
+            r#"{"agents":[{"id":"fixture","name":"Fixture Agent","version":"2.0.0","description":"Reads test files","distribution":{"npx":{"package":"fixture"}}}]}"#
+        ).unwrap().agents;
+        app.installed_acp_agents = vec![crate::acp_agents::InstalledAgent {
+            id: "fixture".into(),
+            name: "Fixture Agent".into(),
+            program: "fixture".into(),
+            args: vec![],
+            env: Default::default(),
+            env_from: Default::default(),
+            managed_version: Some("1.0.0".into()),
+            ..Default::default()
+        }];
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let display: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(display.contains("v1.0.0 -> v2.0.0"));
+        assert!(display.contains("[update available"));
+
+        app.acp_installing_id = Some("fixture".into());
+        app.acp_install_progress = Some("Downloading 42% (12.0/28.5 MB)".into());
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let updating_display: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(updating_display.contains("Downloading 42% (12.0/28.5 MB)"));
+    }
+
+    #[test]
+    fn registry_panel_quick_search_filters_agents() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agent_panel_mode = AgentPanelMode::Registry;
+        app.agent_profile_panel_active = true;
+        app.acp_registry_agents = teshi_acp::registry::Registry::parse(
+            r#"{"agents":[{"id":"alpha","name":"Alpha Agent","distribution":{"npx":{"package":"a"}}},{"id":"codex-acp","name":"Codex","distribution":{"npx":{"package":"b"}}}]}"#
+        ).unwrap().agents;
+
+        app.handle_action(Action::AgentPanelSearchStart).unwrap();
+        for ch in "cod".chars() {
+            app.handle_action(Action::AgentPanelSearchChar(ch)).unwrap();
+        }
+        assert_eq!(app.filtered_registry_agents().len(), 1);
+        assert_eq!(app.filtered_registry_agents()[0].id, "codex-acp");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let display: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(display.contains("Search: cod_"));
+        assert!(display.contains("Codex (codex-acp)"));
+        assert!(!display.contains("Alpha Agent"));
+
+        app.handle_action(Action::AgentPanelSearchClear).unwrap();
+        assert_eq!(app.filtered_registry_agents().len(), 2);
+    }
+
+    #[test]
     fn installed_acp_panel_enter_selects_agent_backend() {
         let (mut app, _project, _store) = slash_test_app();
         let installed = |id: &str| crate::acp_agents::InstalledAgent {
@@ -33714,6 +34001,7 @@ mod tests {
             args: vec![],
             env: Default::default(),
             env_from: Default::default(),
+            ..Default::default()
         };
         app.installed_acp_agents = vec![installed("first"), installed("second")];
         app.agent_panel_mode = AgentPanelMode::InstalledAcp;
@@ -39589,11 +39877,16 @@ mod tests {
             agent_registry: teshi_agent::registry::AgentRegistry::load(None),
             agent_profile_panel_active: false,
             agent_profile_panel_selection: 0,
+            agent_panel_search_active: false,
+            agent_panel_search_query: String::new(),
             agent_panel_mode: AgentPanelMode::List,
             installed_acp_agents: Vec::new(),
             acp_registry_agents: Vec::new(),
             acp_registry_rx: None,
             acp_install_rx: None,
+            acp_installing_id: None,
+            acp_install_progress: None,
+            acp_auto_update_rx: None,
             generation_stage: teshi_agent::pipeline::GenerationStage::Idle,
             pipeline_requirement: None,
             pipeline_plan: None,
@@ -39886,11 +40179,16 @@ Feature: B
             agent_registry: teshi_agent::registry::AgentRegistry::load(None),
             agent_profile_panel_active: false,
             agent_profile_panel_selection: 0,
+            agent_panel_search_active: false,
+            agent_panel_search_query: String::new(),
             agent_panel_mode: AgentPanelMode::List,
             installed_acp_agents: Vec::new(),
             acp_registry_agents: Vec::new(),
             acp_registry_rx: None,
             acp_install_rx: None,
+            acp_installing_id: None,
+            acp_install_progress: None,
+            acp_auto_update_rx: None,
             generation_stage: teshi_agent::pipeline::GenerationStage::Idle,
             pipeline_requirement: None,
             pipeline_plan: None,
@@ -42739,6 +43037,7 @@ Feature: B
                 ],
                 env: std::collections::HashMap::new(),
                 env_from: std::collections::HashMap::new(),
+                ..Default::default()
             };
             teshi_acp::profile::upsert(store.path(), profile).unwrap();
             crate::agent_selection::save(
@@ -42835,6 +43134,7 @@ Feature: B
                 args: vec![],
                 env: std::collections::HashMap::new(),
                 env_from: std::collections::HashMap::new(),
+                ..Default::default()
             };
             teshi_acp::profile::upsert(store.path(), profile.clone()).unwrap();
             for directory in [project_b.path(), project_c.path()] {

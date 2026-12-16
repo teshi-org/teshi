@@ -311,6 +311,46 @@ pub enum AcpCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Set the runtime mode (auto, system, managed) for an ACP agent
+    Runtime {
+        /// ACP Agent ID
+        id: String,
+        /// Runtime mode: auto, system, or managed
+        mode: String,
+        /// Print the updated definition as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update one or all managed ACP agents from the ACP Registry
+    Update {
+        /// ACP Agent ID (omit when using --all)
+        id: Option<String>,
+        /// Update all installed Registry ACP agents
+        #[arg(long)]
+        all: bool,
+        /// Print update results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back a managed ACP agent to its previously installed version
+    Rollback {
+        /// ACP Agent ID
+        id: String,
+        /// Print the rolled-back definition as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diagnose ACP runtime discovery, protocol, auth, and compatibility
+    Doctor {
+        /// ACP Agent ID (omit to check all configured agents)
+        id: Option<String>,
+        /// Run deep checks (creates a session and runs a prompt; may consume model quota)
+        #[arg(long)]
+        deep: bool,
+        /// Print diagnostic report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the resolved user-level ACP configuration path
     ConfigPath,
 }

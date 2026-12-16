@@ -14,7 +14,45 @@ use crate::{AcpAgentCommand, resolve_executable};
 
 const ACP_STORE_DIR_ENV: &str = "TESHI_ACP_STORE_DIR";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeMode {
+    #[default]
+    Auto,
+    System,
+    Managed,
+}
+
+impl std::fmt::Display for RuntimeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::System => f.write_str("system"),
+            Self::Managed => f.write_str("managed"),
+        }
+    }
+}
+
+impl std::str::FromStr for RuntimeMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "system" => Ok(Self::System),
+            "managed" => Ok(Self::Managed),
+            other => {
+                bail!("invalid ACP runtime mode '{other}' (expected auto, system, or managed)")
+            }
+        }
+    }
+}
+
+const fn default_legacy_runtime_mode() -> RuntimeMode {
+    RuntimeMode::Managed
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct AcpAgentProfile {
     pub id: String,
     pub name: String,
@@ -25,10 +63,26 @@ pub struct AcpAgentProfile {
     pub env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env_from: HashMap<String, String>,
+    /// Runtime selection policy. Legacy records without this field migrate as
+    /// `Managed` so upgrades preserve existing launch behavior.
+    #[serde(default = "default_legacy_runtime_mode")]
+    pub runtime_mode: RuntimeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_program: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_program: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_args: Vec<String>,
 }
 
 impl AcpAgentProfile {
-    pub fn command(&self, cwd: PathBuf) -> Result<AcpAgentCommand> {
+    pub fn resolve_env(&self) -> Result<HashMap<String, String>> {
         let mut env = self.env.clone();
         for (child_name, source_name) in &self.env_from {
             let value = std::env::var(source_name).with_context(|| {
@@ -39,6 +93,11 @@ impl AcpAgentProfile {
             })?;
             env.insert(child_name.clone(), value);
         }
+        Ok(env)
+    }
+
+    pub fn command(&self, cwd: PathBuf) -> Result<AcpAgentCommand> {
+        let env = self.resolve_env()?;
         Ok(AcpAgentCommand {
             program: self.program.clone(),
             args: self.args.clone(),
@@ -63,6 +122,25 @@ pub fn store_dir() -> Result<PathBuf> {
 
 pub fn config_path(root: &Path) -> PathBuf {
     root.join("installed.json")
+}
+
+pub fn with_package_lock<T>(root: &Path, id: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    validate_id(id)?;
+    let packages_dir = root.join("packages");
+    fs::create_dir_all(&packages_dir)?;
+    let lock_path = packages_dir.join(format!("{id}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open package lock {}", lock_path.display()))?;
+    let mut lock = RwLock::new(file);
+    let _guard = lock
+        .write()
+        .with_context(|| format!("lock package {}", lock_path.display()))?;
+    f()
 }
 
 pub fn load(root: &Path) -> Result<Vec<AcpAgentProfile>> {
@@ -223,11 +301,17 @@ mod tests {
             args: vec!["acp".into()],
             env: HashMap::new(),
             env_from: HashMap::new(),
+            runtime_mode: RuntimeMode::Auto,
+            managed_version: None,
+            previous_version: None,
+            system_program: None,
+            system_args: Vec::new(),
+            ..Default::default()
         }
     }
 
     #[test]
-    fn loads_legacy_records_without_env_from() {
+    fn loads_legacy_records_without_env_from_and_migrates_runtime_mode_to_managed() {
         let root = tempfile::tempdir().unwrap();
         fs::write(
             config_path(root.path()),
@@ -237,6 +321,19 @@ mod tests {
         let loaded = load(root.path()).unwrap();
         assert!(loaded[0].env_from.is_empty());
         assert_eq!(loaded[0].env["MODE"], "test");
+        assert_eq!(loaded[0].runtime_mode, RuntimeMode::Managed);
+    }
+
+    #[test]
+    fn explicit_runtime_mode_round_trips() {
+        let root = tempfile::tempdir().unwrap();
+        let mut item = profile("antigravity-acp");
+        item.runtime_mode = RuntimeMode::System;
+        item.managed_version = Some("1.5.2".into());
+        upsert(root.path(), item).unwrap();
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded[0].runtime_mode, RuntimeMode::System);
+        assert_eq!(loaded[0].managed_version.as_deref(), Some("1.5.2"));
     }
 
     #[test]

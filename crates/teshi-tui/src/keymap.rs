@@ -49,6 +49,8 @@ pub struct KeyContext {
     pub approval_panel_active: bool,
     /// Whether the agent profile selection panel is open.
     pub agent_profile_panel_active: bool,
+    /// Whether the agent/registry panel quick-search input is focused.
+    pub agent_panel_search_active: bool,
     /// Active pane when the Requirements tab is selected.
     pub requirements_focus: RequirementsFocus,
     /// Independent Markdown editor mode.
@@ -721,6 +723,14 @@ pub enum Action {
     AgentPanelEdit,
     /// Delete the currently selected agent profile.
     AgentPanelDelete,
+    /// Focus quick search in the ACP/Registry panel.
+    AgentPanelSearchStart,
+    /// Append a character to the ACP/Registry panel search query.
+    AgentPanelSearchChar(char),
+    /// Remove the last character from the ACP/Registry panel search query.
+    AgentPanelSearchBackspace,
+    /// Clear and exit quick search in the ACP/Registry panel.
+    AgentPanelSearchClear,
     /// Focus the next form field (Tab).
     AgentPanelFormNext,
     /// Focus the previous form field (Shift+Tab).
@@ -1172,7 +1182,21 @@ impl Action {
 
         // Agent profile selection panel (list mode; form keys handled above).
         if context.agent_profile_panel_active {
+            if context.agent_panel_search_active {
+                return match (event.code, event.modifiers) {
+                    (KeyCode::Up, _) => Some(Self::AgentPanelUp),
+                    (KeyCode::Down, _) => Some(Self::AgentPanelDown),
+                    (KeyCode::Enter, _) => Some(Self::AgentPanelSelect),
+                    (KeyCode::Esc, _) => Some(Self::AgentPanelSearchClear),
+                    (KeyCode::Backspace, _) => Some(Self::AgentPanelSearchBackspace),
+                    (KeyCode::Char(c), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                        Some(Self::AgentPanelSearchChar(c))
+                    }
+                    _ => None,
+                };
+            }
             return match (event.code, event.modifiers) {
+                (KeyCode::Char('/'), KeyModifiers::NONE) => Some(Self::AgentPanelSearchStart),
                 (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
                     Some(Self::AgentPanelUp)
                 }
@@ -3036,6 +3060,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3359,6 +3384,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3413,6 +3439,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3467,6 +3494,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3565,6 +3593,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3629,6 +3658,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3693,6 +3723,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3782,6 +3813,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3836,6 +3868,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3890,6 +3923,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -3968,6 +4002,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -4042,6 +4077,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,
@@ -4336,6 +4372,7 @@ mod tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,

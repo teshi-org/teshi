@@ -3561,6 +3561,7 @@ mod pipeline_gate_tests {
             scenario_dropdown_open: false,
             approval_panel_active: false,
             agent_profile_panel_active: false,
+            agent_panel_search_active: false,
             requirements_focus: RequirementsFocus::Tree,
             requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Browse,
             requirements_linked_mode: crate::authoring_tab::LinkedMindMapMode::Readonly,

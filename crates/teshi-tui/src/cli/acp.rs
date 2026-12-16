@@ -26,9 +26,10 @@ fn handle_acp_command_at(action: &AcpCommand, root: &Path, writer: &mut dyn Writ
                 for item in profiles {
                     writeln!(
                         writer,
-                        "{}\t{}\t{}",
+                        "{}\t{}\t{}\t{}",
                         item.id,
                         item.name,
+                        item.runtime_mode,
                         item.program.display()
                     )?;
                 }
@@ -41,6 +42,10 @@ fn handle_acp_command_at(action: &AcpCommand, root: &Path, writer: &mut dyn Writ
             } else {
                 writeln!(writer, "ID: {}", item.id)?;
                 writeln!(writer, "Name: {}", item.name)?;
+                writeln!(writer, "Runtime Mode: {}", item.runtime_mode)?;
+                if let Some(version) = &item.managed_version {
+                    writeln!(writer, "Managed Version: {version}")?;
+                }
                 writeln!(writer, "Program: {}", item.program.display())?;
                 writeln!(writer, "Arguments: {}", serde_json::to_string(&item.args)?)?;
                 if !item.env_from.is_empty() {
@@ -68,6 +73,8 @@ fn handle_acp_command_at(action: &AcpCommand, root: &Path, writer: &mut dyn Writ
                 args: args.clone(),
                 env: HashMap::new(),
                 env_from: parse_env_references(env_from)?,
+                runtime_mode: profile::RuntimeMode::Managed,
+                ..Default::default()
             };
             let item = profile::upsert(root, item)?;
             if *json {
@@ -82,6 +89,97 @@ fn handle_acp_command_at(action: &AcpCommand, root: &Path, writer: &mut dyn Writ
                 writeln!(writer, "{}", serde_json::to_string_pretty(&item)?)?;
             } else {
                 writeln!(writer, "Removed ACP Agent {} ({}).", item.name, item.id)?;
+            }
+        }
+        AcpCommand::Runtime { id, mode, json } => {
+            let parsed_mode: profile::RuntimeMode = mode.parse()?;
+            let mut item = find(root, id)?;
+            item.runtime_mode = parsed_mode;
+            let item = profile::upsert(root, item)?;
+            if *json {
+                writeln!(writer, "{}", serde_json::to_string_pretty(&item)?)?;
+            } else {
+                writeln!(
+                    writer,
+                    "Set ACP Agent {} ({}) runtime mode to {}.",
+                    item.name, item.id, item.runtime_mode
+                )?;
+            }
+        }
+        AcpCommand::Update { id, all, json } => {
+            let target = match (id.as_deref(), *all) {
+                (Some(id), false) => Some(id),
+                (None, true) => None,
+                (Some(_), true) => bail!("specify either an agent ID or --all, not both"),
+                (None, false) => bail!("specify an agent ID or pass --all"),
+            };
+            let outcomes = crate::acp_agents::fetch_and_update(root, target)?;
+            if *json {
+                writeln!(writer, "{}", serde_json::to_string_pretty(&outcomes)?)?;
+            } else if outcomes.is_empty() {
+                writeln!(writer, "No ACP agents configured.")?;
+            } else {
+                for outcome in outcomes {
+                    writeln!(
+                        writer,
+                        "{}\t{:?}\t{} -> {}",
+                        outcome.id,
+                        outcome.status,
+                        outcome.previous_version.as_deref().unwrap_or("-"),
+                        outcome.current_version.as_deref().unwrap_or("-")
+                    )?;
+                }
+            }
+        }
+        AcpCommand::Rollback { id, json } => {
+            let item = crate::acp_agents::rollback(root, id)?;
+            if *json {
+                writeln!(writer, "{}", serde_json::to_string_pretty(&item)?)?;
+            } else {
+                writeln!(
+                    writer,
+                    "Rolled back ACP Agent {} ({}) to version {}.",
+                    item.name,
+                    item.id,
+                    item.managed_version.as_deref().unwrap_or("unversioned")
+                )?;
+            }
+        }
+        AcpCommand::Doctor { id, deep, json } => {
+            let cwd = std::env::current_dir()?;
+            let targets = match id {
+                Some(id) => vec![find(root, id)?],
+                None => profile::load(root)?,
+            };
+            let reports: Vec<_> = targets
+                .iter()
+                .map(|item| teshi_acp::diagnostics::run_doctor(item, cwd.clone(), *deep))
+                .collect();
+            if *json {
+                writeln!(writer, "{}", serde_json::to_string_pretty(&reports)?)?;
+            } else if reports.is_empty() {
+                writeln!(writer, "No ACP agents configured.")?;
+            } else {
+                for report in reports {
+                    writeln!(
+                        writer,
+                        "=== {} (mode: {}, active: {} {}) ===",
+                        report.agent_id,
+                        report.runtime_mode,
+                        report.active_source.as_deref().unwrap_or("none"),
+                        report.active_version.as_deref().unwrap_or("")
+                    )?;
+                    for check in &report.checks {
+                        writeln!(
+                            writer,
+                            "  [{}] {}: {}",
+                            check.status, check.layer, check.detail
+                        )?;
+                        if let Some(rec) = &check.recommendation {
+                            writeln!(writer, "    -> {rec}")?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -188,5 +286,51 @@ mod tests {
         };
         assert!(handle_acp_command_at(&action, root.path(), &mut Vec::new()).is_err());
         assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn runtime_command_updates_mode_and_rejects_invalid_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        handle_acp_command_at(
+            &AcpCommand::Add {
+                id: "antigravity-acp".into(),
+                program: executable,
+                name: Some("Google Antigravity".into()),
+                args: vec![],
+                env_from: vec![],
+                json: false,
+            },
+            root.path(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let mut output = Vec::new();
+        handle_acp_command_at(
+            &AcpCommand::Runtime {
+                id: "antigravity-acp".into(),
+                mode: "system".into(),
+                json: true,
+            },
+            root.path(),
+            &mut output,
+        )
+        .unwrap();
+        let updated: teshi_acp::profile::AcpAgentProfile = serde_json::from_slice(&output).unwrap();
+        assert_eq!(updated.runtime_mode, teshi_acp::RuntimeMode::System);
+
+        assert!(
+            handle_acp_command_at(
+                &AcpCommand::Runtime {
+                    id: "antigravity-acp".into(),
+                    mode: "invalid".into(),
+                    json: false,
+                },
+                root.path(),
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
     }
 }

@@ -7475,17 +7475,46 @@ fn render_acp_agent_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         crate::app::AgentPanelMode::InstalledAcp => crate::i18n::t("agent.panel.installed")
             .replace("{count}", &app.installed_acp_agents.len().to_string()),
-        crate::app::AgentPanelMode::Registry => crate::i18n::t("agent.panel.registry")
-            .replace("{count}", &app.acp_registry_agents.len().to_string()),
+        crate::app::AgentPanelMode::Registry => {
+            let mut base = crate::i18n::t("agent.panel.registry")
+                .replace("{count}", &app.acp_registry_agents.len().to_string());
+            if let Some(id) = &app.acp_installing_id {
+                if let Some(progress) = &app.acp_install_progress {
+                    base.push_str(&format!(" · {id}: {progress}"));
+                } else {
+                    base.push_str(&format!(" · Installing {id}..."));
+                }
+            }
+            base
+        }
         _ => crate::i18n::t("agent.panel.title").to_string(),
     };
     let block = theme::popup_block(title);
     let inner = block.inner(panel);
     frame.render_widget(block, panel);
-    let [list_area, footer_area] = Layout::default()
+    let [search_area, list_area, footer_area] = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .areas(inner);
+    let search_line = if app.agent_panel_search_active {
+        Line::from(vec![
+            Span::styled(" Search: ", Style::default().fg(theme::ACCENT)),
+            Span::raw(format!("{}_", app.agent_panel_search_query)),
+        ])
+    } else if !app.agent_panel_search_query.is_empty() {
+        Line::from(vec![
+            Span::styled(" Filter: ", Style::default().fg(theme::ACCENT)),
+            Span::raw(app.agent_panel_search_query.clone()),
+            Span::styled(" (/ edit · Esc clear)", Style::default().fg(theme::MUTED)),
+        ])
+    } else {
+        Line::styled(" Press / to search...", Style::default().fg(theme::MUTED))
+    };
+    frame.render_widget(Paragraph::new(search_line), search_area);
     let mut controls = vec![(
         if app.agent_panel_mode == crate::app::AgentPanelMode::Registry {
             crate::i18n::t("agent.install")
@@ -7542,7 +7571,7 @@ fn render_acp_agent_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
     match app.agent_panel_mode {
         crate::app::AgentPanelMode::SelectBackend | crate::app::AgentPanelMode::InstalledAcp => {
-            for (index, agent) in app.installed_acp_agents.iter().enumerate() {
+            for (index, agent) in app.filtered_installed_acp_agents().into_iter().enumerate() {
                 let row = index
                     + usize::from(
                         app.agent_panel_mode == crate::app::AgentPanelMode::SelectBackend,
@@ -7567,30 +7596,68 @@ fn render_acp_agent_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             }
         }
         crate::app::AgentPanelMode::Registry => {
-            for (index, agent) in app.acp_registry_agents.iter().enumerate() {
+            for (index, agent) in app.filtered_registry_agents().into_iter().enumerate() {
                 let marker = if index == app.agent_profile_panel_selection {
                     "▶ "
                 } else {
                     "  "
                 };
-                let (badge, badge_style) = if app
+                let installed = app
                     .installed_acp_agents
                     .iter()
-                    .any(|item| item.id == agent.id)
-                {
+                    .find(|item| item.id == agent.id);
+                let is_installing = app.acp_installing_id.as_deref() == Some(agent.id.as_str());
+                let has_update = installed.is_some_and(|inst| {
+                    agent
+                        .version
+                        .as_deref()
+                        .is_some_and(|v| inst.managed_version.as_deref() != Some(v))
+                });
+                let version_label = match (
+                    installed.and_then(|i| i.managed_version.as_deref()),
+                    agent.version.as_deref(),
+                ) {
+                    (Some(cur), Some(reg)) if cur != reg => format!("v{cur} -> v{reg} "),
+                    (_, Some(reg)) => format!("v{reg} "),
+                    (Some(cur), None) => format!("v{cur} "),
+                    (None, None) => String::new(),
+                };
+                let (badge, badge_style) = if is_installing {
+                    let label = app
+                        .acp_install_progress
+                        .as_deref()
+                        .map(|p| format!("[{p}]"))
+                        .unwrap_or_else(|| {
+                            if installed.is_some() {
+                                "[updating...]".to_string()
+                            } else {
+                                "[installing...]".to_string()
+                            }
+                        });
+                    (label, Style::default().fg(theme::ACCENT))
+                } else if has_update {
                     (
-                        crate::i18n::t("agent.installed"),
+                        "[update available · Enter]".to_string(),
+                        Style::default().fg(theme::WARNING),
+                    )
+                } else if installed.is_some() {
+                    (
+                        crate::i18n::t("agent.installed").to_string(),
                         Style::default().fg(theme::SUCCESS),
                     )
                 } else {
-                    (crate::i18n::t("agent.available"), muted)
+                    (crate::i18n::t("agent.available").to_string(), muted)
                 };
-                lines.push(Line::from(vec![
+                let mut row_spans = vec![
                     Span::raw(marker),
                     Span::styled(agent.name.clone().unwrap_or(agent.id.clone()), rows(index)),
                     Span::styled(format!(" ({}) ", agent.id), id_style),
-                    Span::styled(badge, badge_style),
-                ]));
+                ];
+                if !version_label.is_empty() {
+                    row_spans.push(Span::styled(version_label, id_style));
+                }
+                row_spans.push(Span::styled(badge, badge_style));
+                lines.push(Line::from(row_spans));
                 let description = agent
                     .description
                     .as_deref()

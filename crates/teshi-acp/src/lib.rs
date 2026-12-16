@@ -15,6 +15,7 @@
 
 pub mod client;
 pub mod command;
+pub mod diagnostics;
 pub mod error;
 pub mod jsonrpc;
 pub mod permission;
@@ -23,6 +24,7 @@ mod process_tree;
 pub mod profile;
 pub mod prompt;
 pub mod registry;
+pub mod runtime;
 pub mod session_config;
 
 /// Official ACP schema types for client-provided MCP server descriptors.
@@ -36,5 +38,6 @@ pub use command::{AcpAgentCommand, CursorAcpConfig, EnvironmentRedaction, resolv
 pub use error::{AcpError, AcpResult};
 pub use permission::{PermissionDecision, PermissionHost, PermissionOption, PermissionPolicy};
 pub use pool::{AcpConnectionKey, AcpConnectionPool, AcpPoolMode, PooledAcpConnection};
-pub use profile::AcpAgentProfile;
+pub use profile::{AcpAgentProfile, RuntimeMode};
 pub use prompt::PromptBlock;
+pub use runtime::{ResolvedRuntime, RuntimeResolver, RuntimeSource};

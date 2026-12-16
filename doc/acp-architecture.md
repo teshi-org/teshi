@@ -76,7 +76,25 @@ the saved transcript as `[Restored conversation history]`.
 
 ## Registry role
 
-Teshi parses the official ACP Registry for discovery, metadata, platform resolution, and future managed installation. V1 does not install arbitrary Registry packages automatically. Cursor V1 prefers an explicitly configured executable, then a PATH lookup for `agent`, and launches it as structured arguments: `agent` + `acp`.
+Teshi parses the official ACP Registry for discovery, metadata (`version`, `distribution`), platform resolution, and managed installation into `<app_data>/acp/packages/<id>`.
+
+## ACP Runtime Manager
+
+Each configured `AcpAgentProfile` can be backed by a **System Runtime** (a user-installed CLI on the host, such as `agy acp` for `antigravity-acp`) and/or a **Managed Runtime** (installed by Teshi from the ACP Registry).
+
+### Runtime modes
+
+- `Auto` (default for newly installed profiles): before creating a new session, probes the System Runtime (with cached compatibility results) and prefers it when its executable exists and passes ACP `initialize` compatibility; otherwise falls back to the Managed Runtime.
+- `System`: requires the host System Runtime; fails explicitly if unavailable.
+- `Managed`: forces the Teshi-managed package.
+- **Legacy migration**: existing `installed.json` entries without an explicit `runtime_mode` default to `Managed` on load so upgrades preserve prior launch behavior.
+
+### Safety and session isolation boundaries
+
+- Runtime selection and startup-failure fallback happen **only before session creation**, never mid-session or mid-turn.
+- Fallback never masks authentication failures, permission denials, hook refusals, or security policy blocks.
+- Managed package updates (Phase 2) use per-version directories (`versions/<ver>/`) + atomic profile reference switching so `update` and `rollback` never overwrite running binaries on Windows.
+- `teshi acp doctor` (Phase 3) separates diagnostics into five layers (L1 Discovery, L2 Protocol, L3 Authentication, L4 Session `--deep`, L5 Tool Execution `--deep`) with agent-specific diagnostics isolated under `teshi-acp::diagnostics`, and never mutates user hook configs.
 
 ## Custom ACP configuration
 

@@ -816,6 +816,7 @@ pub fn run() -> Result<()> {
                             scenario_dropdown_open: app.scenario_dropdown_open,
                             approval_panel_active: app.approval_panel_active,
                             agent_profile_panel_active: app.agent_profile_panel_active,
+                            agent_panel_search_active: app.agent_panel_search_active,
                             requirements_focus: app.authoring_ui.focus,
                             requirements_editor_mode: app.authoring_ui.editor_mode,
                             requirements_linked_mode: app.requirements_linked_mode(),

@@ -5744,6 +5744,7 @@ mod tests {
                 args: Vec::new(),
                 env: Default::default(),
                 env_from: Default::default(),
+                ..Default::default()
             });
         app.agents[2].settled = true;
 
@@ -5999,6 +6000,7 @@ mod tests {
                 args: Vec::new(),
                 env: Default::default(),
                 env_from: Default::default(),
+                ..Default::default()
             });
         app.active_model_label = Some("Codex".into());
 

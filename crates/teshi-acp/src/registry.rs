@@ -23,6 +23,8 @@ pub struct RegistryAgent {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     pub distribution: Distribution,
     #[serde(flatten)]
@@ -221,6 +223,7 @@ mod tests {
         let reg = Registry::parse(CODEBUDDY_FIXTURE).unwrap();
         let agent = reg.lookup("codebuddy-code").unwrap();
         assert_eq!(agent.name.as_deref(), Some("Codebuddy Code"));
+        assert_eq!(agent.version.as_deref(), Some("2.164.0"));
         let dist = agent.resolve_for_platform("windows-x86_64").unwrap();
         assert!(
             matches!(
