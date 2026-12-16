@@ -1167,8 +1167,8 @@ fn parse_inline_with_style(text: &str, base: Style) -> Line<'static> {
                 // Image: ![alt](url)
                 flush(&mut buf, base, &mut spans);
                 chars.next(); // consume '['
-                let (alt, _found) = collect_until_single(&mut chars, ']');
-                if chars.peek() == Some(&'(') {
+                let (alt, found) = collect_until_single(&mut chars, ']');
+                if found && chars.peek() == Some(&'(') {
                     chars.next(); // consume '('
                     let (_url, _) = collect_until_single(&mut chars, ')');
                     spans.push(Span::styled(
@@ -1178,12 +1178,15 @@ fn parse_inline_with_style(text: &str, base: Style) -> Line<'static> {
                 } else {
                     buf.push_str("![");
                     buf.push_str(&alt);
+                    if found {
+                        buf.push(']');
+                    }
                 }
             }
             '[' => {
                 flush(&mut buf, base, &mut spans);
-                let (link_text, _found) = collect_until_single(&mut chars, ']');
-                if chars.peek() == Some(&'(') {
+                let (link_text, found) = collect_until_single(&mut chars, ']');
+                if found && chars.peek() == Some(&'(') {
                     chars.next(); // consume '('
                     let (url, _) = collect_until_single(&mut chars, ')');
                     let link_style = base.fg(theme::PRIMARY).add_modifier(Modifier::UNDERLINED);
@@ -1194,6 +1197,9 @@ fn parse_inline_with_style(text: &str, base: Style) -> Line<'static> {
                 } else {
                     buf.push('[');
                     buf.push_str(&link_text);
+                    if found {
+                        buf.push(']');
+                    }
                 }
             }
             '~' if chars.peek() == Some(&'~') => {
@@ -2076,6 +2082,29 @@ mod tests {
         assert!(h2.add_modifier.contains(Modifier::UNDERLINED));
         let h6 = &render_markdown("###### a")[0].spans[0].style;
         assert_eq!(h6.fg, Some(theme::MUTED));
+    }
+
+    #[test]
+    fn test_bracketed_non_links_keep_closing_bracket() {
+        let render_text = |input: &str| -> String {
+            render_markdown(input)
+                .into_iter()
+                .map(|line| {
+                    line.spans
+                        .into_iter()
+                        .map(|s| s.content.into_owned())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(
+            render_text("[Image #1] 这是什么情况?"),
+            "[Image #1] 这是什么情况?"
+        );
+        assert_eq!(render_text("[Image #1]"), "[Image #1]");
+        assert_eq!(render_text("![alt]"), "![alt]");
+        assert_eq!(render_text("[unclosed"), "[unclosed");
     }
 
     #[test]

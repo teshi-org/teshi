@@ -282,6 +282,124 @@ fn shows_transcript_images(msg: &AiChatMessage) -> bool {
     }
 }
 
+fn truncate_spans_ellipsis(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+    if max_width == 0 {
+        return Vec::new();
+    }
+    let total: usize = spans.iter().map(|span| span.content.width()).sum();
+    if total <= max_width {
+        return spans;
+    }
+    let budget_limit = max_width.saturating_sub(1);
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    let mut ellipsis_style = muted();
+    for span in spans {
+        ellipsis_style = span.style;
+        let span_w = span.content.width();
+        if used + span_w <= budget_limit {
+            used += span_w;
+            out.push(span);
+            continue;
+        }
+        let mut piece = String::new();
+        for ch in span.content.chars() {
+            let w = ch.width().unwrap_or(0);
+            if used + w > budget_limit {
+                break;
+            }
+            piece.push(ch);
+            used += w;
+        }
+        if !piece.is_empty() {
+            out.push(Span::styled(piece, span.style));
+        }
+        break;
+    }
+    out.push(Span::styled("…", ellipsis_style));
+    out
+}
+
+fn image_label_line(
+    tag: &str,
+    name: &str,
+    dims: Option<(u32, u32)>,
+    exists: bool,
+    role: AiRole,
+    max_width: usize,
+) -> Line<'static> {
+    let accent = if !exists {
+        theme::WARNING
+    } else if role == AiRole::User {
+        theme::ACCENT
+    } else {
+        theme::PRIMARY
+    };
+    let mut spans = vec![
+        Span::styled("▣  ", fg(accent)),
+        Span::styled(tag.to_owned(), fg(accent).add_modifier(Modifier::BOLD)),
+    ];
+    if exists {
+        spans.push(Span::styled(format!("  {name}"), muted()));
+        if let Some((w, h)) = dims {
+            spans.push(Span::styled(format!(" · {w}×{h}"), muted()));
+        }
+    } else {
+        spans.push(Span::styled(
+            format!("  {name} · file not found"),
+            fg(theme::WARNING),
+        ));
+    }
+    Line::from(truncate_spans_ellipsis(spans, max_width))
+}
+
+fn style_image_placeholders(lines: Vec<Line<'static>>, role: AiRole) -> Vec<Line<'static>> {
+    let accent = match role {
+        AiRole::User => theme::ACCENT,
+        _ => theme::PRIMARY,
+    };
+    let chip_patch = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+    lines
+        .into_iter()
+        .map(|line| {
+            let line_style = line.style;
+            let mut spans = Vec::with_capacity(line.spans.len());
+            for span in line.spans {
+                let is_code =
+                    span.style.bg == Some(theme::BLOCK_BG) || span.style.fg == Some(theme::WARNING);
+                if is_code {
+                    spans.push(span);
+                    continue;
+                }
+                let ranges = crate::chat_images::placeholders(span.content.as_ref());
+                if ranges.is_empty() {
+                    spans.push(span);
+                    continue;
+                }
+                let text = span.content.into_owned();
+                let mut cursor = 0usize;
+                for (range, _) in ranges {
+                    if range.start > cursor {
+                        spans.push(Span::styled(
+                            text[cursor..range.start].to_owned(),
+                            span.style,
+                        ));
+                    }
+                    spans.push(Span::styled(
+                        text[range.clone()].to_owned(),
+                        span.style.patch(chip_patch),
+                    ));
+                    cursor = range.end;
+                }
+                if cursor < text.len() {
+                    spans.push(Span::styled(text[cursor..].to_owned(), span.style));
+                }
+            }
+            Line::from(spans).style(line_style)
+        })
+        .collect()
+}
+
 /// Appends a label row per image mentioned in a transcript message, plus a
 /// box of rows for its pixels when the terminal can draw them.
 ///
@@ -310,25 +428,33 @@ fn append_message_images(
         let exists = mention.path.is_file();
         let name = crate::chat_images::display_name(&mention.path);
         let tag = crate::chat_images::placeholder(index + 1);
-        let (label, style) = if exists {
-            (format!("▣ {tag} {name}"), muted())
-        } else {
-            (
-                format!("▣ {tag} {name} · file not found"),
-                fg(theme::WARNING),
-            )
-        };
-        let mut label = Line::styled(activity_summary(&label, body as usize), style);
+        let dims = exists
+            .then(|| image::image_dimensions(&mention.path).ok())
+            .flatten();
+        let mut label = image_label_line(&tag, &name, dims, exists, role, body as usize);
         if role == AiRole::User {
             label = label.style(user_bg);
         }
-        let size = match (exists, font) {
-            (true, Some(font)) => image::image_dimensions(&mention.path)
-                .map_or((0, 0), |pixels| image_box(pixels, font, body)),
+        let size = match (dims, font) {
+            (Some(pixels), Some(font)) => image_box(pixels, font, body),
             _ => (0, 0),
         };
         let box_rows = if size.0 > 0 { size.1 } else { 0 };
         let placeholder_style = (role == AiRole::User).then_some(user_bg);
+        let mut spacer = Vec::new();
+        let spacer_line = match placeholder_style {
+            Some(style) => Line::default().style(style),
+            None => Line::default(),
+        };
+        push_railed(&mut spacer, vec![spacer_line], rail, width);
+        out.extend(spacer.into_iter().map(|line| {
+            std::rc::Rc::new(ChatProjectedLine {
+                line,
+                source: None,
+                action: None,
+                image: None,
+            })
+        }));
         let mut lines = Vec::new();
         push_railed(
             &mut lines,
@@ -1678,6 +1804,30 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                 let rail_w = QUIET_RAIL.width() as u16;
                 let btn_w = (label.width() as u16).min(body.width.saturating_sub(rail_w));
                 Rect::new(body.x + rail_w, body.y + row as u16, btn_w, 1)
+            } else if matches!(action, crate::keymap::Action::OpenImageViewer(_)) {
+                let rail_w = RAIL.width() as u16;
+                if projected.image.is_none() {
+                    let label_w = visible
+                        .get(row)
+                        .map_or(0, |line| {
+                            let full = line_text(line);
+                            let content = full
+                                .strip_prefix(RAIL)
+                                .or_else(|| full.strip_prefix(QUIET_RAIL))
+                                .unwrap_or(full.as_str())
+                                .trim_end_matches(' ');
+                            content.width() as u16
+                        })
+                        .min(body.width.saturating_sub(rail_w));
+                    Rect::new(body.x + rail_w, body.y + row as u16, label_w, 1)
+                } else {
+                    Rect::new(
+                        body.x + rail_w,
+                        body.y + row as u16,
+                        body.width.saturating_sub(rail_w),
+                        1,
+                    )
+                }
             } else {
                 Rect::new(body.x, body.y + row as u16, body.width, 1)
             };
@@ -3179,6 +3329,11 @@ fn push_message(
             &content,
             rail_body_width(width),
         );
+        let lines = if shows_transcript_images(msg) {
+            style_image_placeholders(lines, msg.role)
+        } else {
+            lines
+        };
         body.extend(lines);
         code_blocks = blocks;
     }
@@ -4037,8 +4192,9 @@ fn render_chat_input(
         Rect::new(inner.x, inner.y, 1, 1),
     );
     app.composer_text_width = text_width;
-    let chips = paste_chips(app);
     let draft_text = app.agent().input.text().to_string();
+    let mut chips = paste_chips(app);
+    chips.extend(image_chips(&draft_text, draft_attachments));
     let draft_cursor = app.agent().input.cursor();
     let draft_selection = app.agent().input.selection();
     let under_char = app.agent().input.chars().nth(draft_cursor);
@@ -4373,6 +4529,33 @@ fn paste_chips(app: &App) -> Vec<(std::ops::Range<usize>, Style)> {
         .add_modifier(Modifier::BOLD);
     crate::chat_pastes::placeholders(text, &agent.input_pastes)
         .into_iter()
+        .map(|(range, _)| {
+            (
+                text[..range.start].chars().count()..text[..range.end].chars().count(),
+                style,
+            )
+        })
+        .collect()
+}
+
+/// The draft's `[Image #N]` placeholders, as char ranges and the chip style.
+fn image_chips(
+    text: &str,
+    attachments: &[(crate::chat_images::ImageMention, bool)],
+) -> Vec<(std::ops::Range<usize>, Style)> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let style = Style::default()
+        .fg(theme::ACCENT)
+        .add_modifier(Modifier::BOLD);
+    crate::chat_images::placeholders(text)
+        .into_iter()
+        .filter(|(range, _)| {
+            attachments
+                .iter()
+                .any(|(mention, _)| mention.range == *range)
+        })
         .map(|(range, _)| {
             (
                 text[..range.start].chars().count()..text[..range.end].chars().count(),
@@ -4890,6 +5073,90 @@ mod tests {
         assert_ne!(
             idle[beside].bg, hovered[beside].bg,
             "the rest of the hovered row still answers the pointer"
+        );
+    }
+
+    #[test]
+    fn test_sent_image_message_renders_closed_placeholder_and_scoped_label() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        let shown = project.path().join("shown.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([1, 2, 3, 255]))
+            .save(&shown)
+            .unwrap();
+        app.agents[0].messages_mut().push(message(
+            AiRole::User,
+            &format!("@{} 这是什么情况? `[Image #1]`", shown.display()),
+            None,
+        ));
+
+        let projection = build_chat_projection(&app, 80, 40, ChatPlacement::Tab);
+        let texts: Vec<String> = projection
+            .lines
+            .iter()
+            .map(|row| line_text(&row.line))
+            .collect();
+        let body_row = projection
+            .lines
+            .iter()
+            .find(|row| line_text(&row.line).contains("这是什么情况?"))
+            .expect("user message text row");
+        assert!(
+            line_text(&body_row.line).contains("[Image #1] 这是什么情况?"),
+            "placeholder keeps closing bracket: {:?}",
+            line_text(&body_row.line)
+        );
+        let chip_spans: Vec<_> = body_row
+            .line
+            .spans
+            .iter()
+            .filter(|span| span.content.as_ref() == "[Image #1]")
+            .collect();
+        assert_eq!(chip_spans.len(), 2, "body + inline code: {chip_spans:?}");
+        assert_eq!(chip_spans[0].style.fg, Some(theme::ACCENT));
+        assert!(chip_spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            chip_spans[1].style.fg,
+            Some(theme::WARNING),
+            "inline code keeps code styling"
+        );
+
+        let label_index = texts
+            .iter()
+            .position(|text| text.contains("▣  [Image #1]  shown.png · 4×2"))
+            .expect("structured image label row");
+        assert!(
+            texts[label_index - 1]
+                .strip_prefix(RAIL)
+                .is_some_and(|rest| rest.trim().is_empty()),
+            "spacer row separates text and image block: {texts:?}"
+        );
+        assert!(
+            projection.lines[label_index - 1].action.is_none(),
+            "spacer row is not an image hitbox"
+        );
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let label_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton { rect, action, .. }
+                    if *action == crate::keymap::Action::OpenImageViewer(shown.clone())
+                        && rect.width < 60 =>
+                {
+                    Some(*rect)
+                }
+                _ => None,
+            })
+            .expect("compact clickable label rect");
+        assert!(
+            label_rect.x > app.chat_history_rect.unwrap().x,
+            "label hitbox excludes the left rail"
         );
     }
 
