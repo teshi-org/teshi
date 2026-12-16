@@ -2547,14 +2547,38 @@ impl SessionManager {
         }
     }
 
+    fn flush_pending_acp_reasoning_update(
+        &mut self,
+        idx: usize,
+        session_id: &str,
+        pending: &mut Option<usize>,
+    ) {
+        let Some(msg_idx) = pending.take() else {
+            return;
+        };
+        if let Some(msg) = self.sessions[idx].backend.messages().get(msg_idx).cloned() {
+            self.emit(DaemonEvent::MessageUpdated {
+                session_id: session_id.to_string(),
+                index: msg_idx,
+                message: msg,
+            });
+        }
+    }
+
     fn drain_session_events(&mut self, idx: usize, session_id: &str) {
         let session_id = session_id.to_string();
+        let mut pending_acp_reasoning_update: Option<usize> = None;
         loop {
             let before_len = self.sessions[idx].backend.messages().len();
             let next_event = match self.sessions[idx].backend.try_next_event() {
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Ok(Some(AgentBackendEvent::Ignored)) => continue,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.flush_pending_acp_reasoning_update(
+                        idx,
+                        &session_id,
+                        &mut pending_acp_reasoning_update,
+                    );
                     if self.sessions[idx].status.is_active() {
                         self.sessions[idx].status = SessionStatus::Error;
                         self.emit(DaemonEvent::TurnFailed {
@@ -2573,6 +2597,11 @@ impl SessionManager {
             // (for example, ACP reasoning/activity records or completed assistant replies).
             let after_len = self.sessions[idx].backend.messages().len();
             if after_len > before_len {
+                self.flush_pending_acp_reasoning_update(
+                    idx,
+                    &session_id,
+                    &mut pending_acp_reasoning_update,
+                );
                 let appended =
                     self.sessions[idx].backend.messages()[before_len..after_len].to_vec();
                 for (offset, msg) in appended.into_iter().enumerate() {
@@ -2582,6 +2611,13 @@ impl SessionManager {
                         message: msg,
                     });
                 }
+            }
+            if !matches!(next_event, AgentBackendEvent::ReasoningChunk { .. }) {
+                self.flush_pending_acp_reasoning_update(
+                    idx,
+                    &session_id,
+                    &mut pending_acp_reasoning_update,
+                );
             }
 
             match next_event {
@@ -2595,7 +2631,24 @@ impl SessionManager {
                     }
                 }
                 AgentBackendEvent::ReasoningChunk { content } => {
-                    if !content.is_empty() {
+                    let is_acp_reasoning = self.sessions[idx]
+                        .backend
+                        .messages()
+                        .last()
+                        .is_some_and(|m| m.source.as_deref() == Some("acp_reasoning"))
+                        && self.sessions[idx].backend.partial_reasoning().is_empty();
+                    if is_acp_reasoning {
+                        if after_len == before_len {
+                            pending_acp_reasoning_update = after_len.checked_sub(1);
+                            if !content.is_empty() {
+                                self.emit(DaemonEvent::StreamDelta {
+                                    session_id: session_id.clone(),
+                                    is_reasoning: true,
+                                    delta: content,
+                                });
+                            }
+                        }
+                    } else if !content.is_empty() {
                         self.emit(DaemonEvent::StreamDelta {
                             session_id: session_id.clone(),
                             is_reasoning: true,
@@ -2832,6 +2885,11 @@ impl SessionManager {
                 AgentBackendEvent::Ignored => {}
             }
         }
+        self.flush_pending_acp_reasoning_update(
+            idx,
+            &session_id,
+            &mut pending_acp_reasoning_update,
+        );
     }
 
     fn dequeue_and_submit_next(&mut self, idx: usize) {

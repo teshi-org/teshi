@@ -1679,16 +1679,7 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                 let btn_w = (label.width() as u16).min(body.width.saturating_sub(rail_w));
                 Rect::new(body.x + rail_w, body.y + row as u16, btn_w, 1)
             } else {
-                Rect::new(
-                    body.x,
-                    body.y + row as u16,
-                    if matches!(action, crate::keymap::Action::AiToggleThought(_)) {
-                        body.width.min(14)
-                    } else {
-                        body.width
-                    },
-                    1,
-                )
+                Rect::new(body.x, body.y + row as u16, body.width, 1)
             };
             let hovered = app
                 .mouse_position

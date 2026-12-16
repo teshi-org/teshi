@@ -580,6 +580,10 @@ impl App {
                 message,
             } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
+                    let acp_reasoning_seed = (message.source.as_deref() == Some("acp_reasoning"))
+                        .then(|| message.reasoning_content.clone())
+                        .flatten()
+                        .filter(|text| !text.is_empty());
                     let msgs = self.agents[idx].backend.messages_mut();
                     if index == msgs.len() {
                         msgs.push(message);
@@ -594,6 +598,12 @@ impl App {
                     {
                         self.agents[idx].partial_response_mut().clear();
                         self.agents[idx].mirrored_partial_reasoning.clear();
+                    }
+                    if let Some(seed) = acp_reasoning_seed {
+                        let now = Instant::now();
+                        self.agents[idx].chat.last_activity = Some(now);
+                        self.agents[idx].chat.reply_rate.clear();
+                        self.agents[idx].chat.reasoning_rate.record(&seed, now);
                     }
                     self.agents[idx].refresh_display_title();
                     self.agents[idx].chat.revision = self.agents[idx].chat.revision.wrapping_add(1);
@@ -622,9 +632,19 @@ impl App {
                     let now = Instant::now();
                     self.agents[idx].chat.last_activity = Some(now);
                     if is_reasoning {
+                        self.agents[idx].chat.reply_rate.clear();
                         self.agents[idx].chat.reasoning_rate.record(&delta, now);
-                        self.agents[idx].mirrored_partial_reasoning.push_str(&delta);
+                        if let Some(last) = self.agents[idx].backend.messages_mut().last_mut()
+                            && last.source.as_deref() == Some("acp_reasoning")
+                        {
+                            last.reasoning_content
+                                .get_or_insert_default()
+                                .push_str(&delta);
+                        } else {
+                            self.agents[idx].mirrored_partial_reasoning.push_str(&delta);
+                        }
                     } else {
+                        self.agents[idx].chat.reasoning_rate.clear();
                         self.agents[idx].chat.reply_rate.record(&delta, now);
                         self.agents[idx].partial_response_mut().push_str(&delta);
                     }
@@ -2162,17 +2182,6 @@ mod tests {
 
     #[test]
     fn test_daemon_acp_thought_retains_full_streamed_content_when_unfolded_and_expanded() {
-        // KNOWN DEFECT (doc/known-defects.md): in daemon mode, `acp_backend` creates
-        // the `acp_reasoning` message on the first `agent_thought_chunk` and appends
-        // subsequent chunks in place. `manager.rs` emits `MessageAppended` only once
-        // (with the first chunk) and subsequent `ReasoningChunk`s emit `StreamDelta`
-        // without `MessageUpdated`, so `daemon_bridge` clears `mirrored_partial_reasoning`
-        // and leaves `acp_reasoning` truncated to the first few words even though the
-        // persisted session log keeps the full reasoning.
-        if std::env::var_os("TESHI_RUN_KNOWN_DEFECT_ACP_THOUGHT").is_none() {
-            eprintln!("skipping known defect: daemon ACP thought truncates after first chunk");
-            return;
-        }
         use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 
         crate::app::tests::with_acp_store_dir(|acp_dir| {
@@ -2309,9 +2318,14 @@ mod tests {
                         _ => None,
                     })
                     .expect("thought row must register AiToggleThought hitbox");
+                assert!(
+                    thought_rect.width > 14,
+                    "thought toggle hitbox must cover the preview text, got {thought_rect:?}"
+                );
+                let click_x = (thought_rect.x + 16).min(thought_rect.right().saturating_sub(1));
                 app.handle_mouse_event(
                     MouseEventKind::Down(MouseButton::Left),
-                    thought_rect.x + 2,
+                    click_x,
                     thought_rect.y,
                     KeyModifiers::NONE,
                 )
