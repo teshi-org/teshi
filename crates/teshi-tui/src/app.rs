@@ -257,6 +257,7 @@ pub(crate) enum ClickTarget {
     TestPointScenario(usize),
     ModelProfileRow(usize),
     AgentProfileRow(usize),
+    AgentRegistryLine(usize, u16),
     ChangeSummaryRow(usize),
     StepKeywordRow(usize),
     SessionRow(usize),
@@ -24362,7 +24363,13 @@ impl App {
                 };
             }
             ClickableRegion::AgentProfileRow { index, .. } => {
-                let is_double = self.register_click(ClickTarget::AgentProfileRow(*index));
+                let target = if self.agent_panel_mode == AgentPanelMode::Registry {
+                    // The title and description select one entry, but are distinct click targets.
+                    ClickTarget::AgentRegistryLine(*index, pos.y)
+                } else {
+                    ClickTarget::AgentProfileRow(*index)
+                };
+                let is_double = self.register_click(target);
                 self.agent_profile_panel_selection = *index;
                 if is_double {
                     self.handle_action(Action::AgentPanelSelect)?;
