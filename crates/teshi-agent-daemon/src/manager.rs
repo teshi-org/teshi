@@ -460,7 +460,7 @@ impl ManagedSession {
         let has_messages = !self.backend.messages().is_empty()
             || !self.backend.partial_response().is_empty()
             || !self.backend.partial_reasoning().is_empty();
-        if !has_messages && !(self.persisted_once && acp_session_id.is_some()) {
+        if !(has_messages || self.persisted_once && acp_session_id.is_some()) {
             return None;
         }
         let mut messages = self.backend.messages().to_vec();

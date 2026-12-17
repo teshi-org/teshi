@@ -23,14 +23,13 @@ const FINAL: u8 = 1;
 )]
 pub(crate) async fn connect(
     request: impl IntoClientRequest + Unpin,
-) -> tokio_tungstenite::tungstenite::Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)>
-{
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response)> {
     let config = WebSocketConfig {
         max_message_size: Some(LEGACY_MESSAGE_BYTES),
         max_frame_size: Some(LEGACY_MESSAGE_BYTES),
         ..WebSocketConfig::default()
     };
-    tokio_tungstenite::connect_async_with_config(request, Some(config), false).await
+    Ok(tokio_tungstenite::connect_async_with_config(request, Some(config), false).await?)
 }
 
 pub(crate) fn chunk(payload: &[u8], is_final: bool) -> Vec<u8> {
