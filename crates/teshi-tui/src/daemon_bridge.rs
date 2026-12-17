@@ -221,30 +221,7 @@ impl App {
         if let Some(notif) = initial {
             self.handle_daemon_notification(notif);
         }
-        // Ensure at least one conversation tab exists in the daemon for this project.
-        if self.agents.iter().all(|a| a.daemon_session_id.is_none()) {
-            // Drop any legacy multi-tab standalone restorations so they cannot linger
-            // as unbacked zombie tabs after the daemon session is created.
-            if self.agents.len() > 1 {
-                self.agents.truncate(1);
-                self.selected_agent = 0;
-            }
-            let backend_kind = self
-                .agents
-                .first()
-                .map(AgentThread::backend_kind)
-                .unwrap_or(AgentBackendKind::Native);
-            let acp_id = self.agents.first().and_then(|a| a.selected_acp_id.clone());
-            let backend_selected = self.agents.first().is_some_and(|a| a.backend_selected);
-            self.daemon_create_session(
-                Some(self.project.root_dir.clone()),
-                None,
-                false,
-                backend_kind,
-                backend_selected,
-                acp_id,
-                None,
-            );
+        if !self.daemon_pending_select_ids.is_empty() {
             // Wait briefly for SessionCreated so the first frame already shows the synced tab.
             let deadline = Instant::now() + Duration::from_secs(2);
             while Instant::now() < deadline {
@@ -299,7 +276,14 @@ impl App {
                 sidebar, sessions, ..
             } => {
                 self.daemon_connected = true;
+                // A delayed or failed handshake says nothing about the daemon's sidebar.
+                let needs_initial_session = sessions.is_empty()
+                    && self.daemon_pending_select_ids.is_empty()
+                    && self.agents.iter().all(|a| a.daemon_session_id.is_none());
                 self.reconcile_daemon_snapshot(sidebar, sessions);
+                if needs_initial_session {
+                    self.create_initial_daemon_session();
+                }
             }
             ClientNotification::Replayed { events, .. } => {
                 self.daemon_connected = true;
@@ -342,6 +326,30 @@ impl App {
                 self.set_status_message(msg);
             }
         }
+    }
+
+    fn create_initial_daemon_session(&mut self) {
+        // Keep only the first standalone tab as a placeholder for SessionCreated.
+        if self.agents.len() > 1 {
+            self.agents.truncate(1);
+            self.selected_agent = 0;
+        }
+        let backend_kind = self
+            .agents
+            .first()
+            .map(AgentThread::backend_kind)
+            .unwrap_or(AgentBackendKind::Native);
+        let acp_id = self.agents.first().and_then(|a| a.selected_acp_id.clone());
+        let backend_selected = self.agents.first().is_some_and(|a| a.backend_selected);
+        self.daemon_create_session(
+            Some(self.project.root_dir.clone()),
+            None,
+            false,
+            backend_kind,
+            backend_selected,
+            acp_id,
+            None,
+        );
     }
 
     fn reconcile_daemon_snapshot(

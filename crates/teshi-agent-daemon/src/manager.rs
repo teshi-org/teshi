@@ -770,6 +770,7 @@ pub struct SessionManager {
     active_session_id: Option<String>,
     collapsed_groups: Vec<String>,
     sidebar_dirty: bool,
+    restore_error: Option<String>,
     seq: u64,
     journal: VecDeque<SequencedEvent>,
     events_tx: broadcast::Sender<SequencedEvent>,
@@ -794,6 +795,7 @@ impl SessionManager {
             active_session_id: None,
             collapsed_groups: Vec::new(),
             sidebar_dirty: false,
+            restore_error: None,
             seq: 0,
             journal: VecDeque::with_capacity(MAX_JOURNAL_EVENTS),
             events_tx,
@@ -802,31 +804,39 @@ impl SessionManager {
             bg_tool_tx,
             bg_tool_rx,
         };
-        manager.restore_from_disk();
+        if let Err(err) = manager.restore_from_disk() {
+            tracing::error!(error = %format_args!("{err:#}"), "session restore failed");
+            manager.restore_error = Some(format!("Session restore failed: {err:#}"));
+        }
         manager
     }
 
-    fn restore_from_disk(&mut self) {
-        let Some(sidebar) = GlobalSidebarState::load() else {
-            return;
+    fn restore_from_disk(&mut self) -> Result<()> {
+        let Some(sidebar) = GlobalSidebarState::load_checked()? else {
+            return Ok(());
         };
+        let mut sessions = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in sidebar.open_session_ids {
+            if seen.insert(id.clone()) {
+                let path = Session::storage_dir().join(format!("{id}.json"));
+                let session = Session::load_from_file(&path)
+                    .map_err(|err| anyhow!("load {}: {err}", path.display()))?;
+                sessions.push(ManagedSession::from_persisted(session));
+            }
+        }
+        sessions.extend(
+            sidebar
+                .pending_acp_tabs
+                .into_iter()
+                .map(ManagedSession::from_pending_acp_tab),
+        );
         self.settled_expanded = sidebar.settled_expanded;
         self.sidebar_collapsed = sidebar.sidebar_collapsed;
         self.active_session_id = sidebar.active_session_id;
         self.collapsed_groups = sidebar.collapsed_groups;
-        let mut seen = BTreeSet::new();
-        for id in sidebar.open_session_ids {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            if let Some(session) = Session::load_by_id(&id) {
-                self.sessions.push(ManagedSession::from_persisted(session));
-            }
-        }
-        for tab in sidebar.pending_acp_tabs {
-            self.sessions
-                .push(ManagedSession::from_pending_acp_tab(tab));
-        }
+        self.sessions = sessions;
+        Ok(())
     }
 
     /// Subscribe to live broadcast events.
@@ -849,7 +859,8 @@ impl SessionManager {
                 active_project_root,
             },
         );
-        if let Some(since) = since_seq
+        if self.restore_error.is_none()
+            && let Some(since) = since_seq
             && since <= self.seq
             && self
                 .journal
@@ -906,8 +917,15 @@ impl SessionManager {
         }
     }
 
-    /// Build a complete state snapshot for a newly connected client.
+    /// Build a complete state snapshot, or report a failed disk restore to the client.
     pub fn full_snapshot(&self) -> ServerMessage {
+        if let Some(message) = &self.restore_error {
+            return ServerMessage::Error {
+                req_id: None,
+                code: "restore_failed".into(),
+                message: message.clone(),
+            };
+        }
         ServerMessage::FullSnapshot {
             seq: self.seq,
             protocol_version: AGENT_DAEMON_PROTOCOL_VERSION,
@@ -970,6 +988,9 @@ impl SessionManager {
         client_id: &str,
         command: DaemonCommand,
     ) -> Result<serde_json::Value> {
+        if let Some(message) = &self.restore_error {
+            bail!("{message}");
+        }
         match command {
             DaemonCommand::CreateSession {
                 session_id,
@@ -2991,6 +3012,9 @@ impl SessionManager {
     }
 
     fn flush_sidebar(&mut self) {
+        if self.restore_error.is_some() {
+            return;
+        }
         let mut open_session_ids = Vec::new();
         let mut pending_acp_tabs = Vec::new();
         for session in &self.sessions {

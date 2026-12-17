@@ -12,12 +12,14 @@ use teshi_core::version::BuildIdentity;
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 
 use crate::manifest::{AgentDaemonManifest, load_manifest, probe_manifest_health};
 use crate::protocol::{
     AGENT_DAEMON_PROTOCOL_VERSION, ClientMessage, DaemonCommand, SequencedEvent, ServerMessage,
     SessionSnapshot, SidebarSnapshot,
 };
+use crate::transport::{self, CHUNK_HEADER, CLIENT_MESSAGE_BYTES, ServerMessageDecoder};
 
 /// Inbound notifications delivered from the background WS worker to the frontend.
 #[derive(Debug, Clone)]
@@ -266,16 +268,16 @@ async fn run_client_loop(
             request.headers_mut().insert("Authorization", header_val);
         }
 
+        request
+            .headers_mut()
+            .insert(CHUNK_HEADER, HeaderValue::from_static("1"));
         let connect_result = tokio::select! {
             _ = &mut shutdown_rx => return,
-            res = tokio_tungstenite::connect_async(request) => res,
+            res = transport::connect(request) => res,
         };
 
         let (ws_stream, _) = match connect_result {
-            Ok(pair) => {
-                backoff = Duration::from_millis(200);
-                pair
-            }
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = inbound_tx.send(ClientNotification::Disconnected {
                     reason: err.to_string(),
@@ -305,6 +307,8 @@ async fn run_client_loop(
         }
 
         let mut daemon_shutting_down = false;
+        let mut disconnect_reason = None;
+        let mut decoder = ServerMessageDecoder::default();
 
         loop {
             tokio::select! {
@@ -324,18 +328,40 @@ async fn run_client_loop(
                             ClientMessage::UpdateContext { active_project_root: next }
                         }
                     };
-                    if let Ok(text) = serde_json::to_string(&msg)
-                        && sink.send(Message::Text(text)).await.is_err()
-                    {
-                        break;
+                    if let Ok(text) = serde_json::to_string(&msg) {
+                        if text.len() > CLIENT_MESSAGE_BYTES {
+                            let req_id = match msg {
+                                ClientMessage::Request { req_id, .. } => Some(req_id),
+                                _ => None,
+                            };
+                            let _ = inbound_tx.send(ClientNotification::Error {
+                                req_id,
+                                code: "message_too_large".into(),
+                                message: format!("Agent daemon request exceeds {CLIENT_MESSAGE_BYTES} bytes"),
+                            });
+                        } else if sink.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 frame = stream.next() => {
-                    match frame {
-                        Some(Ok(Message::Text(text))) => {
-                            let Ok(server_msg) = serde_json::from_str::<ServerMessage>(text.as_ref()) else {
-                                continue;
-                            };
+                    let decoded = match frame {
+                        Some(Ok(Message::Text(text))) => decoder.text(text.as_ref()).map(Some),
+                        Some(Ok(Message::Binary(bytes))) => decoder.binary(&bytes),
+                        Some(Ok(Message::Ping(payload))) => {
+                            let _ = sink.send(Message::Pong(payload)).await;
+                            continue;
+                        }
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Err(err)) => {
+                            disconnect_reason = Some(err.to_string());
+                            break;
+                        }
+                        _ => continue,
+                    };
+                    match decoded {
+                        Ok(Some(server_msg)) => {
+                            backoff = Duration::from_millis(200);
                             let notif = match server_msg {
                                 ServerMessage::FullSnapshot {
                                     seq,
@@ -378,17 +404,11 @@ async fn run_client_loop(
                                 break;
                             }
                         }
-                        Some(Ok(Message::Ping(payload))) => {
-                            let _ = sink.send(Message::Pong(payload)).await;
-                        }
-                        Some(Ok(Message::Close(_))) | None => break,
-                        Some(Err(err)) => {
-                            let _ = inbound_tx.send(ClientNotification::Disconnected {
-                                reason: err.to_string(),
-                            });
+                        Ok(None) => {}
+                        Err(err) => {
+                            disconnect_reason = Some(format!("{err:#}"));
                             break;
                         }
-                        _ => {}
                     }
                 }
             }
@@ -402,7 +422,7 @@ async fn run_client_loop(
             }
         } else {
             let _ = inbound_tx.send(ClientNotification::Disconnected {
-                reason: "connection closed".into(),
+                reason: disconnect_reason.unwrap_or_else(|| "connection closed".into()),
             });
             tokio::select! {
                 _ = &mut shutdown_rx => return,

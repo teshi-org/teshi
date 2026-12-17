@@ -359,8 +359,25 @@ impl GlobalSidebarState {
 
     /// Load globally shared sidebar conversations and flags, if present.
     pub fn load() -> Option<Self> {
-        let json = std::fs::read_to_string(Self::file_path()).ok()?;
-        serde_json::from_str(&json).ok()
+        Self::load_checked().ok().flatten()
+    }
+
+    /// Load the sidebar index, distinguishing a missing file from an unreadable index.
+    ///
+    /// # Errors
+    /// Returns an error if the index exists but cannot be read or decoded.
+    pub fn load_checked() -> anyhow::Result<Option<Self>> {
+        use anyhow::Context as _;
+
+        let path = Self::file_path();
+        let json = match std::fs::read_to_string(&path) {
+            Ok(json) => json,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+        };
+        let state =
+            serde_json::from_str(&json).with_context(|| format!("decode {}", path.display()))?;
+        Ok(Some(state))
     }
 
     /// Atomically persist globally shared sidebar conversations and flags.

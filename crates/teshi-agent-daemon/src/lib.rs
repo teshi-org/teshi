@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod protocol;
 pub mod server;
 pub mod tool_host;
+mod transport;
 
 pub use client::{ClientNotification, DaemonClient};
 pub use manifest::{

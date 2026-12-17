@@ -26,6 +26,9 @@ use crate::manifest::{
 use crate::protocol::{
     AGENT_DAEMON_PROTOCOL_VERSION, ClientMessage, DaemonHealthResponse, ServerMessage,
 };
+use crate::transport::{
+    CHUNK_HEADER, CHUNK_PAYLOAD_BYTES, CLIENT_MESSAGE_BYTES, LEGACY_MESSAGE_BYTES, chunk,
+};
 
 /// Internal CLI options for `teshi --agent-daemon-internal`.
 #[derive(Debug, Parser)]
@@ -321,22 +324,44 @@ async fn api_daemon_shutdown(State(state): State<ServerState>, headers: HeaderMa
     StatusCode::OK
 }
 
-async fn ws_client(State(state): State<ServerState>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |socket| handle_client_socket(state, socket))
+async fn ws_client(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let chunked = headers.get(CHUNK_HEADER).is_some_and(|value| value == "1");
+    ws.max_message_size(LEGACY_MESSAGE_BYTES)
+        .max_frame_size(CLIENT_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_client_socket(state, socket, chunked))
 }
 
-async fn send_server_msg(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    msg: &ServerMessage,
-) -> bool {
-    match serde_json::to_string(msg) {
-        Ok(text) => sink.send(Message::Text(text.into())).await.is_ok(),
-        Err(_) => false,
+struct ServerSender {
+    sink: futures_util::stream::SplitSink<WebSocket, Message>,
+    chunked: bool,
+}
+
+impl ServerSender {
+    async fn send(&mut self, msg: &ServerMessage) -> bool {
+        let Ok(text) = serde_json::to_string(msg) else {
+            return false;
+        };
+        if !self.chunked || text.len() <= CHUNK_PAYLOAD_BYTES {
+            return self.sink.send(Message::Text(text.into())).await.is_ok();
+        }
+        let mut chunks = text.as_bytes().chunks(CHUNK_PAYLOAD_BYTES).peekable();
+        while let Some(payload) = chunks.next() {
+            let frame = chunk(payload, chunks.peek().is_none());
+            if self.sink.send(Message::Binary(frame.into())).await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 }
 
-async fn handle_client_socket(state: ServerState, socket: WebSocket) {
-    let (mut sink, mut stream) = socket.split();
+async fn handle_client_socket(state: ServerState, socket: WebSocket, chunked: bool) {
+    let (sink, mut stream) = socket.split();
+    let mut sender = ServerSender { sink, chunked };
 
     // First frame must be ClientMessage::Hello within 5s.
     let hello_frame = match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
@@ -351,21 +376,18 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
         ..
     }) = hello_frame
     else {
-        let _ = send_server_msg(
-            &mut sink,
-            &ServerMessage::Error {
+        let _ = sender
+            .send(&ServerMessage::Error {
                 req_id: None,
                 code: "handshake_required".into(),
                 message: "first WebSocket frame must be ClientMessage::Hello".into(),
-            },
-        )
-        .await;
+            })
+            .await;
         return;
     };
 
     if protocol_version != AGENT_DAEMON_PROTOCOL_VERSION {
-        let _ = send_server_msg(
-            &mut sink,
+        let _ = sender.send(
             &ServerMessage::Error {
                 req_id: None,
                 code: "incompatible_protocol".into(),
@@ -396,7 +418,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
         ServerMessage::Replay { current_seq, .. } => *current_seq,
         _ => 0,
     };
-    if !send_server_msg(&mut sink, &initial_msg).await {
+    if !sender.send(&initial_msg).await {
         state.manager.lock().await.unregister_client(&conn_id);
         return;
     }
@@ -406,7 +428,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
     loop {
         tokio::select! {
             _ = state.shutdown.cancelled() => {
-                let _ = send_server_msg(&mut sink, &ServerMessage::ShuttingDown).await;
+                let _ = sender.send(&ServerMessage::ShuttingDown).await;
                 break;
             }
             broadcast = events_rx.recv() => {
@@ -416,7 +438,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
                             continue;
                         }
                         last_sent_seq = evt.seq;
-                        if !send_server_msg(&mut sink, &ServerMessage::Event(evt)).await {
+                        if !sender.send(&ServerMessage::Event(evt)).await {
                             break;
                         }
                     }
@@ -425,7 +447,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
                         if let ServerMessage::FullSnapshot { seq, .. } = &snap {
                             last_sent_seq = *seq;
                         }
-                        if !send_server_msg(&mut sink, &snap).await {
+                        if !sender.send(&snap).await {
                             break;
                         }
                     }
@@ -453,13 +475,12 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
                                         message: err.to_string(),
                                     },
                                 };
-                                if !send_server_msg(&mut sink, &reply).await {
+                                if !sender.send(&reply).await {
                                     break;
                                 }
                             }
                             Ok(ClientMessage::Hello { .. }) => {
-                                let _ = send_server_msg(
-                                    &mut sink,
+                                let _ = sender.send(
                                     &ServerMessage::Error {
                                         req_id: None,
                                         code: "duplicate_hello".into(),
@@ -468,8 +489,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
                                 ).await;
                             }
                             Err(err) => {
-                                let _ = send_server_msg(
-                                    &mut sink,
+                                let _ = sender.send(
                                     &ServerMessage::Error {
                                         req_id: None,
                                         code: "invalid_message".into(),
@@ -480,7 +500,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket) {
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = sink.send(Message::Pong(payload)).await;
+                        let _ = sender.sink.send(Message::Pong(payload)).await;
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(_)) => break,

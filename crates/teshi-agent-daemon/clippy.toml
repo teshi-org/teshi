@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "tokio_tungstenite::connect_async", reason = "Use the daemon transport's explicit receive limits." },
+    { path = "tokio_tungstenite::connect_async_with_config", reason = "Keep daemon WebSocket configuration in transport.rs." },
+]

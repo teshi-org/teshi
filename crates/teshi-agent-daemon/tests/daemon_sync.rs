@@ -10,6 +10,8 @@ use teshi_agent_daemon::{
     AGENT_DAEMON_PROTOCOL_VERSION, AgentDaemonManifest, ClientNotification, DaemonClient,
     DaemonCommand, DaemonEvent, SessionStatus, UiHint, generate_token, serve_with_listener,
 };
+use teshi_agent_runtime::session::{GlobalSidebarState, Session};
+use teshi_agent_runtime::{AiChatMessage, AiRole};
 use teshi_core::llm::ToolDefinition;
 use tokio_util::sync::CancellationToken;
 
@@ -92,6 +94,107 @@ fn wait_for_event(client: &DaemonClient, predicate: impl Fn(&DaemonEvent) -> boo
             Instant::now() < deadline,
             "timed out waiting for expected DaemonEvent"
         );
+    }
+}
+
+#[test]
+fn reopening_client_restores_sessions_in_snapshot_over_64_mib() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    // SAFETY: session storage overrides in this test binary are serialized by ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+    }
+
+    let content = "x".repeat(34 * 1024 * 1024);
+    let session_ids = ["large-history-a", "large-history-b"];
+    for id in session_ids {
+        let mut session = Session::from_messages(
+            vec![AiChatMessage {
+                role: AiRole::Assistant,
+                content: content.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                source: None,
+                activity: None,
+                timestamp_ms: None,
+            }],
+            None,
+        );
+        session.id = id.into();
+        session.save().unwrap();
+    }
+    GlobalSidebarState {
+        open_session_ids: session_ids.map(String::from).to_vec(),
+        ..Default::default()
+    }
+    .save()
+    .unwrap();
+
+    let server = TestServer::start();
+    for _ in 0..2 {
+        let client = DaemonClient::connect(server.manifest.clone(), None).unwrap();
+        let notification = client.recv_timeout(Duration::from_secs(25));
+        let Some(ClientNotification::Snapshot { sessions, .. }) = notification else {
+            panic!("expected large snapshot, received {notification:?}");
+        };
+        assert_eq!(sessions.len(), session_ids.len());
+        for (session, id) in sessions.iter().zip(session_ids) {
+            assert_eq!(session.id, id);
+            assert_eq!(session.messages.len(), 1);
+            assert!(session.messages[0].content == content);
+        }
+    }
+}
+
+#[test]
+fn failed_restore_preserves_sidebar_and_blocks_session_creation() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for index in [
+        "{broken JSON",
+        r#"{"open_session_ids":["existing-session","missing-session"]}"#,
+    ] {
+        let temp_sessions = tempfile::tempdir().unwrap();
+        // SAFETY: session storage overrides in this test binary are serialized by ENV_LOCK.
+        unsafe {
+            std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        }
+        let workspaces = temp_sessions.path().join("workspaces");
+        std::fs::create_dir(&workspaces).unwrap();
+        let mut session = Session::from_messages(Vec::new(), None);
+        session.id = "existing-session".into();
+        session.save().unwrap();
+        let transcript = temp_sessions.path().join("existing-session.json");
+        let original = std::fs::read(&transcript).unwrap();
+        let sidebar = workspaces.join("global-sidebar.json");
+        std::fs::write(&sidebar, index).unwrap();
+        let server = TestServer::start();
+        let client = DaemonClient::connect(server.manifest.clone(), None).unwrap();
+        assert!(matches!(
+            client.recv_timeout(Duration::from_secs(5)),
+            Some(ClientNotification::Error { req_id: None, code, .. }) if code == "restore_failed"
+        ));
+        let request_id = client.send_command(DaemonCommand::CreateSession {
+            session_id: Some("unexpected-default".into()),
+            project_root: None,
+            member_dir: None,
+            workspace_id: None,
+            unassigned_dir: true,
+            backend_kind: AgentBackendKind::Native,
+            backend_selected: true,
+            acp_agent_id: None,
+            profile_id: None,
+        });
+        assert!(matches!(
+            client.recv_timeout(Duration::from_secs(5)),
+            Some(ClientNotification::Error { req_id: Some(id), code, .. })
+                if id == request_id && code == "command_failed"
+        ));
+        drop(client);
+        drop(server);
+        assert_eq!(std::fs::read_to_string(&sidebar).unwrap(), index);
+        assert_eq!(std::fs::read(&transcript).unwrap(), original);
     }
 }
 
@@ -924,6 +1027,12 @@ for line in sys.stdin:
 
 #[test]
 fn test_update_shutdown_endpoints_verify_process_identity() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    // SAFETY: daemon shutdown persists the sidebar to this isolated store.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+    }
     let server = TestServer::start();
     let http = reqwest::blocking::Client::builder()
         .no_proxy()
