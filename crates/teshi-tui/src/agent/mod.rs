@@ -4276,7 +4276,7 @@ mod pipeline_gate_tests {
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();
-            std::os::unix::fs::symlink(outside.path(), tmp.path().join("escape_link")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), _tmp.path().join("escape_link")).unwrap();
             let args = serde_json::json!({
                 "file_name": "escape_link/sub/pwn.feature",
                 "feature_name": "Symlink Escape"
