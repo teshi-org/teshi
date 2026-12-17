@@ -39,7 +39,8 @@ pub struct UpdateOutcome {
     pub detail: Option<String>,
 }
 
-pub fn install(root: &Path, agent: &RegistryAgent) -> Result<InstalledAgent> {
+#[cfg(test)]
+fn install(root: &Path, agent: &RegistryAgent) -> Result<InstalledAgent> {
     install_with_progress(root, agent, |_| {})
 }
 
@@ -510,7 +511,7 @@ fn install_binary_payload(
         for entry in archive.entries()? {
             let mut entry = entry?;
             if entry.header().entry_type().is_file() || entry.header().entry_type().is_dir() {
-                entry.unpack_in(&staging)?;
+                entry.unpack_in(staging)?;
             } else {
                 bail!("unsupported archive entry type");
             }

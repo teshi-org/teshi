@@ -4212,7 +4212,7 @@ mod pipeline_gate_tests {
 
     #[test]
     fn create_feature_file_and_plan_reject_traversal_absolute_and_empty_stem_paths() {
-        let (mut app, tmp) = app_in_temp_project();
+        let (mut app, _tmp) = app_in_temp_project();
         app.generation_stage = GenerationStage::Writing;
         let bad_paths = [
             "/tmp/pwn.feature",

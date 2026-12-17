@@ -2221,7 +2221,7 @@ struct PendingRemoteSessionDelete {
 /// Application state shared by the terminal views and input handlers.
 pub(crate) enum AcpInstallEvent {
     Progress(String),
-    Finished(std::result::Result<crate::acp_agents::InstalledAgent, String>),
+    Finished(std::result::Result<String, String>),
 }
 
 pub struct App {
@@ -25746,14 +25746,14 @@ impl App {
                         self.status = progress.clone();
                         self.acp_install_progress = Some(progress);
                     }
-                    Ok(AcpInstallEvent::Finished(Ok(installed))) => {
+                    Ok(AcpInstallEvent::Finished(Ok(installed_name))) => {
                         changed = true;
                         keep_rx = false;
                         self.acp_installing_id = None;
                         self.acp_install_progress = None;
                         self.status = crate::i18n::fill(
                             crate::i18n::t("status.installed_use_agent_to_select_it"),
-                            &[("arg0", &crate::i18n::arg(&installed.name))],
+                            &[("arg0", &crate::i18n::arg(&installed_name))],
                         );
                         if let Ok(root) = crate::acp_agents::store_dir()
                             && let Ok(agents) = crate::acp_agents::load(&root)
@@ -26046,6 +26046,7 @@ impl App {
                                     let _ = tx.send(AcpInstallEvent::Progress(progress.to_owned()));
                                 },
                             )
+                            .map(|installed| installed.name)
                             .map_err(|error| error.to_string());
                             let _ = tx.send(AcpInstallEvent::Finished(result));
                         });

@@ -160,12 +160,14 @@ impl CompatibilityProbe for AcpInitializeProbe {
 
 async fn probe_async(command: AcpAgentCommand) -> CompatibilityStatus {
     let (tx, _rx) = mpsc::channel(32);
-    let mut config = AcpClientConfig::default();
-    config.client_info = ClientInfo {
-        name: "teshi-runtime-probe".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+    let config = AcpClientConfig {
+        client_info: ClientInfo {
+            name: "teshi-runtime-probe".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        request_timeout: PROBE_TIMEOUT,
+        ..AcpClientConfig::default()
     };
-    config.request_timeout = PROBE_TIMEOUT;
 
     let mut client =
         match AcpClient::spawn(command, config, tx, PermissionPolicy::Manual, None).await {

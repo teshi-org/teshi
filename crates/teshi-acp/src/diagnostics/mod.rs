@@ -262,12 +262,14 @@ async fn probe_layers_async(
 ) -> Vec<DiagnosticCheck> {
     let mut checks = Vec::new();
     let (tx, _rx) = mpsc::channel(64);
-    let mut config = AcpClientConfig::default();
-    config.client_info = ClientInfo {
-        name: "teshi-doctor".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+    let config = AcpClientConfig {
+        client_info: ClientInfo {
+            name: "teshi-doctor".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        },
+        request_timeout: std::time::Duration::from_secs(15),
+        ..AcpClientConfig::default()
     };
-    config.request_timeout = std::time::Duration::from_secs(15);
 
     let mut client =
         match AcpClient::spawn(command, config, tx, PermissionPolicy::Manual, None).await {

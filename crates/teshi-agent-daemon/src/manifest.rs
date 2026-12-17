@@ -356,7 +356,7 @@ pub fn spawn_agent_daemon_background(state_dir: &Path, port: u16) -> Result<()> 
 /// Returns process spawn errors.
 pub fn spawn_agent_daemon_with_exe(exe: &Path, state_dir: &Path, port: u16) -> Result<()> {
     ensure_private_dir(state_dir)?;
-    let args = vec![
+    let args = [
         "--agent-daemon-internal".to_string(),
         "--state-dir".to_string(),
         state_dir.to_string_lossy().to_string(),
