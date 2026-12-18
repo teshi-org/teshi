@@ -129,6 +129,7 @@ impl AgentThread {
         self.last_finish_reason = snap.last_finish_reason.clone();
         self.last_stop_detail = snap.last_stop_detail.clone();
         self.profile_id = snap.profile_id.clone();
+        self.selection_warning = snap.selection_warning.clone();
         self.selected_acp_id = snap.selected_acp_id.clone();
         self.acp_model = snap.acp_model.clone();
         self.backend_selected = snap.backend_selected;
@@ -173,6 +174,7 @@ impl AgentThread {
     fn reset_as_unbacked_placeholder(&mut self) {
         self.daemon_session_id = None;
         self.status = AiStatus::Idle;
+        self.selection_warning = None;
         self.mirrored_connected = false;
         self.mirrored_acp_controls = None;
         self.mirrored_partial_reasoning.clear();
@@ -1651,6 +1653,97 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn test_daemon_session_id_is_rendered_in_chat_header_and_copyable() {
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        let mut app = test_app_in_dir(project.path(), store.path());
+        app.persist_sidebar_state = false;
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_collapsed = true;
+        app.agents[0].daemon_session_id = Some("daemon-session-a1b2c3".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("daemon-session-a1b2c3"),
+            "daemon-mode chat header must display the daemon session ID:\n{rendered}"
+        );
+        let copy_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiCopySessionId,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            });
+        assert!(
+            copy_rect.is_some(),
+            "daemon-mode session ID must be registered as a copy target"
+        );
+        assert_eq!(
+            app.agent().current_session_id(),
+            Some("daemon-session-a1b2c3")
+        );
+
+        let mut session = crate::session::Session::from_messages(Vec::new(), None);
+        session.id = "daemon-session-a1b2c3".into();
+        app.session_list = vec![session];
+        app.session_panel_active = true;
+        app.session_panel_selection = 0;
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let panel = buffer_text(&terminal);
+        assert!(
+            panel.contains('●'),
+            "daemon-mode session browser must mark the open daemon session as current:\n{panel}"
+        );
+    }
+
+    #[test]
+    fn test_daemon_snapshot_mirrors_backend_selection_warning() {
+        crate::session::with_temp_session_dir(|sessions| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let daemon = LocalDaemonFixture::start(sessions);
+
+            let mut app = test_app_in_dir(project.path(), store.path());
+            let client =
+                DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
+                    .unwrap();
+            app.attach_daemon_client(client, false);
+            assert!(app.is_daemon_mode());
+
+            assert!(app.daemon_switch_backend(
+                0,
+                AgentBackendKind::Acp,
+                Some("missing-daemon-acp-agent".into()),
+            ));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.agent().selection_warning().is_none() && Instant::now() < deadline {
+                app.poll_llm_events();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let warning = app
+                .agent()
+                .selection_warning()
+                .expect("daemon snapshot selection_warning must mirror into the TUI thread");
+            assert!(
+                warning.contains("missing-daemon-acp-agent") || warning.contains("not installed"),
+                "{warning}"
+            );
+        });
     }
 
     #[test]

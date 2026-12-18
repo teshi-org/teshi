@@ -355,7 +355,7 @@ pub struct AgentThread {
     /// application-wide [`App::approval_mode`].
     pub(crate) acp_approval: Option<teshi_agent::approval::ApprovalMode>,
     selection_root: Option<std::path::PathBuf>,
-    selection_warning: Option<String>,
+    pub(crate) selection_warning: Option<String>,
     /// Permission prompt from the external ACP agent, if one is pending.
     pub pending_acp_permission: Option<AcpPermissionPrompt>,
     /// Latest on-demand browser visual observation. Older image bytes are not
@@ -1160,13 +1160,18 @@ impl AgentThread {
         hasher.finish()
     }
 
-    /// Local saved-session ID, which names the session file on disk.
+    /// Conversation session ID: the daemon's stable session ID when mirrored
+    /// from the user-level agent daemon, otherwise the local saved-session ID
+    /// that names the session file on disk.
     ///
-    /// Absent until the conversation's first checkpoint is written.
+    /// The local ID is absent until the conversation's first checkpoint is
+    /// written.
     pub(crate) fn session_id(&self) -> Option<&str> {
-        self.saved_session
-            .as_ref()
-            .map(|session| session.id.as_str())
+        self.daemon_session_id.as_deref().or_else(|| {
+            self.saved_session
+                .as_ref()
+                .map(|session| session.id.as_str())
+        })
     }
 
     pub fn backend_kind(&self) -> teshi_agent::backend::AgentBackendKind {
@@ -1209,11 +1214,9 @@ impl AgentThread {
         self.task_interrupted() || self.turn_cancelled()
     }
 
-    /// Saved session id for the current conversation, when one exists.
+    /// Effective session id for the current conversation, when one exists.
     pub fn current_session_id(&self) -> Option<&str> {
-        self.saved_session
-            .as_ref()
-            .map(|session| session.id.as_str())
+        self.session_id()
     }
 
     pub fn messages(&self) -> &[AiChatMessage] {
