@@ -483,3 +483,130 @@ fn interrupted_acp_task_can_continue_in_real_terminal() {
         assert!(transcript.contains("Continued in original session"));
     }
 }
+
+#[test]
+#[ignore = "requires TESHI_SELF_TEST_BIN pointing to a built CLI and Python"]
+fn fold_slash_command_toggles_running_and_completed_turns_in_real_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let gate = root.path().join("gate");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py")
+        .canonicalize()
+        .unwrap();
+    let terminal = Terminal::launch(Launch {
+        program: std::env::var("TESHI_SELF_TEST_BIN").unwrap(),
+        args: vec![
+            "--recursive".into(),
+            project.to_string_lossy().into_owned(),
+            "--requirements-root".into(),
+            root.path()
+                .join("requirements")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        cwd: Some(root.path().to_string_lossy().into_owned()),
+        env: vec![
+            (
+                "TESHI_APP_DATA_DIR".into(),
+                root.path().join("app-data").to_string_lossy().into_owned(),
+            ),
+            (
+                "APPDATA".into(),
+                root.path().join("appdata").to_string_lossy().into_owned(),
+            ),
+            (
+                "LOCALAPPDATA".into(),
+                root.path().join("localdata").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_CONFIG_HOME".into(),
+                root.path().join("config").to_string_lossy().into_owned(),
+            ),
+            (
+                "XDG_DATA_HOME".into(),
+                root.path().join("data").to_string_lossy().into_owned(),
+            ),
+            (
+                "TESHI_SESSION_DIR".into(),
+                root.path().join("sessions").to_string_lossy().into_owned(),
+            ),
+            (
+                "TESHI_ACP_STORE_DIR".into(),
+                root.path().join("acp").to_string_lossy().into_owned(),
+            ),
+            ("TESHI_AGENT_BACKEND".into(), "acp".into()),
+            ("TESHI_LOCALE".into(), "en".into()),
+            (
+                "TESHI_ACP_PROGRAM".into(),
+                if cfg!(windows) { "python" } else { "python3" }.into(),
+            ),
+            (
+                "TESHI_ACP_ARGS_JSON".into(),
+                serde_json::to_string(&[fixture.to_string_lossy().as_ref(), "visual_success"])
+                    .unwrap(),
+            ),
+            (
+                "TESHI_ACTIVITY_GATE".into(),
+                gate.to_string_lossy().into_owned(),
+            ),
+        ],
+        cols: 120,
+        rows: 40,
+    })
+    .unwrap();
+    terminal.expect_text("Explore", true, 15000).unwrap();
+    terminal.key("3").unwrap();
+    terminal
+        .expect_text("Welcome to AI Chat!", true, 15000)
+        .unwrap();
+    terminal.key("Enter").unwrap();
+    terminal.write("Inspect the project").unwrap();
+    terminal.key("Enter").unwrap();
+
+    // The running turn starts folded and /fold expands it without queuing a prompt.
+    terminal.expect_text("▸ Replying…", true, 15000).unwrap();
+    terminal
+        .expect_text("I will inspect the project", false, 2000)
+        .unwrap();
+    terminal.write("/fold").unwrap();
+    terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("I will inspect the project", true, 5000)
+        .unwrap();
+    terminal.write("/fold").unwrap();
+    terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("I will inspect the project", false, 5000)
+        .unwrap();
+    terminal.expect_text("▸ Replying…", true, 5000).unwrap();
+
+    std::fs::write(gate.with_extension("tools"), "continue").unwrap();
+    std::fs::write(gate.with_extension("finish"), "continue").unwrap();
+    terminal
+        .expect_text("Inspection finished", true, 15000)
+        .unwrap();
+    terminal.expect_text("▸ 1 tool call", true, 15000).unwrap();
+    terminal
+        .expect_text("I will inspect the project", false, 5000)
+        .unwrap();
+
+    // A finished turn can be expanded and folded again with the same command.
+    terminal.write("/fold").unwrap();
+    terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("I will inspect the project", true, 5000)
+        .unwrap();
+    terminal.write("/fold").unwrap();
+    terminal.key("Enter").unwrap();
+    terminal
+        .expect_text("I will inspect the project", false, 5000)
+        .unwrap();
+    terminal
+        .expect_text("Inspection finished", true, 5000)
+        .unwrap();
+    terminal.key("Escape").unwrap();
+    terminal.key("ctrl+q").unwrap();
+    terminal.expect_exit(0, 10000).unwrap();
+}

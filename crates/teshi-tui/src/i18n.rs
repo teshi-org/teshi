@@ -346,6 +346,7 @@ fn en(key: &str) -> Option<&'static str> {
         "command.copy" => "Copy last N assistant responses to clipboard",
         "command.paste" => "Paste clipboard text or image into the composer",
         "command.details" => "Expand or collapse thinking and tool details",
+        "command.fold" => "Expand or collapse the latest turn's process",
         "command.unqueue" => "Restore the latest queued message for editing",
         "command.rename" => "Rename this conversation (/rename --clear to reset)",
         "command.models" => "Open model settings",
@@ -1218,6 +1219,9 @@ fn en(key: &str) -> Option<&'static str> {
             "The project directory has no .feature files. Add one to begin."
         }
         "status.thinking_and_tool_details_toggled" => "Thinking and tool details toggled",
+        "status.chat_process_expanded" => "Turn process expanded",
+        "status.chat_process_collapsed" => "Turn process collapsed",
+        "status.no_foldable_chat_process" => "There is no foldable process in the latest turn",
         "status.tool_call_limit_reached_requesting_final_response" => {
             "Tool call limit reached, requesting final response…"
         }
@@ -1759,6 +1763,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "command.copy" => "复制最近 N 条助手回答到剪贴板",
         "command.paste" => "从剪贴板粘贴文本或截图到输入框",
         "command.details" => "展开或折叠思考与工具详情",
+        "command.fold" => "展开或折叠最近一轮的执行过程",
         "command.unqueue" => "取回最近一条排队消息继续编辑",
         "command.rename" => "重命名此会话（/rename --clear 可重置）",
         "command.models" => "打开模型设置",
@@ -2549,6 +2554,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "项目目录中没有 .feature 文件。添加一个即可开始。"
         }
         "status.thinking_and_tool_details_toggled" => "已切换思考与工具详情",
+        "status.chat_process_expanded" => "已展开本轮执行过程",
+        "status.chat_process_collapsed" => "已折叠本轮执行过程",
+        "status.no_foldable_chat_process" => "最近一轮没有可折叠的执行过程",
         "status.tool_call_limit_reached_requesting_final_response" => {
             "已达工具调用上限，正在请求最终回复…"
         }
@@ -2829,6 +2837,7 @@ pub fn slash_description(name: &str) -> Option<&'static str> {
         "copy" => "command.copy",
         "paste" => "command.paste",
         "details" => "command.details",
+        "fold" => "command.fold",
         "unqueue" => "command.unqueue",
         "rename" => "command.rename",
         "models" => "command.models",

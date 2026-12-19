@@ -40,6 +40,7 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("retry", "Continue an interrupted ACP task"),
     ("copy", "Copy last N assistant responses to clipboard"),
     ("paste", "Paste clipboard text or image into the composer"),
+    ("fold", "Expand or collapse the latest turn's process"),
     ("details", "Expand or collapse thinking and tool details"),
     ("unqueue", "Restore the latest queued message for editing"),
     (
@@ -1181,6 +1182,24 @@ impl AgentThread {
     /// Whether this conversation is currently executing or waiting on a permission prompt.
     pub(crate) fn is_working(&self) -> bool {
         matches!(self.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
+    }
+
+    /// Check whether the latest transcript turn is the one still running.
+    pub(crate) fn is_live_chat_turn(&self, turn: &crate::chat_state::Turn) -> bool {
+        self.is_working()
+            && !turn
+                .answer
+                .is_some_and(|answer| self.completed_answers.contains(&answer))
+    }
+
+    /// Check whether the latest turn ended normally and can use the completed view.
+    pub(crate) fn latest_chat_turn_completed(&self) -> bool {
+        self.status == AiStatus::Idle
+            && !self.task_interrupted()
+            && !matches!(
+                self.last_finish_reason.as_deref(),
+                Some("cancelled" | "length" | "max_tokens")
+            )
     }
 
     /// Whether this conversation is paused waiting for the user to answer an
@@ -19051,11 +19070,7 @@ impl App {
             Action::DirPickerOpen => self.open_dir_picker(),
             Action::DirPickerInputBegin => self.dir_picker.begin_input_path(),
             Action::AiToggleTurn(start) => {
-                self.agent_mut().chat.revision += 1;
-                let default = self.agent().activity_details_expanded;
-                let expanded = self.agent_mut().chat.turns.entry(start).or_insert(default);
-                *expanded = !*expanded;
-                self.clear_chat_selection();
+                self.toggle_chat_turn(start);
             }
             Action::AiToggleTools(index) => {
                 self.agent_mut().chat.revision += 1;
@@ -26114,6 +26129,20 @@ impl App {
         results
     }
 
+    fn toggle_chat_turn(&mut self, start: usize) -> bool {
+        let agent = self.agent_mut();
+        agent.chat.revision += 1;
+        let expanded = agent
+            .chat
+            .turns
+            .entry(start)
+            .or_insert(agent.activity_details_expanded);
+        *expanded = !*expanded;
+        let expanded = *expanded;
+        self.clear_chat_selection();
+        expanded
+    }
+
     /// Execute a slash command from either submitted input or the suggestion menu.
     ///
     /// The suggestion menu clears the input before calling this method, so all
@@ -26121,6 +26150,25 @@ impl App {
     /// in a second dispatcher.
     pub(crate) fn execute_slash_command(&mut self, command: &str) -> Result<()> {
         let command = command.trim();
+        if command == "fold" {
+            let agent = self.agent();
+            let messages = agent.messages();
+            let start = crate::chat_state::turns(messages)
+                .last()
+                .filter(|turn| {
+                    agent.is_live_chat_turn(turn)
+                        || (agent.latest_chat_turn_completed()
+                            && turn.foldable_answer(messages).is_some())
+                })
+                .map(|turn| turn.start);
+            let status = match start.map(|start| self.toggle_chat_turn(start)) {
+                Some(true) => "status.chat_process_expanded",
+                Some(false) => "status.chat_process_collapsed",
+                None => "status.no_foldable_chat_process",
+            };
+            self.status = crate::i18n::t(status).into();
+            return Ok(());
+        }
         if command == "details" {
             let agent = self.agent_mut();
             agent.chat.revision += 1;

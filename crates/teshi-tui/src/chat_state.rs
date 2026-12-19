@@ -188,6 +188,19 @@ pub(crate) struct Turn {
     pub answer: Option<usize>,
 }
 
+impl Turn {
+    /// Return the final answer if it has a process or embedded reasoning to fold.
+    pub(crate) fn foldable_answer(&self, messages: &[AiChatMessage]) -> Option<usize> {
+        self.answer.filter(|&answer| {
+            answer > self.start + 1
+                || messages[answer]
+                    .reasoning_content
+                    .as_ref()
+                    .is_some_and(|reasoning| !reasoning.is_empty())
+        })
+    }
+}
+
 /// Derive boundaries from durable user messages; incomplete turns have no foldable answer.
 pub(crate) fn turns(messages: &[AiChatMessage]) -> Vec<Turn> {
     let starts: Vec<_> = messages

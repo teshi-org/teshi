@@ -609,7 +609,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 
 ## 常用斜杠命令
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy` `/paste`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/fold` `/details` `/copy` `/paste`
 "#
         }
         (3, EffectiveUiLocale::En) => {
@@ -661,7 +661,7 @@ When an ACP agent asks for permission:
 
 ## Popular Slash Commands
 
-`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/details` `/copy` `/paste`
+`/help` `/new` `/resume` `/sessions` `/models` `/agent` `/settings` `/preferences` `/dir` `/workspace` `/generate` `/continue` `/fold` `/details` `/copy` `/paste`
 "#
         }
         (1, EffectiveUiLocale::ZhCn) => {

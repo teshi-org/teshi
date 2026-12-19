@@ -2318,13 +2318,10 @@ fn build_chat_projection(
     }
     let now = std::time::Instant::now();
     let turns = crate::chat_state::turns(messages);
-    let active_turn_start = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
-        .then(|| turns.last())
-        .flatten()
+    let active_turn_start = turns
+        .last()
         .filter(|turn| {
-            !turn
-                .answer
-                .is_some_and(|answer| completed.contains(&answer))
+            agent.is_live_chat_turn(turn)
                 && (turn.start + 1 < messages.len()
                     || !agent.effective_partial_reasoning().is_empty()
                     || !agent.partial_response().is_empty())
@@ -2374,19 +2371,8 @@ fn build_chat_projection(
         if let Some(turn) = turns.get(turn_index)
             && Some(turn.start) != active_turn_start
             && message_index == turn.start + 1
-            && let Some(answer) = turn.answer
-            && (turn_index + 1 < turns.len()
-                || (agent.status == AiStatus::Idle
-                    && !agent.task_interrupted()
-                    && !matches!(
-                        agent.last_finish_reason.as_deref(),
-                        Some("cancelled" | "length" | "max_tokens")
-                    )))
-            && (answer > message_index
-                || messages[answer]
-                    .reasoning_content
-                    .as_ref()
-                    .is_some_and(|s| !s.is_empty()))
+            && let Some(answer) = turn.foldable_answer(messages)
+            && (turn_index + 1 < turns.len() || agent.latest_chat_turn_completed())
         {
             let expanded = agent
                 .chat
@@ -5319,8 +5305,10 @@ mod tests {
         assert_eq!(folded.matches("1 failed").count(), 2, "{folded}");
         assert!(!folded.contains("src/hidden.rs"));
         app.ai_input_focused = true;
-        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+        app.agents[0].input.set_text("/fold".into());
+        app.handle_action(crate::keymap::Action::AiSendMessage)
             .unwrap();
+        assert_eq!(app.agents[0].chat.turns, [(3, true)].into_iter().collect());
         assert!(
             app.ai_input_focused,
             "opening process must keep the composer's focus"
@@ -5519,8 +5507,19 @@ mod tests {
             "{replying_rows}"
         );
 
-        // 4. Expanding the active turn reveals tools and streaming reply.
-        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+        // 4. Selecting /fold from the composer reveals tools and streaming reply.
+        for ch in "/fold".chars() {
+            app.handle_action(crate::keymap::Action::AiSendChar(ch))
+                .unwrap();
+        }
+        assert!(app.slash_suggestion_active);
+        assert!(
+            app.matching_slash_commands("fold")
+                .iter()
+                .any(|command| command.name == "fold"),
+            "/fold should appear in slash command suggestions while streaming"
+        );
+        app.handle_action(crate::keymap::Action::AiSlashSelect)
             .unwrap();
         let expanded_rows =
             row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
@@ -5531,9 +5530,22 @@ mod tests {
             "{expanded_rows}"
         );
 
-        // 5. Collapsing again hides process details while keeping permission prompts visible.
-        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+        // 5. Submitting /fold directly closes the same turn without queuing a prompt.
+        app.agents[0].input.set_text("/fold".into());
+        app.handle_action(crate::keymap::Action::AiSendMessage)
             .unwrap();
+        assert_eq!(app.agents[0].status, AiStatus::Waiting);
+        assert_eq!(app.agents[0].messages().len(), 2);
+        assert!(app.agents[0].chat.queue.is_empty());
+        let refolded_rows =
+            row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            refolded_rows.contains("▸ Replying…")
+                && !refolded_rows.contains("PROVISIONAL_STREAM_TEXT"),
+            "{refolded_rows}"
+        );
+
+        // Permission prompts remain visible when the turn is folded.
         app.agents[0].pending_acp_permission = Some(crate::app::AcpPermissionPrompt {
             request_id: 1,
             options: vec![teshi_agent::backend::PermissionChoice {

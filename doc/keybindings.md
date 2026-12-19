@@ -609,6 +609,7 @@ with `-R` or Feature buffers are dirty.
 | `/paste` | Paste clipboard text or image into the composer |
 | `/copy-code [N]` | Copy block N (default 1) from the last assistant answer |
 | `/details` | Toggle full thinking and tool details |
+| `/fold` | Expand or collapse the latest turn’s process, including while the agent runs |
 | `/rename <title>`, `/rename --clear` | Set a custom conversation title / drop it and resume automatic titles |
 | `/models` | Native model profiles or ACP model settings |
 | `/sessions`, `/sessions legacy` | Project conversations / explicitly unassigned legacy history |
@@ -667,9 +668,10 @@ interrupted-task recovery retain priority.
 ## Chat activity and follow-up messages
 
 Completed turns automatically collapse their execution process, keeping the question
-and final answer visible. Click a process header to expand just that turn. Its summary
+and final answer visible. Click a process header to toggle that turn. Its summary
 counts reads, searches, edits and commands; failed and interrupted calls remain in the
-summary even at narrow widths. Running, interrupted and unfinished turns stay open.
+summary even at narrow widths. Use `/fold` in the AI composer to toggle the latest
+turn's process, including while the agent is streaming. Interrupted turns stay open.
 `/details` toggles all process and reasoning details in the current conversation.
 
 Readable reasoning streams in a single line with a moving highlight and a preview of
