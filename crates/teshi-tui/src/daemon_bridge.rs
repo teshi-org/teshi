@@ -673,7 +673,7 @@ impl App {
                     self.agents[idx].tool_status = tool_status;
                     self.agents[idx].task_elapsed = Duration::from_millis(task_elapsed_ms);
                     if status.is_active() {
-                        self.agents[idx].unseen_completion = false;
+                        self.agents[idx].set_unseen_completion(false);
                         self.agents[idx]
                             .task_started
                             .get_or_insert_with(Instant::now);
@@ -747,7 +747,7 @@ impl App {
                     if let Some(answer_idx) = completed_answer_index {
                         self.agents[idx].completed_answers.insert(answer_idx);
                         if idx != self.selected_agent {
-                            self.agents[idx].unseen_completion = true;
+                            self.agents[idx].set_unseen_completion(true);
                         }
                     }
                     if idx == self.selected_agent {
@@ -1848,6 +1848,55 @@ mod tests {
             }
             assert_eq!(app_b.agents[0].title, "Mirrored Across Windows");
         });
+    }
+
+    #[test]
+    fn test_alt_n_visits_new_daemon_completions_in_recency_order() {
+        use crate::{app::MainTab, keymap::Action};
+
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        let mut app = test_app_in_dir(project.path(), store.path());
+        app.persist_sidebar_state = false;
+        app.active_tab = MainTab::Explore;
+        app.selected_agent = 0;
+        app.agents = (0..4)
+            .map(|id| {
+                let mut agent =
+                    AgentThread::new_with_backend(id, "Agent", AgentBackendKind::Native);
+                agent.daemon_session_id = Some(format!("session-{id}"));
+                agent
+            })
+            .collect();
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[1].unseen_completion = true;
+        app.agents[1].last_activity_at = unix_ms_to_system_time(1_000);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+
+        for id in 2..4 {
+            app.apply_daemon_event(SequencedEvent {
+                seq: id,
+                event: DaemonEvent::TurnCompleted {
+                    session_id: format!("session-{id}"),
+                    model: "mock".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    finish_reason: None,
+                    detail: None,
+                    completed_answer_index: Some(0),
+                    last_activity_ms: id * 1_000,
+                },
+            });
+        }
+
+        for expected in [3, 2, 1, 0] {
+            app.handle_action(Action::AgentNextCompleted).unwrap();
+            assert_eq!(app.selected_agent, expected);
+        }
+        assert!(app.agents[2].unseen_completion);
+        assert!(app.agents[3].unseen_completion);
     }
 
     #[test]

@@ -382,6 +382,8 @@ pub struct AgentThread {
     /// not looked at it since. Cleared as soon as the AI tab shows it, so the
     /// sidebar dot and the terminal title can count waiting-to-be-read answers.
     pub unseen_completion: bool,
+    /// When this completion became eligible for a one-time priority jump.
+    pending_completion_jump: Option<Instant>,
     /// Title the model generated after a finished turn. Replaced on later
     /// turns and outranked by an agent-published or custom title.
     pub generated_title: Option<String>,
@@ -703,6 +705,7 @@ impl AgentThread {
             unassigned_dir: false,
             completed_answers: Default::default(),
             unseen_completion: false,
+            pending_completion_jump: None,
             generated_title: None,
             agent_title: None,
             custom_title: None,
@@ -1206,6 +1209,12 @@ impl AgentThread {
     /// ask/permission prompt or approve pending agent changes.
     pub(crate) fn is_awaiting_approval(&self) -> bool {
         self.status == AiStatus::AwaitingApproval || self.pending_acp_permission.is_some()
+    }
+
+    /// Update the completion badge and its eligibility for a priority jump.
+    pub(crate) fn set_unseen_completion(&mut self, unseen: bool) {
+        self.unseen_completion = unseen;
+        self.pending_completion_jump = unseen.then(Instant::now);
     }
 
     /// Record recent activity for Active/Settled ordering and relative timestamps.
@@ -7033,7 +7042,7 @@ impl App {
     }
 
     fn focus_ai_input(&mut self) {
-        self.agent_mut().unseen_completion = false;
+        self.agent_mut().set_unseen_completion(false);
         self.focus_ai_input_preserving_unseen();
     }
 
@@ -8124,12 +8133,9 @@ impl App {
         order
     }
 
-    /// Cycle through the sessions that need attention: unread completions
-    /// first, then sessions awaiting approval, then running sessions. Each
-    /// press lands on the next target after the current session (sidebar
-    /// display order within a tier, wrapping around, skipping the conversation
-    /// on screen). The ✓ mark is never cleared by jumping, selecting, scrolling
-    /// or key presses — only a new turn or closing the conversation clears it.
+    /// Visit new completions once in newest-first order, then cycle through
+    /// unread completions, approvals, and running sessions in sidebar order.
+    /// A jump skips the conversation on screen and preserves completion badges.
     fn jump_to_next_attention_agent(&mut self) {
         let mut order = self.agent_sidebar_visible_order();
         for idx in 0..self.agents.len() {
@@ -8162,13 +8168,30 @@ impl App {
         }
         let transcript_visible = self.active_tab == MainTab::Ai
             || (self.active_tab == MainTab::MindMap && self.mindmap_focus == MindMapFocus::AiPanel);
-        let start = sequence
+        if transcript_visible {
+            self.agent_mut().pending_completion_jump = None;
+        }
+        let can_jump_to = |idx| !transcript_visible || idx != self.selected_agent;
+        let new_completion = sequence
             .iter()
-            .position(|&idx| idx == self.selected_agent)
-            .map_or(0, |pos| (pos + 1) % sequence.len());
-        let target = (0..sequence.len())
-            .map(|offset| sequence[(start + offset) % sequence.len()])
-            .find(|&idx| !(transcript_visible && idx == self.selected_agent));
+            .copied()
+            .filter(|&idx| can_jump_to(idx) && self.agents[idx].unseen_completion)
+            .filter_map(|idx| {
+                self.agents[idx]
+                    .pending_completion_jump
+                    .map(|time| (idx, time))
+            })
+            .max_by_key(|&(_, time)| time)
+            .map(|(idx, _)| idx);
+        let target = new_completion.or_else(|| {
+            let start = sequence
+                .iter()
+                .position(|&idx| idx == self.selected_agent)
+                .map_or(0, |pos| (pos + 1) % sequence.len());
+            (0..sequence.len())
+                .map(|offset| sequence[(start + offset) % sequence.len()])
+                .find(|&idx| can_jump_to(idx))
+        });
         let Some(target) = target else {
             self.status = crate::i18n::t("status.no_attention_chat_waiting").to_string();
             self.set_status_message(self.status.clone());
@@ -8179,6 +8202,7 @@ impl App {
         self.clear_chat_selection();
         self.reset_mention_popup();
         self.selected_agent = target;
+        self.agents[target].pending_completion_jump = None;
         // The completion mark survives the jump (doc-5); it is only cleared
         // when this conversation starts a new turn or is closed.
         self.agents[target].reset_scroll();
@@ -9719,7 +9743,7 @@ impl App {
                 // A live turn owns the conversation again, so the previous
                 // answer is no longer "finished and unread" (a queued follow-up
                 // or a retry would otherwise keep the green dot while running).
-                agent.unseen_completion = false;
+                agent.set_unseen_completion(false);
                 let start = agent.task_started.get_or_insert_with(Instant::now);
                 agent.task_elapsed = start.elapsed();
             } else if let Some(start) = agent.task_started.take() {
@@ -9809,7 +9833,7 @@ impl App {
                         self.agents[i].touch_activity();
                         // Only a normal turn leaves an answer to be read; an
                         // interrupted one is reported as a status message.
-                        self.agents[i].unseen_completion = completed_normally;
+                        self.agents[i].set_unseen_completion(completed_normally);
                         self.agents[i].tool_status = None;
                         // The agent finished without waiting for an answer.
                         self.agents[i].pending_acp_permission = None;
@@ -30883,6 +30907,50 @@ pub(crate) mod tests {
         assert_eq!(app.selected_agent, 2);
         app.handle_action(Action::AgentNextCompleted).unwrap();
         assert_eq!(app.selected_agent, 1, "the cycle wraps without the ✓ tier");
+    }
+
+    #[test]
+    fn alt_n_prioritizes_a_turn_that_finished_during_the_cycle() {
+        let (mut app, _project, _store) = slash_test_app();
+        const NATIVE: teshi_agent::backend::AgentBackendKind =
+            teshi_agent::backend::AgentBackendKind::Native;
+        let mut previous = AgentThread::new_with_backend(1, "Previous completion", NATIVE);
+        previous.unseen_completion = true;
+        previous.last_activity_at = SystemTime::now() - Duration::from_secs(60);
+        let mut finishing = AgentThread::new_with_backend(2, "New completion", NATIVE);
+        finishing.custom_title = Some("New completion".into());
+        finishing.status = AiStatus::Waiting;
+        let (tx, rx) = mpsc::channel();
+        finishing.backend.attach_model_event_receiver_for_tests(rx);
+        finishing.backend.start().unwrap();
+        let mut running = AgentThread::new_with_backend(0, "Still running", NATIVE);
+        running.status = AiStatus::Waiting;
+        app.agents = vec![running, previous, finishing];
+        app.active_tab = MainTab::Explore;
+        app.selected_agent = 2;
+
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+
+        tx.send(crate::llm::LlmEvent::Done {
+            full_text: "Finished while another conversation was open.".into(),
+            reasoning_content: None,
+            model: "mock".into(),
+            input_tokens: None,
+            output_tokens: None,
+            finish_reason: None,
+        })
+        .unwrap();
+        app.poll_llm_events();
+        assert!(app.agents[2].unseen_completion);
+
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 2, "the new completion takes priority");
+        assert!(app.agents[2].unseen_completion);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 0, "the usual cycle resumes");
     }
 
     #[test]
