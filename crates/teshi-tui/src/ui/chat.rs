@@ -4893,6 +4893,11 @@ mod tests {
                 crate::i18n::fill(crate::i18n::t("status.ai_error"), &[("error", detail)]);
             app.status = "Switched to model: grok-4.7".into();
             app.agents[0].set_ai_error(display);
+            // Avoid the empty-chat welcome hint, which legitimately mentions
+            // TESHI_LLM_API_KEY when no model is configured.
+            app.agents[0]
+                .messages_mut()
+                .push(message(AiRole::User, "hello", None));
             let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
             let buffer = terminal
                 .draw(|frame| crate::ui::render(frame, &mut app))

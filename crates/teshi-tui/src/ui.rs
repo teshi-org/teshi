@@ -13335,21 +13335,18 @@ Feature: Rule only
         ];
         app.git_status = teshi_core::git::FeatureGitStatusModel {
             available: true,
-            current: vec![teshi_core::git::map_feature_git_diff(
-                modified_path,
-                teshi_core::git::FileGitStatus::Modified,
-                teshi_core::git::GitFileDiff::from_contents(Some(old), Some(new)),
-            )],
-            statuses: std::collections::HashMap::from([
-                (
-                    "backup.feature".into(),
+            current: vec![
+                teshi_core::git::map_feature_git_diff(
+                    modified_path,
                     teshi_core::git::FileGitStatus::Modified,
+                    teshi_core::git::GitFileDiff::from_contents(Some(old), Some(new)),
                 ),
-                (
-                    "draft.feature".into(),
+                teshi_core::git::map_feature_git_diff(
+                    untracked_path,
                     teshi_core::git::FileGitStatus::Untracked,
+                    teshi_core::git::GitFileDiff::from_contents(None, Some(new)),
                 ),
-            ]),
+            ],
             deleted: vec![teshi_core::git::map_feature_git_diff(
                 deleted_path,
                 teshi_core::git::FileGitStatus::Deleted,
