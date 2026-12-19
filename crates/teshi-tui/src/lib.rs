@@ -52,6 +52,7 @@ mod web_review;
 mod workspace_panel;
 
 pub use app::{RequirementsTabSnapshot, requirements_tab_without_project};
+pub use cli::agent::launch_agent_web;
 pub use version::{VersionInfo, version_display, version_info};
 
 use std::fmt;
@@ -255,6 +256,7 @@ pub fn run() -> Result<()> {
         Some(cli::Command::Acp { action }) => {
             return cli::acp::handle_acp_command(&action);
         }
+        Some(cli::Command::Agent { action }) => return cli::agent::run(action),
         Some(cli::Command::Desktop {
             project,
             path,
@@ -322,6 +324,22 @@ pub fn run() -> Result<()> {
         Some(cli::Command::InstallSkill { dry_run, yes }) => {
             return cli::install_skill::handle_install_skill(dry_run, yes);
         }
+        Some(cli::Command::Diagnostics {
+            action: cli::DiagnosticsCommand::Show { id, json },
+        }) => {
+            let id = teshi_core::diagnostics::Id::try_from(id).map_err(anyhow::Error::msg)?;
+            let events = teshi_core::diagnostics::show(id)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&events)?);
+            } else if events.is_empty() {
+                println!("No retained diagnostic events for {id}");
+            } else {
+                for event in events {
+                    println!("{event}");
+                }
+            }
+            return Ok(());
+        }
         Some(cli::Command::Trace { action }) => {
             return cli::trace::handle_trace_command(&action);
         }
@@ -371,15 +389,13 @@ pub fn run() -> Result<()> {
                     ));
                 }
                 Err(error) => {
-                    standalone_fallback = Some(format!(
-                        "Agent daemon unavailable (standalone fallback): {error}"
-                    ));
+                    standalone_fallback =
+                        Some(standalone_diagnostic(&error, "daemon_start_failed"));
                 }
             },
             Err(error) => {
-                standalone_fallback = Some(format!(
-                    "Agent daemon unavailable (standalone fallback): {error}"
-                ));
+                standalone_fallback =
+                    Some(standalone_diagnostic(&error, "daemon_directory_failed"));
             }
         }
     }
@@ -418,11 +434,14 @@ pub fn run() -> Result<()> {
                 ));
             }
             Err(error) => {
-                app.status = format!("Agent daemon unavailable (standalone fallback): {error}");
+                standalone_fallback = Some(standalone_diagnostic(&error, "daemon_connect_failed"));
             }
         }
-    } else if let Some(message) = standalone_fallback {
-        app.status = message;
+    }
+    if let Some((operation_id, message)) = standalone_fallback {
+        app.standalone_fallback_operation = Some(operation_id);
+        app.status = message.clone();
+        app.set_status_message(message);
     }
     let mut event_source = input::EventSource::new()?;
     // Pointer reporting goes out only once the console reads input as VT;
@@ -1067,4 +1086,22 @@ mod tests {
         assert!(output.contains("Paste(<redacted>)"));
         assert!(!output.contains(secret));
     }
+}
+
+fn standalone_diagnostic(
+    error: &anyhow::Error,
+    reason: &'static str,
+) -> (teshi_core::diagnostics::Id, String) {
+    use teshi_core::diagnostics::{Entry, Operation};
+    let op = Operation::new(Entry::Tui, false);
+    op.record("tui", "daemon_connect", "fallback", serde_json::json!({
+        "event":"fallback_triggered", "trigger_reason": reason, "from_branch":"agent_daemon", "to_branch":"standalone",
+    }));
+    (
+        op.operation_id,
+        format!(
+            "Standalone fallback [diagnostics {}]. Agent daemon unavailable: {error}",
+            op.operation_id
+        ),
+    )
 }

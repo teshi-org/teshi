@@ -1,3 +1,5 @@
+use teshi_core::diagnostics::{Entry, Id, Operation};
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -309,6 +311,8 @@ pub struct AgentThread {
     pub id: usize,
     pub title: String,
     pub status: AiStatus,
+    /// Failure detail shown in the chat error row, independent of transient status text.
+    pub(crate) last_error: Option<String>,
     pub input: crate::composer::Composer,
     /// Images behind the `[Image #N]` placeholders in [`Self::input`].
     pub(crate) input_images: crate::chat_images::DraftImages,
@@ -378,9 +382,7 @@ pub struct AgentThread {
     /// Kept on the thread rather than derived from the live status so every
     /// finished answer keeps its completion cue as the conversation continues.
     pub completed_answers: std::collections::BTreeSet<usize>,
-    /// A turn finished while this conversation was off screen and the user has
-    /// not looked at it since. Cleared as soon as the AI tab shows it, so the
-    /// sidebar dot and the terminal title can count waiting-to-be-read answers.
+    /// Whether a finished turn still has a completion badge in the sidebar and terminal title.
     pub unseen_completion: bool,
     /// When this completion became eligible for a one-time priority jump.
     pending_completion_jump: Option<Instant>,
@@ -417,6 +419,16 @@ pub struct AgentThread {
 }
 
 impl AgentThread {
+    /// Record a user-visible failure without deriving it from `App::status`.
+    pub(crate) fn set_ai_error(&mut self, display: String) {
+        self.status = AiStatus::Error;
+        self.last_error = Some(display);
+    }
+
+    pub(crate) fn clear_ai_error(&mut self) {
+        self.last_error = None;
+    }
+
     fn mark_session_dirty(&mut self) {
         self.session_dirty_rev = self.session_dirty_rev.wrapping_add(1);
     }
@@ -668,6 +680,7 @@ impl AgentThread {
             id,
             title: title.to_string(),
             status: AiStatus::Idle,
+            last_error: None,
             input: Default::default(),
             input_images: Default::default(),
             input_pastes: Default::default(),
@@ -1687,13 +1700,7 @@ fn step_id_line(step_id: &str) -> Option<usize> {
 /// artifact paths can be verbatim while the project root is not. UNC verbatim
 /// paths stay unchanged because stripping their prefix changes their meaning.
 fn simplify_path(path: &Path) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\")
-        && !rest.starts_with("UNC\\")
-    {
-        return PathBuf::from(rest);
-    }
-    path.to_path_buf()
+    teshi_engine::path_util::simplify_fs_path(path)
 }
 
 /// First capture recorded for `step_text`, matched on the recorded text.
@@ -2250,6 +2257,31 @@ struct PendingRemoteSessionDelete {
     rx: Receiver<Result<String, String>>,
 }
 
+/// Snapshot of AI-relevant keyboard focus used to detect focus changes after
+/// `Alt+N` (`jump_to_next_attention_agent`) lands on an unread completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AiFocusSnapshot {
+    active_tab: MainTab,
+    ai_input_focused: bool,
+    ai_composer_button_focused: bool,
+    ai_sidebar_focused: bool,
+    mindmap_focus: MindMapFocus,
+    shared_tree_focused: bool,
+    command_line_active: bool,
+    history_search_active: bool,
+    composer_editor_active: bool,
+    overlay_active: bool,
+}
+
+/// Tracks a conversation jumped to via `Alt+N` while its `unseen_completion`
+/// badge is still active so any subsequent focus change clears the badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttentionJumpWatch {
+    agent_idx: usize,
+    agent_id: usize,
+    landing_focus: AiFocusSnapshot,
+}
+
 /// Application state shared by the terminal views and input handlers.
 pub(crate) enum AcpInstallEvent {
     Progress(String),
@@ -2383,6 +2415,7 @@ pub struct App {
     pub inline_images: crate::image_view::InlineImages,
     /// Chip metadata and send payloads for AI input attachments.
     pub(crate) chat_attachments: crate::chat_images::AttachmentCache,
+    pub(crate) standalone_fallback_operation: Option<Id>,
     /// Which scenarios have saved captures, for tree markers and the fallback
     /// list.
     pub capture_index: crate::image_view::CaptureIndex,
@@ -2535,6 +2568,8 @@ pub struct App {
     pub ai_input_focused: bool,
     /// Whether the AI composer's right-side action button (Send/Stop/Queue) has keyboard focus.
     pub ai_composer_button_focused: bool,
+    /// Conversation landed on by `Alt+N` whose `unseen_completion` mark clears on the next focus change.
+    attention_jump_watch: Option<AttentionJumpWatch>,
     /// Width in cells of the last rendered composer text area. Zero before the
     /// first frame; vertical caret movement falls back to logical lines then.
     pub composer_text_width: u16,
@@ -2611,6 +2646,8 @@ pub struct App {
     pub status_message: Option<String>,
     /// When the status message should be cleared (3-second lifespan).
     status_message_deadline: Option<Instant>,
+    /// Set when an external feature refresh failed and retained the old project.
+    feature_refresh_incomplete: bool,
     /// Product version displayed in the TUI header.
     pub version: String,
     // ── Config ────────────────────────────────────────────────────────
@@ -2910,6 +2947,14 @@ impl ClipboardWrite {
             }
             Self::Native | Self::Failed => None,
         }
+    }
+}
+
+fn diagnostic_error(message: String) -> String {
+    if let Some(op) = Operation::current() {
+        format!("{message} [diagnostics {}]", op.operation_id)
+    } else {
+        message
     }
 }
 
@@ -5206,10 +5251,21 @@ impl App {
             discovery_root,
             scan_recursively,
         ));
-        // Preserve library browsing for a bare launch; directory arguments keep their project filter.
+        // Preserve library browsing only when launching bare outside any workspace or project identity.
         if library_view {
-            app.authoring_ui
-                .set_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
+            let has_workspace = teshi_engine::workspace::project_identity(root)
+                .ok()
+                .flatten()
+                .is_some();
+            let has_project = teshi_engine::read_requirement_project(root)
+                .ok()
+                .flatten()
+                .is_some();
+            if !has_workspace && !has_project {
+                app.authoring_ui.set_default_project_filter(
+                    teshi_core::authoring::RequirementProjectFilter::All,
+                );
+            }
         }
         Ok(app)
     }
@@ -5361,6 +5417,7 @@ impl App {
             web_review: Default::default(),
             inline_images: Default::default(),
             chat_attachments: Default::default(),
+            standalone_fallback_operation: None,
             capture_index: Default::default(),
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
@@ -5449,6 +5506,7 @@ impl App {
             composer_editor: None,
             ai_input_focused: true,
             ai_composer_button_focused: false,
+            attention_jump_watch: None,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -5485,6 +5543,7 @@ impl App {
             ai_interrupt_confirm: false,
             ai_interrupt_selection: 0,
             status_message: None,
+            feature_refresh_incomplete: false,
             status_message_deadline: None,
             version: String::new(),
             config,
@@ -5681,6 +5740,7 @@ impl App {
             composer_editor: None,
             ai_input_focused: true,
             ai_composer_button_focused: false,
+            attention_jump_watch: None,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -5744,6 +5804,7 @@ impl App {
             web_review: Default::default(),
             inline_images: Default::default(),
             chat_attachments: Default::default(),
+            standalone_fallback_operation: None,
             capture_index: Default::default(),
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
@@ -5801,6 +5862,7 @@ impl App {
             ai_interrupt_confirm: false,
             ai_interrupt_selection: 0,
             status_message: None,
+            feature_refresh_incomplete: false,
             status_message_deadline: None,
             version: String::new(),
             config,
@@ -5985,6 +6047,7 @@ impl App {
             composer_editor: None,
             ai_input_focused: true,
             ai_composer_button_focused: false,
+            attention_jump_watch: None,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -6048,6 +6111,7 @@ impl App {
             web_review: Default::default(),
             inline_images: Default::default(),
             chat_attachments: Default::default(),
+            standalone_fallback_operation: None,
             capture_index: Default::default(),
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
@@ -6105,6 +6169,7 @@ impl App {
             ai_interrupt_confirm: false,
             ai_interrupt_selection: 0,
             status_message: None,
+            feature_refresh_incomplete: false,
             status_message_deadline: None,
             version: String::new(),
             config,
@@ -6177,7 +6242,7 @@ impl App {
             workspace_init_rx: Vec::new(),
         };
         app.authoring_ui
-            .set_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
+            .set_default_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
         app.sync_cursor_to_first_node();
         app.normalize_explore_selection();
         app.mindmap_index.apply_highlight_categories("root");
@@ -6741,17 +6806,19 @@ impl App {
                 .backend
                 .respond_permission(prompt.request_id, option_id)
         };
-        self.agents[agent_idx].status = if resolved {
-            AiStatus::Waiting
-        } else {
-            AiStatus::Error
-        };
-        self.agents[agent_idx].tool_status = None;
-        self.status = if resolved {
+        let message = if resolved {
             crate::i18n::t("status.permission_sent_to_acp_agent").to_string()
         } else {
             crate::i18n::t("status.acp_permission_request_is_no_longer_pending").to_string()
         };
+        if resolved {
+            self.agents[agent_idx].status = AiStatus::Waiting;
+            self.agents[agent_idx].clear_ai_error();
+        } else {
+            self.agents[agent_idx].set_ai_error(message.clone());
+        }
+        self.agents[agent_idx].tool_status = None;
+        self.status = message;
         resolved
     }
 
@@ -6996,11 +7063,12 @@ impl App {
             }) {
                 Ok(()) => {}
                 Err(error) => {
-                    self.agents[agent_idx].status = AiStatus::Error;
-                    self.status = crate::i18n::fill(
+                    let message = crate::i18n::fill(
                         crate::i18n::t("status.ai_backend_unavailable"),
                         &[("error", &crate::i18n::arg(&error))],
                     );
+                    self.agents[agent_idx].set_ai_error(message.clone());
+                    self.status = message;
                     return false;
                 }
             }
@@ -7038,6 +7106,59 @@ impl App {
         } else {
             self.ai_input_focused = false;
             self.ai_composer_button_focused = true;
+        }
+    }
+
+    fn ai_focus_snapshot(&self) -> AiFocusSnapshot {
+        AiFocusSnapshot {
+            active_tab: self.active_tab,
+            ai_input_focused: self.ai_input_focused,
+            ai_composer_button_focused: self.ai_composer_button_focused,
+            ai_sidebar_focused: self.ai_sidebar_focused,
+            mindmap_focus: self.mindmap_focus,
+            shared_tree_focused: self.authoring_ui.shared_tree_focused,
+            command_line_active: self.command_line.is_some(),
+            history_search_active: self.history_search.is_some(),
+            composer_editor_active: self.composer_editor.is_some(),
+            overlay_active: self.auth_panel_active
+                || self.model_panel_active
+                || self.session_panel_active
+                || self.agent_profile_panel_active
+                || self.approval_panel_active
+                || self.settings_panel_active
+                || self.help_guide.active
+                || self.workspace_panel.is_active()
+                || self.dir_picker.is_active()
+                || !matches!(
+                    self.project_switch.overlay,
+                    crate::project_context::SwitchOverlay::None
+                )
+                || self.change_summary_visible
+                || self.quit_pending_confirm
+                || self.ai_interrupt_confirm
+                || self.agent_title_rename.is_some(),
+        }
+    }
+
+    fn sync_attention_jump_watch(&mut self, prev_agent: (usize, usize), allow_clear: bool) {
+        if !allow_clear {
+            return;
+        }
+        let Some(watch) = self.attention_jump_watch else {
+            return;
+        };
+        let current_agent = (self.selected_agent, self.agent().id);
+        if current_agent != (watch.agent_idx, watch.agent_id) || prev_agent != current_agent {
+            self.attention_jump_watch = None;
+            return;
+        }
+        if !self.agent().unseen_completion {
+            self.attention_jump_watch = None;
+            return;
+        }
+        if self.ai_focus_snapshot() != watch.landing_focus {
+            self.agent_mut().set_unseen_completion(false);
+            self.attention_jump_watch = None;
         }
     }
 
@@ -7083,11 +7204,12 @@ impl App {
         match self.agents[agent_idx].backend.start() {
             Ok(()) => true,
             Err(error) => {
-                self.agents[agent_idx].status = AiStatus::Error;
-                self.status = crate::i18n::fill(
+                let message = crate::i18n::fill(
                     crate::i18n::t("status.ai_backend_unavailable"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                self.agents[agent_idx].set_ai_error(message.clone());
+                self.status = message;
                 self.set_status_message(self.status.clone());
                 false
             }
@@ -8198,23 +8320,31 @@ impl App {
             return;
         };
         self.active_tab = MainTab::Ai;
+        self.authoring_ui.shared_tree_focused = false;
         self.clear_ai_sidebar_hover();
         self.clear_chat_selection();
         self.reset_mention_popup();
         self.selected_agent = target;
         self.agents[target].pending_completion_jump = None;
-        // The completion mark survives the jump (doc-5); it is only cleared
-        // when this conversation starts a new turn or is closed.
+        self.expand_sidebar_group_for_agent(target);
+        // The completion mark survives the jump itself; it clears on the next
+        // focus change, new turn, or close (doc-158).
         self.agents[target].reset_scroll();
         if self.agents[target].settled {
             self.ai_sidebar_settled_expanded = true;
         }
-        self.ai_sidebar_searching = false;
         self.ai_sidebar_follow_selection = true;
         self.save_sidebar_workspace(false);
-        if self.ai_input_focused {
-            self.focus_ai_input_preserving_unseen();
-        }
+        self.focus_ai_input_preserving_unseen();
+        self.attention_jump_watch = if self.agents[target].unseen_completion {
+            Some(AttentionJumpWatch {
+                agent_idx: target,
+                agent_id: self.agents[target].id,
+                landing_focus: self.ai_focus_snapshot(),
+            })
+        } else {
+            None
+        };
         let remaining = self
             .agents
             .iter()
@@ -9257,6 +9387,17 @@ impl App {
     /// Attaches `paths` to the draft as `[Image #N]` placeholders at the
     /// cursor, set apart from a neighboring word by spaces.
     fn insert_ai_images(&mut self, paths: Vec<std::path::PathBuf>) {
+        if let Some(op) = Operation::current() {
+            for path in &paths {
+                let attachment_id = self.chat_attachments.record_capture(path);
+                op.record(
+                    "tui",
+                    "attachment_added",
+                    "ok",
+                    serde_json::json!({"attachment_id":attachment_id}),
+                );
+            }
+        }
         let count = paths.len();
         let agent = self.agent_mut();
         let mut text = paths
@@ -9640,6 +9781,24 @@ impl App {
         }
     }
 
+    fn diagnostic_operation(&self, turn: bool) -> Operation {
+        let entry = if self.is_daemon_mode() {
+            Entry::Tui
+        } else {
+            Entry::Standalone
+        };
+        let op = Operation::new(entry, turn);
+        if let Some(fallback) = self.standalone_fallback_operation {
+            op.record(
+                "tui",
+                "standalone",
+                "ok",
+                serde_json::json!({"related_operation_id":fallback}),
+            );
+        }
+        op
+    }
+
     /// Attaches the image files or bitmap on the clipboard.
     ///
     /// Returns `false` only when the clipboard holds no image, so the caller
@@ -9653,7 +9812,11 @@ impl App {
                 true
             }
             Err(error) => {
-                self.status = format!("{error:#}");
+                self.status = if let Some(op) = Operation::current() {
+                    format!("{error:#} [diagnostics {}]", op.operation_id)
+                } else {
+                    format!("{error:#}")
+                };
                 self.set_status_message(self.status.clone());
                 true
             }
@@ -9675,12 +9838,31 @@ impl App {
             return Ok(Vec::new());
         }
         let thread = &self.agents[agent_idx];
+        let op = Operation::current();
+        let controls = thread.effective_acp_controls().unwrap_or_default();
+        let image_cap = if thread.backend_kind() != teshi_agent::backend::AgentBackendKind::Acp {
+            "unsupported"
+        } else if !controls.ready {
+            "unknown"
+        } else if controls.image_prompts {
+            "supported"
+        } else {
+            "unsupported"
+        };
+        if let Some(op) = op {
+            let attachment_ids: Vec<_> = mentions
+                .iter()
+                .filter_map(|mention| self.chat_attachments.capture_id(&mention.path))
+                .collect();
+            op.record("tui", "image_capability", if image_cap == "supported" { "ok" } else { "blocked" }, serde_json::json!({
+                "attachment_ids": attachment_ids, "attachment_count":mentions.len(), "acp_image_cap":image_cap,
+            }));
+        }
         if thread.backend_kind() != teshi_agent::backend::AgentBackendKind::Acp {
             return Err(
                 "Images need an ACP agent; switch agents with /agent or remove the images".into(),
             );
         }
-        let controls = thread.effective_acp_controls().unwrap_or_default();
         // The capability arrives with the session; sending earlier would only
         // fail after the draft had left the input.
         if !controls.ready {
@@ -9695,9 +9877,16 @@ impl App {
         mentions
             .iter()
             .map(|mention| {
-                self.chat_attachments
-                    .prepare(&mention.path)
-                    .map_err(|error| format!("{error:#}"))
+                let prepared = self.chat_attachments.prepare(&mention.path);
+                if let Some(op) = op {
+                    let metadata = prepared.as_ref().ok();
+                    op.record("tui", "prepare", if prepared.is_ok() { "ok" } else { "failed" }, serde_json::json!({
+                        "attachment_id":self.chat_attachments.capture_id(&mention.path),
+                        "mime":metadata.map(|image| image.media_type), "bytes":metadata.map(|image| image.data.len()),
+                        "error_code":prepared.is_err().then_some("image_prepare_failed"),
+                    }));
+                }
+                prepared.map_err(|error| format!("{error:#}"))
             })
             .collect()
     }
@@ -9985,11 +10174,12 @@ impl App {
                                 }
                             }
                             AgentBackendDecision::StopAfterFailure => {
-                                self.agents[i].status = AiStatus::Error;
-                                self.agents[i].touch_activity();
-                                self.status =
+                                let message =
                                     crate::i18n::t("status.ai_error_model_kept_calling_tools_after_final_response_limit")
                                         .to_string();
+                                self.agents[i].set_ai_error(message.clone());
+                                self.agents[i].touch_activity();
+                                self.status = message;
                             }
                             AgentBackendDecision::Cancelled => {}
                         }
@@ -10004,19 +10194,19 @@ impl App {
                             // worker tears down the event channel. It is
                             // transport noise, not model output.
                             self.agents[i].status = AiStatus::Idle;
+                            self.agents[i].clear_ai_error();
                             self.agents[i].touch_activity();
                             continue;
                         }
+                        let display = crate::i18n::fill(
+                            crate::i18n::t("status.ai_error_message"),
+                            &[("message", &crate::i18n::arg(&message))],
+                        );
                         self.agents[i].retain_partial_response();
-                        self.agents[i].status = AiStatus::Error;
+                        self.agents[i].set_ai_error(display.clone());
                         self.agents[i].touch_activity();
                         if i == self.selected_agent {
-                            // Same prefix as native failures so the chat row
-                            // shows this text instead of the API-key hint.
-                            self.status = crate::i18n::fill(
-                                crate::i18n::t("status.ai_error_message"),
-                                &[("message", &crate::i18n::arg(&message))],
-                            );
+                            self.status = display;
                             self.set_status_message(self.status.clone());
                         }
                     }
@@ -10115,15 +10305,16 @@ impl App {
                     | Ok(None)
                     | Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let display =
+                            crate::i18n::t("status.ai_error_background_llm_thread_has_exited")
+                                .to_string();
                         self.agents[i].retain_partial_response();
-                        self.agents[i].status = AiStatus::Error;
+                        self.agents[i].set_ai_error(display.clone());
                         self.agents[i].touch_activity();
                         self.agents[i].tool_status = None;
                         self.agents[i].pending_acp_permission = None;
                         if i == self.selected_agent {
-                            self.status =
-                                crate::i18n::t("status.ai_error_background_llm_thread_has_exited")
-                                    .to_string();
+                            self.status = display;
                         }
                         break;
                     }
@@ -10471,11 +10662,12 @@ impl App {
             .backend
             .submit_turn(system, messages, tools)
         {
-            self.agents[agent_idx].status = AiStatus::Error;
-            self.status = crate::i18n::fill(
+            let display = crate::i18n::fill(
                 crate::i18n::t("status.ai_error"),
                 &[("error", &crate::i18n::arg(&error))],
             );
+            self.agents[agent_idx].set_ai_error(display.clone());
+            self.status = display;
         }
     }
 
@@ -10829,6 +11021,18 @@ impl App {
         capsules: Vec<crate::ai_context::ContextCapsule>,
         restore_draft: bool,
     ) -> Result<bool> {
+        let op = self.diagnostic_operation(true);
+        op.record("tui", "received", "ok", serde_json::Value::Null);
+        op.enter(|| self.dispatch_diagnostic_turn(agent_idx, draft, capsules, restore_draft))
+    }
+
+    fn dispatch_diagnostic_turn(
+        &mut self,
+        agent_idx: usize,
+        draft: String,
+        capsules: Vec<crate::ai_context::ContextCapsule>,
+        restore_draft: bool,
+    ) -> Result<bool> {
         let prompt_body = if draft.trim().is_empty() && !capsules.is_empty() {
             crate::i18n::t("chat.context.default_prompt").to_string()
         } else {
@@ -10873,7 +11077,7 @@ impl App {
                                 Some("Agent daemon session is not ready".into());
                         }
                     }
-                    self.status = reason;
+                    self.status = diagnostic_error(reason);
                     self.set_status_message(self.status.clone());
                     if restore_draft {
                         self.restore_ai_draft(agent_idx, &draft);
@@ -10899,6 +11103,7 @@ impl App {
             self.agents[agent_idx].last_finish_reason = None;
             self.agents[agent_idx].last_stop_detail = None;
             self.agents[agent_idx].status = AiStatus::Waiting;
+            self.agents[agent_idx].clear_ai_error();
             self.status = crate::i18n::t("status.sending_message_to_ai").to_string();
             let sent = self.daemon_send_prompt(agent_idx, user_msg, system, projected, tools);
             self.quit_pending_confirm = false;
@@ -10908,7 +11113,16 @@ impl App {
                 self.agents[agent_idx].status = AiStatus::Idle;
                 self.agents[agent_idx].task_started = None;
                 self.agents[agent_idx].tool_status = None;
-                self.status = crate::i18n::t("status.daemon_session_not_ready").to_string();
+                if let Some(op) = Operation::current() {
+                    op.record(
+                        "tui",
+                        "daemon_submit",
+                        "failed",
+                        serde_json::json!({"error_code":"daemon_session_not_ready"}),
+                    );
+                }
+                self.status =
+                    diagnostic_error(crate::i18n::t("status.daemon_session_not_ready").to_string());
                 self.set_status_message(self.status.clone());
                 if restore_draft {
                     self.restore_ai_draft(agent_idx, &draft);
@@ -10916,9 +11130,19 @@ impl App {
                 }
                 return Ok(false);
             }
+            self.status = diagnostic_error(self.status.clone());
             return Ok(true);
         }
         if !self.start_agent_backend(agent_idx) {
+            if let Some(op) = Operation::current() {
+                op.record(
+                    "tui",
+                    "backend_start",
+                    "failed",
+                    serde_json::json!({"error_code":"backend_unavailable"}),
+                );
+            }
+            self.status = diagnostic_error(self.status.clone());
             // An explicit queue resume may first have to reap the failed ACP process.
             // Keep that one authorized resume pending until shutdown is acknowledged.
             if !restore_draft && self.agents[agent_idx].shutdown_pending() {
@@ -10943,7 +11167,7 @@ impl App {
         let images = match self.prepare_prompt_images(agent_idx, user_text) {
             Ok(images) => images,
             Err(reason) => {
-                self.status = reason;
+                self.status = diagnostic_error(reason);
                 self.set_status_message(self.status.clone());
                 // A queued message stays queued and pauses the queue instead.
                 if restore_draft {
@@ -10978,6 +11202,7 @@ impl App {
         self.agents[agent_idx].refresh_display_title();
         self.agents[agent_idx].settled = false;
         self.agents[agent_idx].status = AiStatus::Waiting;
+        self.agents[agent_idx].clear_ai_error();
         self.agents[agent_idx].touch_activity();
         self.agents[agent_idx].partial_response_mut().clear();
         self.agents[agent_idx].pending_acp_permission = None;
@@ -11015,17 +11240,28 @@ impl App {
                 .backend
                 .submit_turn(system, messages, tools)
             {
-                self.agents[agent_idx].status = AiStatus::Error;
-                self.agents[agent_idx].partial_response_mut().clear();
-                self.status = crate::i18n::fill(
+                let display = crate::i18n::fill(
                     crate::i18n::t("status.ai_error"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                if let Some(op) = Operation::current() {
+                    op.record(
+                        "tui",
+                        "submit",
+                        "failed",
+                        serde_json::json!({"error_code":"backend_submit_failed"}),
+                    );
+                }
+                let display = diagnostic_error(display);
+                self.agents[agent_idx].partial_response_mut().clear();
+                self.agents[agent_idx].set_ai_error(display.clone());
+                self.status = display;
             }
         } else {
-            self.agents[agent_idx].status = AiStatus::Error;
+            let display = crate::i18n::t("status.ai_error_llm_handle_not_available").to_string();
             self.agents[agent_idx].partial_response_mut().clear();
-            self.status = crate::i18n::t("status.ai_error_llm_handle_not_available").to_string();
+            self.agents[agent_idx].set_ai_error(display.clone());
+            self.status = display;
         }
         self.quit_pending_confirm = false;
         Ok(true)
@@ -11220,6 +11456,7 @@ impl App {
                 if self.agents[agent_idx].backend.is_connected() {
                     self.agents[agent_idx].settled = false;
                     self.agents[agent_idx].status = AiStatus::Waiting;
+                    self.agents[agent_idx].clear_ai_error();
                     self.agents[agent_idx].touch_activity();
                     self.compact_context_if_needed(agent_idx);
                     let messages = self.build_chat_messages_for_agent(agent_idx);
@@ -11237,11 +11474,12 @@ impl App {
                         .backend
                         .submit_turn(system, messages, tools)
                     {
-                        self.agents[agent_idx].status = AiStatus::Error;
-                        self.status = crate::i18n::fill(
+                        let display = crate::i18n::fill(
                             crate::i18n::t("status.ai_error"),
                             &[("error", &crate::i18n::arg(&error))],
                         );
+                        self.agents[agent_idx].set_ai_error(display.clone());
+                        self.status = display;
                     }
                 }
                 Ok(())
@@ -11614,15 +11852,17 @@ impl App {
             .backend
             .submit_turn(system, messages, tools)
         {
-            self.agents[agent_idx].status = AiStatus::Error;
-            self.agents[agent_idx].partial_response_mut().clear();
-            self.status = crate::i18n::fill(
+            let display = crate::i18n::fill(
                 crate::i18n::t("status.ai_error"),
                 &[("error", &crate::i18n::arg(&error))],
             );
+            self.agents[agent_idx].partial_response_mut().clear();
+            self.agents[agent_idx].set_ai_error(display.clone());
+            self.status = display;
             return;
         }
         self.agents[agent_idx].status = AiStatus::Waiting;
+        self.agents[agent_idx].clear_ai_error();
         self.agents[agent_idx].tool_status = Some("Teshi is exploring...".into());
     }
 
@@ -11746,9 +11986,12 @@ impl App {
         // Filter catalog paths before any source IO, including errors in unrelated files.
         let matches = move |path: &Path| {
             file_path.is_none_or(|requested| {
-                let requested = requested.replace('\\', "/");
-                let path = path.to_string_lossy().replace('\\', "/");
-                path == requested || path.ends_with(&format!("/{requested}"))
+                teshi_engine::path_util::paths_match(path, Path::new(requested))
+                    || teshi_engine::path_util::path_ends_with(path, Path::new(requested))
+                    || teshi_engine::path_util::logical_key_ends_with(
+                        &path.to_string_lossy(),
+                        requested,
+                    )
             })
         };
         if let Some(catalog) = &self.lazy_features {
@@ -12178,6 +12421,7 @@ impl App {
                 }
                 Err(error) => {
                     self.status = format!("Feature refresh incomplete; retained project: {error}");
+                    self.feature_refresh_incomplete = true;
                     self.set_status_message(self.status.clone());
                     return true;
                 }
@@ -12473,27 +12717,46 @@ impl App {
     // ── Agent editor modification helpers ───────────────────────────────
 
     /// Finds the feature index in `project.features` whose file path matches
-    /// `file_path` (compared by file name and/or full path suffix).
+    /// `file_path` (compared by identity, then a path-component suffix).
+    ///
+    /// Suffix matching requires a separator boundary, so `login.feature` does
+    /// not select `admin-login.feature`. Exact and canonical matches win over
+    /// a later suffix hit.
     pub fn find_feature_idx_for_file(&self, file_path: &str) -> Option<usize> {
         let requested = Path::new(file_path);
-        let requested = if requested.is_absolute() {
+        let requested_abs = if requested.is_absolute() {
             requested.to_path_buf()
         } else {
             self.project.root_dir.join(requested)
         };
         // Discovery canonicalizes the project root. Tools may still supply a
         // Windows short-name path, extended prefix, or a path containing `..`.
-        let identity = fs::canonicalize(requested).ok();
-        self.project.features.iter().position(|feature| {
-            let path = feature.file_path.to_string_lossy();
-            path == file_path
-                || path.ends_with(file_path)
-                || file_path.ends_with(path.as_ref())
-                || identity.as_ref().is_some_and(|requested| {
-                    fs::canonicalize(&feature.file_path)
-                        .is_ok_and(|candidate| candidate == *requested)
+        let identity = fs::canonicalize(&requested_abs).ok();
+        let mut suffix_match = None;
+        for (idx, feature) in self.project.features.iter().enumerate() {
+            if teshi_engine::path_util::paths_match(&feature.file_path, requested)
+                || teshi_engine::path_util::paths_match(&feature.file_path, &requested_abs)
+            {
+                return Some(idx);
+            }
+            if identity.as_ref().is_some_and(|canonical| {
+                fs::canonicalize(&feature.file_path).is_ok_and(|candidate| {
+                    teshi_engine::path_util::paths_match(&candidate, canonical)
                 })
-        })
+            }) {
+                return Some(idx);
+            }
+            if suffix_match.is_none()
+                && (teshi_engine::path_util::path_ends_with(&feature.file_path, requested)
+                    || teshi_engine::path_util::logical_key_ends_with(
+                        &feature.file_path.to_string_lossy(),
+                        file_path,
+                    ))
+            {
+                suffix_match = Some(idx);
+            }
+        }
+        suffix_match
     }
 
     /// Insert text into the buffer for `file_path` after the given 1-based line number.
@@ -13437,12 +13700,10 @@ impl App {
                 .features
                 .iter()
                 .map(|feature| {
-                    feature
-                        .file_path
-                        .strip_prefix(&self.project.root_dir)
-                        .unwrap_or(&feature.file_path)
-                        .to_string_lossy()
-                        .replace('\\', "/")
+                    teshi_engine::path_util::display_relative(
+                        &self.project.root_dir,
+                        &feature.file_path,
+                    )
                 })
                 .collect();
             let retained: Vec<_> = artifacts
@@ -14751,7 +15012,7 @@ impl App {
         } else {
             self.project.root_dir.join(reported)
         });
-        let relative = candidate.strip_prefix(&root).ok()?;
+        let relative = teshi_engine::path_util::strip_under_root(&root, &candidate)?;
         if relative.as_os_str().is_empty()
             || relative.components().any(|component| {
                 matches!(
@@ -14769,12 +15030,7 @@ impl App {
 
     /// Display path relative to the project root, using `/` separators.
     pub(crate) fn project_display_path(&self, path: &Path) -> String {
-        let root = simplify_path(&self.project.root_dir);
-        simplify_path(path)
-            .strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
+        teshi_engine::path_util::display_relative(&self.project.root_dir, path)
     }
 
     /// Makes sure the pane has a run to show; history loads on first render.
@@ -15463,11 +15719,21 @@ impl App {
 
     /// Opens a chat, composer, or requirement image in the full-screen viewer.
     fn open_image_viewer(&mut self, path: PathBuf) {
+        let attachment_id = self.chat_attachments.capture_id(&path).or_else(|| {
+            if path.parent()?.file_name()? != teshi_engine::CHAT_IMAGES_DIR {
+                return None;
+            }
+            teshi_engine::chat_image_diagnostic_id(path.file_name()?.to_str()?)
+        });
         self.show_screenshot_panel(
             crate::image_view::ScreenshotOrigin::Image,
             vec![crate::image_view::ScreenshotRef::image(path)],
             None,
         );
+        if let Some(attachment_id) = attachment_id {
+            let operation = self.diagnostic_operation(false);
+            self.screenshot.trace_preview(operation, attachment_id);
+        }
     }
 
     /// Rescans replay history for tree markers and the fallback list.
@@ -15984,6 +16250,14 @@ impl App {
     // ── Action handler ──────────────────────────────────────────────
 
     pub fn handle_action(&mut self, action: Action) -> Result<()> {
+        let prev_agent = (self.selected_agent, self.agent().id);
+        let allow_clear = !matches!(action, Action::AgentNextCompleted);
+        let result = self.handle_action_inner(action);
+        self.sync_attention_jump_watch(prev_agent, allow_clear);
+        result
+    }
+
+    fn handle_action_inner(&mut self, action: Action) -> Result<()> {
         // Capture a target before showing the modal. Background rows and mouse
         // actions cannot change the selection while confirmation owns input.
         let confirmed_delete = self.pending_delete.is_some() && action == Action::DeleteConfirm;
@@ -16593,14 +16867,15 @@ impl App {
                             if let Err(error) =
                                 self.agent_mut().backend.reconnect_acp_host_tools(tools)
                             {
-                                self.agent_mut().status = AiStatus::Error;
-                                self.status = crate::i18n::fill(
+                                let display = crate::i18n::fill(
                                     crate::i18n::t("status.could_not_reconnect_acp_for_profile"),
                                     &[
                                         ("arg0", &crate::i18n::arg(&profile.name)),
                                         ("error", &crate::i18n::arg(&error)),
                                     ],
                                 );
+                                self.agent_mut().set_ai_error(display.clone());
+                                self.status = display;
                                 self.agent_profile_panel_active = false;
                                 return Ok(());
                             }
@@ -16790,6 +17065,7 @@ impl App {
                     self.active_tab = MainTab::Ai;
                     self.agent_mut().settled = false;
                     self.agent_mut().status = AiStatus::Waiting;
+                    self.agent_mut().clear_ai_error();
                     self.agent_mut().touch_activity();
                     self.agent_mut().partial_response_mut().clear();
                     self.agent_mut().reset_scroll();
@@ -16831,14 +17107,20 @@ impl App {
                             .backend
                             .submit_turn(system, messages, tools)
                         {
-                            self.agent_mut().status = AiStatus::Error;
+                            let display = crate::i18n::fill(
+                                crate::i18n::t("status.ai_error"),
+                                &[("error", &crate::i18n::arg(&error))],
+                            );
                             self.agent_mut().partial_response_mut().clear();
-                            self.status = crate::i18n::fill(crate::i18n::t("status.ai_error"), &[("error", &crate::i18n::arg(&error))]);
+                            self.agent_mut().set_ai_error(display.clone());
+                            self.status = display;
                         }
                     } else {
-                        self.agent_mut().status = AiStatus::Error;
+                        let display =
+                            crate::i18n::t("status.ai_error_llm_handle_not_available").to_string();
                         self.agent_mut().partial_response_mut().clear();
-                        self.status = crate::i18n::t("status.ai_error_llm_handle_not_available").to_string();
+                        self.agent_mut().set_ai_error(display.clone());
+                        self.status = display;
                     }
                 }
                 self.quit_pending_confirm = false;
@@ -18580,8 +18862,9 @@ impl App {
                 self.poll_lazy_features();
                 self.last_external_check = Instant::now() - Duration::from_secs(2);
                 self.status.clear();
+                self.feature_refresh_incomplete = false;
                 self.poll_external_feature_changes();
-                let message = if self.status.starts_with("Feature refresh incomplete;") {
+                let message = if self.feature_refresh_incomplete {
                     self.status.clone()
                 } else {
                     crate::i18n::t("status.feature_refresh_requested").into()
@@ -18627,13 +18910,16 @@ impl App {
                 // Terminals send an empty bracketed paste when the clipboard
                 // holds only a bitmap.
                 if text.trim().is_empty() {
-                    if !self.attach_clipboard_images() {
+                    let op = self.diagnostic_operation(false);
+                    if !op.enter(|| self.attach_clipboard_images()) {
                         self.insert_ai_text(&text);
                     }
                 } else if let Some(paths) =
                     crate::chat_images::pasted_image_paths(&text, &self.project.root_dir)
                 {
-                    self.insert_ai_images(paths);
+                    let op = self.diagnostic_operation(false);
+                    op.record("tui", "capture", "ok", serde_json::json!({"source":"paste","chosen_branch":"file_paths","attachment_count":paths.len()}));
+                    op.enter(|| self.insert_ai_images(paths));
                 } else {
                     self.insert_ai_paste(&text);
                 }
@@ -18713,21 +18999,31 @@ impl App {
                 // Office and browsers put a rendered bitmap beside copied
                 // text, so text wins and only a text-less clipboard is
                 // read as images.
-                let text = arboard::Clipboard::new()
-                    .and_then(|mut clipboard| clipboard.get_text())
-                    .ok()
-                    .filter(|text| !text.trim().is_empty());
-                match text {
+                let op = self.diagnostic_operation(false);
+                let text = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text());
+                let text_status = match &text {
+                    Ok(text) if !text.trim().is_empty() => "available",
+                    Ok(_) | Err(arboard::Error::ContentNotAvailable) => "no_text",
+                    Err(_) => "clipboard_text_read_failed",
+                };
+                match text.ok().filter(|text| !text.trim().is_empty()) {
                     Some(text) => {
                         match crate::chat_images::pasted_image_paths(&text, &self.project.root_dir)
                         {
-                            Some(paths) => self.insert_ai_images(paths),
+                            Some(paths) => {
+                                op.record("tui", "capture", "ok", serde_json::json!({"source":"paste","chosen_branch":"file_paths","attachment_count":paths.len()}));
+                                op.enter(|| self.insert_ai_images(paths));
+                            }
                             None => self.insert_ai_paste(&text),
                         }
                     }
                     None => {
-                        if !self.attach_clipboard_images() {
-                            self.status = crate::i18n::t("status.the_clipboard_holds_no_text_or_image").to_string();
+                        op.record("tui", "clipboard_probe", "fallback", serde_json::json!({
+                            "event":"fallback_triggered", "source":"paste", "trigger_reason":text_status,
+                            "from_branch":"text", "to_branch":"image",
+                        }));
+                        if !op.enter(|| self.attach_clipboard_images()) {
+                            self.status = format!("{} [diagnostics {}]", crate::i18n::t("status.the_clipboard_holds_no_text_or_image"), op.operation_id);
                             self.set_status_message(self.status.clone());
                         }
                     }
@@ -18893,6 +19189,7 @@ impl App {
                         self.agent_mut().chat.queue_ready = true;
                         if self.agent().status == AiStatus::Error {
                             self.agent_mut().status = AiStatus::Idle;
+                            self.agent_mut().clear_ai_error();
                         }
                     }
                     if self.is_daemon_mode() {
@@ -19410,6 +19707,8 @@ impl App {
                     self.ai_sidebar_collapsed_groups.insert(key.clone());
                 }
                 // Clicking a workspace header focuses that row so j/k stay at workspace level.
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
                 self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader { section, key });
                 self.ai_sidebar_follow_selection = true;
@@ -19420,6 +19719,8 @@ impl App {
                 if !self.ai_sidebar_expanded_groups.remove(&key) {
                     self.ai_sidebar_expanded_groups.insert(key.clone());
                 }
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
                 self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
                 self.ai_sidebar_follow_selection = true;
@@ -19618,6 +19919,8 @@ impl App {
             }
             Action::AiSidebarToggleWorking => {
                 self.ai_sidebar_working_expanded = !self.ai_sidebar_working_expanded;
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
                 self.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Working));
                 self.ai_sidebar_follow_selection = true;
@@ -19625,6 +19928,8 @@ impl App {
             }
             Action::AiSidebarToggleSettled => {
                 self.ai_sidebar_settled_expanded = !self.ai_sidebar_settled_expanded;
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
                 self.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
                 self.ai_sidebar_follow_selection = true;
@@ -20353,12 +20658,10 @@ impl App {
                 let feature_idx = self.explore_selected_feature;
                 let scenario_idx = self.explore_selected_scenario;
                 self.project.features.get(feature_idx).map(|feature| {
-                    let relative = feature
-                        .file_path
-                        .strip_prefix(&self.project.root_dir)
-                        .unwrap_or(&feature.file_path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
+                    let relative = teshi_engine::path_util::display_relative(
+                        &self.project.root_dir,
+                        &feature.file_path,
+                    );
                     let scenario = feature.scenario_at(scenario_idx);
                     let detail = self.current_detail();
                     crate::ai_context::capsule_from_explore(
@@ -20538,12 +20841,10 @@ impl App {
         if let Some((feature_idx, scenario_idx)) = self.latest_failed_explore_key()
             && let Some(feature) = self.project.features.get(feature_idx)
         {
-            let relative = feature
-                .file_path
-                .strip_prefix(&self.project.root_dir)
-                .unwrap_or(&feature.file_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let relative = teshi_engine::path_util::display_relative(
+                &self.project.root_dir,
+                &feature.file_path,
+            );
             let scenario = feature.scenario_at(scenario_idx);
             let label = scenario
                 .map(|s| s.name.trim())
@@ -20619,12 +20920,10 @@ impl App {
 
         // 4. @feature (all discovered .feature files)
         for (feature_idx, feature) in self.project.features.iter().enumerate() {
-            let relative = feature
-                .file_path
-                .strip_prefix(&self.project.root_dir)
-                .unwrap_or(&feature.file_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let relative = teshi_engine::path_util::display_relative(
+                &self.project.root_dir,
+                &feature.file_path,
+            );
             let label = {
                 let name = feature.name.trim();
                 if name.is_empty() {
@@ -20661,12 +20960,10 @@ impl App {
                 let feature_idx: usize = f_str.parse().ok()?;
                 let scenario_idx: usize = s_str.parse().ok()?;
                 let feature = self.project.features.get(feature_idx)?;
-                let relative = feature
-                    .file_path
-                    .strip_prefix(&self.project.root_dir)
-                    .unwrap_or(&feature.file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let relative = teshi_engine::path_util::display_relative(
+                    &self.project.root_dir,
+                    &feature.file_path,
+                );
                 let scenario = feature.scenario_at(scenario_idx);
                 let detail = self.explore_case_details.get(&(feature_idx, scenario_idx));
                 Some(crate::ai_context::capsule_from_explore(
@@ -20700,12 +20997,10 @@ impl App {
                 let idx_str = candidate.id.strip_prefix("feature:")?;
                 let feature_idx: usize = idx_str.parse().ok()?;
                 let feature = self.project.features.get(feature_idx)?;
-                let relative = feature
-                    .file_path
-                    .strip_prefix(&self.project.root_dir)
-                    .unwrap_or(&feature.file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let relative = teshi_engine::path_util::display_relative(
+                    &self.project.root_dir,
+                    &feature.file_path,
+                );
                 Some(crate::ai_context::capsule_from_feature(feature, &relative))
             }
         }
@@ -20914,12 +21209,10 @@ impl App {
         let mut sources = Vec::new();
         if !points.is_empty() {
             for feature in self.feature_scope(None).filter_map(Result::ok) {
-                let path = feature
-                    .file_path
-                    .strip_prefix(&self.project.root_dir)
-                    .unwrap_or(&feature.file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let path = teshi_engine::path_util::display_relative(
+                    &self.project.root_dir,
+                    &feature.file_path,
+                );
                 let scenarios: HashSet<_> = feature
                     .all_scenarios()
                     .into_iter()
@@ -20930,11 +21223,12 @@ impl App {
                             || (tags.is_empty()
                                 && points.iter().any(|point| {
                                     point.scenario_refs.iter().any(|reference| {
-                                        reference.feature_path.replace('\\', "/") == path
-                                            && (reference.scenario_line
-                                                == Some(scenario.line_number)
-                                                || reference.scenario_name.as_deref()
-                                                    == Some(&scenario.name))
+                                        teshi_engine::path_util::logical_keys_match(
+                                            &reference.feature_path,
+                                            &path,
+                                        ) && (reference.scenario_line == Some(scenario.line_number)
+                                            || reference.scenario_name.as_deref()
+                                                == Some(&scenario.name))
                                     })
                                 }))
                     })
@@ -21760,8 +22054,13 @@ impl App {
         };
 
         self.active_tab = MainTab::Requirements;
-        self.authoring_ui
-            .select_document_by_id(&excerpt.document_id);
+        if self
+            .authoring_ui
+            .select_document_by_id(&excerpt.document_id)
+        {
+            self.status =
+                crate::i18n::t("status.requirement_outside_workspace_switched_to_all").to_string();
+        }
         self.authoring_ui.highlight_test_point_id = Some(tp_id);
         self.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
         // The excerpt highlight marks source ranges, which only the source view shows.
@@ -21985,11 +22284,7 @@ impl App {
         let count = to_generate.len();
         for (id, title, note, hierarchy) in to_generate {
             let full_path = self.resolve_or_create_feature_for_hierarchy(&hierarchy)?;
-            let rel = full_path
-                .strip_prefix(&self.project.root_dir)
-                .unwrap_or(&full_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = teshi_engine::path_util::display_relative(&self.project.root_dir, &full_path);
             let line = self.line_count_for_file(&rel).unwrap_or(1);
             let outcome = if note.is_empty() {
                 "the expected behavior holds"
@@ -22690,6 +22985,19 @@ impl App {
     /// Dispatches to clickable UI regions first, then falls back to
     /// editor text-selection and AI-chat scroll behaviour.
     pub fn handle_mouse_event(
+        &mut self,
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+    ) -> Result<()> {
+        let prev_agent = (self.selected_agent, self.agent().id);
+        let result = self.handle_mouse_event_inner(kind, col, row, modifiers);
+        self.sync_attention_jump_watch(prev_agent, true);
+        result
+    }
+
+    fn handle_mouse_event_inner(
         &mut self,
         kind: MouseEventKind,
         col: u16,
@@ -26516,6 +26824,7 @@ impl App {
                     self.agent_mut().chat.queue_ready = true;
                     if self.agent().status == AiStatus::Error {
                         self.agent_mut().status = AiStatus::Idle;
+                        self.agent_mut().clear_ai_error();
                     }
                 }
                 if self.is_daemon_mode() {
@@ -30307,23 +30616,22 @@ pub(crate) mod tests {
     /// Runs `f` with `TESHI_APP_DATA_DIR` pointing at a temporary directory,
     /// restoring the previous value even if `f` panics.
     fn with_app_data_dir(f: impl FnOnce(&Path)) {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct Restore(Option<std::ffi::OsString>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                // SAFETY: serialized by ENV_LOCK, which outlives this guard.
+                // SAFETY: serialized by APP_DATA_ENV_LOCK, which outlives this guard.
                 match self.0.take() {
                     Some(value) => unsafe { std::env::set_var("TESHI_APP_DATA_DIR", value) },
                     None => unsafe { std::env::remove_var("TESHI_APP_DATA_DIR") },
                 }
             }
         }
-        let _guard = ENV_LOCK
+        let _guard = crate::authoring_tab::tests::APP_DATA_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let data = tempdir().unwrap();
         let _restore = Restore(std::env::var_os("TESHI_APP_DATA_DIR"));
-        // SAFETY: serialized by ENV_LOCK; restored by `_restore`.
+        // SAFETY: serialized by APP_DATA_ENV_LOCK; restored by `_restore`.
         unsafe { std::env::set_var("TESHI_APP_DATA_DIR", data.path()) };
         f(data.path());
     }
@@ -31114,6 +31422,110 @@ pub(crate) mod tests {
             app.agents[1].unseen_completion,
             "other conversations keep their completion marks"
         );
+    }
+
+    #[test]
+    fn alt_n_enters_input_mode_and_clears_completion_on_focus_change() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agents[0] = AgentThread::new_with_backend(
+            0,
+            "First",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        app.agents.push(AgentThread::new_with_backend(
+            1,
+            "Second",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.agents.push(AgentThread::new_with_backend(
+            2,
+            "Third",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.agents[1].unseen_completion = true;
+        app.agents[2].unseen_completion = true;
+        app.active_tab = MainTab::Explore;
+        app.ai_input_focused = false;
+        app.ai_sidebar_focused = true;
+        app.authoring_ui.shared_tree_focused = true;
+
+        // Alt+N lands on the first finished chat in input mode while keeping its mark.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        let first = app.selected_agent;
+        assert!(first == 1 || first == 2);
+        let second = if first == 1 { 2 } else { 1 };
+        assert_eq!(app.active_tab, MainTab::Ai);
+        assert!(app.ai_input_focused, "Alt+N should enter input mode");
+        assert!(!app.ai_sidebar_focused);
+        assert!(!app.authoring_ui.shared_tree_focused);
+        assert!(app.agents[first].unseen_completion);
+
+        // Actions that keep focus in the same place do not clear the mark.
+        app.handle_action(Action::AiScrollUp).unwrap();
+        app.handle_action(Action::AiCursorLeft).unwrap();
+        app.handle_mouse_event(MouseEventKind::Moved, 5, 5, KeyModifiers::NONE)
+            .unwrap();
+        assert!(app.agents[first].unseen_completion);
+
+        // Blurring input to the chat panel (Esc) clears the mark with zero typing.
+        app.handle_action(Action::AiBlurInput).unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(!app.agents[first].unseen_completion);
+        assert!(app.agents[second].unseen_completion);
+
+        // Jumping to the next finished chat re-enters input mode; Tab to composer
+        // button changes focus and clears its mark without typing.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, second);
+        assert!(app.ai_input_focused);
+        assert!(app.agents[second].unseen_completion);
+        app.handle_action(Action::AiFocusCycleNext).unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(app.ai_composer_button_focused);
+        assert!(!app.agents[second].unseen_completion);
+
+        // Empty Enter blur path (early return) also clears the mark.
+        app.agents[first].unseen_completion = true;
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, first);
+        assert!(app.agents[first].unseen_completion);
+        app.handle_action(Action::AiSendMessage).unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(!app.agents[first].unseen_completion);
+
+        // Mouse click in chat history (early return) blurs input and clears the mark.
+        app.agents[second].unseen_completion = true;
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, second);
+        app.chat_history_rect = Some(ratatui::layout::Rect::new(10, 5, 40, 10));
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            12,
+            7,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(!app.agents[second].unseen_completion);
+
+        // Sidebar focus transition via shelf toggle clears input focus and the mark.
+        app.agents[first].unseen_completion = true;
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, first);
+        app.handle_action(Action::AiSidebarToggleWorking).unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(app.ai_sidebar_focused);
+        assert!(!app.agents[first].unseen_completion);
+
+        // Switching to another conversation without changing focus keeps both marks.
+        app.agents[first].unseen_completion = true;
+        app.agents[second].unseen_completion = true;
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        let jumped = app.selected_agent;
+        let other = if jumped == first { second } else { first };
+        app.handle_action(Action::AgentSelect(other)).unwrap();
+        assert!(app.agents[jumped].unseen_completion);
+        assert!(app.agents[other].unseen_completion);
     }
 
     #[test]
@@ -36834,6 +37246,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn feature_tool_lookup_requires_a_path_component_boundary() {
+        let mut app = App::from_args().unwrap();
+        app.project.root_dir = PathBuf::from("proj");
+        let body = "Feature: Sample\n  Scenario: Ready\n    Given a fixture\n";
+        app.project.features = vec![
+            teshi_core::gherkin::parse_feature(
+                body,
+                PathBuf::from("proj/features/admin-login.feature"),
+            ),
+            teshi_core::gherkin::parse_feature(body, PathBuf::from("proj/features/login.feature")),
+        ];
+        let login = app.find_feature_idx_for_file("login.feature").unwrap();
+        let admin = app
+            .find_feature_idx_for_file("admin-login.feature")
+            .unwrap();
+        assert_ne!(login, admin);
+        assert!(
+            app.project.features[login]
+                .file_path
+                .ends_with("login.feature")
+        );
+        assert!(
+            !app.project.features[login]
+                .file_path
+                .to_string_lossy()
+                .ends_with("admin-login.feature")
+        );
+        assert_eq!(
+            app.find_feature_idx_for_file("features/login.feature"),
+            Some(login)
+        );
+    }
+
+    #[test]
     fn explicit_project_directory_loads_only_features_and_preserves_runner_root() {
         let root = tempdir().unwrap();
         let store = tempdir().unwrap();
@@ -37034,46 +37480,123 @@ pub(crate) mod tests {
     fn test_bare_teshi_loads_requirement_documents_into_tab() {
         use crate::authoring_tab::AuthoringUiState;
 
-        let project = tempdir().unwrap();
-        let store = tempdir().unwrap();
-        teshi_engine::initialize_requirement_store(store.path()).unwrap();
-        let mut writer = AuthoringUiState::load_from_project(project.path(), store.path());
-        writer.create_document("login.md", "Login").unwrap();
-        writer.buffer = EditorBuffer::from_string("# Login\n\nMust authenticate.\n".into());
-        writer.save_current_document(project.path()).unwrap();
+        with_app_data_dir(|_| {
+            let writer_project = tempdir().unwrap();
+            let bare_dir = tempdir().unwrap();
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let mut writer =
+                AuthoringUiState::load_from_project(writer_project.path(), store.path());
+            writer.create_document("login.md", "Login").unwrap();
+            writer.buffer = EditorBuffer::from_string("# Login\n\nMust authenticate.\n".into());
+            writer.save_current_document(writer_project.path()).unwrap();
 
-        let config = crate::config::AppConfig {
-            default_provider: None,
-            providers: Default::default(),
-        };
-        let app = App::from_project_directory(
-            project.path(),
-            config,
-            false,
-            true,
-            store.path().to_path_buf(),
-        )
-        .unwrap();
-        assert_eq!(
-            app.authoring_ui.project_filter,
-            teshi_core::authoring::RequirementProjectFilter::All
-        );
-        assert!(app.authoring_ui.discovered);
-        let artifacts = app.authoring_ui.artifacts.as_ref().expect("loaded store");
-        assert!(
-            artifacts
-                .index
-                .documents
-                .iter()
-                .any(|doc| doc.title == "Login"),
-            "expected Login document in Requirements tab"
-        );
-        assert!(
-            app.authoring_ui
-                .buffer
-                .as_string()
-                .contains("Must authenticate")
-        );
+            let config = crate::config::AppConfig {
+                default_provider: None,
+                providers: Default::default(),
+            };
+            let app = App::from_project_directory(
+                bare_dir.path(),
+                config,
+                false,
+                true,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+            assert_eq!(
+                app.authoring_ui.project_filter,
+                teshi_core::authoring::RequirementProjectFilter::All
+            );
+            assert!(app.authoring_ui.discovered);
+            let artifacts = app.authoring_ui.artifacts.as_ref().expect("loaded store");
+            assert!(
+                artifacts
+                    .index
+                    .documents
+                    .iter()
+                    .any(|doc| doc.title == "Login"),
+                "expected Login document in Requirements tab"
+            );
+            assert!(
+                app.authoring_ui
+                    .buffer
+                    .as_string()
+                    .contains("Must authenticate")
+            );
+        });
+    }
+
+    #[test]
+    fn bare_teshi_inside_workspace_keeps_workspace_requirement_scope() {
+        use crate::authoring_tab::AuthoringUiState;
+
+        with_app_data_dir(|_| {
+            let ws_enhook = tempdir().unwrap();
+            let ws_other = tempdir().unwrap();
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let ws_root = teshi_engine::workspace::workspaces_dir(None).unwrap();
+            teshi_engine::workspace::create_workspace(
+                &ws_root,
+                "Enhook",
+                &[ws_enhook.path().to_path_buf()],
+            )
+            .unwrap();
+            teshi_engine::workspace::create_workspace(
+                &ws_root,
+                "Teshi",
+                &[ws_other.path().to_path_buf()],
+            )
+            .unwrap();
+
+            let mut enhook_writer =
+                AuthoringUiState::load_from_project(ws_enhook.path(), store.path());
+            enhook_writer
+                .create_document("enhook.md", "Enhook Feature")
+                .unwrap();
+            enhook_writer
+                .save_current_document(ws_enhook.path())
+                .unwrap();
+
+            let mut other_writer =
+                AuthoringUiState::load_from_project(ws_other.path(), store.path());
+            other_writer
+                .create_document("other.md", "Other Feature")
+                .unwrap();
+            other_writer.save_current_document(ws_other.path()).unwrap();
+
+            let config = crate::config::AppConfig {
+                default_provider: None,
+                providers: Default::default(),
+            };
+            let app = App::from_project_directory(
+                ws_enhook.path(),
+                config,
+                false,
+                true,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+
+            assert!(matches!(
+                app.authoring_ui.project_filter,
+                teshi_core::authoring::RequirementProjectFilter::Project(_)
+            ));
+            assert_eq!(app.authoring_ui.workspace_name.as_deref(), Some("Enhook"));
+            assert!(
+                app.authoring_ui
+                    .tree_labels
+                    .values()
+                    .any(|line| line.to_string().contains("Enhook Feature"))
+            );
+            assert!(
+                !app.authoring_ui
+                    .tree_labels
+                    .values()
+                    .any(|line| line.to_string().contains("Other Feature"))
+            );
+            assert!(app.authoring_ui.project_scope_label().contains("Enhook"));
+        });
     }
 
     #[test]
@@ -37400,7 +37923,7 @@ pub(crate) mod tests {
         );
 
         app.authoring_ui
-            .set_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
+            .set_default_project_filter(teshi_core::authoring::RequirementProjectFilter::All);
         assert!(
             !app.authoring_ui
                 .tree_status_title()
@@ -39960,6 +40483,7 @@ pub(crate) mod tests {
             web_review: Default::default(),
             inline_images: Default::default(),
             chat_attachments: Default::default(),
+            standalone_fallback_operation: None,
             capture_index: Default::default(),
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
@@ -40043,6 +40567,7 @@ pub(crate) mod tests {
             composer_editor: None,
             ai_input_focused: true,
             ai_composer_button_focused: false,
+            attention_jump_watch: None,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -40079,6 +40604,7 @@ pub(crate) mod tests {
             ai_interrupt_confirm: false,
             ai_interrupt_selection: 0,
             status_message: None,
+            feature_refresh_incomplete: false,
             status_message_deadline: None,
             version: String::new(),
             config: crate::config::load_config().unwrap(),
@@ -40262,6 +40788,7 @@ Feature: B
             web_review: Default::default(),
             inline_images: Default::default(),
             chat_attachments: Default::default(),
+            standalone_fallback_operation: None,
             capture_index: Default::default(),
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
@@ -40345,6 +40872,7 @@ Feature: B
             composer_editor: None,
             ai_input_focused: true,
             ai_composer_button_focused: false,
+            attention_jump_watch: None,
             composer_text_width: 0,
             terminal_rows: 0,
             last_focused_context: None,
@@ -40381,6 +40909,7 @@ Feature: B
             ai_interrupt_confirm: false,
             ai_interrupt_selection: 0,
             status_message: None,
+            feature_refresh_incomplete: false,
             status_message_deadline: None,
             version: String::new(),
             config: crate::config::load_config().unwrap(),

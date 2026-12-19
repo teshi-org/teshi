@@ -8,7 +8,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::app_data::app_data_dir;
@@ -17,6 +17,72 @@ use crate::app_data::app_data_dir;
 pub const CHAT_IMAGES_DIR: &str = "chat-images";
 /// Hex length of the SHA-256 prefix used in file names.
 const HASH_PREFIX_LEN: usize = 32;
+
+/// A chat attachment is identified by the existing content hash, never a client path.
+pub fn chat_image_mime(id: &str) -> Option<&'static str> {
+    let (hash, ext) = id.split_once('.')?;
+    if hash.len() != HASH_PREFIX_LEN || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match ext {
+        "png" => Some("image/png"),
+        "jpg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Correlate a stored image with its preview without recording its file name.
+pub fn chat_image_diagnostic_id(id: &str) -> Option<teshi_core::diagnostics::Id> {
+    chat_image_mime(id)?;
+    teshi_core::diagnostics::Id::try_from(id.get(..16)?.to_owned()).ok()
+}
+
+/// Resolve an existing image, disallowing symlinks and directory junction escapes.
+pub fn chat_image_path(id: &str) -> Option<PathBuf> {
+    chat_image_mime(id)?;
+    let app = app_data_dir().ok()?.canonicalize().ok()?;
+    let root = app.join(CHAT_IMAGES_DIR);
+    let path = root.join(id);
+    (path.is_file() && !path.is_symlink() && path.canonicalize().ok()? == path).then_some(path)
+}
+
+/// Normalize only old references to files in the managed store.
+pub fn normalize_chat_images(text: &str) -> String {
+    if !text.contains(CHAT_IMAGES_DIR) {
+        return text.into();
+    }
+    let Ok(app) = app_data_dir() else {
+        return text.into();
+    };
+    let root = app.join(CHAT_IMAGES_DIR);
+    let mut result = String::new();
+    let mut parts = text.split("![image](");
+    result.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        if let Some((path, tail)) = part
+            .split_once(">)")
+            .filter(|_| part.starts_with('<'))
+            .or_else(|| part.split_once(')'))
+        {
+            let path = path.trim_start_matches('<').replace('\\', "/");
+            if let Some(id) = path
+                .strip_prefix(&format!(
+                    "{}/",
+                    root.display().to_string().replace('\\', "/")
+                ))
+                .filter(|id| chat_image_mime(id).is_some())
+            {
+                result.push_str(&format!("![image](teshi-image://{id}){tail}"));
+                continue;
+            }
+        }
+        result.push_str("![image](");
+        result.push_str(part);
+    }
+    result
+}
 
 /// Writes `bytes` into the durable chat-image store and returns the absolute path.
 ///
@@ -59,7 +125,16 @@ pub fn persist_chat_image(media_type: &str, bytes: &[u8]) -> Result<PathBuf> {
 ///
 /// Paths with whitespace or `)` use angle brackets so CommonMark still parses.
 pub fn isolated_markdown_image(path: &Path) -> String {
-    let display = path.display().to_string();
+    if let Some(id) = path.file_name().and_then(|n| n.to_str()).filter(|id| {
+        chat_image_mime(id).is_some()
+            && path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|v| v == CHAT_IMAGES_DIR)
+    }) {
+        return format!("\n![image](teshi-image://{id})\n");
+    }
+    let display = path.display().to_string().replace('\\', "/");
     let target = if display.chars().any(|ch| ch.is_whitespace() || ch == ')') {
         format!("<{display}>")
     } else {
@@ -120,6 +195,21 @@ mod tests {
             assert!(first.starts_with(app.join(CHAT_IMAGES_DIR)));
             assert_eq!(first.extension().and_then(|ext| ext.to_str()), Some("png"));
             assert_eq!(fs::read(&first).unwrap(), png);
+            let id = first.file_name().unwrap().to_str().unwrap();
+            assert_eq!(fs::read(chat_image_path(id).unwrap()).unwrap(), png);
+            assert_eq!(
+                normalize_chat_images(&format!("\n![image](<{}>)\n", first.display())),
+                isolated_markdown_image(&first)
+            );
+            for bad in [
+                "..",
+                "a.png",
+                "/etc/passwd",
+                "..\\token",
+                "01234567890123456789012345678901.svg",
+            ] {
+                assert!(chat_image_path(bad).is_none());
+            }
         });
     }
 

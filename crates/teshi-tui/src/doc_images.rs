@@ -34,7 +34,7 @@ pub fn image_refs(line: &str) -> Vec<ImageRef> {
             continue;
         }
         let target = link_target(&body[..end]);
-        if !target.is_empty() && !is_remote(target) {
+        if !target.is_empty() && !teshi_engine::path_util::is_remote_image_target(target) {
             refs.push(ImageRef {
                 alt: alt.to_string(),
                 target: target.to_string(),
@@ -53,17 +53,14 @@ fn link_target(body: &str) -> &str {
     body.split_whitespace().next().unwrap_or_default()
 }
 
-fn is_remote(target: &str) -> bool {
-    target.contains("://") || target.starts_with("data:")
-}
-
 /// Resolves a reference to an existing file.
 ///
 /// Relative targets are tried against the document's folder first, so a
 /// shared requirement store renders the same in every project, and then
-/// against the project root.
+/// against the project root. `file:` URLs are resolved as local paths.
 pub fn resolve(target: &str, document_dir: Option<&Path>, project_root: &Path) -> Option<PathBuf> {
-    let path = Path::new(target);
+    let owned = teshi_engine::path_util::parse_file_url(target);
+    let path = owned.as_deref().unwrap_or(Path::new(target));
     if path.is_absolute() {
         return path.is_file().then(|| path.to_path_buf());
     }
@@ -88,6 +85,10 @@ mod tests {
             ),
             ("![remote](https://x.test/a.png)", &[]),
             ("![inline](data:image/png;base64,AA)", &[]),
+            (
+                "![local](file:///C:/shots/a.png)",
+                &[("local", "file:///C:/shots/a.png")],
+            ),
             ("[link](a.png) ![unterminated](a.png", &[]),
             ("![a](p.png \"t\")", &[("a", "p.png")]),
         ];

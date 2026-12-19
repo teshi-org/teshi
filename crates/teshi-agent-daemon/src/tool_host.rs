@@ -358,7 +358,7 @@ fn resolve_existing_feature(
     project_root: &Path,
     file_path: &str,
 ) -> Result<(PathBuf, String, BddFeature)> {
-    let normalized = file_path.trim().replace('\\', "/");
+    let normalized = teshi_engine::path_util::logical_key(file_path.trim());
     let candidate = if Path::new(file_path).is_absolute() {
         let abs = PathBuf::from(file_path);
         if let (Ok(canon_root), Ok(canon_abs)) =
@@ -379,12 +379,13 @@ fn resolve_existing_feature(
             discovered
                 .into_iter()
                 .find(|path| {
-                    let rel = path
-                        .strip_prefix(project_root)
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    rel == normalized || rel.ends_with(&format!("/{normalized}"))
+                    teshi_engine::path_util::logical_keys_match(
+                        &teshi_engine::path_util::display_relative(project_root, path),
+                        &normalized,
+                    ) || teshi_engine::path_util::logical_key_ends_with(
+                        &teshi_engine::path_util::display_relative(project_root, path),
+                        &normalized,
+                    )
                 })
                 .ok_or_else(|| anyhow!("feature file not found: {file_path}"))?
         }
@@ -396,7 +397,7 @@ fn resolve_existing_feature(
         .map(Path::to_path_buf)
         .unwrap_or_else(|_| candidate.clone());
     let feature = parse_feature(&content, rel.clone());
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    let rel_str = teshi_engine::path_util::display_relative(project_root, &candidate);
     Ok((candidate, rel_str, feature))
 }
 

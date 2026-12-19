@@ -1,4 +1,5 @@
 //! Axum HTTP and WebSocket server for the persistent user-level agent daemon.
+mod personal;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -46,6 +47,7 @@ pub struct AgentDaemonInternalOptions {
 
 #[derive(Clone)]
 struct ServerState {
+    personal: Arc<personal::Access>,
     manager: Arc<AsyncMutex<SessionManager>>,
     token: String,
     shutdown: CancellationToken,
@@ -151,6 +153,7 @@ pub async fn serve_with_listener(
         });
 
     let state = ServerState {
+        personal: Arc::new(personal::Access::new(port)),
         manager: Arc::clone(&manager),
         token,
         shutdown: shutdown.clone(),
@@ -176,6 +179,7 @@ pub async fn serve_with_listener(
         ));
 
     let app = Router::new()
+        .merge(personal::routes())
         .merge(update_routes)
         .merge(protected_routes)
         .with_state(state);
@@ -465,15 +469,26 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket, chunked: bo
                                     .await
                                     .update_client_context(&conn_id, active_project_root);
                             }
-                            Ok(ClientMessage::Request { req_id, command }) => {
-                                let outcome = state.manager.lock().await.handle_command(&client_id, command);
+                            Ok(ClientMessage::Request { req_id, operation, command }) => {
+                                let mut manager = state.manager.lock().await;
+                                let outcome = match operation {
+                                    Some(op) => op.enter(|| manager.handle_command(&client_id, command)),
+                                    None => manager.handle_command(&client_id, command),
+                                };
+                                drop(manager);
                                 let reply = match outcome {
                                     Ok(result) => ServerMessage::Ack { req_id, result },
-                                    Err(err) => ServerMessage::Error {
-                                        req_id: Some(req_id),
-                                        code: "command_failed".into(),
-                                        message: err.to_string(),
-                                    },
+                                    Err(err) => {
+                                        tracing::warn!(req_id, error = %err, "agent daemon command failed");
+                                        ServerMessage::Error {
+                                            req_id: Some(req_id),
+                                            code: "command_failed".into(),
+                                            message: match operation {
+                                                Some(op) => format!("{err} [diagnostics {}]", op.operation_id),
+                                                None => err.to_string(),
+                                            },
+                                        }
+                                    }
                                 };
                                 if !sender.send(&reply).await {
                                     break;

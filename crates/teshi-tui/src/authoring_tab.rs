@@ -320,6 +320,10 @@ pub struct AuthoringUiState {
     pub discovered: bool,
     pub requirements_root: PathBuf,
     pub project_root: PathBuf,
+    /// Display name of the active workspace when `project_root` belongs to one.
+    pub workspace_name: Option<String>,
+    /// Map of workspace `project_id` to workspace display name for `All` scope badges.
+    pub workspace_labels: HashMap<String, String>,
     /// Identity error shown instead of silently treating a malformed project as empty.
     pub project_identity_error: Option<String>,
     /// Include implemented and verified requirements in project views.
@@ -406,6 +410,8 @@ pub struct AuthoringUiState {
     pub issue_filter: IssueListFilter,
     /// Project window, separate from the iteration filter.
     pub project_filter: teshi_core::authoring::RequirementProjectFilter,
+    /// Explicitly chosen scope preference persisted in `settings.json`.
+    scope_pref: Option<teshi_engine::RequirementScopePreference>,
     pub group_mode: RequirementGroupMode,
     pub overlay: RequirementsOverlay,
     /// Live text typed into the tree's `/` search, with an editable caret.
@@ -517,14 +523,47 @@ impl AuthoringUiState {
         index
     }
 
-    /// Label for the active project window.
-    pub fn project_scope_label(&self) -> &'static str {
+    /// Label for the active project or workspace window.
+    pub fn project_scope_label(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
         use teshi_core::authoring::RequirementProjectFilter;
         match self.project_filter {
-            RequirementProjectFilter::All => crate::i18n::t("req.scope.all"),
-            RequirementProjectFilter::Unassigned => crate::i18n::t("req.scope.none"),
-            RequirementProjectFilter::Project(_) => crate::i18n::t("req.scope.current"),
+            RequirementProjectFilter::All => Cow::Borrowed(crate::i18n::t("req.scope.all")),
+            RequirementProjectFilter::Unassigned => Cow::Borrowed(crate::i18n::t("req.scope.none")),
+            RequirementProjectFilter::Project(_) => match self.workspace_name.as_deref() {
+                Some(name) if !name.trim().is_empty() => Cow::Owned(crate::i18n::fill(
+                    crate::i18n::t("req.scope.workspace"),
+                    &[("name", name)],
+                )),
+                _ => Cow::Borrowed(crate::i18n::t("req.scope.current")),
+            },
         }
+    }
+
+    fn scope_preference_for(
+        filter: &teshi_core::authoring::RequirementProjectFilter,
+    ) -> teshi_engine::RequirementScopePreference {
+        match filter {
+            teshi_core::authoring::RequirementProjectFilter::All => {
+                teshi_engine::RequirementScopePreference::All
+            }
+            teshi_core::authoring::RequirementProjectFilter::Unassigned => {
+                teshi_engine::RequirementScopePreference::Unassigned
+            }
+            teshi_core::authoring::RequirementProjectFilter::Project(_) => {
+                teshi_engine::RequirementScopePreference::Project
+            }
+        }
+    }
+
+    /// Sets the startup default project window without writing user preferences.
+    pub fn set_default_project_filter(
+        &mut self,
+        filter: teshi_core::authoring::RequirementProjectFilter,
+    ) {
+        self.project_filter = filter;
+        self.overlay = RequirementsOverlay::None;
+        self.rebuild_tree();
     }
 
     /// Changes the project window after resolving any unsaved editor buffer.
@@ -533,9 +572,11 @@ impl AuthoringUiState {
             self.guard_unsaved(RequirementsPendingAction::ProjectFilter(filter));
             return;
         }
+        self.scope_pref = Some(Self::scope_preference_for(&filter));
         self.project_filter = filter;
         self.overlay = RequirementsOverlay::None;
         self.rebuild_tree();
+        self.persist_view_prefs();
     }
 
     /// Cycles current project, all projects, and documents with no project.
@@ -1197,6 +1238,8 @@ impl AuthoringUiState {
             discovered: false,
             requirements_root: PathBuf::new(),
             project_root: PathBuf::new(),
+            workspace_name: None,
+            workspace_labels: HashMap::new(),
             project_identity_error: None,
             show_completed: false,
             organization: None,
@@ -1249,6 +1292,7 @@ impl AuthoringUiState {
             iteration_filter: RequirementIterationFilter::All,
             issue_filter: IssueListFilter::Open,
             project_filter: teshi_core::authoring::RequirementProjectFilter::All,
+            scope_pref: None,
             group_mode: RequirementGroupMode::Path,
             overlay: RequirementsOverlay::None,
             search_query: LineInput::default(),
@@ -1263,11 +1307,25 @@ impl AuthoringUiState {
         }
     }
 
+    fn refresh_workspace_metadata(&mut self) {
+        self.workspace_name = if self.project_root.as_os_str().is_empty() {
+            None
+        } else {
+            teshi_engine::workspace::project_identity(&self.project_root)
+                .ok()
+                .flatten()
+                .map(|ws| ws.workspace_name)
+        };
+        self.workspace_labels =
+            teshi_engine::workspace::workspace_names_by_project_id().unwrap_or_default();
+    }
+
     /// Loads authoring artifacts from the global requirement store and project test points.
     pub fn load_from_project(project_root: &Path, requirements_root: &Path) -> Self {
         let mut state = Self::empty();
         state.project_root = project_root.to_path_buf();
         state.requirements_root = requirements_root.to_path_buf();
+        state.refresh_workspace_metadata();
         state.project_filter = match teshi_engine::requirement_project_filter(project_root) {
             Ok(filter) => filter,
             Err(error) => {
@@ -1339,6 +1397,7 @@ impl AuthoringUiState {
         let selection_anchor = self.selection_anchor;
         let selection_end = self.selection_end;
 
+        self.refresh_workspace_metadata();
         if matches!(
             self.project_filter,
             teshi_core::authoring::RequirementProjectFilter::Project(_)
@@ -1474,6 +1533,30 @@ impl AuthoringUiState {
                 self.group_mode,
                 &kinds,
             );
+        }
+        if matches!(
+            self.project_filter,
+            teshi_core::authoring::RequirementProjectFilter::All
+        ) && !self.workspace_labels.is_empty()
+        {
+            for doc in &index.documents {
+                let ws_names: Vec<&str> = doc
+                    .projects
+                    .keys()
+                    .filter_map(|pid| self.workspace_labels.get(pid).map(String::as_str))
+                    .collect();
+                if !ws_names.is_empty()
+                    && let Some(line) = self
+                        .tree_labels
+                        .get_mut(&format!("{TREE_DOC_PREFIX}{}", doc.id))
+                {
+                    line.spans.push(Span::raw("  "));
+                    line.spans.push(Span::styled(
+                        format!("[{}]", ws_names.join(", ")),
+                        Style::default().fg(theme::MUTED),
+                    ));
+                }
+            }
         }
         let visible = visible_document_ids(&index, &self.iteration_filter);
         let target = self
@@ -2000,10 +2083,16 @@ impl AuthoringUiState {
         if self.project_root.as_os_str().is_empty() {
             return store_id.to_string();
         }
-        let identity = teshi_engine::read_requirement_project(&self.project_root)
+        let identity = teshi_engine::workspace::project_identity(&self.project_root)
             .ok()
             .flatten()
-            .map(|project| project.id)
+            .map(|ws| format!("ws:{}", ws.workspace_id))
+            .or_else(|| {
+                teshi_engine::read_requirement_project(&self.project_root)
+                    .ok()
+                    .flatten()
+                    .map(|project| project.id)
+            })
             .unwrap_or_else(|| self.project_root.to_string_lossy().into_owned());
         format!("{store_id}@{identity}")
     }
@@ -2034,6 +2123,30 @@ impl AuthoringUiState {
             }
             other => other.clone(),
         };
+        if let Some(scope) = prefs.scope {
+            self.scope_pref = Some(scope);
+            self.project_filter = match scope {
+                teshi_engine::RequirementScopePreference::All => {
+                    teshi_core::authoring::RequirementProjectFilter::All
+                }
+                teshi_engine::RequirementScopePreference::Unassigned => {
+                    teshi_core::authoring::RequirementProjectFilter::Unassigned
+                }
+                teshi_engine::RequirementScopePreference::Project => {
+                    if self.project_root.as_os_str().is_empty() {
+                        teshi_core::authoring::RequirementProjectFilter::Project(String::new())
+                    } else {
+                        teshi_engine::requirement_project_filter(&self.project_root).unwrap_or_else(
+                            |_| {
+                                teshi_core::authoring::RequirementProjectFilter::Project(
+                                    String::new(),
+                                )
+                            },
+                        )
+                    }
+                }
+            };
+        }
         self.rebuild_tree();
     }
 
@@ -2053,18 +2166,22 @@ impl AuthoringUiState {
             teshi_engine::RequirementsViewPrefs {
                 filter: self.iteration_filter.clone(),
                 group: self.group_mode,
+                scope: self.scope_pref,
             },
         );
         let _ = teshi_engine::save_settings(&settings);
     }
 
     /// Selects a document by stable id, synchronizing its tree row and editor buffer.
-    pub fn select_document_by_id(&mut self, doc_id: &str) {
+    ///
+    /// Returns `true` when `project_filter` was widened to `All` to reveal a
+    /// document outside the active project or workspace scope.
+    pub fn select_document_by_id(&mut self, doc_id: &str) -> bool {
         if self.buffer_dirty {
             if self.selected_document_id.as_deref() != Some(doc_id) {
                 self.guard_unsaved(RequirementsPendingAction::Document(doc_id.to_string()));
             }
-            return;
+            return false;
         }
         self.load_document_state(doc_id);
         // Following an existing test-point link is an explicit request to reveal
@@ -2075,8 +2192,10 @@ impl AuthoringUiState {
         {
             self.project_filter = teshi_core::authoring::RequirementProjectFilter::All;
             self.rebuild_tree();
+            true
         } else {
             self.sync_tree_selection();
+            false
         }
     }
 
@@ -2398,6 +2517,7 @@ impl AuthoringUiState {
             )?)
         };
         if let Some(project) = &project {
+            self.refresh_workspace_metadata();
             // New documents always belong to the current project and must stay visible.
             self.project_filter =
                 teshi_core::authoring::RequirementProjectFilter::Project(project.id.clone());
@@ -2468,26 +2588,34 @@ impl AuthoringUiState {
             .selected_document_id
             .clone()
             .context("no requirement document selected")?;
-        let artifacts = self
-            .artifacts
-            .as_mut()
-            .context("authoring artifacts not loaded")?;
-        if artifacts.index.store_id.is_none() {
-            let initialized = initialize_requirement_store(&requirements_root)?;
-            artifacts.index.store_id = initialized.store_id;
-            artifacts.index.version = initialized.version;
+        {
+            let artifacts = self
+                .artifacts
+                .as_mut()
+                .context("authoring artifacts not loaded")?;
+            if artifacts.index.store_id.is_none() {
+                let initialized = initialize_requirement_store(&requirements_root)?;
+                artifacts.index.store_id = initialized.store_id;
+                artifacts.index.version = initialized.version;
+            }
         }
         if self.draft_document_id.as_deref() == Some(doc_id.as_str()) {
             let project = teshi_engine::ensure_requirement_project(project_root)?;
-            if let Some(meta) = artifacts
-                .index
-                .documents
-                .iter_mut()
-                .find(|doc| doc.id == doc_id)
+            self.refresh_workspace_metadata();
+            if let Some(artifacts) = self.artifacts.as_mut()
+                && let Some(meta) = artifacts
+                    .index
+                    .documents
+                    .iter_mut()
+                    .find(|doc| doc.id == doc_id)
             {
                 meta.projects.entry(project.id).or_default();
             }
         }
+        let artifacts = self
+            .artifacts
+            .as_mut()
+            .context("authoring artifacts not loaded")?;
         let meta = artifacts
             .index
             .documents
@@ -3172,7 +3300,7 @@ fn build_path_tree(
 
     let mut root = DirNode::default();
     for doc in documents {
-        let parts: Vec<&str> = doc.path.split('/').collect();
+        let parts = teshi_engine::path_util::split_display_segments(&doc.path);
         if parts.is_empty() {
             continue;
         }
@@ -3609,7 +3737,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
@@ -4926,10 +5054,12 @@ mod tests {
         assert!(!store.path().join("_teshi.json").exists());
     }
 
+    pub(crate) static APP_DATA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn with_isolated_app_data<T>(f: impl FnOnce() -> T) -> T {
-        use std::sync::Mutex;
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _guard = LOCK.lock().unwrap();
+        let _guard = APP_DATA_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = std::env::var("TESHI_APP_DATA_DIR").ok();
         let tmp = tempdir().unwrap();
         unsafe {
@@ -5428,5 +5558,70 @@ mod tests {
         assert!(!ui.buffer_dirty);
         assert!(!ui.tree_labels.contains_key(&format!("req-doc:{second}")));
         assert_eq!(ui.selected_document_id, None);
+    }
+
+    #[test]
+    fn workspace_scope_label_and_all_mode_badges_reflect_workspace_names() {
+        with_isolated_app_data(|| {
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let ws_dir = tempdir().unwrap();
+            let ws_root = teshi_engine::workspace::workspaces_dir(None).unwrap();
+            teshi_engine::workspace::create_workspace(
+                &ws_root,
+                "Enhook",
+                &[ws_dir.path().to_path_buf()],
+            )
+            .unwrap();
+
+            let mut ui = AuthoringUiState::load_from_project(ws_dir.path(), store.path());
+            let doc_id = ui.create_document("flow.md", "Enhook Flow").unwrap();
+            ui.save_current_document(ws_dir.path()).unwrap();
+
+            crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
+            assert_eq!(ui.project_scope_label(), "工作区 Enhook");
+            crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::En);
+            assert_eq!(ui.project_scope_label(), "Workspace Enhook");
+
+            // Persisted scope choice survives reload.
+            ui.cycle_project_filter().unwrap();
+            assert_eq!(
+                ui.project_filter,
+                teshi_core::authoring::RequirementProjectFilter::All
+            );
+            assert!(
+                ui.tree_labels[&format!("req-doc:{doc_id}")]
+                    .to_string()
+                    .contains("[Enhook]")
+            );
+
+            let reloaded = AuthoringUiState::load_from_project(ws_dir.path(), store.path());
+            assert_eq!(
+                reloaded.project_filter,
+                teshi_core::authoring::RequirementProjectFilter::All
+            );
+        });
+    }
+
+    #[test]
+    fn select_document_by_id_reports_when_widening_scope_to_all() {
+        with_isolated_app_data(|| {
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let project_a = tempdir().unwrap();
+            let project_b = tempdir().unwrap();
+
+            let mut writer_a = AuthoringUiState::load_from_project(project_a.path(), store.path());
+            let doc_a = writer_a.create_document("a.md", "Project A Doc").unwrap();
+            writer_a.save_current_document(project_a.path()).unwrap();
+
+            let mut ui_b = AuthoringUiState::load_from_project(project_b.path(), store.path());
+            assert!(ui_b.select_document_by_id(&doc_a));
+            assert_eq!(
+                ui_b.project_filter,
+                teshi_core::authoring::RequirementProjectFilter::All
+            );
+            assert!(!ui_b.select_document_by_id(&doc_a));
+        });
     }
 }

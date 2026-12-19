@@ -420,7 +420,10 @@ fn target_case_ids(
 
 fn feature_matches(project: &Path, feature: &str, event: &Value) -> bool {
     let recorded = normalize_feature(project, event["feature"].as_str().unwrap_or(""));
-    recorded.is_empty() || feature.is_empty() || recorded == feature || recorded.ends_with(feature)
+    recorded.is_empty()
+        || feature.is_empty()
+        || teshi_engine::path_util::logical_keys_match(&recorded, feature)
+        || teshi_engine::path_util::logical_key_ends_with(&recorded, feature)
 }
 
 /// First and last event owned by the target case; case-less logs between them

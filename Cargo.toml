@@ -39,6 +39,7 @@ base64.opt-level = 3
 resolver = "3"
 members = [
     "apps/teshi-cli",
+    "apps/teshi-im-bridge",
     "crates/teshi-tui",
     "crates/teshi-core",
     "crates/teshi-agent",

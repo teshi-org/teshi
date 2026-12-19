@@ -378,6 +378,10 @@ pub struct ScreenshotPanel {
     last_viewport: Option<Viewport>,
     generation: u64,
     dimensions: Option<(u32, u32)>,
+    preview_diagnostics: Option<(
+        teshi_core::diagnostics::Operation,
+        teshi_core::diagnostics::Id,
+    )>,
     pixel_screen_size: Option<ratatui::layout::Size>,
 }
 
@@ -386,9 +390,30 @@ impl ScreenshotPanel {
     pub fn select(&mut self, project: &Path, shot: ScreenshotRef) {
         self.cancel();
         self.source = Some((project.to_path_buf(), shot));
+        self.preview_diagnostics = None;
         self.view = ViewState::default();
         self.dimensions = None;
         self.loading = self.picker.is_some();
+    }
+
+    pub(crate) fn trace_preview(
+        &mut self,
+        operation: teshi_core::diagnostics::Operation,
+        attachment_id: teshi_core::diagnostics::Id,
+    ) {
+        operation.record(
+            "tui",
+            "preview_open",
+            "requested",
+            serde_json::json!({"attachment_id":attachment_id}),
+        );
+        if self.picker.is_some() {
+            self.preview_diagnostics = Some((operation, attachment_id));
+        } else {
+            operation.record("tui", "preview", "unavailable", serde_json::json!({
+                "attachment_id":attachment_id, "error_code":"terminal_image_protocol_unavailable",
+            }));
+        }
     }
 
     /// Cancels queued work and invalidates any result still being decoded.
@@ -408,6 +433,7 @@ impl ScreenshotPanel {
         self.content_rect = None;
         self.cancel();
         self.source = None;
+        self.preview_diagnostics = None;
     }
 
     /// Updates zoom or pan, cancelling superseded background requests.
@@ -509,6 +535,17 @@ impl ScreenshotPanel {
             return false;
         }
         self.loading = false;
+        if let Some((op, attachment_id)) = self.preview_diagnostics.take() {
+            op.record(
+                "tui",
+                "preview",
+                if result.is_ok() { "ok" } else { "failed" },
+                serde_json::json!({
+                    "attachment_id":attachment_id,
+                    "error_code":result.is_err().then_some("preview_prepare_failed"),
+                }),
+            );
+        }
         match result {
             Ok(prepared) => {
                 tracing::debug!(
@@ -663,7 +700,10 @@ fn run_screenshots(
             }
             let file = event["screenshot_file"].as_str()?.to_string();
             let recorded = normalize_feature(root, event["feature"].as_str().unwrap_or_default());
-            if !recorded.is_empty() && recorded != feature && !recorded.ends_with(feature) {
+            if !recorded.is_empty()
+                && !teshi_engine::path_util::logical_keys_match(&recorded, feature)
+                && !teshi_engine::path_util::logical_key_ends_with(&recorded, feature)
+            {
                 return None;
             }
             let recorded_scenario = event["scenario"].as_str().unwrap_or_default();
@@ -852,25 +892,7 @@ impl ScenarioCaptures {
 /// Runners sometimes record an absolute path, including the Windows
 /// extended-length prefix; both forms must line up with the parsed project.
 pub(crate) fn normalize_feature(root: &Path, recorded: &str) -> String {
-    let recorded = recorded.replace('\\', "/");
-    let recorded = recorded
-        .strip_prefix("//?/")
-        .unwrap_or(&recorded)
-        .to_string();
-    let root = root.to_string_lossy().replace('\\', "/");
-    let root = root
-        .strip_prefix("//?/")
-        .unwrap_or(&root)
-        .trim_end_matches('/')
-        .to_string();
-
-    let same_prefix = recorded
-        .get(..root.len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&root));
-    if same_prefix && recorded.as_bytes().get(root.len()) == Some(&b'/') {
-        return recorded[root.len() + 1..].to_string();
-    }
-    recorded
+    teshi_engine::path_util::recorded_relative(root, recorded)
 }
 
 /// Scenario containing `line`, for runs that recorded no scenario name.
@@ -896,10 +918,7 @@ fn scenario_at_line(project: &BddProject, feature: &str, line: Option<u64>) -> S
 
 /// Feature path as runners record it: project-relative with forward slashes.
 pub(crate) fn relative_feature_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    teshi_engine::path_util::display_relative(root, path)
 }
 
 // Only the Windows probe's tests drive a real capture pipeline.
@@ -1430,6 +1449,14 @@ mod tests {
         );
         assert_eq!(
             normalize_feature(root, "\\\\?\\D:\\Dev\\teshi\\fixture\\demo.feature"),
+            "demo.feature"
+        );
+        assert_eq!(
+            normalize_feature(root, "D:/Dev/teshi/fixture\\demo.feature"),
+            "demo.feature"
+        );
+        assert_eq!(
+            normalize_feature(root, "//?/D:/Dev/teshi/fixture/demo.feature"),
             "demo.feature"
         );
         // A path outside the project keeps its own identity.

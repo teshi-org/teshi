@@ -139,6 +139,7 @@ struct InFlightPrewarm {
     id: u64,
     claimed: AtomicBool,
     waiter: StdMutex<Option<oneshot::Sender<AcpResult<Arc<PoolEntry>>>>>,
+    operation: teshi_core::diagnostics::Operation,
 }
 
 struct PoolState {
@@ -485,6 +486,9 @@ fn schedule_exclusive_prewarm(
         return;
     }
     let start_epoch = guard.epoch;
+    let prewarm_entry = teshi_core::diagnostics::Operation::current()
+        .map(|operation| operation.entry)
+        .unwrap_or(teshi_core::diagnostics::Entry::Daemon);
     let mut to_spawn = Vec::with_capacity(needed);
     {
         let list = guard.prewarms.entry(key.clone()).or_default();
@@ -494,6 +498,7 @@ fn schedule_exclusive_prewarm(
                 id,
                 claimed: AtomicBool::new(false),
                 waiter: StdMutex::new(None),
+                operation: teshi_core::diagnostics::Operation::new(prewarm_entry, false),
             });
             list.push(Arc::clone(&prewarm));
             to_spawn.push(prewarm);
@@ -507,10 +512,17 @@ fn schedule_exclusive_prewarm(
         let task_handle = handle.clone();
         let key_clone = key.clone();
         let spec = spec.clone();
+        let operation = prewarm.operation;
         let task = handle.spawn(async move {
             let auth_method = key_clone.auth_method.clone();
-            let result =
-                spawn_and_init_client(spec, auth_method.as_deref(), epoch_rx, start_epoch).await;
+            let result = operation
+                .scope(spawn_and_init_client(
+                    spec,
+                    auth_method.as_deref(),
+                    epoch_rx,
+                    start_epoch,
+                ))
+                .await;
 
             enum Action {
                 ShutdownAndNotify(
@@ -826,6 +838,9 @@ impl AcpConnectionPool {
         let handle = self.inner.runtime_handle()?;
         let inner = Arc::clone(&self.inner);
         let task_handle = handle.clone();
+        let operation = teshi_core::diagnostics::Operation::current().unwrap_or_else(|| {
+            teshi_core::diagnostics::Operation::new(teshi_core::diagnostics::Entry::Daemon, false)
+        });
         let (result_tx, result_rx) = oneshot::channel();
         {
             let mut guard = self
@@ -835,7 +850,7 @@ impl AcpConnectionPool {
                 .map_err(|_| AcpError::Shutdown("ACP pool state lock poisoned".into()))?;
             let start_epoch = guard.epoch;
             let epoch_rx = self.inner.epoch_tx.subscribe();
-            let task = handle.spawn(async move {
+            let task = handle.spawn(operation.scope(async move {
                 let spec = SpawnSpec {
                     command,
                     client_config,
@@ -864,7 +879,7 @@ impl AcpConnectionPool {
                     }
                 };
                 let _ = result_tx.send(result);
-            });
+            }));
             guard.record_acquire_task(task);
         }
         result_rx
@@ -1367,7 +1382,10 @@ async fn acquire_exclusive(
     loop {
         enum Candidate {
             Idle(Arc<PoolEntry>),
-            AdoptedPrewarm(oneshot::Receiver<AcpResult<Arc<PoolEntry>>>),
+            AdoptedPrewarm(
+                oneshot::Receiver<AcpResult<Arc<PoolEntry>>>,
+                teshi_core::diagnostics::Operation,
+            ),
             SpawnFresh,
         }
 
@@ -1398,20 +1416,20 @@ async fn acquire_exclusive(
             if let Some(entry) = idle {
                 Candidate::Idle(entry)
             } else if !prewarm_fallback_used
-                && let Some(rx) = guard.prewarms.get(&key).and_then(|list| {
+                && let Some((rx, operation)) = guard.prewarms.get(&key).and_then(|list| {
                     list.iter().find_map(|prewarm| {
                         if !prewarm.claimed.swap(true, Ordering::SeqCst) {
                             let (tx, rx) = oneshot::channel();
                             if let Ok(mut slot) = prewarm.waiter.lock() {
                                 *slot = Some(tx);
-                                return Some(rx);
+                                return Some((rx, prewarm.operation));
                             }
                         }
                         None
                     })
                 })
             {
-                Candidate::AdoptedPrewarm(rx)
+                Candidate::AdoptedPrewarm(rx, operation)
             } else {
                 Candidate::SpawnFresh
             }
@@ -1449,8 +1467,18 @@ async fn acquire_exclusive(
                 release_aborted_checkout(&inner, &handle, &key, &entry, true);
                 continue;
             }
-            Candidate::AdoptedPrewarm(rx) => {
+            Candidate::AdoptedPrewarm(rx, prewarm_operation) => {
                 prewarm_fallback_used = true;
+                if let Some(operation) = teshi_core::diagnostics::Operation::current() {
+                    operation.record(
+                        "acp",
+                        "connection",
+                        "prewarm_adopted",
+                        serde_json::json!({
+                            "related_operation_id": prewarm_operation.operation_id,
+                        }),
+                    );
+                }
                 let recv = tokio::select! {
                     biased;
                     () = wait_epoch_change(&mut epoch_rx, start_epoch) => {

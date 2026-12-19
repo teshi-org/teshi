@@ -100,6 +100,7 @@ Invoke-Gate @('cargo', 'fmt', '--manifest-path', 'crates/teshi-tui-runner/Cargo.
 
 # Fast contract and partition gates catch catalog/CI regressions in seconds.
 Invoke-Gate ($pythonCmd + @('scripts/check-feature-e2e-catalog.py'))
+Invoke-Gate ($pythonCmd + @('scripts/check-ui-status-gates.py'))
 Invoke-Gate ($pythonCmd + @('scripts/check-daemon-session-gates.py'))
 Invoke-Gate ($pythonCmd + @('scripts/run-ci-suite.py', 'check'))
 Invoke-Gate ($pythonCmd + @('scripts/test-hosted-ui-transport.py'))

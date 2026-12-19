@@ -632,22 +632,7 @@ pub fn relative_feature_path(project_root: &Path, path: &Path) -> Option<String>
 }
 
 fn relative_to_root(project_root: &Path, path: &Path) -> Option<String> {
-    let relative = path
-        .strip_prefix(project_root)
-        .ok()
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            let root = dunce::canonicalize(project_root).ok()?;
-            let path = dunce::canonicalize(path).ok()?;
-            path.strip_prefix(root).ok().map(Path::to_path_buf)
-        })?;
-    Some(
-        relative
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/"),
-    )
+    crate::path_util::logical_relative(project_root, path)
 }
 
 #[cfg(test)]

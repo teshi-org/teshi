@@ -222,9 +222,9 @@ fn runtime_artifact() -> Result<RuntimeArtifact> {
 }
 
 fn download_or_copy_artifact(artifact: &RuntimeArtifact, destination: &Path) -> Result<()> {
-    if let Some(local) = artifact.url.strip_prefix("file://") {
-        fs::copy(local, destination)
-            .with_context(|| format!("copy runtime artifact from {local}"))?;
+    if let Some(local) = crate::path_util::parse_file_url(&artifact.url) {
+        fs::copy(&local, destination)
+            .with_context(|| format!("copy runtime artifact from {}", local.display()))?;
         return Ok(());
     }
     let response = reqwest::blocking::Client::builder()

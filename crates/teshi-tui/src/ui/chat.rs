@@ -3715,22 +3715,14 @@ fn push_acp_permission_prompt(out: &mut Vec<Line<'static>>, app: &App, width: us
 
 /// Text for the one-row error status.
 ///
-/// Native failures use `AI error:` and `AI backend unavailable:`. ACP prompt
-/// and protocol failures are recorded as `AI:`. A leftover status from an
-/// unrelated action must not replace the failure, but neither may a recorded
-/// AI or ACP failure be rewritten as an API-key hint.
-fn chat_error_label(status: &str) -> String {
-    let trimmed = status.trim();
-    if trimmed.starts_with("AI error:")
-        || trimmed.starts_with("AI backend unavailable:")
-        || trimmed.starts_with("AI:")
-        || trimmed.starts_with("ACP ")
-        || trimmed.starts_with("Could not reconnect ACP")
-    {
-        trimmed.to_string()
-    } else {
-        "AI error — check TESHI_LLM_API_KEY and your network connection.".to_string()
-    }
+/// The failure detail lives on the thread itself, so localized status-bar
+/// messages from unrelated actions can never replace or hide it.
+fn chat_error_label(last_error: Option<&str>) -> String {
+    last_error
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| crate::i18n::t("status.ai_error_generic").to_string())
 }
 
 /// Renders the one-row status line: activity on the left, model tag on the right.
@@ -3795,7 +3787,7 @@ fn render_chat_status(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 "◆ Waiting for approval — Y/N".into()
             }
         }
-        AiStatus::Error => chat_error_label(&app.status),
+        AiStatus::Error => chat_error_label(agent.last_error.as_deref()),
         AiStatus::Idle if agent.effective_is_connected() => "Ready".into(),
         AiStatus::Idle if agent.backend_selected => "Not connected · /agent".into(),
         AiStatus::Idle => "No agent selected · /agent".into(),
@@ -4872,34 +4864,51 @@ mod tests {
 
     #[test]
     fn chat_error_label_keeps_the_recorded_failure() {
-        let cases = [
-            (
-                "AI error: background LLM thread has exited",
-                "AI error: background LLM thread has exited",
-            ),
-            (
-                "AI: ACP prompt failed: rate limit",
-                "AI: ACP prompt failed: rate limit",
-            ),
-            (
-                "  AI backend unavailable: connection reset  ",
-                "AI backend unavailable: connection reset",
-            ),
-            (
-                "ACP permission request is no longer pending",
-                "ACP permission request is no longer pending",
-            ),
-            (
-                "Could not reconnect ACP for profile Cursor: closed",
-                "Could not reconnect ACP for profile Cursor: closed",
-            ),
-        ];
-        for (status, expected) in cases {
-            assert_eq!(chat_error_label(status), expected, "{status}");
+        assert_eq!(
+            chat_error_label(Some("  AI 错误：ACP prompt failed: rate limit  ")),
+            "AI 错误：ACP prompt failed: rate limit"
+        );
+        assert_eq!(
+            chat_error_label(Some("AI backend unavailable: connection reset")),
+            "AI backend unavailable: connection reset"
+        );
+        let generic = crate::i18n::t("status.ai_error_generic");
+        assert_eq!(chat_error_label(None), generic);
+        assert_eq!(chat_error_label(Some("   ")), generic);
+    }
+
+    #[test]
+    fn error_row_shows_agent_error_detail_in_both_locales() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let previous = crate::i18n::effective_locale();
+        for locale in [
+            teshi_engine::EffectiveUiLocale::En,
+            teshi_engine::EffectiveUiLocale::ZhCn,
+        ] {
+            crate::i18n::set_effective_locale(locale);
+            let (mut app, _project, _store) = activity_test_app();
+            app.active_tab = crate::app::MainTab::Ai;
+            let detail = "You've hit your usage limit.";
+            let display = crate::i18n::fill(
+                crate::i18n::t("status.ai_error"),
+                &[("error", detail)],
+            );
+            app.status = "Switched to model: grok-4.7".into();
+            app.agents[0].set_ai_error(display);
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            let buffer = terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap()
+                .buffer
+                .clone();
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("usage limit"), "{locale:?}: {text}");
+            assert!(
+                !text.contains("TESHI_LLM_API_KEY"),
+                "{locale:?} must not fall back to the API-key hint: {text}"
+            );
         }
-        let generic = "AI error — check TESHI_LLM_API_KEY and your network connection.";
-        assert_eq!(chat_error_label("Switched to model: grok-4.7"), generic);
-        assert_eq!(chat_error_label("   "), generic);
+        crate::i18n::set_effective_locale(previous);
     }
 
     #[test]

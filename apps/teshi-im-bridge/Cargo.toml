@@ -1,0 +1,18 @@
+[package]
+name = "teshi-im-bridge"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Relay trusted direct messages to a local Teshi agent daemon"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+fd-lock = "4"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+tokio.workspace = true

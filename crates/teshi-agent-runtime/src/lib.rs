@@ -13,6 +13,7 @@ mod acp_backend;
 mod acp_retry;
 pub mod backend;
 pub mod chat_title;
+pub mod memory;
 pub mod session;
 pub mod tool_bridge;
 

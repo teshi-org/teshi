@@ -1,4 +1,6 @@
 //! Synchronous frontend adapter for the asynchronous teshi-acp client.
+use teshi_core::diagnostics::{Entry, Operation};
+
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -8,6 +10,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::Instant,
 };
 
 use base64::Engine as _;
@@ -119,6 +122,7 @@ const SHUTDOWN_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_sec
 const CANCEL_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct PromptPayload {
+    operation: Operation,
     blocks: Vec<PromptBlock>,
     /// Saved local transcript to prepend only if this worker did not restore
     /// remote context via `session/resume` or `session/load`.
@@ -137,7 +141,7 @@ enum WorkerCommand {
         generation: u64,
     },
     Policy(PermissionPolicy),
-    Cancel,
+    Cancel(Operation),
     Shutdown,
 }
 
@@ -207,7 +211,19 @@ impl WorkerOutput {
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn send(&self, event: AgentBackendEvent) -> Result<(), ()> {
+    fn send(&self, mut event: AgentBackendEvent) -> Result<(), ()> {
+        if let Some(op) = Operation::current()
+            && matches!(op.entry, Entry::Standalone)
+            && let AgentBackendEvent::Failed(message) = &mut event
+        {
+            op.record(
+                "acp_runtime",
+                "turn_failed",
+                "failed",
+                serde_json::Value::Null,
+            );
+            message.push_str(&format!(" [diagnostics {}]", op.operation_id));
+        }
         if let AgentBackendEvent::SessionTitle { title } = &event {
             self.has_session_title
                 .store(title.is_some(), std::sync::atomic::Ordering::Relaxed);
@@ -340,6 +356,7 @@ pub struct AcpAgentBackend {
     auth_generation: u64,
     worker: Option<thread::JoinHandle<()>>,
     state: AgentBackendStatus,
+    startup_operation: Option<Operation>,
     submitted_prompt: bool,
     shutting_down: bool,
     /// Shared with the ACP client inside the worker; delivers and answers
@@ -369,6 +386,7 @@ impl Default for AcpAgentBackend {
             auth_generation: 0,
             worker: None,
             state: AgentBackendStatus::Unavailable,
+            startup_operation: None,
             submitted_prompt: false,
             shutting_down: false,
             permission_host: None,
@@ -575,18 +593,33 @@ impl AcpAgentBackend {
             let (events_tx, events_rx) = mpsc::channel();
             self.auth_generation = 0;
             let output = WorkerOutput::new(events_tx);
+            let startup =
+                Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, false));
+            let provider = config.provider_id.as_deref().filter(|id| {
+                id.len() <= 48
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+            });
+            startup.record(
+                "acp_runtime",
+                "startup",
+                "started",
+                serde_json::json!({"provider_id":provider}),
+            );
+            self.startup_operation = Some(startup);
             let worker = if let Some(pool) = config.connection_pool.clone() {
                 thread::Builder::new()
                     .name("teshi-acp-session".into())
                     .spawn(move || {
-                        pool.block_on(run_pooled_worker(
+                        pool.block_on(startup.scope(run_pooled_worker(
                             pool.clone(),
                             config,
                             commands_rx,
                             output,
                             controls,
                             servers,
-                        ));
+                        )));
                     })?
             } else {
                 thread::Builder::new()
@@ -597,13 +630,13 @@ impl AcpAgentBackend {
                             .build();
                         match runtime {
                             Ok(runtime) => {
-                                runtime.block_on(run_standalone_worker(
+                                runtime.block_on(startup.scope(run_standalone_worker(
                                     config,
                                     commands_rx,
                                     output,
                                     controls,
                                     servers,
-                                ));
+                                )));
                                 // Windows child pipes do I/O on blocking threads. A
                                 // pipe still held by an escaped descendant must not
                                 // keep this worker, and the conversation, stopping.
@@ -787,12 +820,17 @@ impl AcpAgentBackend {
         if self.state != AgentBackendStatus::Running {
             anyhow::bail!("ACP backend has no active turn");
         }
+        let operation = Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
         let images = prompt_images(messages);
         if !images.is_empty() {
             let controls = self.controls();
             // Before the session is ready the capability is unknown; the
             // worker's client re-checks it, so the turn fails rather than
             // silently dropping the images.
+            operation.record("acp_runtime", "image_capability", if controls.ready && !controls.image_prompts { "blocked" } else { "ok" }, serde_json::json!({
+                "attachment_count":images.len(),
+                "acp_image_cap":if !controls.ready {"unknown"} else if controls.image_prompts {"supported"} else {"unsupported"},
+            }));
             if controls.ready && !controls.image_prompts {
                 anyhow::bail!("This agent does not accept images; remove them and send again");
             }
@@ -825,10 +863,14 @@ impl AcpAgentBackend {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("ACP worker is unavailable"))?
             .send(WorkerCommand::Prompt(PromptPayload {
+                operation,
                 blocks,
                 history_preamble,
             }))
             .map_err(|_| anyhow::anyhow!("ACP worker exited"))?;
+        operation.record("acp_runtime", "worker_queued", "ok", serde_json::json!({
+            "related_operation_id": self.startup_operation.filter(|startup| startup.operation_id != operation.operation_id).map(|startup| startup.operation_id),
+        }));
         self.submitted_prompt = true;
         Ok(())
     }
@@ -842,7 +884,16 @@ impl AcpAgentBackend {
             bridge.cancel_pending();
         }
         if let Some(commands) = &self.commands {
-            let _ = commands.send(WorkerCommand::Cancel);
+            let operation =
+                Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, false));
+            if commands.send(WorkerCommand::Cancel(operation)).is_err() {
+                operation.record(
+                    "acp_runtime",
+                    "cancel_delivery",
+                    "failed",
+                    serde_json::json!({"error_code":"worker_closed"}),
+                );
+            }
         }
         if let Some(host) = &self.permission_host {
             host.discard_requests();
@@ -1375,6 +1426,14 @@ async fn restore_option_preferences(
 ///
 /// Returns `(session, remote_context_restored)`.
 #[allow(clippy::too_many_arguments)]
+fn record_restore_fallback(from: &'static str, to: &'static str, reason: &'static str) {
+    if let Some(op) = Operation::current() {
+        op.record("acp_runtime", "restore", "fallback", serde_json::json!({
+            "event":"fallback_triggered", "trigger_reason":reason, "from_branch":from, "to_branch":to,
+        }));
+    }
+}
+
 async fn open_or_restore_session<W>(
     client: &AcpClient<W>,
     initialized: &teshi_acp::InitializeResult,
@@ -1414,6 +1473,15 @@ where
                 }
                 Err(error) => {
                     drain_restore_replay(client, None, updates_rx, &mut replay).await;
+                    record_restore_fallback(
+                        "session/resume",
+                        if initialized.supports_load_session() {
+                            "session/load"
+                        } else {
+                            "session/new"
+                        },
+                        error.diagnostic_code(),
+                    );
                     tracing::warn!(
                         session_id = id,
                         error = %error,
@@ -1451,6 +1519,7 @@ where
                 }
                 Err(error) => {
                     drain_restore_replay(client, None, updates_rx, &mut replay).await;
+                    record_restore_fallback("session/load", "session/new", error.diagnostic_code());
                     tracing::warn!(
                         session_id = id,
                         error = %error,
@@ -1459,6 +1528,7 @@ where
                 }
             }
         } else if !initialized.supports_resume_session() {
+            record_restore_fallback("restore", "session/new", "capability_unsupported");
             tracing::info!(
                 session_id = id,
                 "ACP agent does not advertise session/resume or session/load; falling back to session/new"
@@ -1534,6 +1604,15 @@ where
                     }
                     Err(error) => {
                         drain_restore_replay(client, Some(id), updates_rx, &mut replay).await;
+                        record_restore_fallback(
+                            "session/resume",
+                            if initialized.supports_load_session() {
+                                "session/load"
+                            } else {
+                                "session/new"
+                            },
+                            error.diagnostic_code(),
+                        );
                         tracing::warn!(
                             session_id = id,
                             error = %error,
@@ -1578,6 +1657,11 @@ where
                     }
                     Err(error) => {
                         drain_restore_replay(client, Some(id), updates_rx, &mut replay).await;
+                        record_restore_fallback(
+                            "session/load",
+                            "session/new",
+                            error.diagnostic_code(),
+                        );
                         tracing::warn!(
                             session_id = id,
                             error = %error,
@@ -1588,6 +1672,7 @@ where
             }
             client.unregister_session(id).await;
         } else {
+            record_restore_fallback("restore", "session/new", "capability_unsupported");
             tracing::info!(
                 session_id = id,
                 "ACP agent does not advertise session/resume or session/load; falling back to session/new"
@@ -1709,6 +1794,28 @@ struct CommandQueue {
     buffered: std::collections::VecDeque<WorkerCommand>,
 }
 
+impl Drop for CommandQueue {
+    fn drop(&mut self) {
+        self.rx.close();
+        let remaining = self
+            .buffered
+            .drain(..)
+            .chain(std::iter::from_fn(|| self.rx.try_recv().ok()));
+        for command in remaining {
+            if let WorkerCommand::Prompt(prompt) = command {
+                prompt.operation.record(
+                    "acp_runtime",
+                    "dispatch_blocked",
+                    "failed",
+                    serde_json::json!({
+                        "error_code":"worker_stopped_before_dispatch",
+                    }),
+                );
+            }
+        }
+    }
+}
+
 impl CommandQueue {
     fn new(rx: async_mpsc::UnboundedReceiver<WorkerCommand>) -> Self {
         Self {
@@ -1752,6 +1859,7 @@ fn materialize_prompt(
     let PromptPayload {
         mut blocks,
         history_preamble,
+        ..
     } = payload;
     if !*worker_submitted_prompt
         && !remote_context_restored
@@ -2078,7 +2186,7 @@ async fn run_session_body(
                                         .into(),
                                 ));
                             }
-                            Some(WorkerCommand::Cancel) => {}
+                            Some(WorkerCommand::Cancel(op)) => op.record("acp_runtime", "cancel_delivery", "skipped", serde_json::json!({"error_code":"no_active_prompt"})),
                             Some(WorkerCommand::Shutdown) | None => break,
                         },
                         _ = exit_rx.changed(), if !*exit_rx.borrow() => {
@@ -2327,6 +2435,9 @@ async fn run_session_body(
                 }
             }
             WorkerCommand::Prompt(payload) => {
+                let mut operation = payload.operation;
+                let mut first_output = false;
+                let mut started = Instant::now();
                 let mut prompt = materialize_prompt(
                     payload,
                     remote_context_restored,
@@ -2340,9 +2451,9 @@ async fn run_session_body(
                 loop {
                     // Scoped so the turn future's borrow of `prompt` ends before
                     // a deferred prompt or a retry replaces it.
-                    let (stop, deferred_prompt, retry_reason) = {
+                    let (stop, deferred_prompt, retry_reason) = operation.scope(async {
                         let mut turn = Box::pin(client.prompt_blocks(&session, &prompt));
-                        let mut cancelled = false;
+                        let mut cancel_operation: Option<Operation> = None;
                         // Re-armed on every cancel so an agent that ignores
                         // `session/cancel` degrades to a real teardown instead of
                         // parking the worker forever.
@@ -2353,11 +2464,24 @@ async fn run_session_body(
                         let mut attempt = TurnAttempt::default();
                         let mut retry_reason = None;
                         loop {
+                            let cancelled = cancel_operation.is_some();
                             tokio::select! {
                                 result = &mut turn => {
                                     while let Ok(update) = updates_rx.try_recv() {
                                         apply_control_update(&update, &session.id, &controls);
                                         protocol_failed |= attempt.route(update, &output, cancelled);
+                                        record_first_progress(operation, started, &mut first_output, attempt.progressed);
+                                    }
+                                    if let Some(cancel) = cancel_operation {
+                                        let error_code = result.as_ref().err().map(teshi_acp::AcpError::diagnostic_code);
+                                        let stop_reason = result.as_ref().ok().and_then(|r| diagnostic_stop_reason(r.stop_reason.as_deref()));
+                                        let outcome = match (error_code, stop_reason) {
+                                            (Some(_), _) => "failed",
+                                            (_, Some("cancelled")) => "ok",
+                                            _ => "settled_without_cancel_confirmation",
+                                        };
+                                        cancel.record("acp_runtime", "cancel_ack", outcome, serde_json::json!({"error_code":error_code,"stop_reason":stop_reason}));
+                                        operation.record("acp_runtime", "cancelled", outcome, serde_json::json!({"error_code":error_code}));
                                     }
                                     if !cancelled && !protocol_failed {
                                         let transient = match &result {
@@ -2368,6 +2492,10 @@ async fn run_session_body(
                                         match (transient, result) {
                                             (Some(reason), _) => retry_reason = Some(reason),
                                             (None, Ok(completion)) => {
+                                                operation.record("acp_runtime", "completed", if first_output {"ok"} else {"no_output"}, serde_json::json!({
+                                                    "duration_ms":started.elapsed().as_millis(),
+                                                    "stop_reason": diagnostic_stop_reason(completion.stop_reason.as_deref()),
+                                                }));
                                                 if !output.has_session_title()
                                                     && initialized.supports_list_sessions()
                                                     && let Some(title) =
@@ -2392,6 +2520,9 @@ async fn run_session_body(
                                                 });
                                             }
                                             (None, Err(error)) => {
+                                                operation.record("acp_runtime", "prompt_failed", "failed", serde_json::json!({
+                                                    "error_code":error.diagnostic_code(), "duration_ms":started.elapsed().as_millis(),
+                                                }));
                                                 turn_failed = true;
                                                 shutdown = true;
                                                 if matches!(
@@ -2412,6 +2543,7 @@ async fn run_session_body(
                                 Some(update) = updates_rx.recv() => {
                                     apply_control_update(&update, &session.id, &controls);
                                     protocol_failed |= attempt.route(update, &output, cancelled);
+                                    record_first_progress(operation, started, &mut first_output, attempt.progressed);
                                 }
                                 Some(command) = commands.recv() => match command {
                                     WorkerCommand::Policy(policy) => {
@@ -2427,11 +2559,15 @@ async fn run_session_body(
                                     // Cancelling ends this turn, not the session: keep the
                                     // process, keep polling the turn, and drop the events the
                                     // stopped turn still produces.
-                                    WorkerCommand::Cancel => {
+                                    WorkerCommand::Cancel(cancel) => {
                                         if !cancelled {
-                                            cancelled = true;
+                                            cancel_operation = Some(cancel);
                                             cancel_deadline = tokio::time::Instant::now() + CANCEL_ACK_BUDGET;
-                                            let _ = client.cancel(&session).await;
+                                            let result = client.cancel(&session).await;
+                                            cancel.record("acp_runtime", "cancel_delivery", if result.is_ok() { "ok" } else { "failed" }, serde_json::json!({
+                                                "rpc_method":"session/cancel",
+                                                "error_code":result.err().as_ref().map(teshi_acp::AcpError::diagnostic_code),
+                                            }));
                                         }
                                     }
                                     WorkerCommand::Shutdown => {
@@ -2443,13 +2579,20 @@ async fn run_session_body(
                                     }
                                     WorkerCommand::Prompt(next) => {
                                         if cancelled && deferred_prompt.is_none() {
+                                            next.operation.record("acp_runtime", "waiting_for_cancel_ack", "queued", serde_json::json!({
+                                                "related_operation_id":operation.operation_id,
+                                            }));
                                             deferred_prompt = Some(next);
                                         } else {
+                                            next.operation.record("acp_runtime", "dispatch_blocked", "failed", serde_json::json!({"error_code":"prompt_already_running"}));
                                             let _ = output.send(AgentBackendEvent::Failed("ACP prompt already running".into()));
                                         }
                                     }
                                 },
                                 _ = tokio::time::sleep_until(cancel_deadline), if cancelled => {
+                                    if let Some(cancel) = cancel_operation {
+                                        cancel.record("acp_runtime", "cancel_ack", "failed", serde_json::json!({"error_code":"timeout"}));
+                                    }
                                     turn_failed = true;
                                     shutdown = true;
                                     invalidate_lease = true;
@@ -2471,8 +2614,16 @@ async fn run_session_body(
                             deferred_prompt,
                             retry_reason,
                         )
-                    };
+                    }).await;
                     if stop {
+                        if let Some(next) = deferred_prompt {
+                            next.operation.record(
+                                "acp_runtime",
+                                "dispatch_blocked",
+                                "failed",
+                                serde_json::json!({"error_code":"previous_turn_did_not_settle"}),
+                            );
+                        }
                         break;
                     }
                     if let Some(reason) = retry_reason {
@@ -2484,6 +2635,11 @@ async fn run_session_body(
                             break;
                         };
                         retries += 1;
+                        operation.record("acp_runtime", "retry", "started", serde_json::json!({
+                            "event":"fallback_triggered", "trigger_reason":"transient_prompt_failure",
+                            "from_branch":"prompt", "to_branch":if progressed {"continue"} else {"resend"},
+                            "attempt":retries,
+                        }));
                         let _ = output.send(AgentBackendEvent::Retrying {
                             attempt: retries as u32,
                             max_attempts: turn_retry.max_retries() as u32,
@@ -2532,6 +2688,9 @@ async fn run_session_body(
                     }
                     match deferred_prompt {
                         Some(next) => {
+                            operation = next.operation;
+                            first_output = false;
+                            started = Instant::now();
                             prompt = materialize_prompt(
                                 next,
                                 remote_context_restored,
@@ -2548,7 +2707,12 @@ async fn run_session_body(
                 }
             }
             // A cancel received between turns keeps the session for the next prompt.
-            WorkerCommand::Cancel => {}
+            WorkerCommand::Cancel(op) => op.record(
+                "acp_runtime",
+                "cancel_delivery",
+                "skipped",
+                serde_json::json!({"error_code":"no_active_prompt"}),
+            ),
             WorkerCommand::Shutdown => break,
         }
     }
@@ -2743,13 +2907,73 @@ fn parse_plan_entries(update: &serde_json::Value) -> Vec<teshi_agent::backend::A
 
 /// Persist an inbound ACP image and wrap it as isolated Markdown for the transcript.
 fn agent_image_message_chunk(image: AgentImageChunk) -> Option<String> {
-    let bytes = decode_acp_image_data(&image.data)?;
-    match teshi_engine::persist_chat_image(&image.media_type, &bytes) {
+    let operation = Operation::current();
+    let attachment_id = teshi_core::diagnostics::Id::generate();
+    let decoded = decode_acp_image_data(&image.data);
+    if let Some(op) = operation {
+        op.record(
+            "acp_runtime",
+            "decode_output",
+            if decoded.is_some() { "ok" } else { "failed" },
+            serde_json::json!({
+                "attachment_id":attachment_id, "bytes":decoded.as_ref().map(Vec::len),
+                "error_code":decoded.is_none().then_some("invalid_base64"),
+            }),
+        );
+    }
+    let bytes = decoded?;
+    let persisted = teshi_engine::persist_chat_image(&image.media_type, &bytes);
+    if let Some(op) = operation {
+        op.record(
+            "acp_runtime",
+            "persist_output",
+            if persisted.is_ok() { "ok" } else { "failed" },
+            serde_json::json!({
+                "attachment_id":attachment_id,
+                "attachment_ids": persisted.as_ref().ok().and_then(|path| path.file_name()?.to_str())
+                    .and_then(teshi_engine::chat_image_diagnostic_id).into_iter().collect::<Vec<_>>(),
+            }),
+        );
+    }
+    match persisted {
         Ok(path) => Some(teshi_engine::isolated_markdown_image(&path)),
-        Err(error) => {
-            tracing::warn!(error = %error, "dropping ACP image chunk");
+        Err(_) => {
+            tracing::warn!("could not persist an ACP image chunk");
             None
         }
+    }
+}
+
+fn diagnostic_stop_reason(reason: Option<&str>) -> Option<&str> {
+    reason.filter(|reason| {
+        matches!(
+            *reason,
+            "end_turn"
+                | "max_tokens"
+                | "max_turn_requests"
+                | "refusal"
+                | "cancelled"
+                | "endTurn"
+                | "maxTokens"
+                | "maxTurnRequests"
+        )
+    })
+}
+
+fn record_first_progress(
+    operation: Operation,
+    started: Instant,
+    recorded: &mut bool,
+    progressed: bool,
+) {
+    if !*recorded && progressed {
+        *recorded = true;
+        operation.record(
+            "acp_runtime",
+            "first_output",
+            "ok",
+            serde_json::json!({"first_output_ms":started.elapsed().as_millis()}),
+        );
     }
 }
 
@@ -2990,7 +3214,10 @@ async fn wait_before_retry<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(
                 Some(WorkerCommand::Prompt(_)) => {
                     let _ = output.send(AgentBackendEvent::Failed("ACP prompt already running".into()));
                 }
-                Some(WorkerCommand::Cancel) => return RetryWait::Stopped,
+                Some(WorkerCommand::Cancel(op)) => {
+                    op.record("acp_runtime", "cancel_ack", "ok", serde_json::json!({"chosen_branch":"retry_wait"}));
+                    return RetryWait::Stopped;
+                }
                 Some(WorkerCommand::Shutdown) | None => return RetryWait::Shutdown,
             }
         }
@@ -3368,8 +3595,9 @@ mod tests {
         );
         assert!(markup.contains("![image]("), "{markup}");
         assert!(
-            markup.contains(&format!("{}/chat-images/", dir.path().display())),
-            "image should land under TESHI_APP_DATA_DIR: {markup}"
+            markup.contains("![image](teshi-image://")
+                && !markup.contains(&dir.path().display().to_string()),
+            "expected a portable image reference: {markup}"
         );
     }
 }

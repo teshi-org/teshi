@@ -370,6 +370,9 @@ pub struct SessionSnapshot {
     /// Explanatory detail for abnormal ACP stops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_stop_detail: Option<String>,
+    /// Raw failure detail behind `SessionStatus::Error`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     /// Indices of assistant messages that completed normally.
     pub completed_answers: Vec<usize>,
     /// Automatically generated title.
@@ -452,6 +455,9 @@ pub enum ClientMessage {
     Request {
         /// Client-assigned correlation identifier echoed in `Ack` / `Error`.
         req_id: u64,
+        /// Optional correlation context from current clients.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<teshi_core::diagnostics::Operation>,
         /// Command payload.
         command: DaemonCommand,
     },
@@ -665,6 +671,13 @@ pub enum DaemonCommand {
         /// Target session ID.
         session_id: String,
     },
+    /// Preserve partial output and cancel before submitting a correction.
+    SteerPrompt {
+        /// Target conversation.
+        session_id: String,
+        /// Replacement instruction.
+        text: String,
+    },
     /// Cancel the active turn on a session (keeping the ACP process/session alive).
     CancelTurn {
         /// Target session ID.
@@ -781,6 +794,9 @@ pub enum DaemonEvent {
         session_id: String,
         /// New status.
         status: SessionStatus,
+        /// Raw failure detail when `status` is `Error`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
         /// Updated tool status text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_status: Option<String>,

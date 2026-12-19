@@ -53,6 +53,28 @@ pub enum AcpError {
     },
 }
 
+impl AcpError {
+    /// Stable diagnostic category without provider-supplied text.
+    pub fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::ExecutableNotFound { .. } | Self::ConfiguredExecutableMissing { .. } => {
+                "executable_missing"
+            }
+            Self::SpawnFailed { .. } => "spawn_failed",
+            Self::ProcessExited => "process_exited",
+            Self::Timeout(_) => "timeout",
+            Self::ProtocolDecode(_) => "protocol_decode",
+            Self::ProtocolViolation(_) => "protocol_violation",
+            Self::AuthenticationRequired | Self::AuthenticationFailed(_) => "authentication",
+            Self::CapabilityUnsupported(_) => "capability_unsupported",
+            Self::UnsupportedProtocolVersion(_) => "protocol_version",
+            Self::Cancelled => "cancelled",
+            Self::PromptAlreadyRunning => "prompt_already_running",
+            _ => "acp_error",
+        }
+    }
+}
+
 /// Redacts values that are commonly used for ACP/Cursor secrets before they are
 /// inserted into Display/Debug/error strings controlled by Teshi.
 pub fn redact_secret(input: &str) -> String {

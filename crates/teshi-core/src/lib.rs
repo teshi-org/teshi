@@ -40,3 +40,5 @@ pub use render::{
 };
 pub use step_index::*;
 pub use validation::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod diagnostics;

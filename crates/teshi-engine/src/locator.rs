@@ -137,12 +137,12 @@ fn normalize_feature_relative_path(project_root: &Path, feature_path: &str) -> R
         if !canonical_feature.starts_with(&root) {
             anyhow::bail!("feature path outside project root");
         }
-        return Ok(canonical_feature
-            .strip_prefix(&root)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| canonical_feature.to_string_lossy().replace('\\', "/")));
+        return Ok(
+            crate::path_util::logical_relative(&root, &canonical_feature)
+                .unwrap_or_else(|| crate::path_util::display_path(&canonical_feature)),
+        );
     }
-    Ok(feature_path.replace('\\', "/"))
+    Ok(crate::path_util::logical_key(feature_path))
 }
 
 /// Resolves step metadata from a `.feature` file by line number.
@@ -161,10 +161,8 @@ pub fn resolve_step_context(
         anyhow::bail!("feature path outside project root");
     }
 
-    let relative = canonical_feature
-        .strip_prefix(&root)
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| canonical_feature.to_string_lossy().replace('\\', "/"));
+    let relative = crate::path_util::logical_relative(&root, &canonical_feature)
+        .unwrap_or_else(|| crate::path_util::display_path(&canonical_feature));
 
     let content = fs::read_to_string(&canonical_feature).context("read feature file")?;
     let feature = parse_feature(&content, canonical_feature.clone());

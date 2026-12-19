@@ -113,6 +113,19 @@ fn default_inject_prompt_sections() -> bool {
     true
 }
 
+/// Persisted project-window preference for the Requirements tab.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementScopePreference {
+    /// Filter to the active workspace or project.
+    #[default]
+    Project,
+    /// Show every document in the shared requirement library.
+    All,
+    /// Show documents with no project associations.
+    Unassigned,
+}
+
 /// User-level Requirements tab view preferences for one requirement store and project.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RequirementsViewPrefs {
@@ -122,6 +135,9 @@ pub struct RequirementsViewPrefs {
     /// Last grouping mode applied to this store.
     #[serde(default)]
     pub group: RequirementGroupMode,
+    /// Last project/workspace scope applied to this store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RequirementScopePreference>,
 }
 
 /// A normalized recent project and its last successful activation timestamp.

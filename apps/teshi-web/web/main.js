@@ -1,4 +1,4 @@
-import init, { run } from "./pkg/teshi_web.js";
+import init, { run, run_assistant } from "./pkg/teshi_web.js";
 
 const STARTUP_TIMEOUT_MS = 45_000;
 
@@ -193,6 +193,11 @@ async function prepareLocalE2eLaunch() {
 }
 
 try {
+  const personal = location.pathname === "/assistant/" && location.hostname === "127.0.0.1";
+  const ticket = personal ? new URLSearchParams(location.hash.slice(1)).get("ticket") : null;
+  if (personal) history.replaceState(null, "", location.pathname);
+  const assistant = personal ? await import("./assistant.js") : null;
+  if (personal) await assistant.authenticate(ticket);
   setProgress({
     label: "Downloading…",
     ratio: 0,
@@ -230,7 +235,7 @@ try {
     detail: "Initializing GPU…",
   });
 
-  await prepareLocalE2eLaunch();
+  if (!personal) await prepareLocalE2eLaunch();
 
   startupTimer = setTimeout(() => {
     showError(
@@ -239,7 +244,9 @@ try {
     );
   }, STARTUP_TIMEOUT_MS);
 
-  run(
+  if (personal) {
+    await assistant.launch(run_assistant, hideLoading, showError);
+  } else run(
     () => {
       hideLoading();
     },

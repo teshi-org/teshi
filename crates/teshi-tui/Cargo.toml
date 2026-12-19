@@ -52,11 +52,14 @@ sha2 = "0.10"
 hex = "0.4"
 tui-tree-widget = "0.23"
 unicode-width = "0.2"
+webbrowser = "1"
 
 [target.'cfg(windows)'.dependencies]
 termwiz = "0.23.3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }

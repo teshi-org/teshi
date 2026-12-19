@@ -1823,14 +1823,13 @@ fn render_explore_viewport<'a>(
 }
 
 fn git_file_status_style(status: teshi_core::git::FileGitStatus) -> Style {
-    use teshi_core::git::{DiffStatus, FileGitStatus};
-    theme::diff_style(match status {
-        FileGitStatus::Added | FileGitStatus::Untracked => DiffStatus::Added,
-        FileGitStatus::Modified => DiffStatus::Modified,
-        FileGitStatus::Deleted => DiffStatus::Deleted,
-        FileGitStatus::Unmodified => DiffStatus::Unchanged,
-    })
-    .add_modifier(Modifier::BOLD)
+    use teshi_core::git::FileGitStatus;
+    match status {
+        FileGitStatus::Added | FileGitStatus::Untracked => Style::default().fg(theme::SUCCESS),
+        FileGitStatus::Modified => Style::default().fg(theme::WARNING),
+        FileGitStatus::Deleted => Style::default().fg(theme::ERROR),
+        FileGitStatus::Unmodified => Style::default(),
+    }
 }
 
 fn git_diff_status_style(status: teshi_core::git::DiffStatus) -> Style {
@@ -2220,16 +2219,19 @@ fn render_explore_features(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .skip(range.start)
                 .take(range.len())
                 .map(|(row, item)| {
-                    let label = match item {
-                        Row::Directory(path, depth) => format!(
-                            " {}{} {}/",
-                            "  ".repeat(*depth),
-                            if app.feature_directory_collapsed(path) {
-                                "▸"
-                            } else {
-                                "▾"
-                            },
-                            path.rsplit('/').next().unwrap_or(path)
+                    let (label, style) = match item {
+                        Row::Directory(path, depth) => (
+                            format!(
+                                " {}{} {}/",
+                                "  ".repeat(*depth),
+                                if app.feature_directory_collapsed(path) {
+                                    "▸"
+                                } else {
+                                    "▾"
+                                },
+                                path.rsplit('/').next().unwrap_or(path)
+                            ),
+                            Style::default(),
                         ),
                         Row::File(index, label, deleted, _) => {
                             let status = if *deleted {
@@ -2247,20 +2249,7 @@ fn render_explore_features(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                                     app.git_status.file_status_at_path(path)
                                 })
                             };
-                            return Line::from(vec![
-                                Span::styled(
-                                    format!(" {:<2} ", status.marker()),
-                                    git_file_status_style(status),
-                                ),
-                                Span::styled(
-                                    label.clone(),
-                                    if selected == Some(row) {
-                                        explore_select_style(focused)
-                                    } else {
-                                        Style::default()
-                                    },
-                                ),
-                            ]);
+                            (format!("   {label}"), git_file_status_style(status))
                         }
                     };
                     Line::styled(
@@ -2268,7 +2257,7 @@ fn render_explore_features(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         if selected == Some(row) {
                             explore_select_style(focused)
                         } else {
-                            Style::default()
+                            style
                         },
                     )
                 })
@@ -3648,8 +3637,10 @@ fn render_external_change_prompt(frame: &mut Frame<'_>, app: &mut App, area: Rec
 
     let [content, footer] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
-    let lines = vec![Line::raw(body), Line::raw("")];
-    frame.render_widget(Paragraph::new(Text::from(lines)), content);
+    frame.render_widget(
+        Paragraph::new(body).wrap(ratatui::widgets::Wrap { trim: false }),
+        content,
+    );
     render_action_bar(
         frame,
         &mut app.clickable_regions,
@@ -5609,6 +5600,7 @@ fn push_screenshot_rows(
             || shot.reported.clone(),
             |path| app.project_display_path(path),
         );
+        let path_label = middle_ellipsize_to_cols(&path_label, width.saturating_sub(1));
         let mut row = vec![
             Span::styled("▣ ", Style::default().fg(theme::PRIMARY)),
             Span::styled(shot.file.clone(), Style::default().fg(theme::FG)),
@@ -5713,6 +5705,7 @@ fn push_file_rows(
             || file.reported.clone(),
             |path| app.project_display_path(path),
         );
+        let path_label = middle_ellipsize_to_cols(&path_label, width.saturating_sub(1));
         lines.push(pad_detail_line(
             Line::styled(format!(" {path_label}"), Style::default().fg(theme::MUTED)),
             width,
@@ -8243,6 +8236,12 @@ fn render_requirements_tree(
     let (content_inner, action_area) = split_pane_action_row(inner);
     let tree_actions = [
         ActionItem::new(
+            crate::i18n::t("req.scope.key"),
+            crate::i18n::t("req.scope"),
+            Action::ReqProjectScope,
+            theme::ActionTone::Neutral,
+        ),
+        ActionItem::new(
             ui.issue_filter.chip_key_label(),
             ui.issue_filter.chip_label(),
             Action::ReqIssueFilter,
@@ -8301,6 +8300,13 @@ fn render_requirements_tree(
             crate::i18n::fill(
                 crate::i18n::t("req.tree.no_match"),
                 &[("query", ui.search_query.text())],
+            )
+        } else if ui.is_project_scope()
+            && let Some(ws_name) = ui.workspace_name.as_deref()
+        {
+            crate::i18n::fill(
+                crate::i18n::t("req.tree.empty_workspace"),
+                &[("name", ws_name)],
             )
         } else {
             crate::i18n::t("req.tree.empty").to_string()
@@ -8640,6 +8646,23 @@ fn render_requirements_editor(
         };
         heading.push(theme::chip(label, theme::MUTED));
         heading.push(Span::raw(" "));
+    } else if matches!(
+        ui.project_filter,
+        teshi_core::authoring::RequirementProjectFilter::All
+    ) && let Some(meta) = ui.current_document_meta()
+    {
+        let ws_names: Vec<&str> = meta
+            .projects
+            .keys()
+            .filter_map(|pid| ui.workspace_labels.get(pid).map(String::as_str))
+            .collect();
+        if !ws_names.is_empty() {
+            heading.push(theme::chip(
+                format!("[{}]", ws_names.join(", ")),
+                theme::ACCENT,
+            ));
+            heading.push(Span::raw(" "));
+        }
     }
     heading.push(theme::chip(mode, mode_color));
     let priority_title = ui.current_document_meta().map(|_| {
@@ -9924,10 +9947,11 @@ fn render_requirements_overlay(frame: &mut Frame<'_>, app: &mut App, area: Rect)
             .and_then(|a| a.index.store_id.as_ref())
             .map(|id| id.to_string())
             .unwrap_or_else(|| crate::i18n::t("req.overlay.scope.uninitialized").into());
+        let store_path = teshi_engine::path_util::display_path(&app.requirements_root);
         let lines = vec![
             Line::raw(crate::i18n::fill(
                 crate::i18n::t("req.overlay.scope.store"),
-                &[("path", &app.requirements_root.display().to_string())],
+                &[("path", &store_path)],
             )),
             Line::raw(crate::i18n::fill(
                 crate::i18n::t("req.overlay.scope.store_id"),
@@ -9939,19 +9963,27 @@ fn render_requirements_overlay(frame: &mut Frame<'_>, app: &mut App, area: Rect)
             )),
             Line::raw(crate::i18n::fill(
                 crate::i18n::t("req.overlay.scope.project"),
-                &[("scope", app.authoring_ui.project_scope_label())],
+                &[("scope", app.authoring_ui.project_scope_label().as_ref())],
             )),
             Line::raw(""),
         ];
-        // The five info rows plus the action row inside the border.
-        let rows = lines.len() as u16 + 3;
-        let panel_area = overlay::OverlaySpec::prompt(72, 8, rows).rect(area, (0, rows));
+        let width = overlay::OverlaySpec::prompt(72, 8, 8)
+            .width
+            .resolve(area.width, 0);
+        let inner_width = width.saturating_sub(2) as usize;
+        let wrapped: Vec<Line<'static>> = lines
+            .into_iter()
+            .flat_map(|line| chat::wrap_line_to_width(line, inner_width))
+            .collect();
+        let rows = wrapped.len() as u16 + 3;
+        let panel_area =
+            overlay::OverlaySpec::prompt(72, 8, rows.max(8)).rect(area, (0, rows.max(8)));
         frame.render_widget(Clear, panel_area);
         let block = theme::popup_block(crate::i18n::t("req.overlay.scope.title"));
         let [content, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
             .areas(block.inner(panel_area));
         frame.render_widget(block, panel_area);
-        frame.render_widget(Paragraph::new(lines), content);
+        frame.render_widget(Paragraph::new(wrapped), content);
         render_action_bar(
             frame,
             &mut app.clickable_regions,
@@ -11588,12 +11620,8 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
     let mut scenario_rows = Vec::new();
     let mut matched_live = Vec::new();
     for (fi, feature) in app.project.features.iter().enumerate() {
-        let rel = feature
-            .file_path
-            .strip_prefix(&app.project.root_dir)
-            .unwrap_or(&feature.file_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel =
+            teshi_engine::path_util::display_relative(&app.project.root_dir, &feature.file_path);
         for (si, sc) in feature.all_scenarios().into_iter().enumerate() {
             if teshi_core::authoring::parse_teshi_tp_tags(&sc.tags)
                 .iter()
@@ -13286,18 +13314,46 @@ Feature: Rule only
     }
 
     #[test]
-    fn explore_feature_list_renders_modified_git_marker() {
+    fn explore_feature_list_colors_names_by_git_status() {
         let old = "Feature: Backup\n  Scenario: Restore\n    Given a backup exists\n";
         let new = "Feature: Backup\n  Scenario: Restore\n    Given a snapshot exists\n";
         let mut app = App::from_args().expect("app init");
-        let path = PathBuf::from("backup.feature");
-        app.project.features = vec![gherkin::parse_feature(new, path.clone())];
+        let clean_path = PathBuf::from("alpha.feature");
+        let modified_path = PathBuf::from("backup.feature");
+        let untracked_path = PathBuf::from("draft.feature");
+        let deleted_path = PathBuf::from("removed.feature");
+        app.project.features = vec![
+            gherkin::parse_feature(
+                "Feature: Alpha\n  Scenario: S\n    Given a step\n",
+                clean_path,
+            ),
+            gherkin::parse_feature(new, modified_path.clone()),
+            gherkin::parse_feature(
+                "Feature: Draft\n  Scenario: S\n    Given a step\n",
+                untracked_path.clone(),
+            ),
+        ];
         app.git_status = teshi_core::git::FeatureGitStatusModel {
             available: true,
             current: vec![teshi_core::git::map_feature_git_diff(
-                path,
+                modified_path,
                 teshi_core::git::FileGitStatus::Modified,
                 teshi_core::git::GitFileDiff::from_contents(Some(old), Some(new)),
+            )],
+            statuses: std::collections::HashMap::from([
+                (
+                    "backup.feature".into(),
+                    teshi_core::git::FileGitStatus::Modified,
+                ),
+                (
+                    "draft.feature".into(),
+                    teshi_core::git::FileGitStatus::Untracked,
+                ),
+            ]),
+            deleted: vec![teshi_core::git::map_feature_git_diff(
+                deleted_path,
+                teshi_core::git::FileGitStatus::Deleted,
+                teshi_core::git::GitFileDiff::from_contents(Some(old), None),
             )],
             ..Default::default()
         };
@@ -13314,8 +13370,24 @@ Feature: Rule only
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("M  backup"), "screen was: {screen}");
+        assert!(screen.contains("   alpha"), "screen was: {screen}");
+        assert!(screen.contains("   backup"), "screen was: {screen}");
+        assert!(screen.contains("   draft"), "screen was: {screen}");
+        assert!(screen.contains("   removed"), "screen was: {screen}");
+        assert!(!screen.contains("??"), "screen was: {screen}");
+        assert!(!screen.contains("M  backup"), "screen was: {screen}");
+        assert!(!screen.contains("D  removed"), "screen was: {screen}");
         assert!(!screen.contains("backup.feature"), "screen was: {screen}");
+
+        let buf = terminal.backend().buffer();
+        let (ax, ay) = cell_at_text(&terminal, "alpha").expect("selected alpha");
+        assert_eq!(buf[(ax, ay)].fg, crate::theme::CURSOR_FG);
+        let (bx, by) = cell_at_text(&terminal, "backup").expect("modified backup");
+        assert_eq!(buf[(bx, by)].fg, crate::theme::WARNING);
+        let (dx, dy) = cell_at_text(&terminal, "draft").expect("untracked draft");
+        assert_eq!(buf[(dx, dy)].fg, crate::theme::SUCCESS);
+        let (rx, ry) = cell_at_text(&terminal, "removed").expect("deleted removed");
+        assert_eq!(buf[(rx, ry)].fg, crate::theme::ERROR);
     }
 
     #[test]
@@ -13437,8 +13509,13 @@ Feature: Rule only
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(screen.contains("M  other"), "screen was: {screen}");
-        assert!(screen.contains("  loaded"), "screen was: {screen}");
+        assert!(screen.contains("   other"), "screen was: {screen}");
+        assert!(screen.contains("   loaded"), "screen was: {screen}");
+        let (ox, oy) = cell_at_text(&terminal, "other").expect("modified other");
+        assert_eq!(
+            terminal.backend().buffer()[(ox, oy)].fg,
+            crate::theme::WARNING
+        );
     }
 
     #[test]
@@ -14150,7 +14227,8 @@ Feature: Rule only
             .map(|cell| cell.symbol())
             .collect::<String>();
 
-        assert!(screen.contains("D  deleted"), "screen was: {screen}");
+        assert!(screen.contains("   deleted"), "screen was: {screen}");
+        assert!(!screen.contains("D  deleted"), "screen was: {screen}");
         assert!(!screen.contains("deleted.feature"), "screen was: {screen}");
         assert!(
             screen.contains("- Feature: Deleted"),

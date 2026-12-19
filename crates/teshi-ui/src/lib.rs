@@ -8,6 +8,8 @@ pub mod backend;
 mod browser_sessions_view;
 mod gherkin_diagnostics_view;
 mod llm_config_view;
+mod personal_assistant;
+pub use personal_assistant::{AssistantBackend, PersonalAssistantShell};
 #[cfg(any(test, target_arch = "wasm32"))]
 pub mod replay_fixture;
 mod run_view;

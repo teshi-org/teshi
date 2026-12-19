@@ -582,6 +582,7 @@ fn en(key: &str) -> Option<&'static str> {
         "req.scope.all" => "All projects",
         "req.scope.none" => "No project",
         "req.scope.current" => "Current project",
+        "req.scope.workspace" => "Workspace {name}",
         "req.view.iteration" => "Iteration",
         "req.view.folders" => "Folders",
         "req.view.path" => "Path",
@@ -601,6 +602,10 @@ fn en(key: &str) -> Option<&'static str> {
         "req.tree.empty" => {
             "No requirements in this scope.\no: change scope   b: link selected\n\
              Ctrl+n: create for current project"
+        }
+        "req.tree.empty_workspace" => {
+            "No requirements in workspace {name}.\no: change scope   b: link selected\n\
+             Ctrl+n: create for workspace {name}"
         }
         "req.editor.title" => "Requirement",
         "req.source.title" => "Source",
@@ -1275,6 +1280,9 @@ fn en(key: &str) -> Option<&'static str> {
         "status.ai_created_file" => "AI created file: {file_name}",
         "status.ai_error" => "AI error: {error}",
         "status.ai_error_message" => "AI error: {message}",
+        "status.ai_error_generic" => {
+            "AI error — check TESHI_LLM_API_KEY and your network connection."
+        }
         "status.ai_response_received" => "AI response received ({model})",
         "status.ai_wants_to_y_accept_n_reject" => "AI wants to {arg0}. [Y] accept [N] reject",
         "status.added_and_activated_profile" => "Added and activated profile: {arg0}",
@@ -1407,6 +1415,9 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "status.requirement_library_reload_failed" => "Requirement library reload failed: {error}",
         "status.requirement_scope" => "Requirement scope: {arg0}",
+        "status.requirement_outside_workspace_switched_to_all" => {
+            "Document is outside the active scope; switched to All projects"
+        }
         "status.issue_filter" => "Requirements filter: {arg0}",
         "status.context_attached" => "Attached context: {arg0}",
         "status.context_removed" => "Removed context: {arg0}",
@@ -1988,6 +1999,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "req.scope.all" => "全部项目",
         "req.scope.none" => "无项目",
         "req.scope.current" => "当前项目",
+        "req.scope.workspace" => "工作区 {name}",
         "req.view.iteration" => "迭代",
         "req.view.folders" => "文件夹",
         "req.view.path" => "路径",
@@ -2001,6 +2013,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "req.tree.none" => "还没有需求文档。Ctrl+n 新建；范围 [o]：全部 / 无项目。",
         "req.tree.no_match" => "没有匹配 /{query} 的需求\nEsc：清除搜索   Enter：保留筛选",
         "req.tree.empty" => "此范围内没有需求。\no：切换范围   b：关联所选\nCtrl+n：为当前项目新建",
+        "req.tree.empty_workspace" => {
+            "工作区 {name} 暂无关联需求。\no：切换范围   b：关联所选\nCtrl+n：为工作区 {name} 新建"
+        }
         "req.editor.title" => "需求",
         "req.source.title" => "源文件",
         "req.missing_suffix" => "（文件缺失）",
@@ -2604,6 +2619,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.ai_created_file" => "AI 已创建文件：{file_name}",
         "status.ai_error" => "AI 错误：{error}",
         "status.ai_error_message" => "AI 错误：{message}",
+        "status.ai_error_generic" => "AI 错误 — 请检查 TESHI_LLM_API_KEY 和网络连接。",
         "status.ai_response_received" => "已收到 AI 回复（{model}）",
         "status.ai_wants_to_y_accept_n_reject" => "AI 想要{arg0}。[Y] 接受 [N] 拒绝",
         "status.added_and_activated_profile" => "已添加并启用配置：{arg0}",
@@ -2726,6 +2742,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.requirement_library_refresh_failed" => "需求库刷新失败：{error}",
         "status.requirement_library_reload_failed" => "需求库重新加载失败：{error}",
         "status.requirement_scope" => "需求范围：{arg0}",
+        "status.requirement_outside_workspace_switched_to_all" => {
+            "该文档不属于当前工作区/项目，已切换至全部项目视图"
+        }
         "status.issue_filter" => "需求筛选：{arg0}",
         "status.context_attached" => "已挂载上下文：{arg0}",
         "status.context_removed" => "已移除上下文：{arg0}",

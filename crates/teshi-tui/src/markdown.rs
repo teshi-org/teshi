@@ -1217,9 +1217,19 @@ fn parse_inline_with_style(text: &str, base: Style) -> Line<'static> {
                 }
             }
             '\\' => {
-                // Simple escape: consume next char literally.
-                if let Some(next) = chars.next() {
-                    buf.push(next);
+                // CommonMark: only ASCII punctuation is escapable. Ordinary
+                // Windows paths such as `C:\Users\name` must keep their
+                // backslashes. `\\server\share\file` is preserved as a UNC
+                // prefix; a lone `\\word` is still a literal backslash.
+                if looks_like_unc_or_verbatim(&chars) {
+                    buf.push('\\');
+                } else if let Some(&next) = chars.peek() {
+                    if is_markdown_escapable(next) {
+                        chars.next();
+                        buf.push(next);
+                    } else {
+                        buf.push('\\');
+                    }
                 } else {
                     buf.push('\\');
                 }
@@ -1230,6 +1240,68 @@ fn parse_inline_with_style(text: &str, base: Style) -> Line<'static> {
 
     flush(&mut buf, base, &mut spans);
     Line::from(spans)
+}
+
+/// ASCII punctuation that CommonMark allows after a backslash escape.
+fn is_markdown_escapable(ch: char) -> bool {
+    matches!(
+        ch,
+        '!' | '"'
+            | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '\''
+            | '('
+            | ')'
+            | '*'
+            | '+'
+            | ','
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '['
+            | '\\'
+            | ']'
+            | '^'
+            | '_'
+            | '`'
+            | '{'
+            | '|'
+            | '}'
+            | '~'
+    )
+}
+
+/// `\\?\` or `\\server\share` at the current backslash, so UNC paths stay intact.
+fn looks_like_unc_or_verbatim(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    let mut lookahead = chars.clone();
+    if lookahead.peek() != Some(&'\\') {
+        return false;
+    }
+    lookahead.next();
+    match lookahead.peek() {
+        Some('?') => true,
+        Some(ch) if is_unc_server_char(*ch) => {
+            let rest: String = lookahead
+                .by_ref()
+                .take_while(|c| !c.is_whitespace())
+                .collect();
+            rest.contains('\\') || rest.contains('/')
+        }
+        _ => false,
+    }
+}
+
+fn is_unc_server_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')
 }
 
 fn flush(buf: &mut String, style: Style, spans: &mut Vec<Span<'static>>) {
@@ -1931,6 +2003,29 @@ mod tests {
         let lines = render_markdown("\\\\backslash");
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].spans[0].content, "\\backslash");
+    }
+
+    #[test]
+    fn test_backslash_keeps_windows_paths_and_markdown_escapes() {
+        let cases = [
+            (r"C:\Users\name\test.feature", r"C:\Users\name\test.feature"),
+            (r"C:\my_dir\test.feature", r"C:\my_dir\test.feature"),
+            (
+                r"\\server\share\test.feature",
+                r"\\server\share\test.feature",
+            ),
+            (r"see \*not italic\*", "see *not italic*"),
+            (r"keep \\*star", r"keep \*star"),
+            (
+                "`C:\\Users\\name\\test.feature`",
+                r"C:\Users\name\test.feature",
+            ),
+        ];
+        for (input, expected) in cases {
+            let lines = render_markdown(input);
+            let all: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(all, expected, "input {input:?}");
+        }
     }
 
     #[test]

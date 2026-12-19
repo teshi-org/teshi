@@ -865,16 +865,15 @@ pub(crate) fn validate_insert_scenario_traceability(
 
     if let Some(plan) = app.pipeline_plan.as_ref() {
         let requested_path = std::path::Path::new(file_path);
-        let relative_path = requested_path
-            .strip_prefix(&app.project.root_dir)
-            .unwrap_or(requested_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative_path =
+            teshi_engine::path_util::display_relative(&app.project.root_dir, requested_path);
         let relative_path = relative_path.strip_prefix("./").unwrap_or(&relative_path);
         let feature = plan
             .features
             .iter()
-            .find(|feature| feature.file_name.replace('\\', "/") == relative_path)
+            .find(|feature| {
+                teshi_engine::path_util::logical_keys_match(&feature.file_name, relative_path)
+            })
             .with_context(|| {
                 format!("insert_scenario file '{file_path}' is not in the accepted plan")
             })?;
@@ -1012,8 +1011,7 @@ fn execute_update_step(
 // ── create_feature_file ──────────────────────────────────────────────────────
 
 fn normalize_relative_feature_path(path: &std::path::Path, root_dir: &std::path::Path) -> String {
-    let rel = path.strip_prefix(root_dir).unwrap_or(path);
-    let text = rel.to_string_lossy().replace('\\', "/");
+    let text = teshi_engine::path_util::display_relative(root_dir, path);
     text.strip_prefix("./").unwrap_or(&text).to_string()
 }
 

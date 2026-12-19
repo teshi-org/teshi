@@ -102,6 +102,19 @@ impl AgentThread {
         self.daemon_session_id = Some(snap.id.clone());
         self.title = snap.title.clone();
         self.status = daemon_status_to_ai_status(snap.status);
+        if snap.status.is_active() {
+            self.set_unseen_completion(false);
+        }
+        self.last_error = if self.status == AiStatus::Error {
+            snap.last_error.as_deref().map(|error| {
+                crate::i18n::fill(
+                    crate::i18n::t("status.ai_error"),
+                    &[("error", &crate::i18n::arg(error))],
+                )
+            })
+        } else {
+            None
+        };
         self.mirrored_connected = snap.is_connected;
         if self.backend.kind() != snap.backend_kind {
             self.backend = teshi_agent_runtime::backend::AgentBackendRuntime::new(
@@ -174,6 +187,8 @@ impl AgentThread {
     fn reset_as_unbacked_placeholder(&mut self) {
         self.daemon_session_id = None;
         self.status = AiStatus::Idle;
+        self.set_unseen_completion(false);
+        self.last_error = None;
         self.selection_warning = None;
         self.mirrored_connected = false;
         self.mirrored_acp_controls = None;
@@ -303,17 +318,22 @@ impl App {
             ClientNotification::Error {
                 req_id, message, ..
             } => {
+                let mut display = message.clone();
                 if let Some(id) = req_id
                     && let Some(session_id) = self.daemon_pending_prompt_reqs.remove(&id)
                     && let Some(idx) = self.find_daemon_agent_idx(&session_id)
                     && self.agents[idx].status == AiStatus::Waiting
                 {
-                    self.agents[idx].status = AiStatus::Error;
+                    display = crate::i18n::fill(
+                        crate::i18n::t("status.ai_error"),
+                        &[("error", &crate::i18n::arg(&message))],
+                    );
                     self.agents[idx].task_started = None;
                     self.agents[idx].tool_status = None;
+                    self.agents[idx].set_ai_error(display.clone());
                 }
-                self.status = message.clone();
-                self.set_status_message(message);
+                self.status = display.clone();
+                self.set_status_message(display);
             }
             ClientNotification::Disconnected { reason } => {
                 self.daemon_connected = false;
@@ -664,12 +684,23 @@ impl App {
             DaemonEvent::SessionStatusChanged {
                 session_id,
                 status,
+                last_error,
                 tool_status,
                 task_elapsed_ms,
                 ..
             } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
                     self.agents[idx].status = daemon_status_to_ai_status(status);
+                    if self.agents[idx].status == AiStatus::Error {
+                        self.agents[idx].last_error = last_error.as_deref().map(|error| {
+                            crate::i18n::fill(
+                                crate::i18n::t("status.ai_error"),
+                                &[("error", &crate::i18n::arg(error))],
+                            )
+                        });
+                    } else {
+                        self.agents[idx].clear_ai_error();
+                    }
                     self.agents[idx].tool_status = tool_status;
                     self.agents[idx].task_elapsed = Duration::from_millis(task_elapsed_ms);
                     if status.is_active() {
@@ -733,6 +764,7 @@ impl App {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
                     self.agents[idx].chat.clear_rates();
                     self.agents[idx].status = AiStatus::Idle;
+                    self.agents[idx].clear_ai_error();
                     self.agents[idx].task_started = None;
                     self.agents[idx].tool_status = None;
                     self.agents[idx].pending_acp_permission = None;
@@ -760,18 +792,19 @@ impl App {
             }
             DaemonEvent::TurnFailed { session_id, error } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
+                    let display = crate::i18n::fill(
+                        crate::i18n::t("status.ai_error"),
+                        &[("error", &crate::i18n::arg(&error))],
+                    );
                     self.agents[idx].chat.clear_rates();
-                    self.agents[idx].status = AiStatus::Error;
+                    self.agents[idx].set_ai_error(display.clone());
                     self.agents[idx].task_started = None;
                     self.agents[idx].tool_status = None;
                     self.agents[idx].pending_acp_permission = None;
                     self.agents[idx].partial_response_mut().clear();
                     self.agents[idx].mirrored_partial_reasoning.clear();
                     if idx == self.selected_agent {
-                        self.status = crate::i18n::fill(
-                            crate::i18n::t("status.ai_error"),
-                            &[("error", &crate::i18n::arg(&error))],
-                        );
+                        self.status = display;
                     }
                 }
             }
@@ -1174,6 +1207,7 @@ impl App {
         self.agents[agent_idx].last_finish_reason = None;
         self.agents[agent_idx].last_stop_detail = None;
         self.agents[agent_idx].status = AiStatus::Waiting;
+        self.agents[agent_idx].clear_ai_error();
         self.daemon_send_prompt(agent_idx, prompt_text, system, projected, tools)
     }
 
@@ -2157,6 +2191,8 @@ mod tests {
             message: "No LLM configured".into(),
         });
         assert_eq!(app.agents[0].status, AiStatus::Error);
+        let error = app.agents[0].last_error.as_deref().unwrap_or_default();
+        assert!(error.contains("No LLM configured"), "{error}");
     }
 
     #[test]

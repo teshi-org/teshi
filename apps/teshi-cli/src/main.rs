@@ -4,8 +4,11 @@ use clap::Parser;
 mod internal_broker;
 
 #[derive(Debug, Parser)]
-#[command(name = "teshi", disable_help_flag = true, disable_version_flag = true)]
+#[command(name = "teshi web", disable_version_flag = true)]
 struct WebCommand {
+    /// Launch the personal assistant independently of a project
+    #[arg(long, conflicts_with_all = ["project", "port", "host", "start_embedded"])]
+    agent: bool,
     #[command(flatten)]
     options: teshi_daemon::WebOptions,
 }
@@ -49,8 +52,11 @@ fn main() -> Result<()> {
     }
 
     if args.get(1).is_some_and(|arg| arg == "web") {
-        let forwarded = std::iter::once(args[0].clone()).chain(args.into_iter().skip(2));
+        let forwarded = std::iter::once("teshi web".to_owned()).chain(args.into_iter().skip(2));
         let command = WebCommand::parse_from(forwarded);
+        if command.agent {
+            return teshi_tui::launch_agent_web(command.options.dist, command.options.no_open);
+        }
         let runtime = tokio::runtime::Runtime::new().context("create tokio runtime")?;
         return runtime.block_on(teshi_daemon::run_client(command.options));
     }
@@ -64,5 +70,21 @@ fn main() -> Result<()> {
             std::process::exit(teshi_tui::RUN_BLOCKED_EXIT_CODE);
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_agent_is_independent_of_project_options() {
+        let agent =
+            WebCommand::try_parse_from(["web", "--agent", "--dist", "dist", "--no-open"]).unwrap();
+        assert!(agent.agent && agent.options.no_open);
+        assert!(WebCommand::try_parse_from(["web", "--agent", "--project", "."]).is_err());
+        assert!(WebCommand::try_parse_from(["web", "--agent", "--host", "0.0.0.0"]).is_err());
+        let project = WebCommand::try_parse_from(["web", "--project", "."]).unwrap();
+        assert!(!project.agent);
     }
 }

@@ -28,6 +28,7 @@ wasm-bindgen "$WASM" --target web --out-dir "$PKG_DIR"
 
 cp "$ROOT/apps/teshi-web/web/index.html" "$OUT_DIR/index.html"
 cp "$ROOT/apps/teshi-web/web/main.js" "$OUT_DIR/main.js"
+cp "$ROOT/apps/teshi-web/web/assistant.js" "$OUT_DIR/assistant.js"
 # Local E2E harness only; the hosted Pages deployment does not ship this module.
 cp "$ROOT/apps/teshi-web/web/e2e-launch.js" "$OUT_DIR/e2e-launch.js"
 

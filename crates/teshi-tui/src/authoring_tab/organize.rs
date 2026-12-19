@@ -294,10 +294,11 @@ impl AuthoringUiState {
             }
             teshi_core::authoring::RequirementIterationFilter::Named(name) => name.as_str(),
         };
+        let scope = self.project_scope_label();
         let mut title = crate::i18n::fill(
             crate::i18n::t("req.tree.status"),
             &[
-                ("scope", self.project_scope_label()),
+                ("scope", scope.as_ref()),
                 ("view", self.view_label()),
                 ("iteration", iteration),
             ],

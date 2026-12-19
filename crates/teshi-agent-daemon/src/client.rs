@@ -72,6 +72,7 @@ pub enum ClientNotification {
 enum Outbound {
     Command {
         req_id: u64,
+        operation: Option<teshi_core::diagnostics::Operation>,
         command: DaemonCommand,
     },
     UpdateContext {
@@ -175,7 +176,24 @@ impl DaemonClient {
     /// Enqueue a command to be sent to the daemon. Returns the assigned `req_id`.
     pub fn send_command(&self, command: DaemonCommand) -> u64 {
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let _ = self.outbound_tx.send(Outbound::Command { req_id, command });
+        let operation = teshi_core::diagnostics::Operation::current();
+        if self
+            .outbound_tx
+            .send(Outbound::Command {
+                req_id,
+                operation,
+                command,
+            })
+            .is_err()
+            && let Some(op) = operation
+        {
+            op.record(
+                "tui",
+                "daemon_transport",
+                "failed",
+                serde_json::json!({"error_code":"connection_closed"}),
+            );
+        }
         req_id
     }
 
@@ -322,7 +340,7 @@ async fn run_client_loop(
                         return;
                     };
                     let msg = match outbound {
-                        Outbound::Command { req_id, command } => ClientMessage::Request { req_id, command },
+                        Outbound::Command { req_id, operation, command } => ClientMessage::Request { req_id, operation, command },
                         Outbound::UpdateContext { active_project_root: next } => {
                             active_project_root = next.clone();
                             ClientMessage::UpdateContext { active_project_root: next }

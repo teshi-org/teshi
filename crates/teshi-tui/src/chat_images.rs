@@ -18,6 +18,8 @@
 //! format model APIs read and at most [`MAX_IMAGE_BYTES`]; anything else is
 //! re-encoded as a JPEG within that size.
 
+use teshi_core::diagnostics::{Id, Operation};
+
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::ops::Range;
@@ -280,28 +282,91 @@ pub fn attachment_dir(project_root: &Path) -> PathBuf {
 /// Returns an error when the clipboard cannot be opened or read, or the
 /// attachment folder cannot be created.
 pub fn clipboard_images(dir: &Path, cache: &mut AttachmentCache) -> Result<Vec<PathBuf>> {
-    let mut clipboard = arboard::Clipboard::new().context("Cannot open the clipboard")?;
-    if let Ok(files) = clipboard.get().file_list() {
-        let images: Vec<PathBuf> = files
-            .into_iter()
-            .filter(|path| has_image_extension(path) && path.is_file())
-            .collect();
-        if !images.is_empty() {
-            return Ok(images);
+    let operation = Operation::current();
+    let clipboard = arboard::Clipboard::new();
+    if clipboard.is_err()
+        && let Some(op) = operation
+    {
+        op.record(
+            "tui",
+            "capture",
+            "failed",
+            serde_json::json!({"source":"paste","error_code":"clipboard_open_failed"}),
+        );
+    }
+    let mut clipboard = clipboard.context("Cannot open the clipboard")?;
+    let files = clipboard.get().file_list();
+    let fallback = match files {
+        Ok(files) => {
+            let images: Vec<_> = files
+                .into_iter()
+                .filter(|path| has_image_extension(path) && path.is_file())
+                .collect();
+            if !images.is_empty() {
+                if let Some(op) = operation {
+                    op.record("tui", "capture", "ok", serde_json::json!({
+                        "source":"paste", "detected_formats":["file_list"], "chosen_branch":"file_list", "attachment_count":images.len(),
+                    }));
+                }
+                return Ok(images);
+            }
+            "no_image_files"
         }
+        Err(arboard::Error::ContentNotAvailable) => "no_file_list",
+        Err(_) => "clipboard_file_list_read_failed",
+    };
+    if let Some(op) = operation {
+        op.record(
+            "tui",
+            "clipboard_probe",
+            "fallback",
+            serde_json::json!({
+                "event":"fallback_triggered", "source":"paste", "trigger_reason":fallback,
+                "from_branch":"file_list", "to_branch":"bitmap",
+            }),
+        );
     }
     let mut attempt = 0;
     let bitmap = loop {
         attempt += 1;
         match clipboard.get_image() {
             Ok(image) => break image,
-            Err(arboard::Error::ContentNotAvailable) => return Ok(Vec::new()),
+            Err(arboard::Error::ContentNotAvailable) => {
+                if let Some(op) = operation {
+                    op.record(
+                        "tui",
+                        "capture",
+                        "empty",
+                        serde_json::json!({"source":"paste","error_code":"no_image"}),
+                    );
+                }
+                return Ok(Vec::new());
+            }
             Err(arboard::Error::ClipboardOccupied) if attempt < CLIPBOARD_ATTEMPTS => {
+                if let Some(op) = operation {
+                    op.record("tui", "clipboard_retry", "started", serde_json::json!({"source":"paste","trigger_reason":"clipboard_occupied","attempt":attempt}));
+                }
                 std::thread::sleep(CLIPBOARD_RETRY_DELAY);
             }
-            Err(error) => return Err(error).context("Cannot read the clipboard image"),
+            Err(error) => {
+                if let Some(op) = operation {
+                    op.record("tui", "capture", "failed", serde_json::json!({"source":"paste","error_code":"clipboard_image_read_failed","attempt":attempt}));
+                }
+                return Err(error).context("Cannot read the clipboard image");
+            }
         }
     };
+    if let Some(op) = operation {
+        op.record(
+            "tui",
+            "capture",
+            "ok",
+            serde_json::json!({
+                "source":"paste", "detected_formats":["bitmap"], "chosen_branch":"bitmap",
+                "width":bitmap.width,"height":bitmap.height,"bytes":bitmap.bytes.len(),
+            }),
+        );
+    }
     let width = u32::try_from(bitmap.width).context("clipboard image is too wide")?;
     let height = u32::try_from(bitmap.height).context("clipboard image is too tall")?;
     ensure_pixels(width, height)?;
@@ -602,17 +667,27 @@ fn markdown_local_images(text: &str, base: &Path, skip: &[Range<usize>]) -> Vec<
         let end = body_start + close_rel + 1;
         offset = end;
         let target = markdown_link_target(&text[body_start..body_start + close_rel]);
-        if target.is_empty() || is_remote_markdown_target(target) {
+        if let Some(id) = target.strip_prefix("teshi-image://") {
+            if let Some(path) = teshi_engine::chat_image_path(id) {
+                mentions.push(ImageMention {
+                    range: start..end,
+                    path,
+                });
+            }
             continue;
         }
-        let path = Path::new(target);
-        if !has_image_extension(path) {
+        if target.is_empty() || teshi_engine::path_util::is_remote_image_target(target) {
+            continue;
+        }
+        let path = teshi_engine::path_util::parse_file_url(target)
+            .unwrap_or_else(|| PathBuf::from(target));
+        if !has_image_extension(&path) {
             continue;
         }
         mentions.push(ImageMention {
             range: start..end,
             path: if path.is_absolute() {
-                path.to_path_buf()
+                path
             } else {
                 base.join(path)
             },
@@ -627,10 +702,6 @@ fn markdown_link_target(body: &str) -> &str {
         return quoted.split('>').next().unwrap_or_default();
     }
     body.split_whitespace().next().unwrap_or_default()
-}
-
-fn is_remote_markdown_target(target: &str) -> bool {
-    target.contains("://") || target.starts_with("data:")
 }
 
 /// Draft text standing for the `number`-th image of a draft or message.
@@ -854,20 +925,10 @@ fn pasted_image_path(candidate: &str, base: &Path) -> Option<PathBuf> {
     if quoted {
         text = &text[1..text.len() - 1];
     }
-    let decoded;
-    if let Some(rest) = text.strip_prefix("file://") {
-        // `file:///C:/x.png` keeps a leading slash before the drive letter.
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        let rest = match rest.as_bytes() {
-            [b'/', _, b':', ..] => &rest[1..],
-            _ => rest,
-        };
-        decoded = percent_decode(rest)?;
-        text = &decoded;
-    }
-    let path = Path::new(text);
+    let parsed = teshi_engine::path_util::parse_file_url(text);
+    let path = parsed.as_deref().unwrap_or(Path::new(text));
     // A space inside an unquoted relative token is more likely prose.
-    if text.chars().any(char::is_whitespace) && !quoted && !path.is_absolute() {
+    if path.to_string_lossy().chars().any(char::is_whitespace) && !quoted && !path.is_absolute() {
         return None;
     }
     if !has_image_extension(path) {
@@ -879,23 +940,6 @@ fn pasted_image_path(candidate: &str, base: &Path) -> Option<PathBuf> {
         base.join(path)
     };
     path.is_file().then_some(path)
-}
-
-fn percent_decode(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// File name shown for an attachment.
@@ -971,11 +1015,23 @@ type CachedAttachmentInfo = (std::time::Instant, Option<Stamp>, Result<ImageInfo
 #[derive(Default)]
 pub struct AttachmentCache {
     info: HashMap<PathBuf, CachedAttachmentInfo>,
+    capture_ids: HashMap<PathBuf, Id>,
     prepared: HashMap<PathBuf, (Stamp, PreparedImage)>,
     jobs: HashMap<PathBuf, Job>,
 }
 
 impl AttachmentCache {
+    pub(crate) fn record_capture(&mut self, path: &Path) -> Id {
+        *self
+            .capture_ids
+            .entry(path.to_path_buf())
+            .or_insert_with(Id::generate)
+    }
+
+    pub(crate) fn capture_id(&self, path: &Path) -> Option<Id> {
+        self.capture_ids.get(path).copied()
+    }
+
     /// Header metadata for a draft image, or a short reason it cannot be attached.
     ///
     /// The first successful read of a file version also starts compressing it
@@ -1323,6 +1379,18 @@ mod tests {
                 .replace(' ', "%20")
         );
         assert!(pasted_image_paths(&url, dir.path()).is_some(), "{url}");
+        let encoded_colon = format!(
+            "file:///{}",
+            path.display()
+                .to_string()
+                .replace('\\', "/")
+                .replace(':', "%3A")
+                .replace(' ', "%20")
+        );
+        assert!(
+            pasted_image_paths(&encoded_colon, dir.path()).is_some(),
+            "{encoded_colon}"
+        );
     }
 
     #[test]

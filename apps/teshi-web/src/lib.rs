@@ -22,6 +22,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+mod assistant;
 mod e2e;
 
 fn query_parameter(name: &str) -> Option<String> {
@@ -1061,16 +1062,7 @@ pub fn run(on_ready: js_sys::Function, on_error: js_sys::Function) -> Result<(),
     console_error_panic_hook::set_once();
     let (launch, review) = parse_launch_state().map_err(|error| JsValue::from_str(&error))?;
     let control = ControlClient::new(launch);
-    gpui_platform::web_init();
-
-    let app = gpui_platform::single_threaded_web();
-
-    // Keep the web Application's Rc alive for the page lifetime (upstream pattern).
-    struct WasmApplication(Rc<gpui::AppCell>);
-    let wasm_app = unsafe { std::mem::transmute::<gpui::Application, WasmApplication>(app) };
-    let app_cell = wasm_app.0.clone();
-    std::mem::forget(app_cell.clone());
-    let app = unsafe { std::mem::transmute::<WasmApplication, gpui::Application>(wasm_app) };
+    let (app, app_cell) = web_application();
 
     app.run(move |cx: &mut gpui::App| {
         bind_llm_config_keys(cx);
@@ -1167,4 +1159,16 @@ pub fn run(on_ready: js_sys::Function, on_error: js_sys::Function) -> Result<(),
     });
 
     Ok(())
+}
+
+fn web_application() -> (gpui::Application, Rc<AppCell>) {
+    gpui_platform::web_init();
+    let app = gpui_platform::single_threaded_web();
+    // Keep the web Application's Rc alive for the page lifetime (upstream pattern).
+    struct WasmApplication(Rc<gpui::AppCell>);
+    let wasm_app = unsafe { std::mem::transmute::<gpui::Application, WasmApplication>(app) };
+    let app_cell = wasm_app.0.clone();
+    std::mem::forget(app_cell.clone());
+    let app = unsafe { std::mem::transmute::<WasmApplication, gpui::Application>(wasm_app) };
+    (app, app_cell)
 }

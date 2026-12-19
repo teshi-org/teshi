@@ -1,4 +1,7 @@
 //! Authoritative session and agent runtime manager hosted by the user-level daemon.
+pub(crate) mod assistant;
+
+use teshi_core::diagnostics::{Entry, Operation};
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -113,13 +116,16 @@ struct ManagedSession {
     last_input_tokens: Option<u32>,
     last_finish_reason: Option<String>,
     last_stop_detail: Option<String>,
+    last_error: Option<String>,
     completed_answers: BTreeSet<usize>,
     generated_title: Option<String>,
     agent_title: Option<String>,
     custom_title: Option<String>,
     settled: bool,
     last_activity_ms: u64,
-    queue: VecDeque<String>,
+    queue: VecDeque<(String, Option<Operation>)>,
+    turn_operation: Option<Operation>,
+    failed_operation: Option<teshi_core::diagnostics::Id>,
     backend: AgentBackendRuntime,
     retiring_backends: Vec<AgentBackendRuntime>,
     last_acp_controls: Option<AcpControls>,
@@ -202,13 +208,20 @@ impl ManagedSession {
             last_input_tokens: None,
             last_finish_reason: None,
             last_stop_detail: None,
+            last_error: None,
             completed_answers,
             generated_title: session.generated_title,
             agent_title: session.agent_title,
             custom_title: session.custom_title,
             settled: session.settled,
             last_activity_ms,
-            queue: session.pending_messages,
+            queue: session
+                .pending_messages
+                .into_iter()
+                .map(|text| (text, None))
+                .collect(),
+            turn_operation: None,
+            failed_operation: None,
             backend,
             retiring_backends: Vec::new(),
             last_acp_controls: None,
@@ -270,6 +283,7 @@ impl ManagedSession {
             last_input_tokens: None,
             last_finish_reason: None,
             last_stop_detail: None,
+            last_error: None,
             completed_answers: BTreeSet::new(),
             generated_title: None,
             agent_title: tab.agent_title,
@@ -277,6 +291,8 @@ impl ManagedSession {
             settled: tab.settled,
             last_activity_ms: now,
             queue: VecDeque::new(),
+            turn_operation: None,
+            failed_operation: None,
             backend: AgentBackendRuntime::new(
                 AgentBackendKind::Acp,
                 teshi_agent_runtime::max_agent_iterations(),
@@ -415,13 +431,14 @@ impl ManagedSession {
             last_input_tokens: self.last_input_tokens,
             last_finish_reason: self.last_finish_reason.clone(),
             last_stop_detail: self.last_stop_detail.clone(),
+            last_error: self.last_error.clone(),
             completed_answers: self.completed_answers.iter().copied().collect(),
             generated_title: self.generated_title.clone(),
             agent_title: self.agent_title.clone(),
             custom_title: self.custom_title.clone(),
             settled: self.settled,
             last_activity_ms: self.last_activity_ms,
-            queue: self.queue.iter().cloned().collect(),
+            queue: self.queue.iter().map(|(text, _)| text.clone()).collect(),
             acp_controls: self.last_acp_controls.clone(),
             acp_commands: self.acp_commands.clone(),
             plan_entries: self.plan_entries.clone(),
@@ -508,7 +525,7 @@ impl ManagedSession {
                 self.member_dir.clone()
             },
             workspace_id,
-            pending_messages: self.queue.clone(),
+            pending_messages: self.queue.iter().map(|(text, _)| text.clone()).collect(),
             completed_answers: self.completed_answers.iter().copied().collect(),
             generated_title: self.generated_title.clone(),
             agent_title: self.agent_title.clone(),
@@ -761,6 +778,7 @@ fn build_projected_chat_messages(
 
 /// Central daemon coordinator managing all sessions, live backends, and client broadcasts.
 pub struct SessionManager {
+    assistant: assistant::Coordinator,
     started_at: Instant,
     port: u16,
     acp_pool: Arc<AcpConnectionPool>,
@@ -786,6 +804,7 @@ impl SessionManager {
         let (events_tx, _) = broadcast::channel(512);
         let (bg_tool_tx, bg_tool_rx) = std::sync::mpsc::channel();
         let mut manager = Self {
+            assistant: assistant::Coordinator::new(),
             started_at: Instant::now(),
             port,
             acp_pool: Arc::new(AcpConnectionPool::new()),
@@ -959,6 +978,7 @@ impl SessionManager {
     }
 
     fn emit(&mut self, event: DaemonEvent) -> u64 {
+        self.record_delivery(&event);
         self.seq = self.seq.wrapping_add(1);
         let sequenced = SequencedEvent {
             seq: self.seq,
@@ -1038,6 +1058,7 @@ impl SessionManager {
                     last_input_tokens: None,
                     last_finish_reason: None,
                     last_stop_detail: None,
+                    last_error: None,
                     completed_answers: BTreeSet::new(),
                     generated_title: None,
                     agent_title: None,
@@ -1045,6 +1066,8 @@ impl SessionManager {
                     settled: false,
                     last_activity_ms: now,
                     queue: VecDeque::new(),
+                    turn_operation: None,
+                    failed_operation: None,
                     backend: AgentBackendRuntime::new(
                         backend_kind,
                         teshi_agent_runtime::max_agent_iterations(),
@@ -1159,6 +1182,9 @@ impl SessionManager {
                 settled,
             } => {
                 let idx = self.find_session_idx(&session_id)?;
+                if settled && !self.sessions[idx].settled {
+                    self.record_settled(idx);
+                }
                 self.sessions[idx].settled = settled;
                 self.sessions[idx].dirty = true;
                 self.sidebar_dirty = true;
@@ -1215,14 +1241,17 @@ impl SessionManager {
                         )
                         .and_then(|()| session.backend.connect_acp());
                     if let Err(err) = setup_res {
+                        let error = err.to_string();
+                        tracing::warn!(session_id = %session_id, error = %error, "agent turn failed");
                         session.status = SessionStatus::Error;
-                        session.selection_warning = Some(err.to_string());
+                        session.last_error = Some(error.clone());
+                        session.selection_warning = Some(error.clone());
                         session.dirty = true;
                         let snap = session.snapshot();
                         self.flush_session(idx, true);
                         self.emit(DaemonEvent::TurnFailed {
                             session_id: session_id.clone(),
-                            error: err.to_string(),
+                            error,
                         });
                         self.emit(DaemonEvent::SessionUpdated {
                             session: Box::new(snap),
@@ -1301,12 +1330,15 @@ impl SessionManager {
                             session.status = SessionStatus::Connecting;
                         }
                         Err(err) => {
+                            let error = err.to_string();
+                            tracing::warn!(session_id = %session_id, error = %error, "agent turn failed");
                             session.status = SessionStatus::Error;
+                            session.last_error = Some(error.clone());
                             session.dirty = true;
                             let snap = session.snapshot();
                             self.emit(DaemonEvent::TurnFailed {
                                 session_id: session_id.clone(),
-                                error: err.to_string(),
+                                error,
                             });
                             self.emit(DaemonEvent::SessionUpdated {
                                 session: Box::new(snap),
@@ -1429,9 +1461,16 @@ impl SessionManager {
                     if session.project_root.is_none() && !session.unassigned_dir {
                         session.project_root = project_root;
                     }
-                    self.sessions[idx].queue.push_back(display_text);
+                    let op =
+                        Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+                    op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
+                    self.sessions[idx].queue.push_back((display_text, Some(op)));
                     self.sessions[idx].dirty = true;
-                    let queue: Vec<String> = self.sessions[idx].queue.iter().cloned().collect();
+                    let queue: Vec<String> = self.sessions[idx]
+                        .queue
+                        .iter()
+                        .map(|(text, _)| text.clone())
+                        .collect();
                     self.flush_session(idx, true);
                     self.emit(DaemonEvent::QueueUpdated { session_id, queue });
                     return Ok(serde_json::json!({ "queued": true }));
@@ -1460,9 +1499,16 @@ impl SessionManager {
                 resume_if_idle,
             } => {
                 let idx = self.find_session_idx(&session_id)?;
-                self.sessions[idx].queue.push_back(text);
+                let op =
+                    Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+                op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
+                self.sessions[idx].queue.push_back((text, Some(op)));
                 self.sessions[idx].dirty = true;
-                let queue: Vec<String> = self.sessions[idx].queue.iter().cloned().collect();
+                let queue: Vec<String> = self.sessions[idx]
+                    .queue
+                    .iter()
+                    .map(|(text, _)| text.clone())
+                    .collect();
                 self.flush_session(idx, true);
                 self.emit(DaemonEvent::QueueUpdated {
                     session_id: session_id.clone(),
@@ -1482,7 +1528,7 @@ impl SessionManager {
                     if let Some(pos) = self.sessions[idx]
                         .queue
                         .iter()
-                        .rposition(|item| item == &expected)
+                        .rposition(|(item, _)| item == &expected)
                     {
                         self.sessions[idx].queue.remove(pos)
                     } else {
@@ -1491,9 +1537,22 @@ impl SessionManager {
                 } else {
                     self.sessions[idx].queue.pop_back()
                 };
+                if let Some((_, Some(op))) = &removed {
+                    op.record(
+                        "agent_daemon",
+                        "queue_removed",
+                        "cancelled",
+                        serde_json::Value::Null,
+                    );
+                }
+                let removed = removed.map(|(text, _)| text);
                 if removed.is_some() {
                     self.sessions[idx].dirty = true;
-                    let queue: Vec<String> = self.sessions[idx].queue.iter().cloned().collect();
+                    let queue: Vec<String> = self.sessions[idx]
+                        .queue
+                        .iter()
+                        .map(|(text, _)| text.clone())
+                        .collect();
                     self.flush_session(idx, true);
                     self.emit(DaemonEvent::QueueUpdated { session_id, queue });
                 }
@@ -1501,7 +1560,16 @@ impl SessionManager {
             }
             DaemonCommand::ClearQueue { session_id } => {
                 let idx = self.find_session_idx(&session_id)?;
-                self.sessions[idx].queue.clear();
+                for (_, op) in self.sessions[idx].queue.drain(..) {
+                    if let Some(op) = op {
+                        op.record(
+                            "agent_daemon",
+                            "queue_removed",
+                            "cancelled",
+                            serde_json::Value::Null,
+                        );
+                    }
+                }
                 self.sessions[idx].dirty = true;
                 self.flush_session(idx, true);
                 self.emit(DaemonEvent::QueueUpdated {
@@ -1509,6 +1577,17 @@ impl SessionManager {
                     queue: Vec::new(),
                 });
                 Ok(serde_json::json!({ "ok": true }))
+            }
+            DaemonCommand::SteerPrompt { session_id, text } => {
+                let op =
+                    Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+                op.record(
+                    "agent_daemon",
+                    "steer_received",
+                    "ok",
+                    serde_json::Value::Null,
+                );
+                op.enter(|| self.steer_session(&session_id, &text))
             }
             DaemonCommand::CancelTurn { session_id } => {
                 let idx = self.find_session_idx(&session_id)?;
@@ -1633,7 +1712,11 @@ impl SessionManager {
             msgs
         });
 
-        let submit_result: Result<()> = (|| {
+        let operation = Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+        self.sessions[idx].turn_operation = Some(operation);
+        self.sessions[idx].failed_operation = None;
+        operation.record("agent_daemon", "submit", "started", serde_json::Value::Null);
+        let submit_result: Result<()> = operation.enter(|| {
             match self.sessions[idx].backend_kind {
                 AgentBackendKind::Acp => {
                     if !self.sessions[idx].backend.is_connected() {
@@ -1668,15 +1751,10 @@ impl SessionManager {
                 }
             }
             Ok(())
-        })();
+        });
 
         if let Err(err) = submit_result {
-            self.sessions[idx].status = SessionStatus::Error;
-            self.emit(DaemonEvent::TurnFailed {
-                session_id,
-                error: err.to_string(),
-            });
-            self.emit_status(idx);
+            self.fail_session(idx, err.to_string());
             return Err(err);
         }
 
@@ -1696,6 +1774,7 @@ impl SessionManager {
         });
 
         self.sessions[idx].status = SessionStatus::Running;
+        self.sessions[idx].last_error = None;
         self.sessions[idx].task_started = Some(Instant::now());
         self.sessions[idx].task_started_ms = Some(ManagedSession::now_ms());
         self.sessions[idx].task_elapsed = Duration::ZERO;
@@ -1708,6 +1787,17 @@ impl SessionManager {
 
     fn cancel_session_turn(&mut self, idx: usize) {
         let session_id = self.sessions[idx].id.clone();
+        let previous = self.sessions[idx].turn_operation.take();
+        if let Some(op) = Operation::current() {
+            op.record(
+                "agent_daemon",
+                "cancel_requested",
+                "started",
+                serde_json::json!({
+                    "related_operation_id": previous.map(|turn| turn.operation_id),
+                }),
+            );
+        }
         self.sessions[idx].backend.cancel();
         if let Some(pending) = self.sessions[idx].pending_permission.take() {
             self.emit(DaemonEvent::PermissionResolved {
@@ -1773,6 +1863,7 @@ impl SessionManager {
         }
         self.sessions[idx].task_started_ms = None;
         self.sessions[idx].status = SessionStatus::Idle;
+        self.sessions[idx].last_error = None;
         self.sessions[idx].tool_status = None;
         self.sessions[idx].last_finish_reason = Some("cancelled".into());
         self.sessions[idx].dirty = true;
@@ -2128,22 +2219,22 @@ impl SessionManager {
                 );
                 let tools_opt = (allow_tools && !tools.is_empty()).then_some(tools);
                 self.sessions[idx].status = SessionStatus::Running;
+                self.sessions[idx].last_error = None;
                 self.sessions[idx].tool_status = None;
                 if let Err(err) =
                     self.sessions[idx]
                         .backend
                         .submit_turn(system_prompt, projected, tools_opt)
                 {
-                    self.sessions[idx].status = SessionStatus::Error;
-                    self.emit(DaemonEvent::TurnFailed {
-                        session_id,
-                        error: err.to_string(),
-                    });
+                    let error = err.to_string();
+                    self.record_session_error(idx, &error);
+                    self.emit(DaemonEvent::TurnFailed { session_id, error });
                 }
                 self.emit_status(idx);
             }
             _ => {
                 self.sessions[idx].status = SessionStatus::Idle;
+                self.sessions[idx].last_error = None;
                 self.sessions[idx].tool_status = None;
                 self.emit_status(idx);
             }
@@ -2289,6 +2380,37 @@ impl SessionManager {
         Ok(())
     }
 
+    fn record_session_error(&mut self, idx: usize, error: &str) {
+        tracing::warn!(session_id = %self.sessions[idx].id, error = %error, "agent turn failed");
+        self.sessions[idx].status = SessionStatus::Error;
+        self.sessions[idx].last_error = Some(error.to_string());
+        self.sessions[idx].dirty = true;
+    }
+
+    fn fail_session(&mut self, idx: usize, error: impl Into<String>) {
+        let error = error.into();
+        let error = self.finish_operation_error(idx, error);
+        self.record_session_error(idx, &error);
+        let session_id = self.sessions[idx].id.clone();
+        self.emit(DaemonEvent::TurnFailed { session_id, error });
+        self.emit_status(idx);
+    }
+
+    fn finish_operation_error(&mut self, idx: usize, error: String) -> String {
+        if let Some(op) = self.sessions[idx].turn_operation.take() {
+            self.sessions[idx].failed_operation = Some(op.operation_id);
+            op.record(
+                "agent_daemon",
+                "turn_failed",
+                "failed",
+                serde_json::json!({"error_code":"backend_failed"}),
+            );
+            format!("{error} [diagnostics {}]", op.operation_id)
+        } else {
+            error
+        }
+    }
+
     fn emit_status(&mut self, idx: usize) {
         let s = &self.sessions[idx];
         let elapsed_ms = s
@@ -2298,6 +2420,7 @@ impl SessionManager {
         let event = DaemonEvent::SessionStatusChanged {
             session_id: s.id.clone(),
             status: s.status,
+            last_error: s.last_error.clone(),
             tool_status: s.tool_status.clone(),
             task_started_ms: s.task_started_ms,
             task_elapsed_ms: elapsed_ms,
@@ -2371,6 +2494,7 @@ impl SessionManager {
             // active; only turn completion drains the queue otherwise, so drain here.
             self.sessions[idx].connect_failed = false;
             self.sessions[idx].status = SessionStatus::Idle;
+            self.sessions[idx].last_error = None;
             self.sessions[idx].tool_status = None;
             self.emit_status(idx);
             drain_queue = true;
@@ -2382,6 +2506,10 @@ impl SessionManager {
             // would stay active forever. The queue is kept for the next ready transition.
             self.sessions[idx].connect_failed = true;
             self.sessions[idx].status = SessionStatus::Error;
+            self.sessions[idx].last_error = controls.error.clone();
+            if let Some(error) = controls.error.as_deref() {
+                tracing::warn!(session_id = %self.sessions[idx].id, error = %error, "ACP connection failed");
+            }
             self.sessions[idx].tool_status = controls.error.clone();
             self.emit_status(idx);
         }
@@ -2601,12 +2729,7 @@ impl SessionManager {
                         &mut pending_acp_reasoning_update,
                     );
                     if self.sessions[idx].status.is_active() {
-                        self.sessions[idx].status = SessionStatus::Error;
-                        self.emit(DaemonEvent::TurnFailed {
-                            session_id: session_id.clone(),
-                            error: "Agent backend disconnected".into(),
-                        });
-                        self.emit_status(idx);
+                        self.fail_session(idx, "Agent backend disconnected");
                     }
                     break;
                 }
@@ -2795,6 +2918,14 @@ impl SessionManager {
                     finish_reason,
                     detail,
                 } => {
+                    if let Some(op) = self.sessions[idx].turn_operation.take() {
+                        op.record(
+                            "agent_daemon",
+                            "turn_settled",
+                            "ok",
+                            serde_json::Value::Null,
+                        );
+                    }
                     let completed_normally = !matches!(
                         finish_reason.as_deref(),
                         Some(
@@ -2806,6 +2937,7 @@ impl SessionManager {
                     }
                     self.sessions[idx].task_started_ms = None;
                     self.sessions[idx].status = SessionStatus::Idle;
+                    self.sessions[idx].last_error = None;
                     self.sessions[idx].tool_status = None;
                     self.sessions[idx].pending_permission = None;
                     self.sessions[idx].pending_bg_tool = None;
@@ -2868,11 +3000,11 @@ impl SessionManager {
                     }
                 }
                 AgentBackendEvent::Failed(error) => {
+                    let error = self.finish_operation_error(idx, error);
                     if let Some(start) = self.sessions[idx].task_started.take() {
                         self.sessions[idx].task_elapsed = start.elapsed();
                     }
                     self.sessions[idx].task_started_ms = None;
-                    self.sessions[idx].status = SessionStatus::Error;
                     self.sessions[idx].tool_status = None;
                     self.sessions[idx].pending_permission = None;
                     self.sessions[idx].pending_bg_tool = None;
@@ -2896,6 +3028,7 @@ impl SessionManager {
                             resolved_by_client: "daemon".into(),
                         });
                     }
+                    self.record_session_error(idx, &error);
                     self.emit(DaemonEvent::TurnFailed {
                         session_id: session_id.clone(),
                         error,
@@ -2914,11 +3047,15 @@ impl SessionManager {
     }
 
     fn dequeue_and_submit_next(&mut self, idx: usize) {
-        let Some(next_prompt) = self.sessions[idx].queue.pop_front() else {
+        let Some((next_prompt, operation)) = self.sessions[idx].queue.pop_front() else {
             return;
         };
         let session_id = self.sessions[idx].id.clone();
-        let remaining: Vec<String> = self.sessions[idx].queue.iter().cloned().collect();
+        let remaining: Vec<String> = self.sessions[idx]
+            .queue
+            .iter()
+            .map(|(text, _)| text.clone())
+            .collect();
         self.emit(DaemonEvent::QueueUpdated {
             session_id: session_id.clone(),
             queue: remaining,
@@ -2928,23 +3065,19 @@ impl SessionManager {
         let project = self.sessions[idx].project_root.clone();
         let approval = self.sessions[idx].approval_mode;
         let inject = self.sessions[idx].inject_prompt_sections;
-        if let Err(err) = self.submit_turn_now(
-            idx,
-            next_prompt,
-            system_prompt,
-            None,
-            tools,
-            project.as_deref(),
-            approval,
-            inject,
-        ) {
-            self.sessions[idx].status = SessionStatus::Error;
-            self.emit(DaemonEvent::TurnFailed {
-                session_id,
-                error: err.to_string(),
-            });
-            self.emit_status(idx);
-        }
+        let op = operation.unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+        let _ = op.enter(|| {
+            self.submit_turn_now(
+                idx,
+                next_prompt,
+                system_prompt,
+                None,
+                tools,
+                project.as_deref(),
+                approval,
+                inject,
+            )
+        });
     }
 
     fn maybe_start_title_refresh(&mut self, idx: usize) {

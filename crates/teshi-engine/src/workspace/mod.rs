@@ -1326,6 +1326,8 @@ pub fn context(member: &Path) -> Option<WorkspaceContext> {
 pub struct WorkspaceProjectIdentity {
     /// Workspace identity, used to persist a newly assigned project id.
     pub workspace_id: String,
+    /// User-visible workspace display name.
+    pub workspace_name: String,
     /// Shared requirement-library project id, absent before first use.
     pub project_id: Option<String>,
 }
@@ -1347,8 +1349,24 @@ pub fn project_identity(dir: &Path) -> Result<Option<WorkspaceProjectIdentity>> 
     };
     Ok(Some(WorkspaceProjectIdentity {
         workspace_id: workspace.id.clone(),
+        workspace_name: workspace.name.clone(),
         project_id: workspace.project_id.clone(),
     }))
+}
+
+/// Maps each workspace's requirement `project_id` to its display name.
+///
+/// # Errors
+///
+/// Returns an error when the workspace registry cannot be read or parsed.
+pub fn workspace_names_by_project_id() -> Result<HashMap<String, String>> {
+    let root = workspaces_dir(None)?;
+    let registry = load_registry(&root)?;
+    Ok(registry
+        .workspaces
+        .into_iter()
+        .filter_map(|ws| ws.project_id.map(|id| (id, ws.name)))
+        .collect())
 }
 
 /// Stores the requirement project id assigned to a workspace, unless one exists.

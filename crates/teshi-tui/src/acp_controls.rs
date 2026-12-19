@@ -888,6 +888,7 @@ impl App {
                     self.agent_mut().acp_controls_ui.awaiting_auth_recovery = false;
                     if self.agent().status == crate::app::AiStatus::Error {
                         self.agent_mut().status = crate::app::AiStatus::Idle;
+                        self.agent_mut().clear_ai_error();
                         self.agent_mut().acp_controls_ui.discovery_error = None;
                         self.status = "ACP agent authenticated and ready".into();
                         changed = true;

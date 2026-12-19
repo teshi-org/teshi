@@ -425,6 +425,8 @@ struct ClientRuntime {
     stderr_task: Option<JoinHandle<()>>,
     child: Option<Child>,
     process_tree: Option<crate::process_tree::ProcessTree>,
+    exit_observed: bool,
+    exit_code: Option<i32>,
 }
 
 pub struct AcpClient<W> {
@@ -442,6 +444,7 @@ pub struct AcpClient<W> {
     shutting_down: Arc<AtomicBool>,
     exit_tx: watch::Sender<bool>,
     child_pid: Option<u32>,
+    stderr_tail: Arc<StdMutex<std::collections::VecDeque<String>>>,
     runtime: Mutex<ClientRuntime>,
 }
 
@@ -455,12 +458,20 @@ impl AcpClient<tokio::process::ChildStdin> {
     ) -> AcpResult<Self> {
         let mut process_command = command.to_tokio_command();
         crate::process_tree::ProcessTree::configure(&mut process_command);
-        let mut child = process_command
-            .spawn()
-            .map_err(|source| AcpError::SpawnFailed {
+        let mut child = process_command.spawn().map_err(|source| {
+            if let Some(op) = teshi_core::diagnostics::Operation::current() {
+                op.record(
+                    "acp",
+                    "spawn",
+                    "failed",
+                    json!({"error_code":"spawn_failed"}),
+                );
+            }
+            AcpError::SpawnFailed {
                 program: command.program.display().to_string(),
                 source,
-            })?;
+            }
+        })?;
         let process_tree = match crate::process_tree::ProcessTree::attach(&child) {
             Ok(tree) => tree,
             Err(source) => {
@@ -491,19 +502,102 @@ impl AcpClient<tokio::process::ChildStdin> {
             permission_host,
         );
         client.child_pid = pid;
+        if let Some(op) = teshi_core::diagnostics::Operation::current() {
+            op.record(
+                "acp",
+                "spawn",
+                "ok",
+                json!({"pid":pid, "conn_id":client.peer.conn_id}),
+            );
+        }
         let runtime = client.runtime.get_mut();
         runtime.child = Some(child);
         runtime.process_tree = Some(process_tree);
         if let Some(stderr) = stderr {
-            runtime.stderr_task = Some(tokio::spawn(async move {
-                use tokio::io::{AsyncBufReadExt, BufReader};
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "teshi_acp::stderr", line = %crate::error::redact_secret(&line), "ACP agent stderr");
-                }
-            }));
+            runtime.stderr_task = Some(tokio::spawn(drain_stderr(
+                stderr,
+                client.stderr_tail.clone(),
+            )));
         }
         Ok(client)
+    }
+}
+
+// Treat stderr as untrusted output. Preserve only diagnostic vocabulary, never
+// arbitrary arguments, paths, prompt excerpts, or provider error payloads.
+fn classify_stderr(line: &[u8]) -> String {
+    let line = String::from_utf8_lossy(line).to_ascii_lowercase();
+    const TERMS: &[&str] = &[
+        "error",
+        "fatal",
+        "panic",
+        "exception",
+        "startup",
+        "initialize",
+        "failed",
+        "missing",
+        "invalid",
+        "permission",
+        "denied",
+        "configuration",
+        "authentication",
+        "timeout",
+        "not found",
+        "eacces",
+        "enoent",
+        "econnreset",
+        "eaddrinuse",
+        "econnrefused",
+        "etimedout",
+        "module",
+        "command",
+        "dependency",
+        "syntaxerror",
+        "typeerror",
+        "referenceerror",
+        "modulenotfounderror",
+    ];
+    TERMS
+        .iter()
+        .filter(|term| line.contains(**term))
+        .copied()
+        .chain(std::iter::once("[details redacted]"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn drain_stderr(
+    mut stderr: tokio::process::ChildStderr,
+    tail: Arc<StdMutex<std::collections::VecDeque<String>>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut chunk = [0; 4096];
+    let mut line = Vec::with_capacity(1024);
+    loop {
+        let count = stderr.read(&mut chunk).await.unwrap_or_default();
+        for byte in &chunk[..count] {
+            if *byte == b'\n' {
+                push_stderr(&tail, &line);
+                line.clear();
+            } else if line.len() < 1024 {
+                line.push(*byte);
+            }
+        }
+        if count == 0 {
+            if !line.is_empty() {
+                push_stderr(&tail, &line);
+            }
+            break;
+        }
+    }
+}
+
+fn push_stderr(tail: &StdMutex<std::collections::VecDeque<String>>, line: &[u8]) {
+    if let Ok(mut tail) = tail.lock() {
+        if tail.len() == 12 {
+            tail.pop_front();
+        }
+        tail.push_back(classify_stderr(line));
     }
 }
 
@@ -541,12 +635,15 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
             shutting_down: Arc::new(AtomicBool::new(false)),
             exit_tx,
             child_pid: None,
+            stderr_tail: Default::default(),
             runtime: Mutex::new(ClientRuntime {
                 reader_task: Some(reader_task),
                 dispatcher_task: None,
                 stderr_task: None,
                 child: None,
                 process_tree: None,
+                exit_observed: false,
+                exit_code: None,
             }),
         }
     }
@@ -782,6 +879,23 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
                 .unwrap_or(Value::Null),
             raw: result,
         };
+        if let Some(op) = teshi_core::diagnostics::Operation::current() {
+            let version = initialized.agent_info["version"].as_str().filter(|value| {
+                value.len() <= 24
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            });
+            op.record("acp", "initialize", "ok", json!({
+                "conn_id":self.peer.conn_id, "pid":self.child_pid, "protocol_version":protocol_version,
+                "agent_version":version,
+                "capabilities":{
+                    "image":initialized.accepts_images(),
+                    "resume_session":initialized.supports_resume_session(),
+                    "load_session":initialized.supports_load_session(),
+                },
+            }));
+        }
         *self.initialized.lock().await = Some(initialized.clone());
         self.set_state_if_active(AcpLifecycle::Initialized).await;
         Ok(initialized)
@@ -1380,15 +1494,23 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
     ) -> AcpResult<PromptCompletion> {
         self.ensure_state(&[AcpLifecycle::Ready], "session/prompt")
             .await?;
-        if blocks.iter().any(crate::PromptBlock::is_image)
-            && !self
+        let attachment_count = blocks.iter().filter(|block| block.is_image()).count();
+        if attachment_count > 0 {
+            let image_capability = self
                 .initialized
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(InitializeResult::accepts_images)
-        {
-            return Err(AcpError::CapabilityUnsupported("image prompts"));
+                .map(InitializeResult::accepts_images);
+            if let Some(op) = teshi_core::diagnostics::Operation::current() {
+                op.record("acp", "image_send", if image_capability == Some(true) {"ready"} else {"blocked"}, json!({
+                    "conn_id":self.peer.conn_id, "attachment_count":attachment_count,
+                    "acp_image_cap":match image_capability { Some(true)=>"supported", Some(false)=>"unsupported", None=>"unknown" },
+                }));
+            }
+            if image_capability != Some(true) {
+                return Err(AcpError::CapabilityUnsupported("image prompts"));
+            }
         }
         let route = self.route_for(&session.id);
         PromptSlotGuard::try_acquire(&route.prompt_running, &self.active_prompts)?;
@@ -1401,7 +1523,10 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         });
         let (result_tx, result_rx) = oneshot::channel();
         let (sent_tx, sent_rx) = watch::channel(None);
-        tokio::spawn(async move {
+        let op = teshi_core::diagnostics::Operation::current().unwrap_or_else(|| {
+            teshi_core::diagnostics::Operation::new(teshi_core::diagnostics::Entry::Daemon, true)
+        });
+        tokio::spawn(op.scope(async move {
             let result = match peer.send_request("session/prompt", params).await {
                 Ok((_id, response_rx)) => {
                     let _ = sent_tx.send(Some(true));
@@ -1415,7 +1540,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
             slot.store(false, Ordering::SeqCst);
             active_prompts.fetch_sub(1, Ordering::SeqCst);
             let _ = result_tx.send(result);
-        });
+        }));
 
         let cancel_action =
             self.prompt_cancel_action(session.id.clone(), Arc::clone(&route), sent_rx);
@@ -1434,6 +1559,9 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
                 result
             }
         };
+        if let Err(error) = &result {
+            self.record_transport_failure("session/prompt", error).await;
+        }
         let result = result?;
         let completion = prompt_completion_from_result(&result);
         self.flush_dispatcher().await;
@@ -1555,9 +1683,70 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         params: Value,
         timeout: Duration,
     ) -> AcpResult<Value> {
-        self.peer
+        let result = self
+            .peer
             .request_with_timeout(method, params, timeout)
-            .await
+            .await;
+        if let Err(error) = &result {
+            self.record_transport_failure(method, error).await;
+        }
+        result
+    }
+
+    async fn record_transport_failure(&self, method: &str, error: &AcpError) {
+        let Some(op) = teshi_core::diagnostics::Operation::current() else {
+            return;
+        };
+        if !matches!(
+            error,
+            AcpError::ProcessExited | AcpError::Timeout(_) | AcpError::ProtocolDecode(_)
+        ) && method != "initialize"
+        {
+            return;
+        }
+        let mut exit_code = None;
+        if matches!(error, AcpError::ProcessExited) {
+            let mut runtime = self.runtime.lock().await;
+            // EOF can arrive before the OS publishes the exit status. Multiple
+            // pending RPCs observe the same exit concurrently, so cache the
+            // status and consume the stderr task once; polling a completed
+            // JoinHandle again panics.
+            if !runtime.exit_observed {
+                if let Some(child) = runtime.child.as_mut() {
+                    if let Ok(Ok(status)) =
+                        tokio::time::timeout(Duration::from_millis(200), child.wait()).await
+                    {
+                        runtime.exit_observed = true;
+                        runtime.exit_code = status.code();
+                    }
+                } else {
+                    runtime.exit_observed = true;
+                }
+            }
+            if let Some(mut task) = runtime.stderr_task.take() {
+                if tokio::time::timeout(Duration::from_millis(100), &mut task)
+                    .await
+                    .is_err()
+                {
+                    runtime.stderr_task = Some(task);
+                }
+            }
+            exit_code = runtime.exit_code;
+        }
+        let tail = self
+            .stderr_tail
+            .lock()
+            .map(|tail| tail.clone())
+            .unwrap_or_default();
+        op.record(
+            "acp",
+            "transport",
+            "failed",
+            json!({
+                "rpc_method": method, "conn_id": self.peer.conn_id, "pid": self.child_pid,
+                "exit_code": exit_code, "error_code": error.diagnostic_code(), "stderr_tail": tail,
+            }),
+        );
     }
 
     async fn flush_dispatcher(&self) {

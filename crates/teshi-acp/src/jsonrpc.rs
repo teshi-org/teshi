@@ -1,4 +1,5 @@
 use std::{collections::HashMap, sync::Arc};
+use teshi_core::diagnostics::{Id, Operation};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -153,15 +154,26 @@ pub async fn read_next<R: AsyncBufRead + Unpin>(
     }
 }
 
+struct PendingRequest {
+    tx: oneshot::Sender<AcpResult<Value>>,
+    method: String,
+    operation: Option<Operation>,
+    started: std::time::Instant,
+}
+
 pub struct JsonRpcPeer<W> {
+    pub(crate) conn_id: Id,
+    closed: Arc<std::sync::atomic::AtomicBool>,
     writer: Arc<Mutex<Option<W>>>,
-    pending: Arc<Mutex<HashMap<JsonRpcId, oneshot::Sender<AcpResult<Value>>>>>,
+    pending: Arc<Mutex<HashMap<JsonRpcId, PendingRequest>>>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl<W> Clone for JsonRpcPeer<W> {
     fn clone(&self) -> Self {
         Self {
+            conn_id: self.conn_id,
+            closed: Arc::clone(&self.closed),
             writer: Arc::clone(&self.writer),
             pending: Arc::clone(&self.pending),
             next_id: Arc::clone(&self.next_id),
@@ -172,6 +184,8 @@ impl<W> Clone for JsonRpcPeer<W> {
 impl<W: AsyncWrite + Unpin + Send + 'static> JsonRpcPeer<W> {
     pub fn new(writer: W) -> Self {
         Self {
+            conn_id: Id::generate(),
+            closed: Default::default(),
             writer: Arc::new(Mutex::new(Some(writer))),
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -193,7 +207,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> JsonRpcPeer<W> {
         match tokio::time::timeout(timeout, rx).await {
             Ok(result) => result.unwrap_or(Err(AcpError::ProcessExited)),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                let error = AcpError::Timeout(timeout);
+                self.finish(&id, Err(error), None).await;
                 Err(AcpError::Timeout(timeout))
             }
         }
@@ -209,8 +224,34 @@ impl<W: AsyncWrite + Unpin + Send + 'static> JsonRpcPeer<W> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id.clone(), tx);
-        let msg = request(id.clone(), method, params);
+        let operation = Operation::current();
+        let started = std::time::Instant::now();
+        let request = PendingRequest {
+            tx,
+            method: method.to_owned(),
+            operation,
+            started,
+        };
+        if let Some(op) = operation {
+            op.record(
+                "acp",
+                "rpc_request",
+                "started",
+                json!({
+                    "conn_id": self.conn_id, "rpc_method": method, "rpc_id": id,
+                }),
+            );
+        }
+        {
+            let mut pending = self.pending.lock().await;
+            if self.closed.load(std::sync::atomic::Ordering::Acquire) {
+                drop(pending);
+                self.finish_pending(&id, request, Err(AcpError::ProcessExited), None);
+                return Err(AcpError::ProcessExited);
+            }
+            pending.insert(id.clone(), request);
+        }
+        let msg = crate::jsonrpc::request(id.clone(), method, params);
         let write_result = {
             let mut writer = self.writer.lock().await;
             match writer.as_mut() {
@@ -219,8 +260,20 @@ impl<W: AsyncWrite + Unpin + Send + 'static> JsonRpcPeer<W> {
             }
         };
         if let Err(e) = write_result {
-            self.pending.lock().await.remove(&id);
+            self.finish(&id, Err(AcpError::ProcessExited), None).await;
             return Err(e);
+        }
+        if let Some(op) = operation
+            && method == "session/prompt"
+        {
+            op.record(
+                "acp",
+                "dispatched_to_acp",
+                "ok",
+                json!({
+                    "conn_id": self.conn_id, "rpc_method": method, "rpc_id": id,
+                }),
+            );
         }
         Ok((id, rx))
     }
@@ -275,22 +328,64 @@ impl<W: AsyncWrite + Unpin + Send + 'static> JsonRpcPeer<W> {
     }
 
     pub async fn complete_response(&self, id: &JsonRpcId, value: AcpResult<Value>) -> bool {
-        if let Some(tx) = self.pending.lock().await.remove(id) {
-            let _ = tx.send(value);
+        self.finish(id, value, None).await
+    }
+
+    async fn finish(
+        &self,
+        id: &JsonRpcId,
+        value: AcpResult<Value>,
+        remote_code: Option<i64>,
+    ) -> bool {
+        let pending = self.pending.lock().await.remove(id);
+        if let Some(pending) = pending {
+            self.finish_pending(id, pending, value, remote_code);
             true
         } else {
             false
         }
     }
 
+    fn finish_pending(
+        &self,
+        id: &JsonRpcId,
+        pending: PendingRequest,
+        value: AcpResult<Value>,
+        remote_code: Option<i64>,
+    ) {
+        if let Some(op) = pending.operation {
+            let code = value.as_ref().err().map(AcpError::diagnostic_code);
+            op.record(
+                "acp",
+                "rpc_response",
+                if value.is_ok() { "ok" } else { "failed" },
+                json!({
+                    "conn_id": self.conn_id, "rpc_method": pending.method, "rpc_id": id,
+                    "duration_ms": pending.started.elapsed().as_millis(),
+                    "error_code": code, "jsonrpc_error_code": remote_code,
+                    "timeout_stage": (code == Some("timeout")).then_some(&pending.method),
+                }),
+            );
+        }
+        let _ = pending.tx.send(value);
+    }
+
     pub async fn fail_all(&self, err: AcpError) {
-        let mut pending = self.pending.lock().await;
-        for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(match &err {
-                AcpError::ProcessExited => AcpError::ProcessExited,
-                AcpError::Cancelled => AcpError::Cancelled,
-                _ => AcpError::ProtocolViolation(err.to_string()),
-            }));
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let pending = std::mem::take(&mut *self.pending.lock().await);
+        for (id, request) in pending {
+            self.finish_pending(
+                &id,
+                request,
+                Err(match &err {
+                    AcpError::ProcessExited => AcpError::ProcessExited,
+                    AcpError::Cancelled => AcpError::Cancelled,
+                    AcpError::ProtocolDecode(message) => AcpError::ProtocolDecode(message.clone()),
+                    _ => AcpError::ProtocolViolation(err.to_string()),
+                }),
+                None,
+            );
         }
     }
 }
@@ -347,6 +442,59 @@ pub(crate) async fn reader_loop_with_liveness<R, W>(
     reader_loop_inner(reader, peer, InboundSender::Internal(inbound), liveness).await;
 }
 
+/// Maximum characters kept from an agent-supplied JSON-RPC error detail.
+const ERROR_DETAIL_MAX_CHARS: usize = 400;
+
+/// User-facing text for a JSON-RPC error response.
+///
+/// Agents such as codex-acp report quota and other failures as a generic
+/// `Internal error` envelope with the actionable explanation in
+/// `data.message`, so keep that detail instead of surfacing only the envelope.
+fn error_response_message(error: &JsonRpcError) -> String {
+    let detail = error
+        .data
+        .as_ref()
+        .and_then(|data| {
+            data.get("message")
+                .and_then(Value::as_str)
+                .or_else(|| data.pointer("/error/message").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let Some(detail) = detail else {
+        return error.message.clone();
+    };
+    let envelope = error.message.trim();
+    let combined = if envelope.is_empty() || envelope == detail {
+        detail.to_string()
+    } else {
+        format!("{envelope}: {detail}")
+    };
+    let mut end = combined.len();
+    for (count, (index, _)) in combined.char_indices().enumerate() {
+        if count == ERROR_DETAIL_MAX_CHARS {
+            end = index;
+            break;
+        }
+    }
+    let mut bounded = combined[..end].trim_end().to_string();
+    if end < combined.len() {
+        bounded.push('…');
+    }
+    bounded
+}
+
+fn error_response_to_acp_error(error: &JsonRpcError) -> AcpError {
+    let message = error.message.to_ascii_lowercase();
+    // ACP agents also use -32000 for ordinary server failures (session not
+    // found/closed, list unavailable); only an auth wording means login is needed.
+    if error.code == -32000 && (message.contains("auth") || message.contains("login")) {
+        AcpError::AuthenticationRequired
+    } else {
+        AcpError::ProtocolViolation(error_response_message(error))
+    }
+}
+
 async fn reader_loop_inner<R, W>(
     reader: R,
     peer: JsonRpcPeer<W>,
@@ -369,12 +517,13 @@ async fn reader_loop_inner<R, W>(
                 id: Some(id),
                 error,
             })) => {
-                let response_error = if error.code == -32000 {
-                    AcpError::AuthenticationRequired
-                } else {
-                    AcpError::ProtocolViolation(error.message)
-                };
-                let _ = peer.complete_response(&id, Err(response_error)).await;
+                let _ = peer
+                    .finish(
+                        &id,
+                        Err(error_response_to_acp_error(&error)),
+                        Some(error.code),
+                    )
+                    .await;
             }
             Ok(Some(msg)) => {
                 if !inbound.send(msg).await {
@@ -402,6 +551,57 @@ async fn reader_loop_inner<R, W>(
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn error_response_message_keeps_agent_detail() {
+        let quota = JsonRpcError {
+            code: -32603,
+            message: "Internal error".into(),
+            data: Some(json!({
+                "message": "You've hit your usage limit. Upgrade to Pro.",
+                "codexErrorInfo": "usageLimitExceeded"
+            })),
+        };
+        assert_eq!(
+            error_response_message(&quota),
+            "Internal error: You've hit your usage limit. Upgrade to Pro."
+        );
+        let plain = JsonRpcError {
+            code: -32603,
+            message: "boom".into(),
+            data: None,
+        };
+        assert_eq!(error_response_message(&plain), "boom");
+        let same = JsonRpcError {
+            code: -32000,
+            message: "   ".into(),
+            data: Some(json!({ "error": { "message": "session closed" } })),
+        };
+        assert_eq!(error_response_message(&same), "session closed");
+        let auth = JsonRpcError {
+            code: -32000,
+            message: "Authentication required".into(),
+            data: None,
+        };
+        assert!(matches!(
+            error_response_to_acp_error(&auth),
+            AcpError::AuthenticationRequired
+        ));
+        let server_error = JsonRpcError {
+            code: -32000,
+            message: "session not found".into(),
+            data: None,
+        };
+        assert!(matches!(
+            error_response_to_acp_error(&server_error),
+            AcpError::ProtocolViolation(ref text) if text == "session not found"
+        ));
+        assert!(matches!(
+            error_response_to_acp_error(&quota),
+            AcpError::ProtocolViolation(ref text)
+                if text == "Internal error: You've hit your usage limit. Upgrade to Pro."
+        ));
+    }
 
     #[test]
     fn parses_complete_and_empty_and_malformed() {

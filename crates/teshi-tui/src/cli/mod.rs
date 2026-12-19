@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod agent;
 pub mod api;
 pub mod approval;
 pub mod auth;
@@ -35,7 +36,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, 
     long_about = "Terminal UI: `teshi`, `teshi .`, and `teshi path/` load the project features/ using the system language.\n\
                   Without features/, load only .feature files directly in the target directory.\n\
                   Add `-R` or `--recursive` to scan the entire target directory recursively.\n\
-                  Browser GUI: `teshi web [--project PATH]`.\n\
+                  Browser GUI: `teshi web [--project PATH]` or `teshi web --agent`.\n\
                   Native locator workflow: `teshi desktop [--project PATH]`.\n\
                   Headless CI runs: `teshi run [PATH] [--scenario NAME]`."
 )]
@@ -127,6 +128,11 @@ pub enum Command {
     Acp {
         #[command(subcommand)]
         action: AcpCommand,
+    },
+    /// Chat with the personal assistant and manage project sessions
+    Agent {
+        #[command(subcommand)]
+        action: agent::AgentCommand,
     },
     /// Native desktop shell (Chrome extension locator, embedded terminal)
     Desktop {
@@ -260,10 +266,28 @@ pub enum Command {
         #[command(subcommand)]
         action: GenerateCommand,
     },
+    /// Query local operation diagnostics
+    Diagnostics {
+        #[command(subcommand)]
+        action: DiagnosticsCommand,
+    },
     /// List and inspect exploration traces
     Trace {
         #[command(subcommand)]
         action: TraceCommand,
+    },
+}
+
+/// Actions available for local operation timelines.
+#[derive(Debug, Subcommand)]
+pub enum DiagnosticsCommand {
+    /// Show the retained events associated with an operation ID
+    Show {
+        /// Operation, turn or attachment ID
+        id: String,
+        /// Print a JSON array
+        #[arg(long)]
+        json: bool,
     },
 }
 

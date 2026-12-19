@@ -126,6 +126,9 @@ jobs:
       - name: Check Feature E2E ownership
         run: python scripts/check-feature-e2e-catalog.py
 
+      - name: Check UI status-text gates
+        run: python scripts/check-ui-status-gates.py
+
       - name: Check daemon session parity gates
         run: python scripts/check-daemon-session-gates.py
 

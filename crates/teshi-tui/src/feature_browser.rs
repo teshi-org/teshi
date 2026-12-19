@@ -190,7 +190,7 @@ impl App {
                     Row::Directory(path, depth) => {
                         4 + depth * 2 + path.rsplit('/').next().unwrap_or(path).width()
                     }
-                    Row::File(_, label, _, _) => 4 + label.width(),
+                    Row::File(_, label, _, _) => 3 + label.width(),
                 })
                 .max()
                 .unwrap_or(0),
@@ -212,22 +212,14 @@ impl App {
             .unwrap_or(&self.project.root_dir);
         if let Some(catalog) = &self.lazy_features {
             for (index, file_path) in catalog.paths.iter().enumerate() {
-                let path = file_path
-                    .strip_prefix(display_root)
-                    .unwrap_or(file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let path = teshi_engine::path_util::display_relative(display_root, file_path);
                 let searchable = path.to_lowercase();
                 files.insert((path, false), (index, searchable, file_path.clone()));
             }
         } else {
             for (index, feature) in self.project.features.iter().enumerate() {
-                let path = feature
-                    .file_path
-                    .strip_prefix(display_root)
-                    .unwrap_or(&feature.file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let path =
+                    teshi_engine::path_util::display_relative(display_root, &feature.file_path);
                 let searchable =
                     format!("{}\n{}", path.to_lowercase(), feature.name.to_lowercase());
                 files.insert(
@@ -242,11 +234,7 @@ impl App {
             } else {
                 self.project.root_dir.join(&feature.path)
             };
-            let path = absolute
-                .strip_prefix(display_root)
-                .unwrap_or(&absolute)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let path = teshi_engine::path_util::display_relative(display_root, &absolute);
             let searchable = path.to_lowercase();
             files.insert((path, true), (index, searchable, absolute.clone()));
         }
@@ -294,10 +282,7 @@ impl App {
             if !query.is_empty() && !searchable.contains(&query) {
                 continue;
             }
-            let parts: Vec<_> = path
-                .split('/')
-                .filter(|part| !part.is_empty() && *part != ".")
-                .collect();
+            let parts = teshi_engine::path_util::split_display_segments(path);
             let mut hidden = false;
             for depth in 0..parts.len().saturating_sub(1) {
                 let directory = parts[..=depth].join("/");
