@@ -1425,7 +1425,6 @@ async fn restore_option_preferences(
 /// error state.
 ///
 /// Returns `(session, remote_context_restored)`.
-#[allow(clippy::too_many_arguments)]
 fn record_restore_fallback(from: &'static str, to: &'static str, reason: &'static str) {
     if let Some(op) = Operation::current() {
         op.record("acp_runtime", "restore", "fallback", serde_json::json!({
@@ -1434,6 +1433,7 @@ fn record_restore_fallback(from: &'static str, to: &'static str, reason: &'stati
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_or_restore_session<W>(
     client: &AcpClient<W>,
     initialized: &teshi_acp::InitializeResult,

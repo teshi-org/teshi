@@ -1052,6 +1052,24 @@ fn stop_agents(app: &mut App) {
     }
 }
 
+fn standalone_diagnostic(
+    error: &anyhow::Error,
+    reason: &'static str,
+) -> (teshi_core::diagnostics::Id, String) {
+    use teshi_core::diagnostics::{Entry, Operation};
+    let op = Operation::new(Entry::Tui, false);
+    op.record("tui", "daemon_connect", "fallback", serde_json::json!({
+        "event":"fallback_triggered", "trigger_reason": reason, "from_branch":"agent_daemon", "to_branch":"standalone",
+    }));
+    (
+        op.operation_id,
+        format!(
+            "Standalone fallback [diagnostics {}]. Agent daemon unavailable: {error}",
+            op.operation_id
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DisableAppMouseCapture, EnableAppMouseCapture, write_diagnostic_event};
@@ -1086,22 +1104,4 @@ mod tests {
         assert!(output.contains("Paste(<redacted>)"));
         assert!(!output.contains(secret));
     }
-}
-
-fn standalone_diagnostic(
-    error: &anyhow::Error,
-    reason: &'static str,
-) -> (teshi_core::diagnostics::Id, String) {
-    use teshi_core::diagnostics::{Entry, Operation};
-    let op = Operation::new(Entry::Tui, false);
-    op.record("tui", "daemon_connect", "fallback", serde_json::json!({
-        "event":"fallback_triggered", "trigger_reason": reason, "from_branch":"agent_daemon", "to_branch":"standalone",
-    }));
-    (
-        op.operation_id,
-        format!(
-            "Standalone fallback [diagnostics {}]. Agent daemon unavailable: {error}",
-            op.operation_id
-        ),
-    )
 }

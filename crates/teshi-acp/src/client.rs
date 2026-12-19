@@ -1723,13 +1723,12 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
                     runtime.exit_observed = true;
                 }
             }
-            if let Some(mut task) = runtime.stderr_task.take() {
-                if tokio::time::timeout(Duration::from_millis(100), &mut task)
+            if let Some(mut task) = runtime.stderr_task.take()
+                && tokio::time::timeout(Duration::from_millis(100), &mut task)
                     .await
                     .is_err()
-                {
-                    runtime.stderr_task = Some(task);
-                }
+            {
+                runtime.stderr_task = Some(task);
             }
             exit_code = runtime.exit_code;
         }
