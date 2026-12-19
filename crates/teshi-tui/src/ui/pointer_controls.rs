@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
@@ -45,8 +45,7 @@ struct GroupHeaderRow {
     expanded: bool,
     focused: bool,
     active: bool,
-    unspecified: bool,
-    tone: u8,
+    workspace_color_index: Option<usize>,
     anchor: NewChatAnchor,
 }
 
@@ -57,29 +56,22 @@ struct GroupMoreRow {
     hidden_count: usize,
     expanded_all: bool,
     focused: bool,
-    unspecified: bool,
-    tone: u8,
 }
 
 #[derive(Clone)]
 enum SidebarRow {
-    /// Blank separator. `fill` paints a workspace block through the gap between its cards.
-    Spacer {
-        fill: Option<Color>,
-    },
+    Spacer,
     GroupHeader(GroupHeaderRow),
     GroupMore(GroupMoreRow),
     CardTop {
         target: CardTarget,
         selected: bool,
         settled: bool,
-        fill: Option<Color>,
     },
     CardBottom {
         target: CardTarget,
         selected: bool,
         settled: bool,
-        fill: Option<Color>,
     },
     EmptyNotice(&'static str),
 }
@@ -157,10 +149,7 @@ impl SidebarRow {
     fn card_target(&self) -> Option<&CardTarget> {
         match self {
             Self::CardTop { target, .. } | Self::CardBottom { target, .. } => Some(target),
-            Self::Spacer { .. }
-            | Self::GroupHeader(_)
-            | Self::GroupMore(_)
-            | Self::EmptyNotice(_) => None,
+            Self::Spacer | Self::GroupHeader(_) | Self::GroupMore(_) | Self::EmptyNotice(_) => None,
         }
     }
 }
@@ -246,10 +235,6 @@ fn max_grouped_rows_height(rows: &[SidebarRow], max_cards: usize) -> u16 {
     height as u16
 }
 
-fn group_fill(group: &crate::workspace_panel::SidebarGroup) -> Color {
-    theme::sidebar_workspace_bg(group.tone, group.is_unspecified)
-}
-
 fn group_anchor(group: &crate::workspace_panel::SidebarGroup) -> NewChatAnchor {
     if group.is_unspecified {
         NewChatAnchor::Unspecified
@@ -275,11 +260,10 @@ fn build_grouped_section_card_rows(
     let mut selected_card_span = None;
     let cap = crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS;
     for group in groups {
-        let fill = group_fill(group);
         let expanded = group.label.is_empty() || !collapsed.contains(&group.key);
         if !group.label.is_empty() {
             if !rows.is_empty() {
-                rows.push(SidebarRow::Spacer { fill: None });
+                rows.push(SidebarRow::Spacer);
             }
             let header_idx = rows.len();
             let header_focused = matches!(
@@ -298,8 +282,7 @@ fn build_grouped_section_card_rows(
                 expanded,
                 focused: header_focused,
                 active: group.is_active_workspace,
-                unspecified: group.is_unspecified,
-                tone: group.tone,
+                workspace_color_index: group.workspace_color_index,
                 anchor: group_anchor(group),
             }));
         }
@@ -312,7 +295,7 @@ fn build_grouped_section_card_rows(
         let mut first_card = true;
         for &agent_idx in &group.indices[..visible_limit] {
             if !first_card {
-                rows.push(SidebarRow::Spacer { fill: Some(fill) });
+                rows.push(SidebarRow::Spacer);
             }
             first_card = false;
             let card_start = rows.len();
@@ -328,13 +311,11 @@ fn build_grouped_section_card_rows(
                 target: target.clone(),
                 selected,
                 settled,
-                fill: Some(fill),
             });
             rows.push(SidebarRow::CardBottom {
                 target,
                 selected,
                 settled,
-                fill: Some(fill),
             });
         }
         if total > cap {
@@ -353,8 +334,6 @@ fn build_grouped_section_card_rows(
                 hidden_count: total - cap,
                 expanded_all: show_all,
                 focused: more_focused,
-                unspecified: group.is_unspecified,
-                tone: group.tone,
             }));
         }
     }
@@ -378,7 +357,7 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<(usize, usiz
     let mut selected_start = None;
     for (pos, hit) in hits.into_iter().enumerate() {
         if pos > 0 {
-            rows.push(SidebarRow::Spacer { fill: None });
+            rows.push(SidebarRow::Spacer);
         }
         let card_start = rows.len();
         let selected = if app.ai_sidebar_searching {
@@ -402,13 +381,11 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<(usize, usiz
             target: target.clone(),
             selected,
             settled,
-            fill: None,
         });
         rows.push(SidebarRow::CardBottom {
             target,
             selected,
             settled,
-            fill: None,
         });
     }
     (rows, selected_start)
@@ -533,26 +510,19 @@ fn sidebar_card_focused(app: &App) -> bool {
     app.ai_sidebar_focused && !sidebar_focus_on_other_row(app)
 }
 
-fn sidebar_card_bg(app: &App, selected: bool, hovered: bool, group_bg: Option<Color>) -> Style {
-    if selected {
-        let bg = if sidebar_card_focused(app) {
-            // Workspace tints sit near TAB_ACTIVE_BG, so the focused card
-            // takes a surface clearly lighter than every group fill.
-            theme::EDITOR_SELECTION_BG
+fn sidebar_card_bg(app: &App, selected: bool, hovered: bool) -> Style {
+    let bg = if selected {
+        if sidebar_card_focused(app) {
+            theme::SIDEBAR_FOCUSED_BG
         } else {
-            // Keep a distinct purple-tinted surface when focus is in the chat
-            // pane or on another sidebar row so the open session stays easy to spot.
             theme::SIDEBAR_ACTIVE_BG
-        };
-        return Style::default().bg(bg);
-    }
-    if hovered {
-        return Style::default().bg(theme::HOVER_BG);
-    }
-    match group_bg {
-        Some(bg) => Style::default().bg(bg),
-        None => Style::default(),
-    }
+        }
+    } else if hovered {
+        theme::HOVER_BG
+    } else {
+        theme::SIDEBAR_BG
+    };
+    Style::default().bg(bg)
 }
 
 /// Left rail painted on both rows of the selected card.
@@ -615,7 +585,6 @@ fn sidebar_card_top_line(
     target: &CardTarget,
     selected: bool,
     settled: bool,
-    group_bg: Option<Color>,
     line1_rect: Rect,
 ) -> Line<'static> {
     let width = line1_rect.width;
@@ -624,7 +593,7 @@ fn sidebar_card_top_line(
     let row_hovered =
         settleable && app.ai_sidebar_hover.hovered_card_key.as_deref() == Some(card_key.as_str());
     let btn_hovered = row_hovered && app.ai_sidebar_hover.hovering_archive_btn;
-    let row_bg = sidebar_card_bg(app, selected, row_hovered, group_bg);
+    let row_bg = sidebar_card_bg(app, selected, row_hovered);
     let focus_on_other_row = sidebar_focus_on_other_row(app);
     match target {
         CardTarget::OpenAgent(agent_idx) => {
@@ -690,7 +659,7 @@ fn sidebar_card_top_line(
                 let fg = if agent.status == AiStatus::Error {
                     theme::ERROR
                 } else if selected {
-                    theme::TAB_INACTIVE
+                    theme::FOOTER_DESC
                 } else {
                     theme::MUTED
                 };
@@ -715,13 +684,12 @@ fn sidebar_card_bottom_line(
     target: &CardTarget,
     selected: bool,
     settled: bool,
-    group_bg: Option<Color>,
     width: u16,
 ) -> Line<'static> {
     let card_key = target.stable_card_key(app);
     let row_hovered = target.settleable_agent_id(app, settled).is_some()
         && app.ai_sidebar_hover.hovered_card_key.as_deref() == Some(card_key.as_str());
-    let row_bg = sidebar_card_bg(app, selected, row_hovered, group_bg);
+    let row_bg = sidebar_card_bg(app, selected, row_hovered);
     let content_w = width.saturating_sub(2) as usize;
     if content_w == 0 {
         return Line::raw("").style(row_bg);
@@ -768,7 +736,7 @@ fn sidebar_card_bottom_line(
     let gap = content_w.saturating_sub(left.width() + right.width());
     // MUTED loses contrast on the lifted selection fill.
     let meta_fg = if selected {
-        theme::TAB_INACTIVE
+        theme::FOOTER_DESC
     } else {
         theme::MUTED
     };
@@ -877,9 +845,9 @@ fn render_sidebar_search_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
 fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16) {
     let bg = if header.focused {
-        theme::TAB_ACTIVE_BG
+        theme::HOVER_BG
     } else {
-        theme::sidebar_workspace_bg(header.tone, header.unspecified)
+        theme::CURRENT_LINE_BG
     };
     let bar = Style::default().bg(bg);
     if width == 0 {
@@ -903,24 +871,21 @@ fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16
     let label_budget = (width as usize).saturating_sub(prefix_w + right_w + count_gap);
     let label = super::ellipsize_to_cols(&header.label, label_budget as u16);
     let gap = (width as usize).saturating_sub(prefix_w + label.width() + right_w);
-    let label_fg = if header.focused || header.active {
-        theme::PRIMARY
-    } else {
-        theme::FG
-    };
-    let rail_fg = if header.focused {
-        theme::PRIMARY
-    } else {
-        theme::FG
-    };
+    let label_fg = header
+        .workspace_color_index
+        .map_or(theme::FG, theme::sidebar_workspace_fg);
+    let mut label_style = bar.fg(label_fg).add_modifier(Modifier::BOLD);
+    if header.active {
+        label_style = label_style.add_modifier(Modifier::UNDERLINED);
+    }
     let mut spans = vec![
-        Span::styled(rail, bar.fg(rail_fg).add_modifier(Modifier::BOLD)),
+        Span::styled(rail, bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
         Span::styled(format!("{chevron} "), bar.fg(theme::FG)),
-        Span::styled(label, bar.fg(label_fg).add_modifier(Modifier::BOLD)),
+        Span::styled(label, label_style),
         Span::styled(" ".repeat(gap), bar),
     ];
     if show_count {
-        spans.push(Span::styled(count, bar.fg(theme::MUTED)));
+        spans.push(Span::styled(count, bar.fg(theme::TAB_INACTIVE)));
     }
     if show_plus {
         spans.push(Span::styled(
@@ -933,9 +898,9 @@ fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16
 
 fn group_more_line(more: &GroupMoreRow, width: u16) -> Line<'static> {
     let bg = if more.focused {
-        theme::TAB_ACTIVE_BG
+        theme::HOVER_BG
     } else {
-        theme::sidebar_workspace_bg(more.tone, more.unspecified)
+        theme::SIDEBAR_BG
     };
     let bar = Style::default().bg(bg);
     if width == 0 {
@@ -1133,13 +1098,7 @@ fn render_card_list_region(
             ));
         }
         let line = match row {
-            SidebarRow::Spacer { fill } => match fill {
-                Some(color) => Line::styled(
-                    " ".repeat(list_area.width as usize),
-                    Style::default().bg(*color),
-                ),
-                None => Line::raw(""),
-            },
+            SidebarRow::Spacer => Line::raw(""),
             SidebarRow::GroupHeader(header) => {
                 let (line, plus_cols) = group_header_line(header, list_area.width);
                 register_group_header_clicks(app, header, line1_rect, plus_cols);
@@ -1160,14 +1119,12 @@ fn render_card_list_region(
                 target,
                 selected,
                 settled,
-                fill,
-            } => sidebar_card_top_line(app, target, *selected, *settled, *fill, line1_rect),
+            } => sidebar_card_top_line(app, target, *selected, *settled, line1_rect),
             SidebarRow::CardBottom {
                 target,
                 selected,
                 settled,
-                fill,
-            } => sidebar_card_bottom_line(app, target, *selected, *settled, *fill, list_area.width),
+            } => sidebar_card_bottom_line(app, target, *selected, *settled, list_area.width),
             SidebarRow::EmptyNotice(msg) => Line::styled(format!(" {msg}"), theme::muted()),
         };
         lines.push(line);
@@ -1224,7 +1181,8 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
         }
         Line::from(spans)
     };
-    let block = theme::panel_block(title_line, app.ai_sidebar_focused);
+    let block = theme::panel_block(title_line, app.ai_sidebar_focused)
+        .style(Style::default().bg(theme::SIDEBAR_BG));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height == 0 {

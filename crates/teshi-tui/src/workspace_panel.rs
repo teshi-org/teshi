@@ -666,8 +666,8 @@ pub struct SidebarGroup {
     ///
     /// `None` when [`Self::is_unspecified`] is true.
     pub anchor_dir: Option<PathBuf>,
-    /// Palette slot so neighboring groups use different surfaces.
-    pub tone: u8,
+    /// Registry position used to keep a workspace's header color consistent across lists.
+    pub workspace_color_index: Option<usize>,
 }
 
 #[cfg(not(windows))]
@@ -808,7 +808,7 @@ fn unspecified_group(label: &str) -> SidebarGroup {
         is_active_workspace: false,
         is_unspecified: true,
         anchor_dir: None,
-        tone: 0,
+        workspace_color_index: None,
     }
 }
 
@@ -826,7 +826,7 @@ fn directory_group(
         is_active_workspace,
         is_unspecified: false,
         anchor_dir: Some(path),
-        tone: 0,
+        workspace_color_index: None,
     }
 }
 
@@ -873,15 +873,17 @@ pub fn group_sidebar_agents(
     }
 
     // Map each non-active workspace member's canonical key to the first matching workspace.
-    let mut other_ws_by_member: HashMap<MatchKey, &Workspace> = HashMap::new();
+    let mut other_ws_by_member: HashMap<MatchKey, (usize, &Workspace)> = HashMap::new();
+    let mut active_workspace_color_index = None;
     if let Some(reg) = registry {
-        for ws in &reg.workspaces {
+        for (index, ws) in reg.workspaces.iter().enumerate() {
             if workspace.is_some_and(|active| active.id == ws.id) {
+                active_workspace_color_index = Some(index);
                 continue;
             }
             for member in &ws.members {
                 if let Some(key) = path_cache.match_key(&member.path) {
-                    other_ws_by_member.entry(key).or_insert(ws);
+                    other_ws_by_member.entry(key).or_insert((index, ws));
                 }
             }
         }
@@ -910,7 +912,7 @@ pub fn group_sidebar_agents(
             Vec::new(),
         )),
     };
-    let mut other_workspace_buckets: Vec<(String, String, PathBuf, Vec<usize>)> = Vec::new();
+    let mut other_workspace_groups: Vec<SidebarGroup> = Vec::new();
     let mut other_ws_bucket_idx: HashMap<&str, usize> = HashMap::new();
     let mut extra_buckets: Vec<(PathBuf, String, Vec<usize>)> = Vec::new();
     let mut extra_bucket_idx: HashMap<MatchKey, usize> = HashMap::new();
@@ -935,21 +937,23 @@ pub fn group_sidebar_agents(
             }
             continue;
         }
-        if let Some(other_ws) = dir_key
+        if let Some((color_index, other_ws)) = dir_key
             .as_ref()
             .and_then(|key| other_ws_by_member.get(key).copied())
         {
             if let Some(&bucket_i) = other_ws_bucket_idx.get(other_ws.id.as_str()) {
-                other_workspace_buckets[bucket_i].3.push(index);
+                other_workspace_groups[bucket_i].indices.push(index);
             } else {
-                let bucket_i = other_workspace_buckets.len();
-                other_ws_bucket_idx.insert(other_ws.id.as_str(), bucket_i);
-                other_workspace_buckets.push((
-                    other_ws.id.clone(),
-                    other_ws.name.clone(),
-                    dir.clone(),
-                    vec![index],
-                ));
+                other_ws_bucket_idx.insert(other_ws.id.as_str(), other_workspace_groups.len());
+                other_workspace_groups.push(SidebarGroup {
+                    key: format!("ws:{}", other_ws.id),
+                    label: other_ws.name.clone(),
+                    indices: vec![index],
+                    is_active_workspace: false,
+                    is_unspecified: false,
+                    anchor_dir: Some(dir),
+                    workspace_color_index: Some(color_index),
+                });
             }
         } else if let Some(key) = dir_key {
             if let Some(&bucket_i) = extra_bucket_idx.get(&key) {
@@ -977,20 +981,10 @@ pub fn group_sidebar_agents(
             is_active_workspace: true,
             is_unspecified: false,
             anchor_dir: Some(anchor),
-            tone: 0,
+            workspace_color_index: active_workspace_color_index,
         });
     }
-    for (id, label, anchor, indices) in other_workspace_buckets {
-        groups.push(SidebarGroup {
-            key: format!("ws:{id}"),
-            label,
-            indices,
-            is_active_workspace: false,
-            is_unspecified: false,
-            anchor_dir: Some(anchor),
-            tone: 0,
-        });
-    }
+    groups.extend(other_workspace_groups);
     for (path, label, indices) in extra_buckets {
         let key = path_cache.directory_group_key(&path);
         groups.push(directory_group(key, path, label, indices, false));
@@ -999,14 +993,6 @@ pub fn group_sidebar_agents(
         let mut group = unspecified_group(unspecified);
         group.indices = unassigned_indices;
         groups.push(group);
-    }
-    let mut tone = 0u8;
-    for group in &mut groups {
-        if group.is_unspecified {
-            continue;
-        }
-        group.tone = tone;
-        tone = tone.wrapping_add(1);
     }
     groups
 }

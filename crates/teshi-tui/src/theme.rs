@@ -121,11 +121,12 @@ pub(crate) const TAB_ACTIVE_BG: Color = Color::Rgb(0x41, 0x37, 0x55);
 pub(crate) const TAB_INACTIVE: Color = Color::Rgb(0xB2, 0xB2, 0xB2);
 /// Selection retained outside the focused widget.
 pub(crate) const SELECTION_INACTIVE_BG: Color = Color::Rgb(0x44, 0x44, 0x44);
-/// Surface for the active AI sidebar card when focus sits outside that card.
-///
-/// Sits cleanly above every tinted workspace group (`ACTION_CHIP_*_BG`) while
-/// remaining visibly dimmer than the focused card surface (`EDITOR_SELECTION_BG`).
-pub(crate) const SIDEBAR_ACTIVE_BG: Color = Color::Rgb(0x4E, 0x46, 0x72);
+/// Neutral surface behind the conversation sidebar.
+pub(crate) const SIDEBAR_BG: Color = Color::Rgb(0x22, 0x22, 0x22);
+/// Selected conversation surface when keyboard focus is elsewhere.
+pub(crate) const SIDEBAR_ACTIVE_BG: Color = SELECTION_INACTIVE_BG;
+/// Surface for the keyboard-focused conversation.
+pub(crate) const SIDEBAR_FOCUSED_BG: Color = Color::Rgb(0x50, 0x50, 0x50);
 /// Surface tinted under the pointer for clickable regions.
 pub(crate) const HOVER_BG: Color = Color::Rgb(0x3A, 0x3A, 0x3A);
 /// Selected editor text.
@@ -144,22 +145,16 @@ pub(crate) const ERROR_MUTED: Color = Color::Rgb(0xD7, 0x5F, 0x5F);
 /// Gherkin string literals.
 pub(crate) const SYNTAX_STRING: Color = Color::Rgb(0xD7, 0xAF, 0x87);
 
-/// Surface for one chat-sidebar workspace cluster.
-///
-/// Neighboring groups cycle existing tinted fills so each header reads as a
-/// bar. The unspecified group stays on the neutral footer surface and does not
-/// take a slot in that cycle.
-pub(crate) fn sidebar_workspace_bg(tone: u8, unspecified: bool) -> Color {
-    if unspecified {
-        return FOOTER_BG;
-    }
-    const TONES: [Color; 4] = [
-        ACTION_CHIP_PRIMARY_BG,
-        ACTION_CHIP_INFO_BG,
-        ACTION_CHIP_SUCCESS_BG,
-        ACTION_CHIP_WARNING_BG,
+/// Foreground for registered workspace names in chat-sidebar group headers.
+pub(crate) fn sidebar_workspace_fg(index: usize) -> Color {
+    const COLORS: [Color; 5] = [
+        Color::Rgb(0xC7, 0xAE, 0xFF),
+        INFO,
+        SUCCESS,
+        SYNTAX_STRING,
+        ACCENT,
     ];
-    TONES[(tone as usize) % TONES.len()]
+    COLORS[index % COLORS.len()]
 }
 
 /// Rounded panel chrome; callers retain their existing interior geometry.

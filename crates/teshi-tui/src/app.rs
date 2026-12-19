@@ -28948,19 +28948,22 @@ pub(crate) mod tests {
                     top_row_b.contains("ws-beta"),
                     "sidebar title updates to ws-beta: {top_row_b}"
                 );
-                // Active workspace group header `ws-beta` is highlighted PRIMARY,
-                // while inactive `ws-alpha` group header uses neutral FG.
+                // Each group retains its registry color when the current workspace changes.
                 let mut found_beta_header = false;
                 let mut found_alpha_header = false;
                 for y in 2..22 {
                     let row: String = (0..40).map(|x| buf_b[(x, y)].symbol()).collect();
                     if let Some(col) = row.find("ws-beta") {
                         found_beta_header = true;
-                        assert_eq!(buf_b[(col as u16, y)].fg, crate::theme::PRIMARY);
+                        let cell = &buf_b[(col as u16, y)];
+                        assert_eq!(cell.fg, crate::theme::sidebar_workspace_fg(1));
+                        assert!(cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
                     }
                     if let Some(col) = row.find("ws-alpha") {
                         found_alpha_header = true;
-                        assert_eq!(buf_b[(col as u16, y)].fg, crate::theme::FG);
+                        let cell = &buf_b[(col as u16, y)];
+                        assert_eq!(cell.fg, crate::theme::sidebar_workspace_fg(0));
+                        assert!(!cell.modifier.contains(ratatui::style::Modifier::UNDERLINED));
                     }
                 }
                 assert!(found_beta_header, "active ws-beta group header rendered");
@@ -30089,6 +30092,92 @@ pub(crate) mod tests {
             let mut sorted = order.clone();
             sorted.sort();
             assert_eq!(sorted, vec![0, 1, 2]);
+        });
+    }
+
+    #[test]
+    fn sidebar_keeps_workspace_colors_when_showing_another_workspaces_running_chat() {
+        use crate::theme;
+
+        with_workspaces_dir(|registry| {
+            let (mut app, project_a, _store) = slash_test_app();
+            let project_b = tempdir().unwrap();
+            let alpha = teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-alpha",
+                &[project_a.path().to_path_buf()],
+            )
+            .unwrap();
+            let beta = teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-beta",
+                &[project_b.path().to_path_buf()],
+            )
+            .unwrap();
+            app.active_tab = MainTab::Ai;
+            app.ai_input_focused = false;
+            app.ai_sidebar_focused = false;
+            app.ai_sidebar_settled_expanded = true;
+            app.agents[0].member_dir = Some(project_a.path().to_path_buf());
+            for (id, title) in [(1, "Beta idle"), (2, "Beta running"), (3, "Beta settled")] {
+                let mut agent = AgentThread::new(id, title);
+                agent.member_dir = Some(project_b.path().to_path_buf());
+                app.agents.push(agent);
+            }
+            app.agents[2].status = AiStatus::Waiting;
+            app.agents[2].task_started = Some(Instant::now());
+            app.agents[3].settled = true;
+
+            let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let header_rect = |app: &App, section, workspace_id: &str| {
+                action_button_rect(
+                    app,
+                    &Action::AiSidebarToggleGroup {
+                        section,
+                        key: format!("ws:{workspace_id}"),
+                    },
+                    false,
+                )
+            };
+            let buffer = terminal.backend().buffer();
+            let alpha_header = header_rect(&app, AiSidebarSection::Active, &alpha.id);
+            let alpha_name = &buffer[(alpha_header.x + 3, alpha_header.y)];
+            assert!(
+                alpha_name
+                    .modifier
+                    .contains(ratatui::style::Modifier::UNDERLINED)
+            );
+            for section in [
+                AiSidebarSection::Active,
+                AiSidebarSection::Working,
+                AiSidebarSection::Settled,
+            ] {
+                let rect = header_rect(&app, section, &beta.id);
+                let name = &buffer[(rect.x + 3, rect.y)];
+                assert_eq!(name.fg, theme::sidebar_workspace_fg(1));
+                assert_ne!(name.fg, alpha_name.fg);
+            }
+            let running = action_button_rect(&app, &Action::AgentSelect(2), false);
+            assert_eq!(buffer[(running.x + 1, running.y)].bg, theme::SIDEBAR_BG);
+            assert!(
+                (running.x..running.right()).any(|x| buffer[(x, running.y)].fg == theme::WARNING)
+            );
+
+            click_action_button(&mut app, &Action::AgentSelect(2), false);
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert_eq!(app.selected_agent, 2);
+            assert_eq!(app.sidebar_workspace().unwrap().id, alpha.id);
+            let buffer = terminal.backend().buffer();
+            let running = action_button_rect(&app, &Action::AgentSelect(2), false);
+            for y in [running.y, running.y + 1] {
+                assert_eq!(buffer[(running.x + 1, y)].bg, theme::SIDEBAR_FOCUSED_BG);
+                assert_eq!(buffer[(running.x, y)].symbol(), "▌");
+            }
         });
     }
 

@@ -6207,7 +6207,7 @@ mod tests {
         let card_1 = rect_of(&app, 1);
         assert_eq!(card_0.height, 2);
         assert_eq!(card_1.height, 2);
-        // Both rows of the selected card share the unfocused active surface on a tinted group.
+        // Both rows of the selected card share the unfocused active surface.
         let buffer = terminal.backend().buffer();
         assert_eq!(
             buffer[(card_1.x + 1, card_1.y)].bg,
@@ -6236,7 +6236,7 @@ mod tests {
         let card_0 = rect_of(&app, 0);
         let buffer = terminal.backend().buffer();
         for y in [card_0.y, card_0.y + 1] {
-            assert_eq!(buffer[(card_0.x + 1, y)].bg, theme::EDITOR_SELECTION_BG);
+            assert_eq!(buffer[(card_0.x + 1, y)].bg, theme::SIDEBAR_FOCUSED_BG);
             assert_eq!(buffer[(card_0.x, y)].symbol(), "▌", "rail spans both rows");
             assert_eq!(buffer[(card_0.x, y)].fg, theme::PRIMARY);
         }
@@ -7680,7 +7680,7 @@ mod tests {
         );
         assert_eq!(
             terminal.backend().buffer()[(selected_card.x + 1, selected_card.y)].bg,
-            theme::EDITOR_SELECTION_BG
+            theme::SIDEBAR_FOCUSED_BG
         );
     }
 
@@ -8641,7 +8641,7 @@ mod tests {
         );
         assert_eq!(
             terminal.backend().buffer()[(sidebar.x, header_y)].bg,
-            theme::TAB_ACTIVE_BG
+            theme::HOVER_BG
         );
         let selected_card = app
             .clickable_regions
