@@ -39,64 +39,65 @@ pub mod workspace;
 /// Project Python venv resolution and import preflight (used by sidecar; exposed for tests).
 pub mod python_env {
     pub use crate::venv::{
-        ResolvedVenv, apply_venv_to_command, build_import_check_command, check_failure_detail,
+        apply_venv_to_command, build_import_check_command, check_failure_detail,
         import_check_failed_message, is_missing_module_failure, is_untrusted_mount_failure,
         is_uv_managed_venv, is_uv_trampoline_failure, is_uv_trampoline_shim, parse_pyvenv_cfg,
-        resolve_project_venv, run_import_preflight, venv_python_failure_hint,
+        resolve_project_venv, run_import_preflight, venv_python_failure_hint, ResolvedVenv,
     };
 }
 
 pub use api_dispatch::start_replay_run;
 pub use api_dispatch::{
-    ApiEndpoint, DispatchCase, RunnableScenario, api_endpoint_path, dispatch_cases,
-    dispatch_cases_in_run, ensure_api_sidecar, list_runnable_scenarios, mode_uses_teshi_dispatch,
-    read_api_endpoint, send_api_command, stop_api_sidecar,
+    api_endpoint_path, dispatch_cases, dispatch_cases_in_run, ensure_api_sidecar,
+    list_runnable_scenarios, mode_uses_teshi_dispatch, read_api_endpoint, send_api_command,
+    stop_api_sidecar, ApiEndpoint, DispatchCase, RunnableScenario,
 };
 pub use app_data::{
-    AppSettings, DEFAULT_ISSUES_STORE_DIR, DEFAULT_REQUIREMENTS_STORE_DIR, MIN_WINDOW_HEIGHT,
-    MIN_WINDOW_WIDTH, RecentProjectEntry, RequirementScopePreference, RequirementsViewPrefs,
-    TESHI_REQUIREMENTS_DIR_ENV, add_recent_project, app_data_dir,
-    ensure_migrated_from_teshi_desktop_at, get_recent_projects as load_recent_projects,
-    load_recent_project_entries, load_settings, open_dialog_default_dir, requirements_data_dir,
-    save_settings, validated_window_size,
+    add_recent_project, app_data_dir, ensure_migrated_from_teshi_desktop_at,
+    get_recent_projects as load_recent_projects, load_recent_project_entries, load_settings,
+    open_dialog_default_dir, requirements_data_dir, save_settings, validated_window_size,
+    AppSettings, RecentProjectEntry, RequirementScopePreference, RequirementsViewPrefs,
+    DEFAULT_ISSUES_STORE_DIR, DEFAULT_REQUIREMENTS_STORE_DIR, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+    TESHI_REQUIREMENTS_DIR_ENV,
 };
 pub use authoring::{
-    AuthoringLoadResult, DEFAULT_REQUIREMENTS_DIR, DEFAULT_TESTPOINTS_DIR, ImportMapping,
-    ImportProjectOptions, ImportProjectPlan, REQUIREMENTS_INDEX_FILE, REQUIREMENTS_TRASH_FILE,
-    RequirementDocumentList, RequirementProject, RequirementProjectSnapshot, RequirementRefMatch,
-    RequirementStoreError, RequirementTagStylePatch, add_requirement_documents_tags,
-    clear_requirement_tag_style, compute_document_revision, create_requirement_document,
-    delete_requirement_document, ensure_requirement_project, import_project_requirements,
-    initialize_requirement_store, is_requirement_document_id_reserved, list_requirement_documents,
-    load_authoring_artifacts, read_requirement_document, read_requirement_project,
-    read_requirement_tag_styles, remove_requirement_documents_tags, requirement_project_filter,
-    requirement_timestamp_filename, resolve_requirement_ref, resolve_requirement_ref_in_store,
-    save_requirement_document_index, save_requirement_draft, save_requirement_markdown,
-    save_test_points, set_requirement_document_iteration, set_requirement_documents_iteration,
-    set_requirement_documents_tags, set_requirement_tag_styles, snapshot_requirement_project,
-    update_requirement_document_body, update_requirement_document_priority,
-    update_requirement_projects, update_requirement_tag_style,
+    add_requirement_documents_tags, clear_requirement_tag_style, compute_document_revision,
+    create_requirement_document, delete_requirement_document, ensure_requirement_project,
+    import_project_requirements, initialize_requirement_store, is_requirement_document_id_reserved,
+    list_requirement_documents, load_authoring_artifacts, read_requirement_document,
+    read_requirement_project, read_requirement_tag_styles, remove_requirement_documents_tags,
+    requirement_project_filter, requirement_timestamp_filename, resolve_requirement_ref,
+    resolve_requirement_ref_in_store, save_requirement_document_index, save_requirement_draft,
+    save_requirement_markdown, save_test_points, set_requirement_document_iteration,
+    set_requirement_documents_iteration, set_requirement_documents_tags,
+    set_requirement_tag_styles, snapshot_requirement_project, update_requirement_document_body,
+    update_requirement_document_priority, update_requirement_projects,
+    update_requirement_tag_style, AuthoringLoadResult, ImportMapping, ImportProjectOptions,
+    ImportProjectPlan, RequirementDocumentList, RequirementProject, RequirementProjectSnapshot,
+    RequirementRefMatch, RequirementStoreError, RequirementTagStylePatch, DEFAULT_REQUIREMENTS_DIR,
+    DEFAULT_TESTPOINTS_DIR, REQUIREMENTS_INDEX_FILE, REQUIREMENTS_TRASH_FILE,
 };
 pub use browser_agent::{
-    AccessibleElement, BROWSER_AGENT_SCHEMA_VERSION, BROWSER_BROKER_PROTOCOL_VERSION,
-    BrowserAction, BrowserAgentError, BrowserAgentErrorCode, BrowserBrokerIdentity,
-    BrowserCapabilities, BrowserConsoleLevel, BrowserElementInput, BrowserElementReferenceRecord,
-    BrowserElementState, BrowserEvidenceReference, BrowserFeatureAvailability, BrowserFeatureId,
-    BrowserFeaturePhase, BrowserLease, BrowserLeaseSummary, BrowserMetadata, BrowserOperation,
-    BrowserOperationResponse, BrowserOperations, BrowserPageSnapshot, BrowserPrivilegedCapability,
-    BrowserRequestEnvelope, BrowserScreenshot, BrowserScreenshotFormat, BrowserSession,
-    BrowserSessionHealth, BrowserTab, BrowserTarget, BrowserWaitCondition, BrowserWindow,
-    DEFAULT_BROWSER_CAPABILITY_GRANT_TTL_SECS, DEFAULT_BROWSER_LEASE_TTL_SECS, ExtensionIdentity,
-    LocatorContext, LocatorIntent, LocatorVerificationStatus, PageContextRevision,
-    PlaywrightLocatorCandidate, PlaywrightLocatorKind, PlaywrightLocatorResult,
+    AccessibleElement, BrowserAction, BrowserAgentError, BrowserAgentErrorCode,
+    BrowserBrokerIdentity, BrowserCapabilities, BrowserConsoleLevel, BrowserElementInput,
+    BrowserElementReferenceRecord, BrowserElementState, BrowserEvidenceReference,
+    BrowserFeatureAvailability, BrowserFeatureId, BrowserFeaturePhase, BrowserLease,
+    BrowserLeaseSummary, BrowserMetadata, BrowserOperation, BrowserOperationResponse,
+    BrowserOperations, BrowserPageSnapshot, BrowserPrivilegedCapability, BrowserRequestEnvelope,
+    BrowserScreenshot, BrowserScreenshotFormat, BrowserSession, BrowserSessionHealth, BrowserTab,
+    BrowserTarget, BrowserWaitCondition, BrowserWindow, ExtensionIdentity, LocatorContext,
+    LocatorIntent, LocatorVerificationStatus, PageContextRevision, PlaywrightLocatorCandidate,
+    PlaywrightLocatorKind, PlaywrightLocatorResult, BROWSER_AGENT_SCHEMA_VERSION,
+    BROWSER_BROKER_PROTOCOL_VERSION, DEFAULT_BROWSER_CAPABILITY_GRANT_TTL_SECS,
+    DEFAULT_BROWSER_LEASE_TTL_SECS,
 };
 pub use chat_images::{
-    CHAT_IMAGES_DIR, chat_image_diagnostic_id, chat_image_mime, chat_image_path,
-    isolated_markdown_image, normalize_chat_images, persist_chat_image,
+    chat_image_diagnostic_id, chat_image_mime, chat_image_path, isolated_markdown_image,
+    normalize_chat_images, persist_chat_image, CHAT_IMAGES_DIR,
 };
 pub use daemon::{
-    DaemonManifest, DaemonManifestExt, find_project_root, pick_free_port, remove_daemon_manifest,
-    remove_daemon_manifest_if_matches, spawn_daemon_background,
+    find_project_root, pick_free_port, remove_daemon_manifest, remove_daemon_manifest_if_matches,
+    spawn_daemon_background, DaemonManifest, DaemonManifestExt,
 };
 pub use events::{HostEventCallback, RuntimeEvent, RuntimeEvents};
 pub use fs_util::{read_locked, with_exclusive_lock, write_atomic};
@@ -106,62 +107,61 @@ pub use legacy_tui_import::{
 };
 pub use llm::{call_llm_with_tool, call_llm_with_tool_config, llm_config_from_env};
 pub use llm_config_store::{
-    LlmConfigPublic, LlmConfigWrite, StoredLlmConfig, effective_llm_config, load_llm_config_public,
-    load_stored_llm_config, save_stored_llm_config, to_public,
+    effective_llm_config, load_llm_config_public, load_stored_llm_config, save_stored_llm_config,
+    to_public, LlmConfigPublic, LlmConfigWrite, StoredLlmConfig,
 };
 pub use locator::{
+    abandon_pending_locator, active_step_mismatch_with_pending, confirm_locator,
+    confirm_pending_locator, first_unbound_feature_step, get_active_step, get_pending_locator,
+    highlight_locator, list_feature_step_refs, list_step_bindings, normalize_step_text,
+    propose_locator, read_active_step, read_pending, reject_locator, reject_pending_locator,
+    resolve_step_bindings, resolve_step_context, sanitize_feature_path, set_step_binding_target,
+    start_locator_watch, step_binding_statuses, step_binding_target, sync_active_step, unbind_step,
+    unbind_step_binding, update_binding_locator, wait_for_step_status, write_active_step,
     ActiveStep, FeatureStepRef, HighlightInfo, LocatorCandidate, LocatorPrimary,
     LocatorWatcherState, PendingLocator, StepBinding, StepBindingStatus, StepBindingsFile,
-    StepWaitResult, StepWaitUntil, abandon_pending_locator, active_step_mismatch_with_pending,
-    confirm_locator, confirm_pending_locator, first_unbound_feature_step, get_active_step,
-    get_pending_locator, highlight_locator, list_feature_step_refs, list_step_bindings,
-    normalize_step_text, propose_locator, read_active_step, read_pending, reject_locator,
-    reject_pending_locator, resolve_step_bindings, resolve_step_context, sanitize_feature_path,
-    set_step_binding_target, start_locator_watch, step_binding_statuses, step_binding_target,
-    sync_active_step, unbind_step, unbind_step_binding, update_binding_locator,
-    wait_for_step_status, write_active_step,
+    StepWaitResult, StepWaitUntil,
 };
 pub use managed_runtime::{
-    ManagedRuntime, RuntimeManifest, RuntimeRequirement, ensure_winapp_runtime,
-    validate_manifest as validate_runtime_manifest, validate_runtime_dir, winapp_runtime_dir_in,
-    winapp_runtime_requirement,
+    ensure_winapp_runtime, validate_manifest as validate_runtime_manifest, validate_runtime_dir,
+    winapp_runtime_dir_in, winapp_runtime_requirement, ManagedRuntime, RuntimeManifest,
+    RuntimeRequirement,
 };
 pub use model_profile::{
-    ApiStyle, DEFAULT_BASE_URL_ANTHROPIC, DEFAULT_BASE_URL_DEEPSEEK, DEFAULT_BASE_URL_OPENAI,
-    DeepSeekThinking, ModelProfile, ModelProfileList, ModelProfilePublic, PROVIDER_ANTHROPIC,
-    PROVIDER_DEEPSEEK, PROVIDER_DEEPSEEK_OPENAI, PROVIDER_OPENAI, default_base_url_for_provider,
-    delete_profile, effective_api_style, ensure_migrated, generate_id, get_profile_public,
-    is_builtin_provider, list_profiles, load_active_profile, load_profile, model_profiles_dir,
-    profile_to_llm_config, read_active_id, resolve_base_url, save_profile, set_active_id,
-    to_public_profile, validate_profile, validate_profile_id,
+    default_base_url_for_provider, delete_profile, effective_api_style, ensure_migrated,
+    generate_id, get_profile_public, is_builtin_provider, list_profiles, load_active_profile,
+    load_profile, model_profiles_dir, profile_to_llm_config, read_active_id, resolve_base_url,
+    save_profile, set_active_id, to_public_profile, validate_profile, validate_profile_id,
+    ApiStyle, DeepSeekThinking, ModelProfile, ModelProfileList, ModelProfilePublic,
+    DEFAULT_BASE_URL_ANTHROPIC, DEFAULT_BASE_URL_DEEPSEEK, DEFAULT_BASE_URL_OPENAI,
+    PROVIDER_ANTHROPIC, PROVIDER_DEEPSEEK, PROVIDER_DEEPSEEK_OPENAI, PROVIDER_OPENAI,
 };
 pub use project::{
-    DirEntry, ProjectState, check_project_switch_allowed, get_authoring_artifacts,
-    get_project_root, list_dir, open_project, set_browser_active, set_terminal_active,
-    teardown_runtime,
+    check_project_switch_allowed, get_authoring_artifacts, get_project_root, list_dir,
+    open_project, set_browser_active, set_terminal_active, teardown_runtime, DirEntry,
+    ProjectState,
 };
 pub use project_identity::{ProjectGeneration, ProjectIdentity, ProjectStamp};
 pub use project_settings::{
-    DEFAULT_LOCATOR_AUTO_CONFIRM_SEC, DEFAULT_PLAYWRIGHT_TEST_ID_ATTRIBUTE, ProjectSettings,
-    load_project_settings,
+    load_project_settings, ProjectSettings, DEFAULT_LOCATOR_AUTO_CONFIRM_SEC,
+    DEFAULT_PLAYWRIGHT_TEST_ID_ATTRIBUTE,
 };
-pub use run_target::{TargetProfile, load_target_profile};
+pub use run_target::{load_target_profile, TargetProfile};
 pub use screen::{Cell, Color, ProcessState, ScreenGrid};
 pub use sidecar::{
-    BrowserError, BrowserMode, BrowserStartResult, CHROME_DISCOVERY_PORT, ChromeBrokerEndpoint,
-    SidecarState, authenticated_sidecar_ws_url, chrome_broker_endpoint_path,
-    chrome_broker_pairing_approve, chrome_broker_pairing_list, chrome_broker_pairing_remove,
-    chrome_broker_pairing_store, ensure_user_chrome_broker,
-    ensure_user_rust_transport_broker_transport_only, fetch_chrome_broker_endpoint,
-    get_recent_projects, send_sidecar_command, send_sidecar_command_with_timeout,
-    start_browser_sidecar, start_browser_sidecar_with_options, stop_browser_sidecar,
-    write_chrome_broker_endpoint,
+    authenticated_sidecar_ws_url, chrome_broker_endpoint_path, chrome_broker_pairing_approve,
+    chrome_broker_pairing_list, chrome_broker_pairing_remove, chrome_broker_pairing_store,
+    ensure_user_chrome_broker, ensure_user_rust_transport_broker_transport_only,
+    fetch_chrome_broker_endpoint, get_recent_projects, send_sidecar_command,
+    send_sidecar_command_with_timeout, start_browser_sidecar, start_browser_sidecar_with_options,
+    stop_browser_sidecar, write_chrome_broker_endpoint, BrowserError, BrowserMode,
+    BrowserStartResult, ChromeBrokerEndpoint, SidecarState, CHROME_DISCOVERY_PORT,
 };
-pub use terminal::{TerminalState, resize_terminal, spawn_terminal, stop_terminal, write_terminal};
+pub use terminal::{resize_terminal, spawn_terminal, stop_terminal, write_terminal, TerminalState};
 pub use teshi_core::locator::{StepBindingAttach, StepBindingTarget};
 pub use ui_locale::{
-    EffectiveUiLocale, TESHI_FEATURE_LANGUAGE_ENV, TESHI_LOCALE_ENV, UiLocalePreference,
     effective_from_system_locale, resolve_effective_ui_locale, resolve_feature_discovery_locale,
+    EffectiveUiLocale, UiLocalePreference, TESHI_FEATURE_LANGUAGE_ENV, TESHI_LOCALE_ENV,
 };
 pub use validation::{
     discover_feature_files, display_feature_path, resolve_feature_path, validate_feature_scope,

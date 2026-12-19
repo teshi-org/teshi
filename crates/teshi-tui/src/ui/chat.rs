@@ -4889,10 +4889,8 @@ mod tests {
             let (mut app, _project, _store) = activity_test_app();
             app.active_tab = crate::app::MainTab::Ai;
             let detail = "You've hit your usage limit.";
-            let display = crate::i18n::fill(
-                crate::i18n::t("status.ai_error"),
-                &[("error", detail)],
-            );
+            let display =
+                crate::i18n::fill(crate::i18n::t("status.ai_error"), &[("error", detail)]);
             app.status = "Switched to model: grok-4.7".into();
             app.agents[0].set_ai_error(display);
             let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
