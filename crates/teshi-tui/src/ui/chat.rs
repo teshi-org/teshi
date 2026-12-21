@@ -23,7 +23,7 @@ use crate::theme;
 const RAIL: &str = "▌ ";
 /// Guide for thinking, tool details and replies that have not finished; the same two-cell
 /// source offset.
-const QUIET_RAIL: &str = "│ ";
+const QUIET_RAIL: &str = "▎ ";
 /// Indent from the guide to a tool result's text, keeping it a step inside the call row.
 const TOOL_RESULT_INDENT: &str = "  ";
 /// Fallback cursor glyph appended to a streaming response.
@@ -282,52 +282,50 @@ fn shows_transcript_images(msg: &AiChatMessage) -> bool {
     }
 }
 
-fn truncate_spans_ellipsis(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+fn wrap_styled_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>> {
     if max_width == 0 {
         return Vec::new();
     }
     let total: usize = spans.iter().map(|span| span.content.width()).sum();
     if total <= max_width {
-        return spans;
+        return vec![Line::from(spans)];
     }
-    let budget_limit = max_width.saturating_sub(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
     let mut used = 0usize;
-    let mut out = Vec::new();
-    let mut ellipsis_style = muted();
     for span in spans {
-        ellipsis_style = span.style;
-        let span_w = span.content.width();
-        if used + span_w <= budget_limit {
-            used += span_w;
-            out.push(span);
-            continue;
-        }
+        let style = span.style;
         let mut piece = String::new();
         for ch in span.content.chars() {
             let w = ch.width().unwrap_or(0);
-            if used + w > budget_limit {
-                break;
+            if used + w > max_width && used > 0 {
+                if !piece.is_empty() {
+                    current.push(Span::styled(std::mem::take(&mut piece), style));
+                }
+                lines.push(Line::from(std::mem::take(&mut current)));
+                used = 0;
             }
             piece.push(ch);
             used += w;
         }
         if !piece.is_empty() {
-            out.push(Span::styled(piece, span.style));
+            current.push(Span::styled(piece, style));
         }
-        break;
     }
-    out.push(Span::styled("…", ellipsis_style));
-    out
+    if !current.is_empty() {
+        lines.push(Line::from(current));
+    }
+    lines
 }
 
-fn image_label_line(
+fn image_label_lines(
     tag: &str,
-    name: &str,
+    path_display: &str,
     dims: Option<(u32, u32)>,
     exists: bool,
     role: AiRole,
     max_width: usize,
-) -> Line<'static> {
+) -> Vec<Line<'static>> {
     let accent = if !exists {
         theme::WARNING
     } else if role == AiRole::User {
@@ -340,17 +338,17 @@ fn image_label_line(
         Span::styled(tag.to_owned(), fg(accent).add_modifier(Modifier::BOLD)),
     ];
     if exists {
-        spans.push(Span::styled(format!("  {name}"), muted()));
+        spans.push(Span::styled(format!("  {path_display}"), muted()));
         if let Some((w, h)) = dims {
             spans.push(Span::styled(format!(" · {w}×{h}"), muted()));
         }
     } else {
         spans.push(Span::styled(
-            format!("  {name} · file not found"),
+            format!("  {path_display} · file not found"),
             fg(theme::WARNING),
         ));
     }
-    Line::from(truncate_spans_ellipsis(spans, max_width))
+    wrap_styled_spans(spans, max_width)
 }
 
 fn style_image_placeholders(lines: Vec<Line<'static>>, role: AiRole) -> Vec<Line<'static>> {
@@ -425,22 +423,28 @@ fn append_message_images(
         _ => RailKind::Guide,
     };
     for (index, mention) in mentions.into_iter().enumerate() {
-        let exists = mention.path.is_file();
-        let name = crate::chat_images::display_name(&mention.path);
+        let abs_path = crate::chat_images::absolute_path(&mention.path);
+        let exists = abs_path.is_file();
+        let path_display = abs_path.display().to_string();
         let tag = crate::chat_images::placeholder(index + 1);
         let dims = exists
-            .then(|| image::image_dimensions(&mention.path).ok())
+            .then(|| image::image_dimensions(&abs_path).ok())
             .flatten();
-        let mut label = image_label_line(&tag, &name, dims, exists, role, body as usize);
-        if role == AiRole::User {
-            label = label.style(user_bg);
-        }
+        let placeholder_style = (role == AiRole::User).then_some(user_bg);
+        let label_lines: Vec<Line<'static>> =
+            image_label_lines(&tag, &path_display, dims, exists, role, body as usize)
+                .into_iter()
+                .map(|line| match placeholder_style {
+                    Some(style) => line.style(style),
+                    None => line,
+                })
+                .collect();
         let size = match (dims, font) {
             (Some(pixels), Some(font)) => image_box(pixels, font, body),
             _ => (0, 0),
         };
         let box_rows = if size.0 > 0 { size.1 } else { 0 };
-        let placeholder_style = (role == AiRole::User).then_some(user_bg);
+        let box_row_count = usize::from(box_rows);
         let mut spacer = Vec::new();
         let spacer_line = match placeholder_style {
             Some(style) => Line::default().style(style),
@@ -458,23 +462,24 @@ fn append_message_images(
         let mut lines = Vec::new();
         push_railed(
             &mut lines,
-            std::iter::once(label)
-                .chain((0..box_rows).map(|_| {
+            (0..box_rows)
+                .map(|_| {
                     let line = Line::default();
                     match placeholder_style {
                         Some(style) => line.style(style),
                         None => line,
                     }
-                }))
+                })
+                .chain(label_lines)
                 .collect(),
             rail,
             width,
         );
-        let path = std::rc::Rc::new(mention.path);
-        out.extend(lines.into_iter().enumerate().map(|(index, line)| {
-            let image = (index > 0).then(|| ImageRow {
+        let path = std::rc::Rc::new(abs_path);
+        out.extend(lines.into_iter().enumerate().map(|(row_idx, line)| {
+            let image = (row_idx < box_row_count).then(|| ImageRow {
                 path: path.clone(),
-                row: index as u16 - 1,
+                row: row_idx as u16,
                 size,
             });
             std::rc::Rc::new(ChatProjectedLine {
@@ -499,7 +504,7 @@ fn append_blank(out: &mut Vec<std::rc::Rc<ChatProjectedLine>>) {
 /// Separator rows between two agent-side blocks carry the guide.
 ///
 /// Blocks are separated by a blank row so they read as one at a time, but the guide is
-/// what groups a turn; leaving the separator empty cut the `│` column into dashes at every
+/// what groups a turn; leaving the separator empty cut the `▎` column into dashes at every
 /// message boundary. A gap beside a user block stays empty: `▌` opens a turn, and the
 /// guide should not run through it.
 fn carry_rail_through_gaps(out: &mut [std::rc::Rc<ChatProjectedLine>]) {
@@ -2931,7 +2936,7 @@ enum RailKind {
     User,
     /// Green bar on a finished answer.
     Answer,
-    /// Quiet thin guide for thinking, tools and unfinished replies.
+    /// Quarter-block guide for thinking, tools and unfinished replies.
     Guide,
 }
 
@@ -4048,6 +4053,10 @@ fn format_workspace_badge(
 }
 
 /// Label drawn on the composer toolbar for the selected conversation directory.
+///
+/// Unassigned conversations are not pinned to a member directory, so they run
+/// in the currently open directory and pair the `Unspecified` tag with that
+/// directory when width permits.
 fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
     if max_text == 0 {
         return None;
@@ -4056,19 +4065,34 @@ fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
         .agents
         .get(app.selected_agent)
         .is_some_and(|agent| agent.unassigned_dir);
-    let workspace_label = (!is_unassigned).then(|| {
-        app.workspace_context()
-            .map(|context| (context.member_path.clone(), context.branch.clone()))
-    });
-    let raw_name = if is_unassigned {
-        crate::i18n::t("workspace.sidebar.unspecified").to_string()
-    } else if let Some((member_path, context_branch)) = workspace_label.flatten() {
+    let prefix = is_unassigned.then(|| crate::i18n::t("workspace.sidebar.unspecified"));
+    let sep = " · ";
+    let dir_budget = match prefix {
+        Some(label) => {
+            let remaining = usize::from(max_text).saturating_sub(label.width() + sep.width());
+            if remaining < 4 {
+                let short = super::truncate_str(label, usize::from(max_text));
+                return (!short.is_empty()).then(|| format!(" {short} "));
+            }
+            remaining as u16
+        }
+        None => max_text,
+    };
+    let workspace_label = app
+        .workspace_context()
+        .map(|context| (context.member_path.clone(), context.branch.clone()));
+    let dir_name = if let Some((member_path, context_branch)) = workspace_label {
         let branch = app.cached_git_branch(&member_path).or(context_branch);
-        format_workspace_badge(&member_path, branch.as_deref(), max_text)
+        format_workspace_badge(&member_path, branch.as_deref(), dir_budget)
             .unwrap_or_else(|| crate::dir_picker::dir_display_name(&member_path))
     } else {
         let dir = app.agent_dir(app.selected_agent).to_path_buf();
         crate::dir_picker::dir_display_name(&dir)
+    };
+    let raw_name = match prefix {
+        Some(label) if !dir_name.is_empty() => format!("{label}{sep}{dir_name}"),
+        Some(label) => label.to_string(),
+        None => dir_name,
     };
     let short_name = super::truncate_str(&raw_name, usize::from(max_text));
     if short_name.is_empty() {
@@ -4091,7 +4115,7 @@ fn composer_dir_badge_for_area(app: &mut App, area: Rect) -> Option<(String, u16
 
 /// Draws the selected conversation's working directory on the right of the
 /// composer toolbar (`<full-path>(<branch>)`, or a directory name when the
-/// conversation is outside a workspace).
+/// conversation is outside a workspace; unassigned chats prefix `Unspecified · `).
 ///
 /// Clicking opens the lightweight directory picker without replacing the
 /// workspace or existing chat history.
@@ -5120,9 +5144,11 @@ mod tests {
             "inline code keeps code styling"
         );
 
+        let expected_path = crate::chat_images::absolute_path(&shown);
+        let expected_label = format!("▣  [Image #1]  {} · 4×2", expected_path.display());
         let label_index = texts
             .iter()
-            .position(|text| text.contains("▣  [Image #1]  shown.png · 4×2"))
+            .position(|text| text.contains(&expected_label))
             .expect("structured image label row");
         assert!(
             texts[label_index - 1]
@@ -5144,7 +5170,7 @@ mod tests {
             .iter()
             .find_map(|region| match region {
                 ClickableRegion::ActionButton { rect, action, .. }
-                    if *action == crate::keymap::Action::OpenImageViewer(shown.clone())
+                    if *action == crate::keymap::Action::OpenImageViewer(expected_path.clone())
                         && rect.width < 60 =>
                 {
                     Some(*rect)
@@ -5155,6 +5181,79 @@ mod tests {
         assert!(
             label_rect.x > app.chat_history_rect.unwrap().x,
             "label hitbox excludes the left rail"
+        );
+    }
+
+    #[test]
+    fn test_rendered_image_places_tag_and_full_path_at_bottom() {
+        let (mut app, project, _store) = activity_test_app();
+        let nested = project.path().join("deep_nested_subdir").join("assets");
+        std::fs::create_dir_all(&nested).unwrap();
+        let shown = nested.join("long_screenshot_name_for_wrapping_check.png");
+        let expected_path = crate::chat_images::absolute_path(&shown);
+        image::RgbaImage::from_pixel(200, 80, image::Rgba([1, 2, 3, 255]))
+            .save(&shown)
+            .unwrap();
+        let mut picker = ratatui_image::picker::Picker::from_fontsize((10, 20));
+        picker.set_protocol_type(ratatui_image::picker::ProtocolType::Sixel);
+        app.inline_images.set_picker(Some(picker));
+        app.agents[0].messages_mut().push(message(
+            AiRole::User,
+            "look @deep_nested_subdir/assets/long_screenshot_name_for_wrapping_check.png",
+            None,
+        ));
+
+        let projection = build_chat_projection(&app, 60, 40, ChatPlacement::Tab);
+        let pixel_indices: Vec<usize> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| row.image.as_ref().map(|_| i))
+            .collect();
+        assert!(!pixel_indices.is_empty(), "expected inline pixel rows");
+        for (expected_row, &idx) in pixel_indices.iter().enumerate() {
+            assert_eq!(
+                projection.lines[idx].image.as_ref().unwrap().row as usize,
+                expected_row
+            );
+        }
+        let first_pixel = *pixel_indices.first().unwrap();
+        let last_pixel = *pixel_indices.last().unwrap();
+        let spacer_text = line_text(&projection.lines[first_pixel - 1].line);
+        assert!(
+            spacer_text
+                .strip_prefix(RAIL)
+                .is_some_and(|rest| rest.trim().is_empty()),
+            "spacer sits above the rendered image pixels, not a label: {spacer_text:?}"
+        );
+        let label_rows: Vec<String> = projection.lines[last_pixel + 1..]
+            .iter()
+            .take_while(|row| {
+                row.action
+                    == Some(crate::keymap::Action::OpenImageViewer(
+                        expected_path.clone(),
+                    ))
+                    && row.image.is_none()
+            })
+            .map(|row| {
+                let text = line_text(&row.line);
+                text.strip_prefix(RAIL)
+                    .unwrap_or(&text)
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert!(
+            !label_rows.is_empty(),
+            "image tag and full path must render immediately below the pixel rows"
+        );
+        let joined = label_rows.concat();
+        assert!(
+            joined.contains(&format!(
+                "▣  [Image #1]  {} · 200×80",
+                expected_path.display()
+            )),
+            "expected full absolute path and dimensions without truncation, got: {joined:?}"
         );
     }
 
@@ -7987,6 +8086,32 @@ mod tests {
     }
 
     #[test]
+    fn composer_dir_badge_includes_directory_for_unassigned_conversations() {
+        let previous = crate::i18n::effective_locale();
+        let (mut app, project, _store) = activity_test_app();
+        app.agents[0].unassigned_dir = true;
+        app.agents[0].member_dir = None;
+        let dir_name = crate::dir_picker::dir_display_name(project.path());
+
+        for locale in [
+            teshi_engine::EffectiveUiLocale::En,
+            teshi_engine::EffectiveUiLocale::ZhCn,
+        ] {
+            crate::i18n::set_effective_locale(locale);
+            let unspecified = crate::i18n::t("workspace.sidebar.unspecified");
+            let badge = composer_dir_badge_text(&mut app, 60).expect("badge should render");
+            assert_eq!(badge, format!(" {unspecified} · {dir_name} "));
+
+            // When the width is too tight for both label and directory, keep
+            // the unspecified tag without a trailing separator.
+            let tight = composer_dir_badge_text(&mut app, unspecified.width() as u16 + 2)
+                .expect("tight badge should render");
+            assert_eq!(tight, format!(" {unspecified} "));
+        }
+        crate::i18n::set_effective_locale(previous);
+    }
+
+    #[test]
     fn composer_button_width_fits_the_widest_label_and_hides_when_narrow() {
         let widest = [
             crate::i18n::t("chat.composer.send"),
@@ -8653,19 +8778,28 @@ mod tests {
         assert!(expanded_text.contains("Chat 1"), "{expanded_text}");
         assert!(expanded_text.contains("Show less"), "{expanded_text}");
 
-        // Climbing to the group header highlights it with the focused rail `▎`
-        // and dims the selected card rail so only one row looks focused.
+        // Climbing to the group header highlights it with the focused rail `▌`
+        // and lifted focused surface, and dims the selected card rail so only one row looks focused.
         app.handle_action(crate::keymap::Action::AiSidebarCollapse)
             .unwrap();
         draw_frame(&mut terminal, &mut app);
         let header_y = sidebar.y;
+        let header_buf = terminal.backend().buffer();
+        assert_eq!(header_buf[(sidebar.x, header_y)].symbol(), "▌");
+        assert_eq!(header_buf[(sidebar.x, header_y)].fg, theme::PRIMARY);
         assert_eq!(
-            terminal.backend().buffer()[(sidebar.x, header_y)].symbol(),
-            "▎"
+            header_buf[(sidebar.x, header_y)].bg,
+            theme::SIDEBAR_FOCUSED_BG
         );
         assert_eq!(
-            terminal.backend().buffer()[(sidebar.x, header_y)].bg,
-            theme::HOVER_BG
+            header_buf[(sidebar.x + 1, header_y)].fg,
+            theme::PRIMARY,
+            "focused group chevron should use the primary accent"
+        );
+        assert_eq!(
+            header_buf[(sidebar.right() - 1, header_y)].bg,
+            theme::SIDEBAR_FOCUSED_BG,
+            "focused group highlight should span the full header row"
         );
         let selected_card = app
             .clickable_regions
@@ -8684,6 +8818,74 @@ mod tests {
             theme::PRIMARY_MUTED,
             "selected card must not also show the bright rail while group header is focused"
         );
+    }
+
+    #[test]
+    fn sidebar_shelf_and_group_headers_match_card_focus_highlight() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_visible = true;
+        app.ai_sidebar_collapsed = false;
+        app.ai_sidebar_focused = true;
+        app.ai_sidebar_settled_expanded = true;
+
+        let mut working = crate::app::AgentThread::new(1, "Working chat");
+        working.status = AiStatus::Waiting;
+        working.task_started = Some(std::time::Instant::now());
+        app.agents.push(working);
+
+        let mut settled = crate::app::AgentThread::new(2, "Settled chat");
+        settled.settled = true;
+        app.agents.push(settled);
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+
+        for (cursor, action) in [
+            (
+                crate::app::AiSidebarCursor::Shelf(crate::app::AiSidebarSection::Working),
+                crate::keymap::Action::AiSidebarToggleWorking,
+            ),
+            (
+                crate::app::AiSidebarCursor::Shelf(crate::app::AiSidebarSection::Settled),
+                crate::keymap::Action::AiSidebarToggleSettled,
+            ),
+        ] {
+            app.ai_sidebar_cursor = Some(cursor);
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let rect = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    crate::app::ClickableRegion::ActionButton {
+                        rect,
+                        action: region_action,
+                        ..
+                    } if *region_action == action => Some(*rect),
+                    _ => None,
+                })
+                .expect("shelf header clickable rect");
+            let buf = terminal.backend().buffer();
+            assert_eq!(buf[(rect.x, rect.y)].symbol(), "▌");
+            assert_eq!(buf[(rect.x, rect.y)].fg, theme::PRIMARY);
+            for x in rect.x..rect.right() {
+                assert_eq!(
+                    buf[(x, rect.y)].bg,
+                    theme::SIDEBAR_FOCUSED_BG,
+                    "focused shelf header should fill column {x} with SIDEBAR_FOCUSED_BG"
+                );
+            }
+            assert_eq!(buf[(rect.x + 1, rect.y)].fg, theme::FG);
+            assert!(
+                buf[(rect.x + 1, rect.y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+            assert_eq!(buf[(rect.right() - 2, rect.y)].fg, theme::PRIMARY);
+        }
     }
 
     #[test]

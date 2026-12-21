@@ -2928,3 +2928,105 @@ async fn routed_client_does_not_misroute_unregistered_session_to_pending_new_ses
     }
     server.await.unwrap();
 }
+
+#[test]
+fn connection_pool_enforces_global_idle_cap_and_reaps_expired_idle_processes() {
+    let script = r#"
+import json, os, sys
+counter = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}), flush=True)
+    elif method == "session/new":
+        counter += 1
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":f"s-{os.getpid()}-{counter}"}}), flush=True)
+    elif method == "session/close":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+"#;
+    let make_command = |tag: &str| teshi_acp::AcpAgentCommand {
+        program: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+        args: vec!["-c".into(), script.into(), tag.into()],
+        cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        env: Default::default(),
+    };
+    let pool = teshi_acp::AcpConnectionPool::with_limits(teshi_acp::AcpPoolLimits {
+        idle_ttl: Some(Duration::from_millis(250)),
+        max_total_idle: Some(2),
+    });
+
+    pool.block_on(async {
+        let cmd1 = make_command("k1");
+        let cmd2 = make_command("k2");
+        let cmd3 = make_command("k3");
+        let key1 = teshi_acp::AcpConnectionKey::from_command("shared", &cmd1, None);
+        let key2 = teshi_acp::AcpConnectionKey::from_command("shared", &cmd2, None);
+        let key3 = teshi_acp::AcpConnectionKey::from_command("shared", &cmd3, None);
+
+        let c1 = pool
+            .acquire(key1.clone(), cmd1, test_config(), PermissionPolicy::Auto, None)
+            .await
+            .unwrap();
+        drop(c1);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let c2 = pool
+            .acquire(key2.clone(), cmd2, test_config(), PermissionPolicy::Auto, None)
+            .await
+            .unwrap();
+        drop(c2);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let c3 = pool
+            .acquire(key3.clone(), cmd3, test_config(), PermissionPolicy::Auto, None)
+            .await
+            .unwrap();
+        drop(c3);
+
+        let cap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while pool.idle_connection_count() > 2 || pool.shutdown_pending() {
+            assert!(
+                tokio::time::Instant::now() < cap_deadline,
+                "global idle cap did not evict oldest idle shared connection"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(pool.get_live(&key1).is_none(), "oldest key should be evicted first");
+        let k2 = pool.get_live(&key2).expect("newer key2 should remain");
+        let k3 = pool.get_live(&key3).expect("newest key3 should remain");
+        drop(k2);
+        drop(k3);
+
+        // Also verify exclusive warm standby + shared entries are all reaped once idle TTL elapses.
+        let cmd_excl = make_command("excl");
+        let key_excl = teshi_acp::AcpConnectionKey::from_command("exclusive", &cmd_excl, None);
+        let c_excl = pool
+            .acquire_with_mode(
+                key_excl,
+                cmd_excl,
+                test_config(),
+                PermissionPolicy::Auto,
+                None,
+                teshi_acp::AcpPoolMode::exclusive_warm(),
+            )
+            .await
+            .unwrap();
+        drop(c_excl);
+
+        let ttl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pool.active_connection_count() > 0 || pool.shutdown_pending() || pool.prewarm_pending() {
+            assert!(
+                tokio::time::Instant::now() < ttl_deadline,
+                "idle TTL reaper should terminate all idle shared and exclusive standby processes (active={}, idle={})",
+                pool.active_connection_count(),
+                pool.idle_connection_count(),
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(pool.active_connection_count(), 0);
+        assert_eq!(pool.idle_connection_count(), 0);
+    });
+}

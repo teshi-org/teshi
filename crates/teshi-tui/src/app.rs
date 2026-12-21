@@ -2879,8 +2879,9 @@ fn expand_draft_placeholders(
 
 /// Turns the newest message, the user's turn, into text plus image blocks.
 ///
-/// The `@path` mentions that named the images are removed from the text:
-/// local paths mean nothing to the agent, which gets the pixels instead.
+/// Each `@path` mention is resolved to its full absolute path in the turn text
+/// alongside the inline image blocks so the agent can also read the original
+/// local image file directly in follow-up steps.
 fn attach_prompt_images(
     messages: &mut [crate::llm::ChatMessage],
     images: Vec<crate::chat_images::PreparedImage>,
@@ -2897,14 +2898,14 @@ fn attach_prompt_images(
     let text = if let Some((context_prefix, user_body)) =
         crate::ai_context::split_attached_context_block(raw)
     {
-        let stripped = crate::chat_images::strip_image_mentions(user_body, base);
-        if stripped.is_empty() {
+        let resolved = crate::chat_images::resolve_image_mentions(user_body, base);
+        if resolved.is_empty() {
             context_prefix.to_string()
         } else {
-            format!("{context_prefix}\n\n{stripped}")
+            format!("{context_prefix}\n\n{resolved}")
         }
     } else {
-        crate::chat_images::strip_image_mentions(raw, base)
+        crate::chat_images::resolve_image_mentions(raw, base)
     };
     let mut blocks: Vec<ContentBlock> = (!text.is_empty())
         .then_some(ContentBlock::Text { text })
@@ -29614,6 +29615,36 @@ pub(crate) mod tests {
                 rendered.contains(&expected),
                 "expected composer toolbar to display `{expected}`, got:\n{rendered}"
             );
+
+            // Switching to an unassigned conversation still displays the active
+            // workspace directory alongside the Unspecified label.
+            let previous_locale = crate::i18n::effective_locale();
+            crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
+            app.agents[0].unassigned_dir = true;
+            app.agents[0].member_dir = None;
+            app.workspace_context = None;
+            let expected_unassigned = format!("未指定 · {expected}");
+            let mut zh_terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+            zh_terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let buffer = zh_terminal.backend().buffer();
+            let mut rendered = String::new();
+            for y in 0..buffer.area.height {
+                let mut x = 0;
+                while x < buffer.area.width {
+                    let sym = buffer[(x, y)].symbol();
+                    rendered.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                rendered.push('\n');
+            }
+            crate::i18n::set_effective_locale(previous_locale);
+            assert!(
+                rendered.contains(&expected_unassigned),
+                "expected unassigned composer toolbar to display `{expected_unassigned}`, got:\n{rendered}"
+            );
         });
     }
 
@@ -35001,7 +35032,10 @@ pub(crate) mod tests {
             reasoning_content: None,
         };
         let base = Path::new("/p");
-        let mut messages = vec![turn("what is @/p/a.png here?")];
+        let expected_path = crate::chat_images::display_path(&base.join("a.png"));
+        assert!(Path::new(&expected_path).is_absolute());
+        let expected_inline = format!("what is {expected_path} here?");
+        let mut messages = vec![turn("what is @a.png here?")];
         attach_prompt_images(&mut messages, vec![image()], base);
         let teshi_core::llm::MessageContent::Blocks(blocks) = &messages[0].content else {
             panic!("an image turn is sent as blocks");
@@ -35011,7 +35045,7 @@ pub(crate) mod tests {
             [
                 teshi_core::llm::ContentBlock::Text { text },
                 teshi_core::llm::ContentBlock::Image { .. },
-            ] if text == "what is here?"
+            ] if text == &expected_inline
         ));
         let mut messages = vec![turn("@/p/a.png")];
         attach_prompt_images(&mut messages, vec![image()], base);
@@ -35021,9 +35055,12 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 blocks.as_slice(),
-                [teshi_core::llm::ContentBlock::Image { .. }]
+                [
+                    teshi_core::llm::ContentBlock::Text { text },
+                    teshi_core::llm::ContentBlock::Image { .. },
+                ] if text == &expected_path
             ),
-            "an image-only turn has no empty text block"
+            "an image-only turn still passes the full absolute path to the agent"
         );
     }
 
