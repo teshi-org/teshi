@@ -1550,6 +1550,22 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             render_mindmap_agent_chat(frame, app, right_chunks[1]);
         } else {
             render_tree_panel(frame, app, body, true);
+            // Narrow single-pane mode hides the side-by-side preview panel, so render
+            // the scenario location dropdown over the tree body when opened.
+            if app.scenario_dropdown_open
+                && let Some(id) = crate::mindmap::selected_node_id(&app.tree_state)
+                && let Some(locations) = app.mindmap_index.locations_for(id)
+                && !locations.is_empty()
+            {
+                let locations = locations.to_vec();
+                let overlay = Rect::new(
+                    body.x.saturating_add(1),
+                    body.y.saturating_add(1),
+                    body.width.saturating_sub(2),
+                    body.height.saturating_sub(2),
+                );
+                render_scenario_dropdown(frame, app, overlay, &locations);
+            }
         }
         return;
     }

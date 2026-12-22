@@ -349,10 +349,17 @@ fn mindmap_location_open_and_close_footer_actions() {
         terminal.expect_text("MindMap", true, WAIT_MS).unwrap();
         terminal.click_text("▶ overlay-project", WAIT_MS).unwrap();
         terminal.expect_text("SHARED", true, WAIT_MS).unwrap();
+        let expected_alpha = if cols < 70 {
+            "ALPHA_END"
+        } else {
+            "Scenario: Alpha"
+        };
         terminal.click_text("SHARED", WAIT_MS).unwrap();
-        terminal
-            .expect_text("Scenario: Alpha", true, WAIT_MS)
-            .unwrap();
+        if cols < 70 {
+            // Single-pane narrow mode hides the side-by-side preview; expand SHARED in the tree.
+            terminal.key("Right").unwrap();
+        }
+        terminal.expect_text(expected_alpha, true, WAIT_MS).unwrap();
         terminal.key("o").unwrap();
         terminal
             .expect_text("Open Scenario", true, WAIT_MS)
@@ -363,9 +370,7 @@ fn mindmap_location_open_and_close_footer_actions() {
         terminal
             .expect_text("Open Scenario", false, WAIT_MS)
             .unwrap();
-        terminal
-            .expect_text("Scenario: Alpha", true, WAIT_MS)
-            .unwrap();
+        terminal.expect_text(expected_alpha, true, WAIT_MS).unwrap();
         capture(
             &terminal,
             &format!("{stage}-location-close-preserved-alpha"),
@@ -379,9 +384,12 @@ fn mindmap_location_open_and_close_footer_actions() {
         terminal
             .expect_text("Open Scenario", false, WAIT_MS)
             .unwrap();
-        terminal
-            .expect_text("Scenario: Beta", true, WAIT_MS)
-            .unwrap();
+        let expected_beta = if cols < 70 {
+            "BETA_END"
+        } else {
+            "Scenario: Beta"
+        };
+        terminal.expect_text(expected_beta, true, WAIT_MS).unwrap();
         capture(&terminal, &format!("{stage}-location-open-committed-beta"));
         fixture.unchanged();
         close_app(&terminal);
@@ -688,9 +696,12 @@ fn change_summary_pointer_select_jump_and_close_preserve_pending_source() {
         terminal
             .expect_text("Change Summary", false, WAIT_MS)
             .unwrap();
-        terminal
-            .expect_text("Scenario: Beta", true, WAIT_MS)
-            .unwrap();
+        let expected_beta = if cols < 70 {
+            "BETA_END"
+        } else {
+            "Scenario: Beta"
+        };
+        terminal.expect_text(expected_beta, true, WAIT_MS).unwrap();
         fixture.unchanged();
         capture(&terminal, &format!("{stage}-summary-jumped-beta"));
         terminal.key("s").unwrap();
