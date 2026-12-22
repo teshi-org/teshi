@@ -24,12 +24,16 @@ teshi agent history --session payments --json
 teshi agent send --session payments --image screenshot.png --text "Explain this error"
 teshi agent send --session payments --mode queue --text "Summarize the failures"
 teshi agent send --session payments --mode steer --text "Focus on the refund tests"
+teshi agent now --session payments
 teshi agent stop --session payments
 ```
 
 `send` returns the daemon's acknowledgment. Use `history` or `events` to
 observe the result. `queue` is the default mode. `steer` cancels the running
-turn before resubmission. Cancellation cannot undo completed file or tool
+turn (preserving partial output in history and keeping the ACP session alive)
+before submitting the new prompt immediately, or queues safely if the agent is
+still connecting. `now` cancels any active turn and immediately dispatches the
+front queued prompt. Cancellation cannot undo completed file or tool
 changes. Repeating `--image` attaches up to four images using the TUI's image
 size and format checks. Queues hold plain text. Send images to an idle
 session or explicitly choose `--mode steer` to interrupt a running turn.

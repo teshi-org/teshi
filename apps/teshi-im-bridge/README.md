@@ -8,15 +8,21 @@ Teshi.
 
 ## Run
 
-1. Build with `cargo build --locked -p teshi-im-bridge`. Create a private
-   directory for the configuration, scoped credentials, and bridge state.
+1. Use the `teshi-im-bridge` executable shipped next to `teshi` in Teshi
+   installers/archives (or build from source with
+   `cargo build --locked -p teshi-im-bridge`). Create a private directory for
+   the configuration, scoped credentials, and bridge state.
 2. Use the matching Teshi build to run
    `teshi agent channel --output /private/remote.json`.
    Reissue the channel after restarting the daemon. The CLI requires an unused
    destination. Generate a new file, then replace the expired credential in
    the private directory. Keep the default limits unless you explicitly intend
    to enable `--allow-approvals` for file changes, `--allow-commands` for
-   command approvals or `--include-summaries` for assistant summaries.
+   command approvals, `--include-summaries` for assistant summaries,
+   `--allow-history` for read-only sanitized history, `--allow-open-project`
+   to let remote commands open registered project sessions, `--allow-images`
+   for image attachments or `--allow-session-manage` for settling, renaming
+   and closing idle sessions.
 3. Configure two trusted local commands using the format below. For a client
    with a different wire format, place a local translator in front of its
    pull and send commands. Use absolute paths for executables, scripts, and
@@ -94,12 +100,23 @@ on `delivery_id` if the adapter supports it. Stdout is ignored.
 | Message | Action |
 | --- | --- |
 | Ordinary text | Queue a task for the coordinator or selected session |
-| `/status` | List session activity and current mobile approval numbers |
+| `/status` | List active session status (all 7 states), elapsed time, tool activity, errors, projects, and approval numbers |
 | `/use pay` | Pin a unique alias to its current session |
 | `/use auto` | Clear the pin |
+| `/history`, `/history pay`, `/history 5` | Show recent sanitized conversation history (requires `--allow-history`) |
+| `/queue`, `/queue pay` | Show queued prompts for the selected or named session |
+| `/pop`, `/pop pay` | Remove the newest queued prompt |
+| `/clear`, `/clear pay` | Clear all queued prompts |
 | `/ok 12`, `/no 12` | Answer a pending approval subject to channel policy |
+| `/ok 12 allow_always`, `/no 12 reject_once` | Answer a permission approval with an explicit option ID from `/status` that matches the decision |
 | `/stop`, `/stop pay` | Stop the selected task or name the target explicitly |
-| `/steer new instruction` | Request immediate correction |
+| `/now`, `/now pay` | Cancel any active turn and immediately send the front queued prompt |
+| `/steer new instruction` | Interrupt the active turn and send an immediate follow-up in the same session |
+| `/settle`, `/settle pay` | Archive a session (requires `--allow-session-manage`) |
+| `/unsettle pay` | Restore an archived session (requires `--allow-session-manage`) |
+| `/rename New title`, `/rename @pay New title` | Rename a session (requires `--allow-session-manage`) |
+| `/close`, `/close pay` | Close an idle session without interrupting active work (requires `--allow-session-manage`) |
+| `/help` | Show available mobile commands |
 
 Approval numbers are local to this bridge. A daemon restart clears active
 numbers and the selected session, preserving the counter to prevent old

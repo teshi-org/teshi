@@ -397,6 +397,46 @@ fn test_acp_session_persists_across_client_detach_and_permission_takeover() {
         Some(request_id)
     );
 
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{}/api/v1/agent", server.manifest.port);
+    let channel: serde_json::Value = http
+        .post(&url)
+        .bearer_auth(&server.manifest.token)
+        .json(&serde_json::json!({"op": "channel", "allow_commands": true}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let remote_token = channel["token"].as_str().unwrap();
+    let status: serde_json::Value = http
+        .post(&url)
+        .bearer_auth(remote_token)
+        .json(&serde_json::json!({"op": "status"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let response = http
+        .post(&url)
+        .bearer_auth(remote_token)
+        .json(&serde_json::json!({
+            "op": "approve",
+            "id": status["approvals"][0]["id"].as_u64().unwrap(),
+            "allow": false,
+            "option_id": allow_id,
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
     // Client B answers the permission and watches the turn complete.
     client_b.send_command(DaemonCommand::RespondPermission {
         session_id: "acp-takeover".into(),
@@ -1800,4 +1840,743 @@ fn test_send_prompt_interrupt_while_connecting_queues_safely() {
         std::env::remove_var("TESHI_ACP_PROGRAM");
         std::env::remove_var("TESHI_ACP_ARGS_JSON");
     }
+}
+
+#[test]
+fn test_send_prompt_interrupt_while_connecting_prioritizes_ahead_of_queue() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_PROGRAM", python);
+        std::env::set_var(
+            "TESHI_ACP_ARGS_JSON",
+            serde_json::to_string(&vec![
+                script.to_string_lossy().to_string(),
+                "commands_and_plan".into(),
+            ])
+            .unwrap(),
+        );
+    }
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+    create_acp_session(&client, "interrupt-connect-prio", project.path());
+
+    // Queue a normal prompt while connecting.
+    let q_req = client.send_command(DaemonCommand::SendPrompt {
+        session_id: "interrupt-connect-prio".into(),
+        display_text: "queued while connecting".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: false,
+    });
+    let q_ack = wait_for_ack(&client, q_req);
+    assert_eq!(q_ack["queued"], serde_json::json!(true));
+
+    // Send an immediate prompt while still connecting: must jump ahead of the queued item.
+    let imm_req = client.send_command(DaemonCommand::SendPrompt {
+        session_id: "interrupt-connect-prio".into(),
+        display_text: "immediate while connecting".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: true,
+    });
+    let imm_ack = wait_for_ack(&client, imm_req);
+    assert_eq!(imm_ack["queued"], serde_json::json!(true));
+
+    let mut completions = 0usize;
+    let mut user_order = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while completions < 2 && Instant::now() < deadline {
+        if let Some(ClientNotification::Event(seq_evt)) =
+            client.recv_timeout(Duration::from_millis(100))
+        {
+            match seq_evt.event {
+                DaemonEvent::MessageAppended {
+                    session_id,
+                    message,
+                    ..
+                } if session_id == "interrupt-connect-prio" && message.role == AiRole::User => {
+                    user_order.push(message.content);
+                }
+                DaemonEvent::TurnCompleted { session_id, .. }
+                    if session_id == "interrupt-connect-prio" =>
+                {
+                    completions += 1;
+                }
+                DaemonEvent::TurnFailed { session_id, error }
+                    if session_id == "interrupt-connect-prio" =>
+                {
+                    panic!("turn failed: {error}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(completions, 2);
+    assert_eq!(
+        user_order,
+        vec![
+            "immediate while connecting".to_string(),
+            "queued while connecting".to_string(),
+        ],
+        "interrupt: true while Connecting must jump ahead of already-queued prompts"
+    );
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_PROGRAM");
+        std::env::remove_var("TESHI_ACP_ARGS_JSON");
+    }
+}
+
+#[test]
+fn test_send_immediately_0ms_after_first_prompt_without_connect_acp_succeeds() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_PROGRAM", python);
+        std::env::set_var(
+            "TESHI_ACP_ARGS_JSON",
+            serde_json::to_string(&vec![
+                script.to_string_lossy().to_string(),
+                "cancel_never_receives_first_prompt".into(),
+            ])
+            .unwrap(),
+        );
+    }
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some("imm-0ms-1".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "imm-0ms-1"),
+    );
+
+    // Send turn 1 without prior ConnectAcp, then immediately interrupt 0ms later.
+    let first_req = client.send_command(DaemonCommand::SendPrompt {
+        session_id: "imm-0ms-1".into(),
+        display_text: "first prompt cancelled before dispatch".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: false,
+    });
+    let _ = wait_for_ack(&client, first_req);
+
+    let second_req = client.send_command(DaemonCommand::SendPrompt {
+        session_id: "imm-0ms-1".into(),
+        display_text: "second prompt immediate".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: true,
+    });
+    let second_ack = wait_for_ack(&client, second_req);
+    assert_eq!(second_ack["interrupted"], serde_json::json!(true));
+
+    let mut streamed = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Some(ClientNotification::Event(seq_evt)) =
+            client.recv_timeout(Duration::from_millis(100))
+        {
+            match seq_evt.event {
+                DaemonEvent::StreamDelta {
+                    session_id,
+                    is_reasoning: false,
+                    delta,
+                } if session_id == "imm-0ms-1" => streamed.push_str(&delta),
+                DaemonEvent::TurnCompleted { session_id, .. } if session_id == "imm-0ms-1" => {
+                    break;
+                }
+                DaemonEvent::TurnFailed { session_id, error } if session_id == "imm-0ms-1" => {
+                    panic!("0ms immediate send failed: {error}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        streamed.contains("first:second prompt immediate"),
+        "0ms immediate send must execute second prompt cleanly: {streamed:?}"
+    );
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_PROGRAM");
+        std::env::remove_var("TESHI_ACP_ARGS_JSON");
+    }
+}
+
+#[test]
+fn test_remote_channel_steer_and_send_queued_now_over_acp() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_PERMISSION_POLICY", "manual");
+        std::env::set_var("TESHI_ACP_PROGRAM", python);
+        std::env::set_var(
+            "TESHI_ACP_ARGS_JSON",
+            serde_json::to_string(&vec![
+                script.to_string_lossy().to_string(),
+                "cancel_slow_ack".into(),
+            ])
+            .unwrap(),
+        );
+    }
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some("remote-im-1".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "remote-im-1"),
+    );
+
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let api_url = format!("http://127.0.0.1:{}/api/v1/agent", server.manifest.port);
+    let channel: serde_json::Value = http
+        .post(&api_url)
+        .bearer_auth(&server.manifest.token)
+        .json(&serde_json::json!({"op": "channel"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let remote_token = channel["token"].as_str().unwrap().to_owned();
+    let remote_call = |body: serde_json::Value| -> serde_json::Value {
+        let resp = http
+            .post(&api_url)
+            .bearer_auth(&remote_token)
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().unwrap();
+        assert!(status.is_success(), "{status} {json}");
+        json
+    };
+
+    // Start an active turn via remote channel and wait for partial output.
+    let first = remote_call(serde_json::json!({
+        "op": "send",
+        "session": "remote-im-1",
+        "mode": "queue",
+        "text": "initial remote turn",
+        "request_id": "req-1"
+    }));
+    assert_eq!(first["queued"], serde_json::json!(false));
+    let _ = wait_for_event(&client, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta {
+                session_id,
+                is_reasoning: false,
+                delta,
+            } if session_id == "remote-im-1" && delta.contains("working")
+        )
+    });
+
+    // Queue one follow-up, then interrupt immediately with /steer (mode: "steer").
+    let queued = remote_call(serde_json::json!({
+        "op": "send",
+        "session": "remote-im-1",
+        "mode": "queue",
+        "text": "parked remote follow-up",
+        "request_id": "req-2"
+    }));
+    assert_eq!(queued["queued"], serde_json::json!(true));
+
+    let steer = remote_call(serde_json::json!({
+        "op": "send",
+        "session": "remote-im-1",
+        "mode": "steer",
+        "text": "steer cleanly",
+        "request_id": "req-3"
+    }));
+    assert_eq!(steer["queued"], serde_json::json!(false));
+    assert_eq!(steer["interrupted"], serde_json::json!(true));
+
+    // Verify partial output is preserved, steer prompt is clean (no wrapper), and
+    // both steer and the parked follow-up complete.
+    let mut saw_partial_preserved = false;
+    let mut saw_clean_steer_user = false;
+    let mut saw_steer_reply = false;
+    let mut saw_parked_reply = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(saw_partial_preserved && saw_clean_steer_user && saw_steer_reply && saw_parked_reply)
+        && Instant::now() < deadline
+    {
+        if let Some(ClientNotification::Event(seq_evt)) =
+            client.recv_timeout(Duration::from_millis(100))
+        {
+            match seq_evt.event {
+                DaemonEvent::MessageAppended {
+                    session_id,
+                    message,
+                    ..
+                } if session_id == "remote-im-1" => {
+                    if message.content.contains("working") {
+                        saw_partial_preserved = true;
+                    }
+                    if message.content == "steer cleanly" {
+                        saw_clean_steer_user = true;
+                    }
+                }
+                DaemonEvent::StreamDelta {
+                    session_id,
+                    is_reasoning: false,
+                    delta,
+                } if session_id == "remote-im-1" => {
+                    if delta.contains("steer cleanly") {
+                        saw_steer_reply = true;
+                    }
+                    if delta.contains("parked remote follow-up") {
+                        saw_parked_reply = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_partial_preserved, "partial output must be preserved");
+    assert!(
+        saw_clean_steer_user,
+        "remote steer must store clean user text without synthetic wrapper"
+    );
+    assert!(saw_steer_reply, "remote steer must execute immediately");
+    assert!(
+        saw_parked_reply,
+        "queued follow-up must still run after steer completes"
+    );
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "remote-im-1"),
+    );
+
+    // Now test remote /now (send_queued_now) on a fresh cancellable session:
+    // start an active turn, queue a prompt, and fast-track it.
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some("remote-im-2".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "remote-im-2"),
+    );
+    let _ = remote_call(serde_json::json!({
+        "op": "send",
+        "session": "remote-im-2",
+        "mode": "queue",
+        "text": "second remote turn",
+        "request_id": "req-4"
+    }));
+    let _ = wait_for_event(&client, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta {
+                session_id,
+                is_reasoning: false,
+                delta,
+            } if session_id == "remote-im-2" && delta.contains("working")
+        )
+    });
+    let q2 = remote_call(serde_json::json!({
+        "op": "send",
+        "session": "remote-im-2",
+        "mode": "queue",
+        "text": "fast-track via im now",
+        "request_id": "req-5"
+    }));
+    assert_eq!(q2["queued"], serde_json::json!(true));
+
+    let now = remote_call(serde_json::json!({
+        "op": "send_queued_now",
+        "session": "remote-im-2",
+        "request_id": "req-6"
+    }));
+    assert_eq!(now["sent"], serde_json::json!(true));
+    assert_eq!(now["interrupted"], serde_json::json!(true));
+
+    let _ = wait_for_event(&client, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta {
+                session_id,
+                is_reasoning: false,
+                delta,
+            } if session_id == "remote-im-2" && delta.contains("fast-track via im now")
+        )
+    });
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_PROGRAM");
+        std::env::remove_var("TESHI_ACP_ARGS_JSON");
+        std::env::remove_var("TESHI_ACP_PERMISSION_POLICY");
+    }
+}
+
+#[test]
+fn test_remote_channel_steer_while_connecting_queues_safely() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let _acp_env = AcpEnvGuard::new(
+        temp_sessions.path(),
+        python,
+        serde_json::to_string(&vec![script.to_string_lossy().to_string(), "basic".into()]).unwrap(),
+    );
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+
+    // Acquire the remote channel token before ConnectAcp so a fast handshake
+    // cannot transition the session to Idle while setting up the HTTP client.
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let api_url = format!("http://127.0.0.1:{}/api/v1/agent", server.manifest.port);
+    let channel: serde_json::Value = http
+        .post(&api_url)
+        .bearer_auth(&server.manifest.token)
+        .json(&serde_json::json!({"op": "channel"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let remote_token = channel["token"].as_str().unwrap().to_owned();
+
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some("remote-connect-1".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "remote-connect-1"),
+    );
+    let connect_req = client.send_command(DaemonCommand::ConnectAcp {
+        session_id: "remote-connect-1".into(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Manual,
+        inject_prompt_sections: false,
+        host_tools: Vec::new(),
+    });
+    let _ = wait_for_ack(&client, connect_req);
+
+    let resp = http
+        .post(&api_url)
+        .bearer_auth(&remote_token)
+        .json(&serde_json::json!({
+            "op": "send",
+            "session": "remote-connect-1",
+            "mode": "steer",
+            "text": "steer while connecting",
+            "request_id": "req-connect"
+        }))
+        .send()
+        .unwrap();
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().unwrap();
+    assert!(
+        status.is_success(),
+        "remote steer while connecting must queue safely: {status} {body}"
+    );
+    assert_eq!(body["queued"], serde_json::json!(true));
+    assert_eq!(body["interrupted"], serde_json::json!(false));
+
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "remote-connect-1"),
+    );
+}
+
+struct AcpEnvGuard;
+
+impl AcpEnvGuard {
+    fn new(sessions_dir: &std::path::Path, python: &str, args_json: String) -> Self {
+        // SAFETY: callers hold ENV_LOCK across the lifetime of this guard.
+        unsafe {
+            std::env::set_var("TESHI_SESSION_DIR", sessions_dir);
+            std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+            std::env::set_var("TESHI_ACP_PERMISSION_POLICY", "manual");
+            std::env::set_var("TESHI_ACP_PROGRAM", python);
+            std::env::set_var("TESHI_ACP_ARGS_JSON", args_json);
+        }
+        Self
+    }
+}
+
+impl Drop for AcpEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold ENV_LOCK across the lifetime of this guard.
+        unsafe {
+            std::env::remove_var("TESHI_ACP_PROGRAM");
+            std::env::remove_var("TESHI_ACP_ARGS_JSON");
+            std::env::remove_var("TESHI_ACP_PERMISSION_POLICY");
+        }
+    }
+}
+
+#[test]
+fn test_remote_queue_pop_clear_and_policy_redaction() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let _acp_env = AcpEnvGuard::new(
+        temp_sessions.path(),
+        python,
+        serde_json::to_string(&vec![
+            script.to_string_lossy().to_string(),
+            "cancel_slow_ack".into(),
+        ])
+        .unwrap(),
+    );
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some("remote-queue-1".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "remote-queue-1"),
+    );
+
+    let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let api_url = format!("http://127.0.0.1:{}/api/v1/agent", server.manifest.port);
+
+    // Issue a minimal channel (no summaries, no history) first to verify queue redaction.
+    let minimal_channel: serde_json::Value = http
+        .post(&api_url)
+        .bearer_auth(&server.manifest.token)
+        .json(&serde_json::json!({"op": "channel"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let remote_token = minimal_channel["token"].as_str().unwrap().to_owned();
+    let remote_call = |token: &str, body: serde_json::Value| -> serde_json::Value {
+        let resp = http
+            .post(&api_url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .unwrap();
+        let status = resp.status();
+        let json: serde_json::Value = resp.json().unwrap();
+        assert!(status.is_success(), "{status} {json}");
+        json
+    };
+
+    // Start an active turn, then queue two prompts (one safe, one with a secret straddling 120 chars).
+    let _ = remote_call(
+        &remote_token,
+        serde_json::json!({
+            "op": "send",
+            "session": "remote-queue-1",
+            "mode": "queue",
+            "text": "active task",
+            "request_id": "q-1"
+        }),
+    );
+    let _ = wait_for_event(&client, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta { session_id, .. } if session_id == "remote-queue-1"
+        )
+    });
+    let _ = remote_call(
+        &remote_token,
+        serde_json::json!({
+            "op": "send",
+            "session": "remote-queue-1",
+            "mode": "queue",
+            "text": "safe queued task",
+            "request_id": "q-2"
+        }),
+    );
+    let secret_tail = format!("{} bearer sk-live-secret-9999", "a ".repeat(70));
+    let _ = remote_call(
+        &remote_token,
+        serde_json::json!({
+            "op": "send",
+            "session": "remote-queue-1",
+            "mode": "queue",
+            "text": secret_tail,
+            "request_id": "q-3"
+        }),
+    );
+
+    // Without summaries/history enabled, remote queue must redact item previews.
+    let minimal_q = remote_call(
+        &remote_token,
+        serde_json::json!({"op": "queue", "session": "remote-queue-1"}),
+    );
+    assert_eq!(minimal_q["queues"][0]["count"], serde_json::json!(2));
+    assert_eq!(
+        minimal_q["queues"][0]["items"],
+        serde_json::json!(["已排队指令", "已排队指令"])
+    );
+
+    // With summaries enabled, safe text appears while secret straddling 120 chars stays redacted.
+    let summary_channel: serde_json::Value = http
+        .post(&api_url)
+        .bearer_auth(&server.manifest.token)
+        .json(&serde_json::json!({"op": "channel", "include_summaries": true}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    let summary_token = summary_channel["token"].as_str().unwrap().to_owned();
+    let summary_q = remote_call(
+        &summary_token,
+        serde_json::json!({"op": "queue", "session": "remote-queue-1"}),
+    );
+    assert_eq!(
+        summary_q["queues"][0]["items"],
+        serde_json::json!(["safe queued task", "已排队指令"])
+    );
+
+    // pop_queue must report popped: true and decrement remaining count.
+    let popped = remote_call(
+        &summary_token,
+        serde_json::json!({"op": "pop_queue", "session": "remote-queue-1", "request_id": "q-pop"}),
+    );
+    assert_eq!(popped["popped"], serde_json::json!(true));
+    assert_eq!(popped["remaining"], serde_json::json!(1));
+
+    // clear_queue empties the remaining item.
+    let cleared = remote_call(
+        &summary_token,
+        serde_json::json!({"op": "clear_queue", "session": "remote-queue-1", "request_id": "q-clear"}),
+    );
+    assert_eq!(cleared["cleared"], serde_json::json!(1));
+
+    // Popping an empty queue reports popped: false.
+    let popped_empty = remote_call(
+        &summary_token,
+        serde_json::json!({"op": "pop_queue", "session": "remote-queue-1", "request_id": "q-pop2"}),
+    );
+    assert_eq!(popped_empty["popped"], serde_json::json!(false));
+
+    let _ = remote_call(
+        &summary_token,
+        serde_json::json!({"op": "stop", "session": "remote-queue-1", "request_id": "q-stop"}),
+    );
 }

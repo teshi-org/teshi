@@ -53,11 +53,20 @@ class Daemon(BaseHTTPRequestHandler):
         calls.append(req)
         body = {"epoch": epoch, "seq": len(events)}
         if req["op"] == "status":
-            body["sessions"] = [{"id": "s1", "alias": "pay", "status": "running", "queued_count": 0}]
+            body["projects"] = ["pay"]
+            body["sessions"] = [
+                {"id": "s_old", "alias": "pay", "status": "idle", "queued_count": 0, "settled": True},
+                {"id": "s1", "alias": "pay", "status": "running", "queued_count": 0, "settled": False, "approval_mode": "Manual"},
+            ]
             body["approvals"] = approvals
         elif req["op"] == "events":
             body["gap"] = req["epoch"] != epoch
             body["events"] = events if body["gap"] else events[req["since"]:]
+        elif req["op"] == "queue":
+            body["queues"] = [{"session_id": "s1", "alias": "pay", "count": 1, "items": ["queued task"]}]
+        elif req["op"] == "history":
+            body["messages"] = [{"role": "assistant", "content": "Recent result"}]
+            body["partial_response"] = ""
         else:
             assert req["epoch"] == epoch and len(req["request_id"]) == 64
             body["text"] = "Accepted."
@@ -74,7 +83,7 @@ def entry(key, text, sender="self", thread="direct", direction="inbound"):
 
 
 def actions():
-    return [c for c in calls if c["op"] not in ("status", "events")]
+    return [c for c in calls if c["op"] not in ("status", "events", "queue", "history")]
 
 
 with tempfile.TemporaryDirectory() as folder, HTTPServer(("127.0.0.1", 0), Daemon) as server:
@@ -101,21 +110,35 @@ with tempfile.TemporaryDirectory() as folder, HTTPServer(("127.0.0.1", 0), Daemo
 
     poll()
     assert read(root / "state")["cursor"] == "head"
-    events.append(dict(seq=1, kind="approval_requested", id=1, text="review"))
+    events.append(dict(seq=1, kind="approval_requested", id=1, text="[pay] #1 File edit · src/lib.rs"))
     approvals.append(dict(id=1, session_id="s1", description="Review change"))
     task = 'Show $PATH && "check"; -- %(a)s\nnext line'
     poll(entry("bad", "/ok 1", sender="unknown"), entry("group", task, thread="group"),
-         entry("echo", task, direction="outbound"), entry("1", "/status"), entry("2", "/use pay"),
+         entry("echo", task, direction="outbound"), entry("1", "/status"), entry("2", "/use PAY"),
          entry("3", task), entry("3", "duplicate"), entry("4", "/ok 1"))
     assert len(actions()) == 2 and actions()[0]["text"] == task
-    assert actions()[0]["session"] in ("s1", "pay")
+    assert actions()[0]["session"] == "s1"
     assert actions()[1]["op"] == "approve" and actions()[1]["allow"] is True
-    assert "#1" in out()[0]["text"] and len(out()) == 5
-    poll(entry("3", task), entry("5", "/steer test"), entry("6", "/stop pay"),
-         entry("7", "/use auto"), entry("8", "next"))
-    assert len(actions()) == 5 and actions()[2]["mode"] == "steer"
-    assert actions()[3]["op"] == "stop" and actions()[3]["session"] == "pay"
-    assert "session" not in actions()[4]
+    assert out()[0]["text"].startswith("Approval #1: [pay] File edit · src/lib.rs")
+    assert "#1 File edit" not in out()[0]["text"]
+    assert "[Manual]" not in out()[1]["text"]
+    assert len(out()) == 5
+    poll(entry("3", task), entry("5", "/steer test"), entry("5b", "/now"),
+         entry("5c", "/help"), entry("5d", "/queue"), entry("5e", "/history 5"),
+         entry("5f", "/pop"), entry("5g", "/clear"),
+         entry("6", "/stop pay"), entry("7", "/use auto"), entry("7b", "/now pay"),
+         entry("8", "next"))
+    assert len(actions()) == 9 and actions()[2]["mode"] == "steer"
+    assert actions()[3]["op"] == "send_queued_now" and actions()[3]["session"] == "s1"
+    assert actions()[4]["op"] == "pop_queue" and actions()[4]["session"] == "s1"
+    assert actions()[5]["op"] == "clear_queue" and actions()[5]["session"] == "s1"
+    assert actions()[6]["op"] == "stop" and actions()[6]["session"] == "pay"
+    assert actions()[7]["op"] == "send_queued_now" and actions()[7]["session"] == "pay"
+    assert "session" not in actions()[8]
+    sent_texts = [item["text"] for item in out()]
+    assert any("Commands:" in text for text in sent_texts)
+    assert any("pay (1 queued):" in text and "1. queued task" in text for text in sent_texts)
+    assert any("[assistant] Recent result" in text for text in sent_texts)
 
     # The adapter might fail after sending. The retry carries the same delivery ID.
     events.append(dict(seq=2, kind="turn_completed", text="Done"))
@@ -131,13 +154,18 @@ with tempfile.TemporaryDirectory() as folder, HTTPServer(("127.0.0.1", 0), Daemo
     poll(entry("9", "one attempt"), fail=True)
     (root / "fail").unlink()
     poll(entry("9", "one attempt"))
-    assert out()[-1] == out()[-2] and len(actions()) == 6
+    assert out()[-1] == out()[-2] and len(actions()) == 10
 
-    # Reused daemon decision number receives a new mobile ID.
+    # Reused daemon decision number receives a new mobile ID without leaking stale `#1`.
     epoch = "B"
     events.pop()
     poll(entry("10", "/ok 1"), entry("11", "/no 2"))
-    assert len(actions()) == 7 and actions()[-1]["allow"] is False
+    assert len(actions()) == 11 and actions()[-1]["allow"] is False
     assert actions()[-1]["epoch"] == "B" and actions()[-1]["id"] == 1
+    assert any(
+        item["text"].startswith("Approval #2: [pay] File edit · src/lib.rs")
+        and "#1" not in item["text"]
+        for item in out()
+    )
     assert "scoped" not in (root / "state").read_text(encoding="utf-8")
     server.shutdown()

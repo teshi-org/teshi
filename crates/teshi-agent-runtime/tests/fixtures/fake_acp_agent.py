@@ -81,9 +81,22 @@ def run_cancel_mode():
             if prompts > 1:
                 assert "[Restored conversation history]" not in prompt, (
                     "cancel reconnected instead of reusing the session")
-                reply = f"echo:{prompt}" if mode == "cancel_slow_ack" else "second-turn-ok"
+                reply = (
+                    f"echo:{prompt}"
+                    if mode in (
+                        "cancel_slow_ack",
+                        "cancel_drops_first_early_signal",
+                        "cancel_emits_error_notification",
+                    )
+                    else "second-turn-ok"
+                )
                 send_update(session_id, {"sessionUpdate": "agent_message_chunk",
                                          "content": {"type": "text", "text": reply}})
+                send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+                continue
+            if mode == "cancel_never_receives_first_prompt":
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                         "content": {"type": "text", "text": f"first:{prompt}"}})
                 send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
                 continue
             send_update(session_id, {"sessionUpdate": "agent_message_chunk",
@@ -93,6 +106,7 @@ def run_cancel_mode():
                     "sessionId": session_id,
                     "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}]}})
             cancelled = False
+            cancel_count = 0
             permission_answered = False
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
@@ -107,7 +121,9 @@ def run_cancel_mode():
                     permission_answered = True
                 elif nxt.get("method") == "session/cancel":
                     assert nxt["params"]["sessionId"] == session_id
-                    cancelled = True
+                    cancel_count += 1
+                    if mode != "cancel_drops_first_early_signal" or cancel_count >= 2:
+                        cancelled = True
                 if cancelled and (mode != "cancel_then_permission" or permission_answered):
                     break
             assert cancelled, "agent never received session/cancel"
@@ -115,10 +131,22 @@ def run_cancel_mode():
                 "pending permission was not answered as cancelled")
             if mode == "cancel_slow_ack":
                 time.sleep(0.25)
+            elif mode == "cancel_emits_error_notification":
+                send({"jsonrpc": "2.0", "id": None, "error": {
+                    "code": -32000, "message": "[Session Error] Request was aborted."}})
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                         "content": {"type": "text", "text": "late aborted fragment"}})
             send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "cancelled"}})
 
 
-if mode in ("cancel_keeps_session", "cancel_then_permission", "cancel_slow_ack"):
+if mode in (
+    "cancel_keeps_session",
+    "cancel_then_permission",
+    "cancel_slow_ack",
+    "cancel_drops_first_early_signal",
+    "cancel_emits_error_notification",
+    "cancel_never_receives_first_prompt",
+):
     run_cancel_mode()
     sys.exit(0)
 
