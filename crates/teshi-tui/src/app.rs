@@ -1203,7 +1203,6 @@ impl AgentThread {
     /// Whether this conversation is currently executing or waiting on a permission prompt.
     pub(crate) fn is_working(&self) -> bool {
         matches!(self.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
-            && !(self.mirrored_connecting && self.chat.queue.is_empty())
     }
 
     /// Check whether the latest transcript turn is the one still running.
@@ -3156,18 +3155,27 @@ pub enum ClickableRegion {
         index: usize,
     },
     /// The actual rendered chat input rectangle.
-    ChatInput {
-        rect: ratatui::layout::Rect,
-    },
+    ChatInput { rect: ratatui::layout::Rect },
     /// The rendered conversation title inside the AI chat panel header (double-click to rename).
-    ChatPanelTitle {
+    ChatPanelTitle { rect: ratatui::layout::Rect },
+    /// Background and frame of a visible chat panel.
+    ChatPane { rect: ratatui::layout::Rect },
+    /// Background and frame of the AI conversation list.
+    AiSidebarPane { rect: ratatui::layout::Rect },
+    /// Background and frame of an Explore list pane.
+    ExplorePane {
         rect: ratatui::layout::Rect,
+        column: ColumnFocus,
     },
     Tab {
         tab: MainTab,
         rect: ratatui::layout::Rect,
     },
-    Tree,
+    /// The MindMap tree, including its frame.
+    Tree {
+        rect: ratatui::layout::Rect,
+        rows: ratatui::layout::Rect,
+    },
     /// Approval mode badge in the chat panel title bar (click to open picker).
     ApprovalBadge {
         row_y: u16,
@@ -3206,9 +3214,7 @@ pub enum ClickableRegion {
         col_right: u16,
     },
     /// The Run Details panel; a click focuses the pane without changing rows.
-    ExploreDetailPane {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreDetailPane { rect: ratatui::layout::Rect },
     /// One inner content tab in Run Details.
     ExploreDetailTab {
         tab: RunDetailTab,
@@ -3230,33 +3236,19 @@ pub enum ClickableRegion {
         rect: ratatui::layout::Rect,
     },
     /// The `X` in the Features title; clears every selected tag.
-    ExploreTagClear {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreTagClear { rect: ratatui::layout::Rect },
     /// Clickable search prompt in the Explore Features title bar.
-    ExploreSearchTrigger {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreSearchTrigger { rect: ratatui::layout::Rect },
     /// Clickable `✓` in the Explore Features title bar to confirm/commit search.
-    ExploreSearchConfirm {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreSearchConfirm { rect: ratatui::layout::Rect },
     /// Clickable `✗` in the Explore Features title bar to clear the search query.
-    ExploreSearchClear {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreSearchClear { rect: ratatui::layout::Rect },
     /// Clickable search prompt in the Requirements tree title bar.
-    ReqSearchTrigger {
-        rect: ratatui::layout::Rect,
-    },
+    ReqSearchTrigger { rect: ratatui::layout::Rect },
     /// Clickable `✓` in the Requirements tree title bar to confirm/commit search.
-    ReqSearchConfirm {
-        rect: ratatui::layout::Rect,
-    },
+    ReqSearchConfirm { rect: ratatui::layout::Rect },
     /// Clickable `✗` in the Requirements tree title bar to clear the search query.
-    ReqSearchClear {
-        rect: ratatui::layout::Rect,
-    },
+    ReqSearchClear { rect: ratatui::layout::Rect },
     /// A `^`/`v` scroll affordance inside the tag strip.
     ExploreTagScroll {
         down: bool,
@@ -3271,9 +3263,8 @@ pub enum ClickableRegion {
     /// Editor panel area — reserved for click-to-focus.
     #[allow(dead_code)]
     EditorPanel,
-    /// Preview panel area — reserved for click-to-focus.
-    #[allow(dead_code)]
-    PreviewPanel,
+    /// The MindMap scenario preview, including its frame.
+    PreviewPanel { rect: ratatui::layout::Rect },
     /// A rendered Test Points pane. The pane index is 0=canvas, 1=inspector,
     /// 2=FE requirement sidebar; narrow layouts omit the sidebar pane.
     TestPointsPane {
@@ -3291,30 +3282,20 @@ pub enum ClickableRegion {
         rect: ratatui::layout::Rect,
     },
     /// The picker action that opens a typed project path.
-    ProjectOpenPath {
-        rect: ratatui::layout::Rect,
-    },
+    ProjectOpenPath { rect: ratatui::layout::Rect },
     /// A row in the lightweight directory picker overlay.
     DirPickerRow {
         index: usize,
         rect: ratatui::layout::Rect,
     },
     /// Quit confirmation "Yes" button, including its half-block edges.
-    QuitConfirmYes {
-        rect: ratatui::layout::Rect,
-    },
+    QuitConfirmYes { rect: ratatui::layout::Rect },
     /// Quit confirmation "No" button, including its half-block edges.
-    QuitConfirmNo {
-        rect: ratatui::layout::Rect,
-    },
+    QuitConfirmNo { rect: ratatui::layout::Rect },
     /// Interrupt confirmation "Interrupt" button, including its half-block edges.
-    AiInterruptConfirm {
-        rect: ratatui::layout::Rect,
-    },
+    AiInterruptConfirm { rect: ratatui::layout::Rect },
     /// Interrupt confirmation "Continue" button, including its half-block edges.
-    AiInterruptContinue {
-        rect: ratatui::layout::Rect,
-    },
+    AiInterruptContinue { rect: ratatui::layout::Rect },
 }
 
 impl App {
@@ -7474,6 +7455,32 @@ impl App {
             self.agent_mut().set_unseen_completion(false);
             self.attention_jump_watch = None;
         }
+    }
+
+    fn blur_ai_input(&mut self) {
+        self.ai_input_focused = false;
+        self.ai_composer_button_focused = false;
+        self.slash_suggestion_active = false;
+        self.slash_suggestion_selection = 0;
+        self.reset_mention_popup();
+    }
+
+    fn focus_chat_transcript(&mut self) {
+        self.blur_ai_input();
+        self.ai_sidebar_focused = false;
+        self.ai_sidebar_searching = false;
+        self.ai_sidebar_cursor = None;
+        if self.active_tab == MainTab::MindMap {
+            self.mindmap_focus = MindMapFocus::AiPanel;
+        }
+    }
+
+    fn focus_ai_sidebar(&mut self) {
+        self.blur_ai_input();
+        if !self.ai_sidebar_focused {
+            self.ai_sidebar_cursor = self.default_ai_sidebar_cursor();
+        }
+        self.ai_sidebar_focused = true;
     }
 
     fn focus_ai_input(&mut self) {
@@ -15879,6 +15886,14 @@ impl App {
         };
     }
 
+    fn focus_explore_pane(&mut self, column: ColumnFocus) {
+        self.explore_focus = column;
+        self.feature_tags.focused = false;
+        if column != ColumnFocus::Feature {
+            self.feature_browser.searching = false;
+        }
+    }
+
     fn reset_detail_selection(&mut self) {
         self.explore_details_selection = 0;
         self.explore_details_scroll = 0;
@@ -20233,11 +20248,7 @@ impl App {
                 self.respond_acp_permission(None);
             }
             Action::AiBlurInput => {
-                self.ai_input_focused = false;
-                self.ai_composer_button_focused = false;
-                self.slash_suggestion_active = false;
-                self.slash_suggestion_selection = 0;
-                self.reset_mention_popup();
+                self.blur_ai_input();
             }
             Action::AiFocusCycleNext => {
                 self.cycle_ai_focus(true);
@@ -22235,20 +22246,20 @@ impl App {
         agent.scroll_anchor_top = (offset > 0).then_some(clamped_start);
     }
 
-    /// Pointer handling for vertical scrollbars across Explore, MindMap,
-    /// Feature Editor, and Test Points.
+    /// Handles vertical scrollbar presses and drags. A press focuses the pane.
     fn handle_vertical_scrollbar_mouse(
         &mut self,
         kind: MouseEventKind,
         pos: ratatui::layout::Position,
-    ) -> bool {
+    ) -> Result<bool> {
         if matches!(kind, MouseEventKind::Up(MouseButton::Left))
             && self.vertical_scrollbar_grab.take().is_some()
         {
-            return true;
+            return Ok(true);
         }
         if matches!(kind, MouseEventKind::Drag(MouseButton::Left))
             && let Some((target, grab)) = self.vertical_scrollbar_grab
+            && (!self.help_guide.active || target == VerticalScrollTarget::HelpGuideDoc)
             && let Some((_, bar)) = self
                 .vertical_scrollbars
                 .iter()
@@ -22258,22 +22269,40 @@ impl App {
             let pointer = bar.track_pos(pos);
             let value = scrollbar_drag_offset(&bar, pointer, grab);
             self.set_vertical_scroll_start(target, value, bar.max_start());
-            return true;
+            return Ok(true);
         }
         if !matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-            return false;
+            return Ok(false);
         }
         let Some((target, bar)) = self
             .vertical_scrollbars
             .iter()
             .rev()
-            .find(|(_, bar)| bar.rect.contains(pos))
+            .find(|(target, bar)| {
+                (!self.help_guide.active || *target == VerticalScrollTarget::HelpGuideDoc)
+                    && bar.rect.contains(pos)
+            })
             .copied()
         else {
-            return false;
+            return Ok(false);
         };
+        match target {
+            VerticalScrollTarget::ExploreColumn(column) => self.focus_explore_pane(column),
+            VerticalScrollTarget::ExploreDetails => self.focus_explore_pane(ColumnFocus::Details),
+            VerticalScrollTarget::MindMapTree => {
+                self.mindmap_focus = MindMapFocus::Main;
+                self.blur_ai_input();
+            }
+            VerticalScrollTarget::MindMapPreview => self.focus_chat_transcript(),
+            VerticalScrollTarget::TestPointsPane(pane) => self.focus_test_points_pane(pane)?,
+            VerticalScrollTarget::HelpGuideDoc => self.help_guide.focus_doc = true,
+            VerticalScrollTarget::AiSidebarActive
+            | VerticalScrollTarget::AiSidebarWorking
+            | VerticalScrollTarget::AiSidebarSettled => self.focus_ai_sidebar(),
+            VerticalScrollTarget::ExploreEditor => {}
+        }
         let start = self.vertical_scroll_start(target);
-        match scrollbar_mouse(kind, pos, &bar, start) {
+        Ok(match scrollbar_mouse(kind, pos, &bar, start) {
             Some(ScrollbarAction::Grab(offset)) => {
                 self.vertical_scrollbar_grab = Some((target, offset));
                 true
@@ -22295,7 +22324,7 @@ impl App {
                 true
             }
             Some(ScrollbarAction::DragTo(_)) | None => false,
-        }
+        })
     }
 
     fn vertical_scroll_start(&self, target: VerticalScrollTarget) -> usize {
@@ -23903,7 +23932,9 @@ impl App {
                             }
                             ScrollbarAction::DragTo(_) => {}
                         }
-                    } else if self.authoring_ui.pane_areas[0].contains(pos) {
+                    } else if self.authoring_ui.pane_areas[0].contains(pos)
+                        && self.requirement_tree_has_row_at(pos.y)
+                    {
                         self.authoring_ui.search_active = false;
                         let previous = self.authoring_ui.tree_state.selected().to_vec();
                         self.authoring_ui.tree_state.click_at(pos);
@@ -23963,7 +23994,7 @@ impl App {
             if self.action_overflow_menu.is_some() {
                 self.action_overflow_menu = None;
             } else if self.help_guide.active {
-                if self.handle_vertical_scrollbar_mouse(kind, pos) {
+                if self.handle_vertical_scrollbar_mouse(kind, pos)? {
                     return Ok(());
                 }
                 if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
@@ -24077,7 +24108,7 @@ impl App {
         }
         // Update hover tracking
         let pos = ratatui::layout::Position::new(col, row);
-        if self.handle_vertical_scrollbar_mouse(kind, pos) {
+        if self.handle_vertical_scrollbar_mouse(kind, pos)? {
             return Ok(());
         }
 
@@ -24148,9 +24179,12 @@ impl App {
         }
 
         if self.active_tab == MainTab::Requirements {
+            use crate::authoring_tab::RequirementsFocus;
+
+            let left_click = matches!(kind, MouseEventKind::Down(MouseButton::Left));
             // Header metadata controls share a pane's border; dispatch them
             // before pane focus/scroll handling consumes the pointer event.
-            if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+            if left_click
                 && let Some(
                     region @ (ClickableRegion::ActionButton { .. }
                     | ClickableRegion::ReqSearchTrigger { .. }
@@ -24160,7 +24194,36 @@ impl App {
             {
                 return self.handle_region_click(&region, &pos);
             }
-            if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+            let pane = self
+                .authoring_ui
+                .pane_areas
+                .iter()
+                .position(|area| area.contains(pos));
+            if left_click && let Some(pane) = pane {
+                let focus = [
+                    RequirementsFocus::Tree,
+                    RequirementsFocus::Editor,
+                    RequirementsFocus::LinkedTestPoints,
+                ][pane];
+                if pane != 2
+                    && (self.linked_mindmap_edit_mode
+                        || self.linked_test_points_ui.inline_edit.is_some())
+                {
+                    self.exit_requirements_linked_edit()?;
+                }
+                let ui = &mut self.authoring_ui;
+                if ui.focus != focus {
+                    ui.exit_insert_mode();
+                    ui.focus = focus;
+                }
+                if pane != 0 {
+                    ui.search_active = false;
+                }
+                if pane != 1 {
+                    ui.clear_preview_selection();
+                }
+            }
+            if left_click && pane == Some(1) {
                 let inner = self.authoring_ui.pane_areas[1].inner(ratatui::layout::Margin {
                     horizontal: 1,
                     vertical: 1,
@@ -24175,9 +24238,9 @@ impl App {
                     return Ok(());
                 }
             }
-            use crate::authoring_tab::RequirementsFocus;
+            let on_tree_row =
+                left_click && pane == Some(0) && self.requirement_tree_has_row_at(pos.y);
             let ui = &mut self.authoring_ui;
-            let pane = ui.pane_areas.iter().position(|area| area.contains(pos));
             if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
                 ui.selection_dragging = false;
                 ui.preview_selection_dragging = false;
@@ -24223,10 +24286,7 @@ impl App {
                 return Ok(());
             }
             if let Some(pane) = pane {
-                if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-                    if pane != 1 {
-                        ui.clear_preview_selection();
-                    }
+                if left_click {
                     for axis in [0, 1] {
                         let Some(bar) = ui.pane_bars[pane][axis] else {
                             continue;
@@ -24298,36 +24358,20 @@ impl App {
                     ui.set_pane_scroll(pane, axis, value);
                     return Ok(());
                 }
-                let mut exit_linked_edit = false;
-                if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-                    let focus = [
-                        RequirementsFocus::Tree,
-                        RequirementsFocus::Editor,
-                        RequirementsFocus::LinkedTestPoints,
-                    ][pane];
-                    if ui.focus != focus {
-                        ui.exit_insert_mode();
-                    }
-                    ui.focus = focus;
-                    if pane == 0 {
-                        let previous = ui.tree_state.selected().to_vec();
-                        ui.tree_state.click_at(pos);
-                        if let Some(id) = ui.tree_state.selected().last().cloned() {
-                            // The widget only toggles an already selected row; folders must
-                            // toggle on the first click as well, without loading a document.
-                            if !id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX)
-                                && previous != ui.tree_state.selected()
-                            {
-                                ui.tree_state.toggle_selected();
-                            }
-                            ui.select_tree_node(&id);
-                            if ui.overlay_active() {
-                                ui.tree_state.select(previous);
-                            }
+                if on_tree_row && ui.tree_state.rendered_at(pos).is_some() {
+                    let previous = ui.tree_state.selected().to_vec();
+                    ui.tree_state.click_at(pos);
+                    if let Some(id) = ui.tree_state.selected().last().cloned() {
+                        // Folders toggle on the first click as well as on repeated clicks.
+                        if !id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX)
+                            && previous != ui.tree_state.selected()
+                        {
+                            ui.tree_state.toggle_selected();
                         }
-                    }
-                    if pane != 2 {
-                        exit_linked_edit = true;
+                        ui.select_tree_node(&id);
+                        if ui.overlay_active() {
+                            ui.tree_state.select(previous);
+                        }
                     }
                 }
                 if pane == 1
@@ -24380,12 +24424,6 @@ impl App {
                         ui.desired_col = col;
                     }
                 }
-                if exit_linked_edit
-                    && (self.linked_mindmap_edit_mode
-                        || self.linked_test_points_ui.inline_edit.is_some())
-                {
-                    self.exit_requirements_linked_edit()?;
-                }
                 // Requirements returns before the generic click dispatcher, so
                 // linked-mindmap node hits must be applied here after pane focus.
                 if matches!(kind, MouseEventKind::Down(MouseButton::Left))
@@ -24425,6 +24463,9 @@ impl App {
                 .chat_history_rect
                 .is_some_and(|rect| rect.contains(pos));
         if chat_context && self.handle_chat_scrollbar_mouse(kind, pos)? {
+            if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.focus_chat_transcript();
+            }
             return Ok(());
         }
         if chat_context && (in_chat_history || self.chat_selection_dragging) {
@@ -24445,10 +24486,7 @@ impl App {
                     {
                         return self.handle_action(action);
                     }
-                    self.ai_input_focused = false;
-                    if self.active_tab == MainTab::MindMap {
-                        self.mindmap_focus = MindMapFocus::AiPanel;
-                    }
+                    self.focus_chat_transcript();
                     let anchor = crate::ui::chat::chat_anchor_at(self, col, row);
                     self.chat_selection = anchor.map(|anchor| ChatSelection {
                         agent_id: self.selected_agent,
@@ -24573,7 +24611,11 @@ impl App {
                     return Ok(());
                 }
                 // 1. Try clickable UI regions (tabs, tree, explore columns, etc.)
-                if let Some(region) = self.hit_test(&pos).cloned() {
+                if let Some(region) = self
+                    .hit_test(&pos)
+                    .or_else(|| self.hit_test_pane_background(pos))
+                    .cloned()
+                {
                     return self.handle_region_click(&region, &pos);
                 }
 
@@ -25032,10 +25074,8 @@ impl App {
                         return Some(region);
                     }
                 }
-                ClickableRegion::Tree => {
-                    if let Some(rect) = self.tree_panel_rect
-                        && rect.contains(*pos)
-                    {
+                ClickableRegion::Tree { .. } => {
+                    if self.tree_panel_rect.is_some_and(|rect| rect.contains(*pos)) {
                         return Some(region);
                     }
                 }
@@ -25110,9 +25150,10 @@ impl App {
                         return Some(region);
                     }
                 }
-                ClickableRegion::PreviewPanel => {
-                    if let Some(rect) = self.preview_panel_rect
-                        && rect.contains(*pos)
+                ClickableRegion::PreviewPanel { .. } => {
+                    if self
+                        .preview_panel_rect
+                        .is_some_and(|rect| rect.contains(*pos))
                     {
                         return Some(region);
                     }
@@ -25122,6 +25163,9 @@ impl App {
                         return Some(region);
                     }
                 }
+                ClickableRegion::ChatPane { .. }
+                | ClickableRegion::AiSidebarPane { .. }
+                | ClickableRegion::ExplorePane { .. } => {}
                 ClickableRegion::ProjectRecent { rect, .. }
                 | ClickableRegion::ProjectOpenPath { rect }
                 | ClickableRegion::DirPickerRow { rect, .. } => {
@@ -25140,6 +25184,18 @@ impl App {
             }
         }
         None
+    }
+
+    /// Pane backgrounds are a fallback for left clicks after controls and rows.
+    fn hit_test_pane_background(&self, pos: ratatui::layout::Position) -> Option<&ClickableRegion> {
+        self.clickable_regions.iter().find(|region| match region {
+            ClickableRegion::ChatPane { rect }
+            | ClickableRegion::AiSidebarPane { rect }
+            | ClickableRegion::Tree { rect, .. }
+            | ClickableRegion::PreviewPanel { rect }
+            | ClickableRegion::ExplorePane { rect, .. } => rect.contains(pos),
+            _ => false,
+        })
     }
 
     /// Records a left-click on `target` and returns `true` when it completes a
@@ -25498,10 +25554,20 @@ impl App {
                 }
             }
             ClickableRegion::ChatPanelTitle { .. } => {
+                self.focus_chat_transcript();
                 let agent_id = self.agent().id;
                 if self.register_click(ClickTarget::ChatPanelTitle(agent_id)) {
                     self.begin_agent_title_rename(agent_id, AgentTitleRenameOrigin::ChatTitle);
                 }
+            }
+            ClickableRegion::ChatPane { .. } => {
+                self.last_click = None;
+                self.focus_chat_transcript();
+                self.clear_chat_selection();
+            }
+            ClickableRegion::AiSidebarPane { .. } => {
+                self.last_click = None;
+                self.focus_ai_sidebar();
             }
             ClickableRegion::ChatInput { .. } => {
                 self.focus_ai_input();
@@ -25523,11 +25589,12 @@ impl App {
             ClickableRegion::Tab { tab, .. } => {
                 self.select_tab(*tab);
             }
-            ClickableRegion::Tree => {
+            ClickableRegion::Tree { rows, .. } => {
                 self.mindmap_focus = MindMapFocus::Main;
-                self.ai_input_focused = false;
-                // tui-tree-widget uses absolute terminal coordinates internally
-                if self.tree_state.click_at(*pos)
+                self.blur_ai_input();
+                // The widget maps blank rows below the last item to that item.
+                if rows.contains(*pos)
+                    && self.tree_state.click_at(*pos)
                     && let Some(id) = crate::mindmap::selected_node_id(&self.tree_state)
                 {
                     self.mindmap_index.apply_highlight_categories(id);
@@ -25560,7 +25627,7 @@ impl App {
             ClickableRegion::ExploreScenario { scenario_idx, .. } => {
                 let is_double = self.register_click(ClickTarget::ExploreScenario(*scenario_idx));
                 self.explore_selected_scenario = *scenario_idx;
-                self.explore_focus = crate::app::ColumnFocus::Scenario;
+                self.focus_explore_pane(ColumnFocus::Scenario);
                 self.explore_selected_step = 0;
                 if is_double {
                     self.handle_action(Action::EnterEdit)?;
@@ -25568,16 +25635,20 @@ impl App {
             }
             ClickableRegion::ExploreStep { step_idx, .. } => {
                 self.explore_selected_step = *step_idx;
-                self.explore_focus = crate::app::ColumnFocus::Step;
+                self.focus_explore_pane(ColumnFocus::Step);
+            }
+            ClickableRegion::ExplorePane { column, .. } => {
+                self.last_click = None;
+                self.focus_explore_pane(*column);
             }
             ClickableRegion::ExploreDetailPane { .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                 }
             }
             ClickableRegion::ExploreDetailTab { tab, .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                     let changed = self.explore_details_tab != *tab;
                     self.explore_details_tab = *tab;
                     self.explore_details_tab_pinned = true;
@@ -25591,7 +25662,7 @@ impl App {
             ClickableRegion::ExploreDetailItem { index, .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
                     let is_double = self.register_click(ClickTarget::ExploreDetailItem(*index));
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                     self.explore_details_selection =
                         (*index).min(self.detail_item_count().saturating_sub(1));
                     self.explore_details_reveal = true;
@@ -25606,7 +25677,7 @@ impl App {
             }
             ClickableRegion::ExploreRunRow { index, .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                     self.explore_history.set_menu_selection(*index);
                     self.select_menu_run();
                 }
@@ -25648,20 +25719,18 @@ impl App {
                     total: *content_width,
                 };
                 let start = self.explore_horizontal_scroll[column.index()];
+                self.focus_explore_pane(*column);
                 match scrollbar_mouse(MouseEventKind::Down(MouseButton::Left), *pos, &bar, start) {
                     Some(ScrollbarAction::Grab(offset)) => {
                         self.explore_horizontal_scroll_grab = Some((*column, offset));
-                        self.explore_focus = *column;
                     }
                     Some(ScrollbarAction::PageBack) => {
                         self.explore_horizontal_scroll[column.index()] =
                             start.saturating_sub(*viewport_width);
-                        self.explore_focus = *column;
                     }
                     Some(ScrollbarAction::PageForward) => {
                         let step = start.saturating_add(*viewport_width);
                         self.explore_horizontal_scroll[column.index()] = step.min(bar.max_start());
-                        self.explore_focus = *column;
                     }
                     _ => {}
                 }
@@ -25683,10 +25752,12 @@ impl App {
                 }
             }
             ClickableRegion::EditorPanel => {}
-            ClickableRegion::PreviewPanel => {
-                let is_double = self.register_click(ClickTarget::PreviewPanel);
-                self.mindmap_focus = MindMapFocus::AiPanel;
-                self.ai_input_focused = false;
+            ClickableRegion::PreviewPanel { .. } => {
+                let is_double = self
+                    .preview_panel_rect
+                    .is_some_and(|rect| rect.contains(*pos))
+                    && self.register_click(ClickTarget::PreviewPanel);
+                self.focus_chat_transcript();
                 if is_double {
                     self.handle_action(Action::ToggleScenarioDropdown)?;
                 }
@@ -25695,18 +25766,7 @@ impl App {
                 if self.active_tab != MainTab::TestPoints {
                     return Ok(());
                 }
-                self.commit_test_point_field_edit()?;
-                let focus = match pane {
-                    0 => crate::test_points_tab::TestPointsFocus::Tree,
-                    2 => crate::test_points_tab::TestPointsFocus::FeList,
-                    _ => crate::test_points_tab::TestPointsFocus::Details,
-                };
-                if self.test_points_ui.focus != focus {
-                    self.test_points_ui.commit_field_if_dirty();
-                    self.test_points_ui.editing = false;
-                    self.test_points_ui.focus = focus;
-                    self.reload_test_point_field_buffer();
-                }
+                self.focus_test_points_pane(*pane)?;
                 if *pane == 0 {
                     self.test_points_ui.canvas_drag = Some((
                         pos.x,
@@ -25743,6 +25803,31 @@ impl App {
             ClickableRegion::AiInterruptContinue { .. } => {
                 self.ai_interrupt_confirm = false;
             }
+        }
+        Ok(())
+    }
+
+    fn requirement_tree_has_row_at(&self, row: u16) -> bool {
+        // The tree widget otherwise maps blank rows below the last item to that item.
+        self.req_tree_row_spans
+            .iter()
+            .any(|&(top, height)| row >= top && row < top.saturating_add(height))
+    }
+
+    fn focus_test_points_pane(&mut self, pane: usize) -> Result<()> {
+        use crate::test_points_tab::TestPointsFocus;
+
+        self.commit_test_point_field_edit()?;
+        let focus = match pane {
+            0 => TestPointsFocus::Tree,
+            2 => TestPointsFocus::FeList,
+            _ => TestPointsFocus::Details,
+        };
+        if self.test_points_ui.focus != focus {
+            self.test_points_ui.commit_field_if_dirty();
+            self.test_points_ui.editing = false;
+            self.test_points_ui.focus = focus;
+            self.reload_test_point_field_buffer();
         }
         Ok(())
     }
@@ -32345,19 +32430,6 @@ pub(crate) mod tests {
         assert_eq!(app.selected_agent, 2);
         app.handle_action(Action::AgentNextCompleted).unwrap();
         assert_eq!(app.selected_agent, 1, "the cycle wraps without the ✓ tier");
-    }
-
-    #[test]
-    fn connecting_controls_are_not_working_without_a_queued_prompt() {
-        let mut agent = AgentThread::new(0, "ACP");
-        agent.status = AiStatus::Waiting;
-        agent.mirrored_connecting = true;
-        assert!(!agent.is_working());
-        agent.chat.queue.push_back("Hello".into());
-        assert!(agent.is_working());
-        agent.chat.queue.clear();
-        agent.mirrored_connecting = false;
-        assert!(agent.is_working());
     }
 
     #[test]
@@ -39403,6 +39475,7 @@ pub(crate) mod tests {
     #[test]
     fn test_requirements_scrollbar_drag_and_wheel_preserve_document() {
         let (mut app, _project, _store) = requirements_test_app();
+        app.authoring_ui.begin_search();
         app.authoring_ui.buffer = crate::editor_buffer::EditorBuffer::from_string(
             (0..100)
                 .map(|_| "abcdefghijklmnopqrstuvwxyz".repeat(8))
@@ -39424,6 +39497,11 @@ pub(crate) mod tests {
             KeyModifiers::NONE,
         )
         .unwrap();
+        assert_eq!(
+            app.authoring_ui.focus,
+            crate::authoring_tab::RequirementsFocus::Editor
+        );
+        assert!(!app.authoring_ui.search_active);
         assert_eq!(
             app.authoring_ui.scroll_row,
             bar.view().min(app.authoring_ui.scroll_limits[1][1]),
@@ -43926,6 +44004,147 @@ Feature: B
     }
 
     #[test]
+    fn blank_ai_panes_take_focus_without_changing_the_conversation_or_draft() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_chat_empty = false;
+        app.ai_sidebar_collapsed = false;
+        app.agent_mut().input.set_text("draft".into());
+        app.begin_ai_sidebar_search();
+        app.ai_sidebar_query = "filter".into();
+        render_test_app(&mut app, 120);
+
+        let chat = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ChatPane { rect } => Some(*rect),
+                _ => None,
+            })
+            .expect("chat pane");
+        let sidebar = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::AiSidebarPane { rect } => Some(*rect),
+                _ => None,
+            })
+            .expect("conversation list");
+        let history = app.chat_history_rect.expect("chat transcript");
+        let blank = (history.x, history.bottom() - 1);
+        assert!(crate::ui::chat::chat_anchor_at(&app, blank.0, blank.1).is_none());
+        let agent = app.selected_agent;
+        let left = MouseEventKind::Down(MouseButton::Left);
+
+        app.handle_mouse_event(left, blank.0, blank.1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(!app.ai_sidebar_focused);
+        assert!(!app.ai_sidebar_searching);
+        assert!(!app.ai_input_focused);
+        assert!(app.chat_selection.is_none());
+
+        app.handle_mouse_event(left, sidebar.x, sidebar.bottom() - 1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(app.ai_sidebar_focused);
+
+        // Closing a modal by clicking the chat must leave the sidebar focused.
+        app.settings_panel_active = true;
+        render_test_app(&mut app, 120);
+        app.handle_mouse_event(
+            left,
+            chat.right() - 1,
+            chat.bottom() - 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.settings_panel_active);
+        assert!(app.ai_sidebar_focused);
+        render_test_app(&mut app, 120);
+
+        app.handle_mouse_event(left, chat.x, chat.bottom() - 1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(!app.ai_sidebar_focused);
+        assert!(!app.ai_input_focused);
+        assert_eq!(app.selected_agent, agent);
+        assert_eq!(app.agent().input.text(), "draft");
+        assert_eq!(app.ai_sidebar_query, "filter");
+    }
+
+    #[test]
+    fn blank_mindmap_tree_rows_focus_the_pane_without_selecting_a_node() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_tree_collapsed = false;
+        app.mindmap_ai_panel_visible = true;
+        app.mindmap_focus = MindMapFocus::AiPanel;
+        render_test_app(&mut app, 120);
+        let tree = app.tree_panel_rect.expect("tree viewport");
+        let preview = app.preview_panel_rect.expect("scenario preview");
+        let selected = app.tree_state.selected().to_vec();
+        let left = MouseEventKind::Down(MouseButton::Left);
+
+        let blank_row = tree.bottom() - 1;
+        assert!(app.tree_state.flatten(&app.mindmap_index.items).len() < tree.height as usize);
+        app.handle_mouse_event(left, tree.x + 1, blank_row, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mindmap_focus, MindMapFocus::Main);
+        assert_eq!(app.tree_state.selected(), selected.as_slice());
+
+        app.handle_mouse_event(left, preview.x - 1, preview.y - 1, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mindmap_focus, MindMapFocus::AiPanel);
+        assert!(!app.ai_input_focused);
+    }
+
+    #[test]
+    fn blank_explore_panes_take_focus_without_changing_selection() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.explore_features_collapsed = false;
+        app.explore_details_collapsed = false;
+        render_test_app(&mut app, 120);
+
+        for column in [
+            ColumnFocus::Step,
+            ColumnFocus::Scenario,
+            ColumnFocus::Feature,
+        ] {
+            let pane = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ExplorePane {
+                        rect,
+                        column: candidate,
+                    } if *candidate == column => Some(*rect),
+                    _ => None,
+                })
+                .expect("Explore pane");
+            let selection = (
+                app.explore_selected_feature,
+                app.explore_selected_scenario,
+                app.explore_selected_step,
+            );
+            app.handle_mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                pane.x,
+                pane.bottom() - 1,
+                KeyModifiers::NONE,
+            )
+            .unwrap();
+            assert_eq!(app.explore_focus, column);
+            assert_eq!(
+                (
+                    app.explore_selected_feature,
+                    app.explore_selected_scenario,
+                    app.explore_selected_step
+                ),
+                selection
+            );
+        }
+    }
+
+    #[test]
     fn ai_chat_wheel_has_no_dead_zone_after_scrolling_past_top_or_jumping_top() {
         let (mut app, _project, _store) = slash_test_app();
         app.active_tab = MainTab::Ai;
@@ -43950,6 +44169,7 @@ Feature: B
             .chat_max_scroll()
             .expect("chat max scroll should be recorded");
         assert!(max_start > 20, "expected overflowing chat history");
+        app.ai_sidebar_focused = true;
 
         // Scroll up repeatedly past the top boundary.
         for _ in 0..40 {
@@ -43966,6 +44186,31 @@ Feature: B
             max_start,
             "wheel scroll up must clamp to max_start instead of accumulating a dead zone"
         );
+        assert!(
+            app.ai_sidebar_focused,
+            "the wheel scrolls without changing focus"
+        );
+        let bar = app
+            .chat_scrollbar
+            .expect("overflowing transcript scrollbar");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            bar.rect.x,
+            bar.rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.ai_sidebar_focused,
+            "clicking the scrollbar focuses the transcript"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            bar.rect.x,
+            bar.rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
 
         // One single wheel down must move immediately.
         let step = content_wheel_step(usize::from(rect.height));

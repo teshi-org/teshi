@@ -1445,6 +1445,10 @@ fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
     .unwrap();
     let _ = wait_for_snapshot(&client);
 
+    // Observe the whole lifecycle while the commanding client waits for individual turns.
+    let observer = DaemonClient::connect(server.manifest.clone(), None).unwrap();
+    let _ = wait_for_snapshot(&observer);
+
     for (sid, proj) in [
         ("reap-idle", project_a.path()),
         ("reap-settled", project_b.path()),
@@ -1492,6 +1496,41 @@ fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
         "expected 2 live ACP connections before idle retirement: {status_before:?}"
     );
 
+    let mut retired = std::collections::BTreeSet::new();
+    let mut archived_while_connected = false;
+    while retired.len() < 2 {
+        let event = wait_for_event(&observer, |event| {
+            matches!(event, DaemonEvent::SessionUpdated { session }
+                if session.id == "reap-idle" || session.id == "reap-settled")
+        });
+        let DaemonEvent::SessionUpdated { session } = event else {
+            unreachable!();
+        };
+        if session.is_connected {
+            archived_while_connected |= session.id == "reap-settled" && session.settled;
+        } else {
+            assert_eq!(session.status, SessionStatus::Idle);
+            assert_eq!(session.settled, session.id == "reap-settled");
+            assert!(
+                session.acp_session_id.is_some(),
+                "retirement must keep the remote session ID"
+            );
+            assert!(
+                session.acp_controls.is_none(),
+                "retirement must clear live controls"
+            );
+            assert!(
+                !session.messages.is_empty(),
+                "retirement must keep the transcript"
+            );
+            retired.insert(session.id);
+        }
+    }
+    assert!(
+        archived_while_connected,
+        "archiving must leave the ACP connection live until retirement"
+    );
+
     // Wait for both the idle session retirement (1s) and pool idle TTL reaper (1s) to clear all ACP connections.
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -1517,6 +1556,10 @@ fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
         approval_mode: ApprovalMode::Auto,
         inject_prompt_sections: false,
         interrupt: false,
+    });
+    let _ = wait_for_event(&observer, |event| {
+        matches!(event, DaemonEvent::AcpControlsUpdated { session_id, controls }
+            if session_id == "reap-idle" && controls.ready)
     });
     let _ = wait_for_event(
         &client,

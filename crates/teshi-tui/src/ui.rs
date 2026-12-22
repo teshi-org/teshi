@@ -594,6 +594,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.feature_tags.begin_frame();
     app.agent_mut().acp_controls_ui.clear_regions();
     app.chat_history_rect = None;
+    app.chat_scrollbar = None;
+    app.tree_panel_rect = None;
+    app.preview_panel_rect = None;
+    app.editor_panel_rect = None;
     app.ai_sidebar_rect = None;
     app.ai_sidebar_working_rect = None;
     app.ai_sidebar_settled_rect = None;
@@ -1917,13 +1921,29 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     if cols[0].width > 0 && cols[0].height > 0 {
+        app.clickable_regions.push(ClickableRegion::ExplorePane {
+            rect: cols[0],
+            column: ColumnFocus::Feature,
+        });
         render_explore_features(frame, app, cols[0]);
+    }
+    if !cols[1].is_empty() {
+        app.clickable_regions.push(ClickableRegion::ExplorePane {
+            rect: cols[1],
+            column: ColumnFocus::Scenario,
+        });
     }
     render_explore_scenarios(frame, app, cols[1]);
     if app.authoring_ui.requirement_filter.is_some()
         && app.explore_visible_scenario_indices().is_empty()
     {
         return;
+    }
+    if !cols[2].is_empty() {
+        app.clickable_regions.push(ClickableRegion::ExplorePane {
+            rect: cols[2],
+            column: ColumnFocus::Step,
+        });
     }
     render_explore_steps(frame, app, cols[2]);
     if app.explore_details_collapsed {
@@ -2794,7 +2814,10 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         ),
     ];
     if !app.catalog_selection_ready() {
-        let block = explore_block(crate::i18n::t("pane.feature_content"), false);
+        let block = explore_block(
+            crate::i18n::t("pane.feature_content"),
+            app.explore_focus == ColumnFocus::Scenario,
+        );
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let (list_area, action_area) = split_pane_action_rows(inner, &explore_actions);
@@ -4149,6 +4172,10 @@ fn apply_line_background(line: Line<'static>, bg: Style) -> Line<'static> {
 /// Renders the collapsible tree using `tui-tree-widget`.
 fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     if !app.mindmap_within_budget() {
+        app.clickable_regions.push(ClickableRegion::Tree {
+            rect: area,
+            rows: Rect::default(),
+        });
         frame.render_widget(
             Paragraph::new(crate::i18n::t("mindmap.budget"))
                 .wrap(ratatui::widgets::Wrap { trim: true })
@@ -4183,7 +4210,10 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
     let block_inner = block.inner(area);
     frame.render_widget(block, area);
     if block_inner.width == 0 || block_inner.height == 0 {
-        app.tree_panel_rect = Some(block_inner);
+        app.clickable_regions.push(ClickableRegion::Tree {
+            rect: area,
+            rows: Rect::default(),
+        });
         return;
     }
     let mindmap_actions = [
@@ -4228,11 +4258,20 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         .highlight_style(highlight_style);
 
     app.tree_panel_rect = Some(tree_inner);
-    app.clickable_regions.push(ClickableRegion::Tree);
 
     frame.render_stateful_widget(tree, tree_inner, &mut app.tree_state);
+    let offset = app.tree_state.get_offset();
+    let visible_rows = total_rows
+        .saturating_sub(offset)
+        .min(usize::from(tree_inner.height));
+    app.clickable_regions.push(ClickableRegion::Tree {
+        rect: area,
+        rows: Rect {
+            height: visible_rows as u16,
+            ..tree_inner
+        },
+    });
     if has_vbar {
-        let offset = app.tree_state.get_offset();
         let vbar = Rect::new(tree_inner.right(), tree_inner.y, 1, tree_inner.height);
         render_vertical_scrollbar(
             frame,
@@ -4267,7 +4306,8 @@ fn render_mindmap_scenario_preview(
         horizontal: 1,
         vertical: 1,
     }));
-    app.clickable_regions.push(ClickableRegion::PreviewPanel);
+    app.clickable_regions
+        .push(ClickableRegion::PreviewPanel { rect: area });
     if area.width < 10 || area.height < 3 {
         return;
     }
@@ -8790,14 +8830,11 @@ fn render_requirement_link_picker(frame: &mut Frame<'_>, app: &mut App, area: Re
             let bottom = viewport.y + viewport.height;
             let mut row_y = viewport.y;
             for &row_h in heights.iter().skip(offset) {
-                if row_y >= bottom {
+                if row_h > usize::from(bottom.saturating_sub(row_y)) {
                     break;
                 }
-                let drawn = (row_h as u16).min(bottom.saturating_sub(row_y));
-                if drawn > 0 {
-                    app.req_tree_row_spans.push((row_y, drawn));
-                }
-                row_y = row_y.saturating_add(drawn);
+                app.req_tree_row_spans.push((row_y, row_h as u16));
+                row_y += row_h as u16;
             }
             // Hover highlight over picker rows.
             if let Some((mx, my)) = mouse_pos
@@ -9229,14 +9266,11 @@ fn render_requirements_tree_with_overflow(
         let bottom = viewport.y + viewport.height;
         let mut y = viewport.y;
         for &height in heights.iter().skip(offset) {
-            if y >= bottom {
+            if height > usize::from(bottom.saturating_sub(y)) {
                 break;
             }
-            let drawn = (height as u16).min(bottom.saturating_sub(y));
-            if drawn > 0 {
-                row_spans.push((y, drawn));
-            }
-            y = y.saturating_add(drawn);
+            row_spans.push((y, height as u16));
+            y += height as u16;
         }
     }
     render_requirement_scrollbars(
@@ -16548,6 +16582,8 @@ mod gui_chrome_tests {
 
     #[test]
     fn test_explore_vertical_scrollbar_renders_and_pages_on_click() {
+        use crate::app::ColumnFocus;
+
         let mut app = App::from_args().expect("app init");
         app.set_ui_locale(teshi_engine::UiLocalePreference::En);
         app.project.features = (0..40)
@@ -16559,6 +16595,7 @@ mod gui_chrome_tests {
             })
             .collect();
         app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Scenario;
         let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let bar = app
@@ -16577,6 +16614,7 @@ mod gui_chrome_tests {
             KeyModifiers::NONE,
         )
         .unwrap();
+        assert_eq!(app.explore_focus, ColumnFocus::Feature);
         assert!(
             app.explore_viewports[0].offset > 0,
             "clicking below the thumb pages the Explore column down"

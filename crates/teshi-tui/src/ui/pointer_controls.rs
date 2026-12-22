@@ -666,11 +666,6 @@ fn sidebar_card_top_line(
                     crate::i18n::t("chat.sidebar.done").to_string(),
                     row_bg.fg(theme::SUCCESS).add_modifier(Modifier::BOLD),
                 )
-            } else if !agent.input.text().trim().is_empty() {
-                (
-                    crate::i18n::t("chat.sidebar.draft").to_string(),
-                    row_bg.fg(theme::MUTED),
-                )
             } else {
                 let fg = if agent.status == AiStatus::Error {
                     theme::ERROR
@@ -711,7 +706,7 @@ fn sidebar_card_bottom_line(
         return Line::raw("").style(row_bg);
     }
 
-    let (left_raw, right_raw, is_acp) = match target {
+    let (left_raw, right_raw, is_acp, draft) = match target {
         CardTarget::OpenAgent(agent_idx) => {
             let left = app
                 .agent_sidebar_location_label(*agent_idx)
@@ -719,14 +714,28 @@ fn sidebar_card_bottom_line(
             let right = app
                 .agent_sidebar_backend_label(*agent_idx)
                 .unwrap_or_default();
-            let is_acp = app.agents.get(*agent_idx).is_some_and(|agent| {
+            let agent = app.agents.get(*agent_idx);
+            let is_acp = agent.is_some_and(|agent| {
                 agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
                     && agent.effective_is_connected()
             });
-            (left, right, is_acp)
+            let draft = if agent.is_some_and(|agent| !agent.input.text().trim().is_empty()) {
+                super::ellipsize_to_cols(crate::i18n::t("chat.sidebar.draft"), content_w as u16)
+            } else {
+                String::new()
+            };
+            (left, right, is_acp, draft)
         }
     };
 
+    // Reserve room for the draft marker before fitting the directory and agent labels.
+    let draft_w = draft.width();
+    let draft_gap = if draft_w > 0 && draft_w < content_w {
+        " "
+    } else {
+        ""
+    };
+    let content_w = content_w - draft_w - draft_gap.len();
     let (left, right) = if left_raw.is_empty() && right_raw.is_empty() {
         (String::new(), String::new())
     } else if left_raw.is_empty() {
@@ -766,6 +775,8 @@ fn sidebar_card_bottom_line(
 
     Line::from(vec![
         Span::styled(rail, rail_style),
+        Span::styled(draft, left_style.add_modifier(Modifier::BOLD)),
+        Span::styled(draft_gap, row_bg),
         Span::styled(left, left_style),
         Span::styled(" ".repeat(gap), row_bg),
         Span::styled(right, right_style),

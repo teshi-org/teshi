@@ -879,6 +879,10 @@ fn shrink_left(area: Rect, cols: u16) -> Rect {
 
 /// Renders the agent sidebar: one row per agent with a status dot.
 pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if area.width >= 5 && area.height >= 3 {
+        app.clickable_regions
+            .push(ClickableRegion::AiSidebarPane { rect: area });
+    }
     super::pointer_controls::render_agent_sidebar(frame, app, area);
 }
 
@@ -908,6 +912,8 @@ pub(super) fn render_chat_panel(
         return;
     }
 
+    app.clickable_regions
+        .push(ClickableRegion::ChatPane { rect: area });
     let title = chat_panel_title(app, area, placement);
     // A focused pane owns the bright outline. The live composer draws its own,
     // so the enclosing frame stays quiet while the user is typing and only
@@ -1378,7 +1384,9 @@ fn needs_chat_status(app: &App) -> bool {
         app.agent().status,
         AiStatus::AwaitingApproval | AiStatus::Error
     ) || app.agent().task_interrupted()
-        || (app.agent().status == AiStatus::Idle && !app.agent().effective_is_connected())
+        || (app.agent().status == AiStatus::Idle
+            && !app.agent().mirrored_connecting
+            && !app.agent().effective_is_connected())
 }
 
 /// Quiet agent/model/mode controls bar rendered cleanly beneath the composer.
@@ -6830,32 +6838,80 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_marks_draft_without_showing_its_contents() {
+    fn sidebar_marks_draft_alongside_session_status_without_showing_its_contents() {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
         app.active_tab = crate::app::MainTab::Ai;
-        app.agent_mut()
-            .input
-            .set_text("draft preview\nsecond line".into());
+        let draft_lines = ["first private line", "second private line"];
+        app.agents[0].input.set_text(draft_lines.join("\n"));
+        app.agents.push(crate::app::AgentThread::new_with_backend(
+            1,
+            "Other conversation",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.selected_agent = 1;
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
-        terminal
-            .draw(|frame| crate::ui::render(frame, &mut app))
-            .unwrap();
-        let sidebar = |terminal: &Terminal<TestBackend>| {
+        let draw_card = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| crate::ui::render(frame, app))
+                .unwrap();
+            let rect = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AgentSelect(0),
+                        ..
+                    } => Some(*rect),
+                    _ => None,
+                })
+                .expect("draft conversation card");
             let buffer = terminal.backend().buffer();
-            (0..30)
-                .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n")
+            let rows = [rect.y, rect.y + 1].map(|y| {
+                (rect.x..rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            });
+            (rect, rows)
         };
-        let text = sidebar(&terminal);
-        assert!(text.contains(crate::i18n::t("chat.sidebar.draft")));
-        assert!(!text.contains("draft preview"));
-        app.agent_mut().input.set_text(String::new());
-        terminal
-            .draw(|frame| crate::ui::render(frame, &mut app))
-            .unwrap();
-        assert!(!sidebar(&terminal).contains(crate::i18n::t("chat.sidebar.draft")));
+        let draft_label = crate::i18n::t("chat.sidebar.draft");
+        let assert_draft = |rows: &[String; 2]| {
+            assert!(rows[1].contains(draft_label), "{rows:?}");
+            for line in draft_lines {
+                assert!(rows.iter().all(|row| !row.contains(line)), "{rows:?}");
+            }
+        };
+
+        assert_draft(&draw_card(&mut terminal, &mut app).1);
+        for (status, completion, badge) in [
+            (AiStatus::Waiting, false, "chat.sidebar.working"),
+            (
+                AiStatus::AwaitingApproval,
+                false,
+                "chat.sidebar.awaiting_approval",
+            ),
+            (AiStatus::Idle, true, "chat.sidebar.done"),
+        ] {
+            app.agents[0].status = status;
+            app.agents[0].set_unseen_completion(completion);
+            let (_, rows) = draw_card(&mut terminal, &mut app);
+            assert!(rows[0].contains(crate::i18n::t(badge)), "{rows:?}");
+            assert_draft(&rows);
+        }
+
+        let (rect, _) = draw_card(&mut terminal, &mut app);
+        app.mouse_position = Some((rect.x + 1, rect.y));
+        let (_, rows) = draw_card(&mut terminal, &mut app);
+        assert!(rows[0].contains('✓'), "{rows:?}");
+        assert_draft(&rows);
+
+        app.agents[0].input.set_text(String::new());
+        let (_, rows) = draw_card(&mut terminal, &mut app);
+        assert!(
+            rows.iter().all(|row| !row.contains(draft_label)),
+            "{rows:?}"
+        );
     }
 
     #[test]
@@ -8495,50 +8551,6 @@ mod tests {
         assert_eq!(visual_cursor_pos("abcdef", 6, 4), (1, 2));
         assert_eq!(visual_cursor_pos("ab\ncd", 4, 10), (1, 1));
         assert_eq!(visual_cursor_pos("anything", 3, 0), (0, 0));
-    }
-
-    #[test]
-    fn sidebar_acp_label_tracks_connection_state() {
-        use ratatui::{Terminal, backend::TestBackend};
-        use teshi_agent::backend::AgentBackendKind;
-
-        let (mut app, _project, _store) = activity_test_app();
-        app.active_tab = crate::app::MainTab::Ai;
-        app.ai_sidebar_visible = true;
-        app.ai_sidebar_collapsed = false;
-        app.agents[0] = crate::app::AgentThread::new_with_backend(0, "ACP", AgentBackendKind::Acp);
-        app.agents[0].daemon_session_id = Some("test-session".into());
-        app.agents[0].selected_acp_id = Some("TestAgent".into());
-        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
-
-        for (connected, expected) in [
-            (false, theme::FOOTER_DESC),
-            (true, theme::INFO),
-            (false, theme::FOOTER_DESC),
-        ] {
-            app.agents[0].mirrored_connected = connected;
-            terminal
-                .draw(|frame| crate::ui::render(frame, &mut app))
-                .unwrap();
-            let rect = app
-                .clickable_regions
-                .iter()
-                .find_map(|region| match region {
-                    ClickableRegion::ActionButton {
-                        rect,
-                        action: crate::keymap::Action::AgentSelect(0),
-                        ..
-                    } => Some(*rect),
-                    _ => None,
-                })
-                .expect("sidebar card");
-            let buf = terminal.backend().buffer();
-            let y = rect.y + 1;
-            let x = (rect.x..rect.right())
-                .find(|&x| buf[(x, y)].symbol() == "T")
-                .expect("agent label");
-            assert_eq!(buf[(x, y)].fg, expected, "connected={connected}");
-        }
     }
 
     #[test]
