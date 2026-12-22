@@ -1546,33 +1546,58 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let end = area
         .right()
         .saturating_sub(affordance_width.saturating_add(1));
-    let mut controls = vec![(format!("{agent} ▾"), Target::Agent)];
+    let mut controls = vec![(format!("{agent} ▾"), agent.clone(), Target::Agent)];
     controls.extend(state.config.options.iter().map(|o| {
+        let val = o.value_label().to_string();
         (
-            format!("{}: {} ▾", o.name, o.value_label()),
+            format!("{}: {} ▾", o.name, val),
+            val,
             Target::Option(o.id.clone()),
         )
     }));
     let mut rendered_any = false;
-    for (mut label, target) in controls {
+    for (mut label, short_val, target) in controls {
+        let sep_width = u16::from(rendered_any);
         let mut width = label.width().saturating_add(2).min(u16::MAX as usize) as u16;
-        if matches!(&target, Target::Agent) && x.saturating_add(width) > end {
-            let available = end.saturating_sub(x);
-            if available >= 3 {
-                let budget = available.saturating_sub(3) as usize;
-                let mut used = 0;
-                label = agent
-                    .chars()
-                    .take_while(|ch| {
-                        used += ch.width().unwrap_or(0);
-                        used <= budget
-                    })
-                    .collect();
-                label.push('▾');
-                width = available;
+        if x.saturating_add(sep_width + width) > end {
+            let available = end.saturating_sub(x.saturating_add(sep_width));
+            if matches!(&target, Target::Agent) {
+                if available >= 3 {
+                    let budget = available.saturating_sub(3) as usize;
+                    let mut used = 0;
+                    label = agent
+                        .chars()
+                        .take_while(|ch| {
+                            used += ch.width().unwrap_or(0);
+                            used <= budget
+                        })
+                        .collect();
+                    label.push('▾');
+                    width = available;
+                }
+            } else if available >= 6 {
+                // On narrow screens, try a compact value-only chip (`value ▾`)
+                // before overflowing the option into the `⚙` settings picker.
+                let compact = format!("{short_val} ▾");
+                let compact_w = compact.width().saturating_add(2).min(u16::MAX as usize) as u16;
+                if compact_w <= available {
+                    label = compact;
+                    width = compact_w;
+                } else {
+                    let budget = available.saturating_sub(4) as usize;
+                    let mut used = 0;
+                    label = short_val
+                        .chars()
+                        .take_while(|ch| {
+                            used += ch.width().unwrap_or(0);
+                            used <= budget
+                        })
+                        .collect();
+                    label.push_str("…▾");
+                    width = (label.width().saturating_add(2) as u16).min(available);
+                }
             }
         }
-        let sep_width = u16::from(rendered_any);
         if x.saturating_add(sep_width + width) > end {
             continue;
         }

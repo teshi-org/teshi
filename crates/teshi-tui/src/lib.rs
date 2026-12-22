@@ -629,6 +629,9 @@ pub fn run() -> Result<()> {
                     } else {
                         key_event
                     };
+                    if app.handle_action_overflow_key(key_event)? {
+                        continue;
+                    }
                     if app.handle_settings_panel_key(key_event) {
                         continue;
                     }
@@ -766,9 +769,14 @@ pub fn run() -> Result<()> {
                                         .move_cursor(authoring_tab::CursorMotion::End);
                                 }
                             }
-                            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down, _) => {
+                            (KeyCode::Tab | KeyCode::Down, _) => {
                                 if !app.dir_picker.is_form() {
                                     app.workspace_panel.focus_next_field();
+                                }
+                            }
+                            (KeyCode::BackTab | KeyCode::Up, _) => {
+                                if !app.dir_picker.is_form() {
+                                    app.workspace_panel.focus_prev_field();
                                 }
                             }
                             (KeyCode::Char(ch), modifiers)
@@ -1011,11 +1019,12 @@ pub fn run() -> Result<()> {
     // a frozen full-screen UI.
     drop(terminal_title);
     drop(terminal);
-    drop(guard);
-    // Only the Windows reader thread outlives the loop; elsewhere there is
-    // nothing to release and `drop` would just trip clippy::drop_non_drop.
+    // Stop the Windows VT reader and restore its saved console mode before
+    // `TerminalGuard` leaves raw mode; dropping `guard` first lets
+    // `ConsoleModeGuard` overwrite cooked mode back to crossterm's raw mode.
     #[cfg(windows)]
     drop(event_source);
+    drop(guard);
 
     if app.is_daemon_mode() {
         // Detach cleanly from the persistent user-level daemon without stopping

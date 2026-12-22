@@ -346,6 +346,7 @@ fn test_acp_session_persists_across_client_detach_and_permission_takeover() {
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Manual,
         inject_prompt_sections: false,
+        interrupt: false,
     });
 
     let perm_evt = wait_for_event(
@@ -592,6 +593,7 @@ fn test_headless_tools_execute_with_zero_clients_connected() {
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Auto,
         inject_prompt_sections: true,
+        interrupt: false,
     });
     let _ = wait_for_event(&client_a, |e| {
         matches!(
@@ -699,6 +701,7 @@ fn test_manual_file_change_parks_across_detach_and_applies_on_takeover() {
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Manual,
         inject_prompt_sections: true,
+        interrupt: false,
     });
 
     let evt = wait_for_event(
@@ -818,6 +821,7 @@ fn test_manual_file_change_rejection_leaves_disk_untouched() {
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Manual,
         inject_prompt_sections: true,
+        interrupt: false,
     });
 
     let evt = wait_for_event(
@@ -981,6 +985,7 @@ for line in sys.stdin:
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Auto,
         inject_prompt_sections: true,
+        interrupt: false,
     });
 
     // Wait until the daemon starts running `browser_snapshot` in the background.
@@ -1111,6 +1116,7 @@ fn test_failed_send_prompt_does_not_append_orphan_user_message() {
         project_root: None,
         approval_mode: ApprovalMode::Manual,
         inject_prompt_sections: false,
+        interrupt: false,
     });
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1265,6 +1271,7 @@ fn test_prompt_queued_while_connecting_is_sent_once_acp_is_ready() {
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Auto,
         inject_prompt_sections: false,
+        interrupt: false,
     });
     let ack = wait_for_ack(&client, req_id);
     assert_eq!(
@@ -1321,6 +1328,7 @@ fn test_prompt_queued_before_auth_gate_is_sent_after_login() {
         project_root: Some(project.path().to_path_buf()),
         approval_mode: ApprovalMode::Auto,
         inject_prompt_sections: false,
+        interrupt: false,
     });
     assert_eq!(
         wait_for_ack(&client, req_id)["queued"],
@@ -1425,6 +1433,7 @@ fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
             project_root: Some(proj.to_path_buf()),
             approval_mode: ApprovalMode::Auto,
             inject_prompt_sections: false,
+            interrupt: false,
         });
         let _ = wait_for_event(
             &client,
@@ -1467,6 +1476,7 @@ fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
         project_root: Some(project_a.path().to_path_buf()),
         approval_mode: ApprovalMode::Auto,
         inject_prompt_sections: false,
+        interrupt: false,
     });
     let _ = wait_for_event(
         &client,
@@ -1480,5 +1490,314 @@ fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
         std::env::remove_var("TESHI_ACP_SETTLED_IDLE_SECS");
         std::env::remove_var("TESHI_ACP_POOL_IDLE_TTL_SECS");
         std::env::remove_var("TESHI_ACP_POOL_MAX_IDLE");
+    }
+}
+
+#[test]
+fn test_send_prompt_with_interrupt_cancels_active_turn_and_preserves_queue() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_PROGRAM", python);
+        std::env::set_var(
+            "TESHI_ACP_ARGS_JSON",
+            serde_json::to_string(&vec![
+                script.to_string_lossy().to_string(),
+                "cancel_slow_ack".into(),
+            ])
+            .unwrap(),
+        );
+    }
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some("interrupt-1".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "interrupt-1"),
+    );
+
+    // Turn 1 starts and streams a chunk, then blocks until session/cancel.
+    client.send_command(DaemonCommand::SendPrompt {
+        session_id: "interrupt-1".into(),
+        display_text: "initial long turn".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: false,
+    });
+    let _ = wait_for_event(&client, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta {
+                session_id,
+                is_reasoning: false,
+                delta,
+            } if session_id == "interrupt-1" && delta.contains("working")
+        )
+    });
+
+    // Queue a follow-up that must stay parked while the immediate prompt runs ahead of it.
+    let q_req = client.send_command(DaemonCommand::QueuePrompt {
+        session_id: "interrupt-1".into(),
+        text: "queued follow-up".into(),
+        resume_if_idle: false,
+    });
+    let _ = wait_for_ack(&client, q_req);
+
+    // Send an immediate prompt that interrupts turn 1 without rewriting user text.
+    let imm_req = client.send_command(DaemonCommand::SendPrompt {
+        session_id: "interrupt-1".into(),
+        display_text: "urgent correction".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: true,
+    });
+    let ack = wait_for_ack(&client, imm_req);
+    assert_eq!(ack["queued"], serde_json::json!(false));
+    assert_eq!(ack["interrupted"], serde_json::json!(true));
+
+    // Urgent correction must produce its reply before the queued follow-up drains.
+    let mut chunks = Vec::new();
+    let mut completions = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while completions < 2 && Instant::now() < deadline {
+        if let Some(ClientNotification::Event(seq_evt)) =
+            client.recv_timeout(Duration::from_millis(100))
+        {
+            match seq_evt.event {
+                DaemonEvent::StreamDelta {
+                    session_id,
+                    is_reasoning: false,
+                    delta,
+                } if session_id == "interrupt-1" => {
+                    chunks.push(delta);
+                }
+                DaemonEvent::TurnCompleted { session_id, .. } if session_id == "interrupt-1" => {
+                    completions += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        completions, 2,
+        "expected urgent turn then queued follow-up to complete: {chunks:?}"
+    );
+    let urgent_pos = chunks
+        .iter()
+        .position(|c| c.contains("urgent correction"))
+        .unwrap_or_else(|| panic!("missing urgent correction output: {chunks:?}"));
+    let queued_pos = chunks
+        .iter()
+        .position(|c| c.contains("queued follow-up"))
+        .unwrap_or_else(|| panic!("missing queued follow-up output: {chunks:?}"));
+    assert!(
+        urgent_pos < queued_pos,
+        "immediate prompt must execute before queued follow-up: {chunks:?}"
+    );
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_PROGRAM");
+        std::env::remove_var("TESHI_ACP_ARGS_JSON");
+    }
+}
+
+#[test]
+fn test_send_queued_prompt_now_interrupts_active_turn_and_pops_front() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_PROGRAM", python);
+        std::env::set_var(
+            "TESHI_ACP_ARGS_JSON",
+            serde_json::to_string(&vec![
+                script.to_string_lossy().to_string(),
+                "cancel_slow_ack".into(),
+            ])
+            .unwrap(),
+        );
+    }
+
+    let server = TestServer::start();
+    let client_a =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let client_b =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client_a);
+    let _ = wait_for_snapshot(&client_b);
+
+    client_a.send_command(DaemonCommand::CreateSession {
+        session_id: Some("queue-now-1".into()),
+        project_root: Some(project.path().to_path_buf()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: None,
+        profile_id: None,
+    });
+    let _ = wait_for_event(
+        &client_a,
+        |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == "queue-now-1"),
+    );
+
+    client_a.send_command(DaemonCommand::SendPrompt {
+        session_id: "queue-now-1".into(),
+        display_text: "initial turn".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: false,
+    });
+    let _ = wait_for_event(&client_a, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta {
+                session_id,
+                is_reasoning: false,
+                delta,
+            } if session_id == "queue-now-1" && delta.contains("working")
+        )
+    });
+
+    let q1 = client_a.send_command(DaemonCommand::QueuePrompt {
+        session_id: "queue-now-1".into(),
+        text: "first queued".into(),
+        resume_if_idle: false,
+    });
+    let _ = wait_for_ack(&client_a, q1);
+    let q2 = client_a.send_command(DaemonCommand::QueuePrompt {
+        session_id: "queue-now-1".into(),
+        text: "second queued".into(),
+        resume_if_idle: false,
+    });
+    let _ = wait_for_ack(&client_a, q2);
+
+    let now_req = client_a.send_command(DaemonCommand::SendQueuedPromptNow {
+        session_id: "queue-now-1".into(),
+        expected_text: Some("first queued".into()),
+    });
+    let ack = wait_for_ack(&client_a, now_req);
+    assert_eq!(ack["sent"], serde_json::json!(true));
+    assert_eq!(ack["interrupted"], serde_json::json!(true));
+
+    // Peer client observes the remaining queue shrunk to ["second queued"].
+    let _ = wait_for_event(&client_b, |e| {
+        matches!(
+            e,
+            DaemonEvent::QueueUpdated { session_id, queue }
+                if session_id == "queue-now-1" && queue == &["second queued"]
+        )
+    });
+    let _ = wait_for_event(&client_a, |e| {
+        matches!(
+            e,
+            DaemonEvent::StreamDelta {
+                session_id,
+                is_reasoning: false,
+                delta,
+            } if session_id == "queue-now-1" && delta.contains("first queued")
+        )
+    });
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_PROGRAM");
+        std::env::remove_var("TESHI_ACP_ARGS_JSON");
+    }
+}
+
+#[test]
+fn test_send_prompt_interrupt_while_connecting_queues_safely() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_PROGRAM", python);
+        std::env::set_var(
+            "TESHI_ACP_ARGS_JSON",
+            serde_json::to_string(&vec![script.to_string_lossy().to_string(), "basic".into()])
+                .unwrap(),
+        );
+    }
+
+    let server = TestServer::start();
+    let client =
+        DaemonClient::connect(server.manifest.clone(), Some(project.path().to_path_buf())).unwrap();
+    let _ = wait_for_snapshot(&client);
+    create_acp_session(&client, "interrupt-connect", project.path());
+
+    let req_id = client.send_command(DaemonCommand::SendPrompt {
+        session_id: "interrupt-connect".into(),
+        display_text: "prompt while connecting".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+        interrupt: true,
+    });
+    let ack = wait_for_ack(&client, req_id);
+    assert_eq!(
+        ack["queued"],
+        serde_json::json!(true),
+        "interrupt: true while Connecting must safely queue instead of failing: {ack}"
+    );
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "interrupt-connect"),
+    );
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_PROGRAM");
+        std::env::remove_var("TESHI_ACP_ARGS_JSON");
     }
 }

@@ -64,7 +64,28 @@ confirmation) ends that turn, not the conversation:
    agent reports `stopReason: cancelled`, and drops the chunks that the stopped
    turn still emits.
 3. A prompt sent while the cancelled turn is draining is deferred and then run in
-   the same session, so the agent keeps its context.
+   the same session, so the agent keeps its context. A newer immediate prompt
+   sent before `cancel_ack` supersedes the previously parked deferred prompt, and
+   an explicit cancel while draining clears any parked deferred prompt.
+
+### Immediate send (`SendImmediately`) over ACP 1.0
+
+ACP 1.0 has no dedicated mid-turn immediate-send RPC, so Teshi implements
+immediate send (`Alt+Enter` / `Ctrl+Enter` / `Ctrl+Shift+Enter` in the TUI) on
+top of turn cancellation:
+
+1. Preflight validation (such as image attachment checks) runs before cancelling
+   so invalid input never interrupts live work.
+2. Automatic queue draining is paused (`queue_ready = false`) so existing queued
+   messages do not jump ahead during the cancel-to-send transition.
+3. In daemon mode, the client sends one atomic `DaemonCommand::SendPrompt` with
+   `interrupt: true` (or `DaemonCommand::SendQueuedPromptNow` when fast-tracking
+   the front queued item), so cancellation and submission cannot be interleaved by
+   another client.
+4. The runtime sends `session/cancel`, drains the active `session/prompt` until
+   `stopReason: cancelled`, and then dispatches the deferred new `session/prompt`
+   in the same ACP session while preserving partial output from the interrupted
+   turn.
 
 The connection is torn down only for a real transport failure, a project switch,
 `/new`, an explicit stop, or an agent that does not acknowledge the cancel within

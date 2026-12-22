@@ -1208,16 +1208,6 @@ impl AgentThread {
                 .is_some_and(|answer| self.completed_answers.contains(&answer))
     }
 
-    /// Check whether the latest turn ended normally and can use the completed view.
-    pub(crate) fn latest_chat_turn_completed(&self) -> bool {
-        self.status == AiStatus::Idle
-            && !self.task_interrupted()
-            && !matches!(
-                self.last_finish_reason.as_deref(),
-                Some("cancelled" | "length" | "max_tokens")
-            )
-    }
-
     /// Whether this conversation is paused waiting for the user to answer an
     /// ask/permission prompt or approve pending agent changes.
     pub(crate) fn is_awaiting_approval(&self) -> bool {
@@ -2085,39 +2075,13 @@ pub(crate) fn acp_pool_mode_for_provider(
     }
 }
 
-/// Default location for a worktree made by `/worktree`.
-///
-/// Siblings the repository into `<repo>-worktrees/<branch>` so the checkout does
-/// not land inside the repository it was cut from, where `git status` in either
-/// directory would see the other one.
-fn default_worktree_path(dir: &Path, branch: &str) -> Option<PathBuf> {
-    let repo = teshi_engine::workspace::worktree::repo_root(dir)?;
-    let name = repo.file_name()?.to_string_lossy().into_owned();
-    let parent = repo.parent()?;
-    Some(
-        parent
-            .join(format!("{name}-worktrees"))
-            .join(branch_dir_name(branch)),
-    )
-}
-
-/// Turns a branch name into one path component (`dev/x` becomes `dev-x`).
-fn branch_dir_name(branch: &str) -> String {
-    let mapped: String = branch
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = mapped.trim_matches(['-', '.']);
-    if trimmed.is_empty() {
-        "worktree".to_string()
+/// Resolves a user-entered worktree path, expanding `~` and joining relative paths to `base_dir`.
+fn resolve_worktree_target_path(base_dir: &Path, raw: &str) -> PathBuf {
+    let expanded = teshi_engine::workspace::expand_user_path(Path::new(raw));
+    if expanded.is_absolute() {
+        expanded
     } else {
-        trimmed.to_string()
+        base_dir.join(expanded)
     }
 }
 
@@ -2286,6 +2250,24 @@ struct AttentionJumpWatch {
 pub(crate) enum AcpInstallEvent {
     Progress(String),
     Finished(std::result::Result<String, String>),
+}
+
+/// One entry inside a narrow-screen action-bar overflow sheet.
+#[derive(Debug, Clone)]
+pub struct OverflowActionEntry {
+    /// Human-readable button label displayed in the overflow list.
+    pub label: String,
+    /// Action dispatched when the entry is selected.
+    pub action: Action,
+}
+
+/// Modal action sheet listing controls that overflowed a narrow action bar.
+#[derive(Debug, Clone)]
+pub struct ActionOverflowMenu {
+    /// Overflowed actions in display order.
+    pub items: Vec<OverflowActionEntry>,
+    /// Currently highlighted row index.
+    pub selection: usize,
 }
 
 pub struct App {
@@ -2580,10 +2562,18 @@ pub struct App {
     pub last_focused_context: Option<crate::ai_context::ContextCapsule>,
     /// Whether the AI tab hides its conversation sidebar so the chat owns the row.
     pub ai_sidebar_collapsed: bool,
+    /// Whether the narrow-screen full-width AI Chats drawer is currently open.
+    pub ai_narrow_sidebar_open: bool,
+    /// Width of the AI panel during the last render frame (0 before first draw).
+    pub(crate) last_ai_panel_width: u16,
     /// Whether the Chat sidebar is the focused pane on the AI tab.
     pub ai_sidebar_focused: bool,
     /// Whether the last frame actually drew the sidebar (width permitting).
     pub ai_sidebar_visible: bool,
+    /// Active narrow-screen overflow action sheet, if opened from a `⋯` button.
+    pub action_overflow_menu: Option<ActionOverflowMenu>,
+    /// Per-frame overflow action groups registered while rendering action bars.
+    pub(crate) action_overflow_groups: Vec<Vec<OverflowActionEntry>>,
     /// First visible row offset inside the AI sidebar Active / search list.
     pub ai_sidebar_scroll: usize,
     /// First visible row offset inside the bottom-docked Working list.
@@ -2765,6 +2755,7 @@ enum ProjectSwitchOrigin {
     ProjectPicker,
     Workspace,
     ChatDirectory,
+    WorktreeCreate,
 }
 
 struct PreparedProjectContext {
@@ -3420,7 +3411,10 @@ impl App {
         let dirty = self.project_dirty_objects();
         let busy = self.project_tasks_busy();
         let decision = self.project_switch.begin(target.clone(), dirty, busy);
-        let select_chat_directory = origin == ProjectSwitchOrigin::ChatDirectory;
+        let select_chat_directory = matches!(
+            origin,
+            ProjectSwitchOrigin::ChatDirectory | ProjectSwitchOrigin::WorktreeCreate
+        );
         if let Some(request) = &mut self.project_switch.pending {
             request.select_chat_directory = select_chat_directory;
         }
@@ -4048,6 +4042,9 @@ impl App {
                 Action::OverlayInsert('n' | 'N') | Action::WorkspaceCreateBegin => {
                     self.begin_workspace_create();
                 }
+                Action::OverlayInsert('w' | 'W') | Action::WorkspaceCreateWorktreeBegin => {
+                    self.begin_workspace_create_worktree(true);
+                }
                 Action::OverlayInsert('i' | 'I') | Action::WorkspaceInspect => {
                     self.workspace_panel.inspect_selected();
                 }
@@ -4075,6 +4072,9 @@ impl App {
                 }
                 Action::OverlayInsert('m' | 'M') | Action::WorkspaceAttachMemberBegin => {
                     self.workspace_panel.begin_add_member();
+                }
+                Action::OverlayInsert('w' | 'W') | Action::WorkspaceCreateWorktreeBegin => {
+                    self.begin_workspace_create_worktree(true);
                 }
                 Action::OverlayInsert('a' | 'A') | Action::WorkspaceAddRefBegin => {
                     self.workspace_panel.begin_add_ref();
@@ -4152,7 +4152,8 @@ impl App {
             WorkspacePanelView::Create => match action {
                 Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
                 Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
-                Action::NextTab | Action::PrevTab => self.workspace_panel.focus_next_field(),
+                Action::NextTab => self.workspace_panel.focus_next_field(),
+                Action::PrevTab => self.workspace_panel.focus_prev_field(),
                 Action::WorkspaceFocusField(index) => self.workspace_panel.focus_field(index),
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
                     self.apply_workspace_create()?;
@@ -4169,6 +4170,18 @@ impl App {
                 Action::ClearInputState | Action::OverlayCancel => self.cancel_workspace_form(),
                 _ => {}
             },
+            WorkspacePanelView::CreateWorktree => match action {
+                Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
+                Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
+                Action::NextTab => self.workspace_panel.focus_next_field(),
+                Action::PrevTab => self.workspace_panel.focus_prev_field(),
+                Action::WorkspaceFocusField(index) => self.workspace_panel.focus_field(index),
+                Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
+                    self.apply_workspace_create_worktree()?;
+                }
+                Action::ClearInputState | Action::OverlayCancel => self.cancel_workspace_form(),
+                _ => {}
+            },
             WorkspacePanelView::Rename => match action {
                 Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
                 Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
@@ -4181,7 +4194,8 @@ impl App {
             WorkspacePanelView::AddRef => match action {
                 Action::OverlayInsert(ch) => self.workspace_panel.insert_char(ch),
                 Action::OverlayBackspace | Action::Backspace => self.workspace_panel.backspace(),
-                Action::NextTab | Action::PrevTab => self.workspace_panel.focus_next_field(),
+                Action::NextTab => self.workspace_panel.focus_next_field(),
+                Action::PrevTab => self.workspace_panel.focus_prev_field(),
                 Action::WorkspaceFocusField(index) => self.workspace_panel.focus_field(index),
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
                     self.apply_workspace_add_ref()?;
@@ -4232,6 +4246,12 @@ impl App {
 
     fn cancel_workspace_form(&mut self) {
         use crate::workspace_panel::WorkspacePanelView;
+        if self.workspace_panel.view == WorkspacePanelView::CreateWorktree
+            && !self.workspace_panel.worktree_return_to_panel
+        {
+            self.workspace_panel.close();
+            return;
+        }
         self.workspace_panel.form_error = None;
         self.workspace_panel.clear_action_targets();
         if self.workspace_panel.detail_id.is_some() {
@@ -4255,6 +4275,44 @@ impl App {
             self.workspace_panel.begin_create(&default_name, &dir);
         } else {
             self.workspace_panel.begin_create("", "");
+        }
+    }
+
+    fn begin_workspace_create_worktree(&mut self, return_to_panel: bool) {
+        let source_dir = if return_to_panel {
+            self.workspace_panel
+                .target_workspace()
+                .and_then(|workspace| {
+                    workspace
+                        .members
+                        .iter()
+                        .find(|member| {
+                            member.path.is_dir()
+                                && teshi_engine::workspace::worktree::repo_root(&member.path)
+                                    .is_some()
+                        })
+                        .or_else(|| workspace.members.iter().find(|member| member.path.is_dir()))
+                        .map(|member| member.path.clone())
+                })
+                .unwrap_or_else(|| self.project.root_dir.clone())
+        } else {
+            self.project.root_dir.clone()
+        };
+        let default_base = git_branch_from_head(&source_dir);
+        let is_git_repo = teshi_engine::workspace::worktree::repo_root(&source_dir).is_some();
+        self.workspace_panel.begin_create_worktree(
+            source_dir.clone(),
+            default_base.as_deref(),
+            None,
+            None,
+            return_to_panel,
+        );
+        if !is_git_repo {
+            let msg = crate::i18n::fill(
+                crate::i18n::t("status.cannot_derive_a_worktree_path_for_pass_one_explicitly"),
+                &[("arg0", &crate::i18n::arg(&source_dir.display()))],
+            );
+            self.set_workspace_form_error(msg);
         }
     }
 
@@ -4323,39 +4381,16 @@ impl App {
         };
         match teshi_engine::workspace::attach_member(&root, Some(&workspace.id), Path::new(&dir)) {
             Ok(updated) => {
-                let config_result =
-                    teshi_engine::workspace::config::load_config(&root, &updated.id);
                 self.invalidate_workspace_caches();
                 self.cancel_workspace_form();
                 self.refresh_workspace_panel();
-                match config_result {
-                    Ok(config) if config.include.is_empty() && config.setup.is_empty() => {
-                        self.status = crate::i18n::t("status.workspace_member_added").to_string();
+                match self.spawn_workspace_member_init(&root, &updated, Path::new(&dir)) {
+                    Ok(true) => {
+                        self.status =
+                            crate::i18n::t("status.workspace_member_initializing").to_string();
                     }
-                    Ok(config) => {
-                        let source = updated.members.first().map(|member| member.path.clone());
-                        let member = updated
-                            .member_for_path(Path::new(&dir))
-                            .map(|member| member.path.clone());
-                        if let (Some(source_path), Some(member_path)) = (source, member) {
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            std::thread::spawn(move || {
-                                let outcome = teshi_engine::workspace::config::initialize_member(
-                                    &source_path,
-                                    &member_path,
-                                    &config,
-                                )
-                                .map(|_| ())
-                                .map_err(|error| error.to_string());
-                                let _ = tx.send(outcome);
-                            });
-                            self.workspace_init_rx.push(rx);
-                            self.status =
-                                crate::i18n::t("status.workspace_member_initializing").to_string();
-                        } else {
-                            self.status =
-                                crate::i18n::t("status.workspace_member_added").to_string();
-                        }
+                    Ok(false) => {
+                        self.status = crate::i18n::t("status.workspace_member_added").to_string();
                     }
                     Err(error) => {
                         let msg = crate::i18n::fill(
@@ -4373,6 +4408,163 @@ impl App {
                 );
                 self.set_workspace_form_error(msg);
                 self.refresh_workspace_panel();
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `workspace.toml` initialization for `member_path` in the background when configured.
+    fn spawn_workspace_member_init(
+        &mut self,
+        root: &Path,
+        workspace: &teshi_engine::workspace::Workspace,
+        member_path: &Path,
+    ) -> anyhow::Result<bool> {
+        let config = teshi_engine::workspace::config::load_config(root, &workspace.id)?;
+        if config.include.is_empty() && config.setup.is_empty() {
+            return Ok(false);
+        }
+        let source = workspace.members.first().map(|member| member.path.clone());
+        let member = workspace
+            .member_for_path(member_path)
+            .map(|member| member.path.clone());
+        let (Some(source_path), Some(resolved_member)) = (source, member) else {
+            return Ok(false);
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = teshi_engine::workspace::config::initialize_member(
+                &source_path,
+                &resolved_member,
+                &config,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+            let _ = tx.send(outcome);
+        });
+        self.workspace_init_rx.push(rx);
+        Ok(true)
+    }
+
+    fn apply_workspace_create_worktree(&mut self) -> Result<()> {
+        let branch = self
+            .workspace_panel
+            .worktree_branch
+            .text()
+            .trim()
+            .to_string();
+        if branch.is_empty() {
+            self.set_workspace_form_error(
+                crate::i18n::t("status.worktree_branch_cannot_be_empty").to_string(),
+            );
+            return Ok(());
+        }
+        let base = self.workspace_panel.worktree_base.text().trim().to_string();
+        let base_opt = (!base.is_empty()).then_some(base.as_str());
+        let repo_dir = if self
+            .workspace_panel
+            .worktree_repo_dir
+            .as_os_str()
+            .is_empty()
+        {
+            self.project.root_dir.clone()
+        } else {
+            self.workspace_panel.worktree_repo_dir.clone()
+        };
+        let raw_path = self.workspace_panel.worktree_path.text().trim().to_string();
+        let target_path = if raw_path.is_empty() {
+            match crate::workspace_panel::default_worktree_path(&repo_dir, &branch) {
+                Some(path) => path,
+                None => {
+                    self.set_workspace_form_error(crate::i18n::fill(
+                        crate::i18n::t(
+                            "status.cannot_derive_a_worktree_path_for_pass_one_explicitly",
+                        ),
+                        &[("arg0", &crate::i18n::arg(&repo_dir.display()))],
+                    ));
+                    return Ok(());
+                }
+            }
+        } else {
+            resolve_worktree_target_path(&repo_dir, &raw_path)
+        };
+        if let Err(error) =
+            self.create_and_enter_worktree(&repo_dir, &branch, &target_path, base_opt)
+        {
+            let msg = crate::i18n::fill(
+                crate::i18n::t("status.worktree_not_created"),
+                &[("error", &error)],
+            );
+            self.set_workspace_form_error(msg);
+        }
+        Ok(())
+    }
+
+    fn create_and_enter_worktree(
+        &mut self,
+        source_dir: &Path,
+        branch: &str,
+        path: &Path,
+        base: Option<&str>,
+    ) -> std::result::Result<(), String> {
+        let root = Self::workspace_root().map_err(|error| format!("{error:#}"))?;
+        let created =
+            teshi_engine::workspace::create_worktree_member(&root, source_dir, branch, path, base)
+                .map_err(|error| format!("{error:#}"))?;
+        self.invalidate_workspace_caches();
+        let init_outcome =
+            self.spawn_workspace_member_init(&root, &created.workspace, &created.member.path);
+        if let Err(error) = self
+            .request_project_switch_with(&created.member.path, ProjectSwitchOrigin::WorktreeCreate)
+        {
+            return Err(format!("{error:#}"));
+        }
+        self.workspace_panel.close();
+        self.dir_picker.close();
+        if teshi_engine::workspace::path_matches(&self.project.root_dir, &created.member.path) {
+            let label = match &created.member.branch {
+                Some(branch) => format!("{} @ {branch}", created.member.name),
+                None => created.member.name.clone(),
+            };
+            let path_display = created.member.path.display().to_string();
+            let mut status = if created.workspace_created {
+                crate::i18n::fill(
+                    crate::i18n::t("status.worktree_created_workspace_and_entered"),
+                    &[
+                        ("label", &crate::i18n::arg(&label)),
+                        ("workspace", &crate::i18n::arg(&created.workspace.name)),
+                        ("path", &crate::i18n::arg(&path_display)),
+                    ],
+                )
+            } else {
+                crate::i18n::fill(
+                    crate::i18n::t("status.worktree_created_and_entered"),
+                    &[
+                        ("label", &crate::i18n::arg(&label)),
+                        ("path", &crate::i18n::arg(&path_display)),
+                    ],
+                )
+            };
+            match init_outcome {
+                Ok(true) => {
+                    status.push_str(" · ");
+                    status.push_str(crate::i18n::t("status.workspace_member_initializing"));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    status.push_str(" · ");
+                    status.push_str(&crate::i18n::fill(
+                        crate::i18n::t("status.workspace_member_init_failed"),
+                        &[("error", &crate::i18n::arg(&error))],
+                    ));
+                }
+            }
+            self.status = status;
+            self.set_status_message(self.status.clone());
+            if self.active_tab == MainTab::Ai
+                || (self.active_tab == MainTab::MindMap && self.mindmap_ai_panel_visible)
+            {
+                self.focus_ai_input();
             }
         }
         Ok(())
@@ -5512,8 +5704,12 @@ impl App {
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
+            ai_narrow_sidebar_open: false,
+            last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            action_overflow_menu: None,
+            action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
             ai_sidebar_working_scroll: 0,
             ai_sidebar_settled_scroll: 0,
@@ -5746,8 +5942,12 @@ impl App {
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
+            ai_narrow_sidebar_open: false,
+            last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            action_overflow_menu: None,
+            action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
             ai_sidebar_working_scroll: 0,
             ai_sidebar_settled_scroll: 0,
@@ -6053,8 +6253,12 @@ impl App {
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
+            ai_narrow_sidebar_open: false,
+            last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            action_overflow_menu: None,
+            action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
             ai_sidebar_working_scroll: 0,
             ai_sidebar_settled_scroll: 0,
@@ -6702,20 +6906,24 @@ impl App {
     }
 
     fn cancel_agent_turn(&mut self) {
+        self.cancel_agent_turn_for(self.selected_agent);
+    }
+
+    fn cancel_agent_turn_for(&mut self, agent_idx: usize) {
         self.ai_interrupt_confirm = false;
-        self.agent_mut().chat.queue_ready = false;
+        self.agents[agent_idx].chat.queue_ready = false;
         if self.is_daemon_mode() {
             // The daemon owns the live turn and its transcript; cancelling the idle
             // local backend would leave the daemon streaming, and retaining the
             // mirrored partial locally would duplicate the daemon's own message.
-            self.daemon_cancel_turn(self.selected_agent);
-            let agent = self.agent_mut();
+            self.daemon_cancel_turn(agent_idx);
+            let agent = &mut self.agents[agent_idx];
             agent.status = AiStatus::Idle;
             agent.tool_status = None;
             agent.pending_acp_permission = None;
             return;
         }
-        let agent = self.agent_mut();
+        let agent = &mut self.agents[agent_idx];
         agent.retain_partial_response();
         agent.backend.cancel();
         agent.status = AiStatus::Idle;
@@ -6750,7 +6958,16 @@ impl App {
     /// Take the newest queued follow-up back into the composer without touching
     /// the running turn. Esc uses this before offering to interrupt.
     fn withdraw_queued_message(&mut self) {
-        let Some(message) = self.agent_mut().chat.queue.pop_back() else {
+        let len = self.agent().chat.queue.len();
+        if len > 0 {
+            self.withdraw_queued_message_at(len - 1);
+        }
+    }
+
+    /// Take the queued follow-up at `index` back into the composer without
+    /// touching the running turn.
+    fn withdraw_queued_message_at(&mut self, index: usize) {
+        let Some(message) = self.agent_mut().chat.queue.remove(index) else {
             return;
         };
         if self.is_daemon_mode() {
@@ -6771,6 +6988,66 @@ impl App {
         self.ai_sidebar_cursor = None;
         self.ai_sidebar_searching = false;
         self.status = crate::i18n::t("status.queued_message_restored_for_editing").to_string();
+    }
+
+    /// Interrupt any active turn and immediately send the queued follow-up at `index`.
+    fn send_queued_message_immediately_at(&mut self, index: usize) -> Result<()> {
+        let Some(target) = self.agent().chat.queue.get(index).cloned() else {
+            return Ok(());
+        };
+        // Pause automatic queue draining before interrupting so no other
+        // queued item jumps ahead during the cancel -> send transition.
+        self.agent_mut().chat.queue_ready = false;
+        self.ai_interrupt_confirm = false;
+        if self.is_daemon_mode() {
+            if self.daemon_send_queued_prompt_now(self.selected_agent, Some(target)) {
+                // Keep any active approval card / tool status intact until the daemon
+                // accepts the command and broadcasts the turn transition, so a rejected
+                // request (e.g. while connecting) never silently drops live UI state.
+                if self.agent().status != AiStatus::AwaitingApproval {
+                    self.agent_mut().status = AiStatus::Waiting;
+                }
+                self.status = crate::i18n::t("status.interrupting_and_sending").to_string();
+            } else {
+                self.status =
+                    diagnostic_error(crate::i18n::t("status.daemon_session_not_ready").to_string());
+                self.set_status_message(self.status.clone());
+            }
+            return Ok(());
+        }
+        let agent_idx = self.selected_agent;
+        let Some(removed) = self.agents[agent_idx].chat.queue.remove(index) else {
+            return Ok(());
+        };
+        match self.dispatch_user_message_for_agent_with_interrupt(
+            agent_idx,
+            removed.clone(),
+            Vec::new(),
+            false,
+            true,
+        ) {
+            Ok(true) => {
+                self.status = crate::i18n::t("status.interrupting_and_sending").to_string();
+                Ok(())
+            }
+            Ok(false) => {
+                // Roll back at the original index so a failed immediate dispatch never drops it.
+                let restore_at = index.min(self.agents[agent_idx].chat.queue.len());
+                self.agents[agent_idx]
+                    .chat
+                    .queue
+                    .insert(restore_at, removed);
+                Ok(())
+            }
+            Err(error) => {
+                let restore_at = index.min(self.agents[agent_idx].chat.queue.len());
+                self.agents[agent_idx]
+                    .chat
+                    .queue
+                    .insert(restore_at, removed);
+                Err(error)
+            }
+        }
     }
 
     /// Whether the selected agent has a pending ACP permission prompt. The
@@ -7128,6 +7405,7 @@ impl App {
                 || self.approval_panel_active
                 || self.settings_panel_active
                 || self.help_guide.active
+                || self.action_overflow_menu.is_some()
                 || self.workspace_panel.is_active()
                 || self.dir_picker.is_active()
                 || !matches!(
@@ -7355,26 +7633,27 @@ impl App {
         Ok(())
     }
 
-    /// Starts work on `/worktree`: creates a linked worktree and opens a chat in it.
-    ///
-    /// The draft goes to the current conversation when it is empty and idle — that
-    /// is the case where nothing already running would be moved — and to a new
-    /// one otherwise.
+    /// Starts work on `/worktree`: opens the Create Worktree modal when called
+    /// without arguments, or creates and enters the worktree directly when
+    /// `<branch> [path]` is provided.
     fn cmd_worktree(&mut self, argument: &str) -> Result<()> {
         let mut parts = argument.split_whitespace();
         let Some(branch) = parts.next() else {
-            self.status = crate::i18n::t("status.usage_worktree_branch_path").to_string();
-            self.set_status_message(self.status.clone());
+            self.begin_workspace_create_worktree(false);
             return Ok(());
         };
-        let explicit = parts.next().map(PathBuf::from);
+        let explicit = parts
+            .next()
+            .map(|raw| resolve_worktree_target_path(&self.project.root_dir, raw));
         if parts.next().is_some() {
             self.status = crate::i18n::t("status.usage_worktree_branch_path").to_string();
             self.set_status_message(self.status.clone());
             return Ok(());
         }
         let project_dir = self.project.root_dir.clone();
-        let path = match explicit.or_else(|| default_worktree_path(&project_dir, branch)) {
+        let path = match explicit
+            .or_else(|| crate::workspace_panel::default_worktree_path(&project_dir, branch))
+        {
             Some(path) => path,
             None => {
                 self.status = crate::i18n::fill(
@@ -7385,62 +7664,13 @@ impl App {
                 return Ok(());
             }
         };
-
-        let root = teshi_engine::workspace::workspaces_dir(None)?;
-        let created = match teshi_engine::workspace::create_worktree_member(
-            &root,
-            &project_dir,
-            branch,
-            &path,
-            None,
-        ) {
-            Ok(created) => created,
-            Err(error) => {
-                self.status = crate::i18n::fill(
-                    crate::i18n::t("status.worktree_not_created"),
-                    &[("error", &format!("{:#}", error))],
-                );
-                self.set_status_message(self.status.clone());
-                return Ok(());
-            }
-        };
-
-        let idx = self.selected_agent;
-        let agent = &self.agents[idx];
-        let movable =
-            !agent_busy(agent) && agent.messages().is_empty() && agent.chat.queue.is_empty();
-        if !movable {
-            // Always a dedicated new conversation for the fresh worktree
-            // member; reusing a blank draft elsewhere would leave the group
-            // without one and move an unrelated card.
-            self.start_new_agent(None, false);
+        if let Err(error) = self.create_and_enter_worktree(&project_dir, branch, &path, None) {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.worktree_not_created"),
+                &[("error", &error)],
+            );
+            self.set_status_message(self.status.clone());
         }
-        let idx = self.selected_agent;
-        self.bind_agent_member(idx, Some(created.member.path.clone()));
-        let label = match &created.member.branch {
-            Some(branch) => format!("{} @ {branch}", created.member.name),
-            None => created.member.name.clone(),
-        };
-        self.status = if created.workspace_created {
-            crate::i18n::fill(
-                crate::i18n::t("status.now_works_in_workspace_created_for_it"),
-                &[
-                    ("arg0", &crate::i18n::arg(&self.agents[idx].title)),
-                    ("label", &crate::i18n::arg(&label)),
-                    ("arg1", &crate::i18n::arg(&created.workspace.name)),
-                ],
-            )
-        } else {
-            crate::i18n::fill(
-                crate::i18n::t("status.now_works_in"),
-                &[
-                    ("arg0", &crate::i18n::arg(&self.agents[idx].title)),
-                    ("label", &crate::i18n::arg(&label)),
-                ],
-            )
-        };
-        self.set_status_message(self.status.clone());
-        self.focus_ai_input();
         Ok(())
     }
 
@@ -7595,6 +7825,7 @@ impl App {
     /// conversation with messages or a typed draft is never reused, so its
     /// content always survives.
     fn open_or_reuse_blank_agent(&mut self, member_dir: Option<PathBuf>, unassigned: bool) {
+        self.ai_narrow_sidebar_open = false;
         if let Some(idx) = self.find_reusable_blank_draft(member_dir.as_deref(), unassigned) {
             self.clear_chat_selection();
             self.reset_mention_popup();
@@ -8473,6 +8704,7 @@ impl App {
             || self.approval_panel_active
             || self.settings_panel_active
             || self.help_guide.active
+            || self.action_overflow_menu.is_some()
             || self.agent_profile_panel_active
             || self.change_summary_visible
             || self.scenario_dropdown_open
@@ -8787,6 +9019,7 @@ impl App {
             || self.approval_panel_active
             || self.settings_panel_active
             || self.help_guide.active
+            || self.action_overflow_menu.is_some()
             || self.agent_profile_panel_active
             || self.has_external_change_prompt()
             || self.has_agent_change_prompt()
@@ -11015,6 +11248,20 @@ impl App {
         self.dispatch_user_message_for_agent(self.selected_agent, draft, capsules, true)
     }
 
+    fn dispatch_user_message_with_capsules_interrupt(
+        &mut self,
+        draft: String,
+        capsules: Vec<crate::ai_context::ContextCapsule>,
+    ) -> Result<bool> {
+        self.dispatch_user_message_for_agent_with_interrupt(
+            self.selected_agent,
+            draft,
+            capsules,
+            true,
+            true,
+        )
+    }
+
     pub(crate) fn dispatch_user_message_for_agent(
         &mut self,
         agent_idx: usize,
@@ -11022,9 +11269,28 @@ impl App {
         capsules: Vec<crate::ai_context::ContextCapsule>,
         restore_draft: bool,
     ) -> Result<bool> {
+        self.dispatch_user_message_for_agent_with_interrupt(
+            agent_idx,
+            draft,
+            capsules,
+            restore_draft,
+            false,
+        )
+    }
+
+    fn dispatch_user_message_for_agent_with_interrupt(
+        &mut self,
+        agent_idx: usize,
+        draft: String,
+        capsules: Vec<crate::ai_context::ContextCapsule>,
+        restore_draft: bool,
+        interrupt: bool,
+    ) -> Result<bool> {
         let op = self.diagnostic_operation(true);
         op.record("tui", "received", "ok", serde_json::Value::Null);
-        op.enter(|| self.dispatch_diagnostic_turn(agent_idx, draft, capsules, restore_draft))
+        op.enter(|| {
+            self.dispatch_diagnostic_turn(agent_idx, draft, capsules, restore_draft, interrupt)
+        })
     }
 
     fn dispatch_diagnostic_turn(
@@ -11033,6 +11299,7 @@ impl App {
         draft: String,
         capsules: Vec<crate::ai_context::ContextCapsule>,
         restore_draft: bool,
+        interrupt: bool,
     ) -> Result<bool> {
         let prompt_body = if draft.trim().is_empty() && !capsules.is_empty() {
             crate::i18n::t("chat.context.default_prompt").to_string()
@@ -11100,20 +11367,49 @@ impl App {
             });
             let tools = teshi_agent::get_tools(allowed);
             let system = Some(self.ai_system_prompt(Some(user_text), agent_idx));
+            let prev_status = self.agents[agent_idx].status;
+            let prev_task_started = self.agents[agent_idx].task_started;
+            let prev_tool_status = self.agents[agent_idx].tool_status.clone();
+            let prev_permission = self.agents[agent_idx].pending_acp_permission.clone();
+            let prev_finish_reason = self.agents[agent_idx].last_finish_reason.clone();
+            let prev_stop_detail = self.agents[agent_idx].last_stop_detail.clone();
+            let prev_interrupt_confirm = self.ai_interrupt_confirm;
+            let was_active = matches!(prev_status, AiStatus::Waiting | AiStatus::AwaitingApproval);
+            if interrupt && was_active {
+                self.ai_interrupt_confirm = false;
+                self.agents[agent_idx].pending_acp_permission = None;
+                self.agents[agent_idx].tool_status = None;
+            }
             self.agents[agent_idx].reset_scroll();
             self.agents[agent_idx].last_finish_reason = None;
             self.agents[agent_idx].last_stop_detail = None;
             self.agents[agent_idx].status = AiStatus::Waiting;
             self.agents[agent_idx].clear_ai_error();
-            self.status = crate::i18n::t("status.sending_message_to_ai").to_string();
-            let sent = self.daemon_send_prompt(agent_idx, user_msg, system, projected, tools);
+            self.status = if interrupt && was_active {
+                crate::i18n::t("status.interrupting_and_sending").to_string()
+            } else {
+                crate::i18n::t("status.sending_message_to_ai").to_string()
+            };
+            let sent = self.daemon_send_prompt_with_interrupt(
+                agent_idx, user_msg, system, projected, tools, interrupt,
+            );
             self.quit_pending_confirm = false;
             if !sent {
-                // The tab has no daemon session yet (or the client dropped). Leave
-                // the composer as the user typed it instead of spinning forever.
-                self.agents[agent_idx].status = AiStatus::Idle;
-                self.agents[agent_idx].task_started = None;
-                self.agents[agent_idx].tool_status = None;
+                // The tab has no daemon session yet (or the client dropped). Restore
+                // any previously active turn state instead of masking it as Idle.
+                if was_active {
+                    self.agents[agent_idx].status = prev_status;
+                    self.agents[agent_idx].task_started = prev_task_started;
+                    self.agents[agent_idx].tool_status = prev_tool_status;
+                    self.agents[agent_idx].pending_acp_permission = prev_permission;
+                    self.agents[agent_idx].last_finish_reason = prev_finish_reason;
+                    self.agents[agent_idx].last_stop_detail = prev_stop_detail;
+                    self.ai_interrupt_confirm = prev_interrupt_confirm;
+                } else {
+                    self.agents[agent_idx].status = AiStatus::Idle;
+                    self.agents[agent_idx].task_started = None;
+                    self.agents[agent_idx].tool_status = None;
+                }
                 if let Some(op) = Operation::current() {
                     op.record(
                         "tui",
@@ -11133,6 +11429,24 @@ impl App {
             }
             self.status = diagnostic_error(self.status.clone());
             return Ok(true);
+        }
+        let was_active = matches!(
+            self.agents[agent_idx].status,
+            AiStatus::Waiting | AiStatus::AwaitingApproval
+        );
+        if interrupt && was_active {
+            // Validate prompt attachments before interrupting the active turn so
+            // an invalid image reference never aborts live work unnecessarily.
+            if let Err(reason) = self.prepare_prompt_images(agent_idx, user_text) {
+                self.status = diagnostic_error(reason);
+                self.set_status_message(self.status.clone());
+                if restore_draft {
+                    self.restore_ai_draft(agent_idx, &draft);
+                    self.agents[agent_idx].attached_contexts = capsules;
+                }
+                return Ok(false);
+            }
+            self.cancel_agent_turn_for(agent_idx);
         }
         if !self.start_agent_backend(agent_idx) {
             if let Some(op) = Operation::current() {
@@ -11207,7 +11521,11 @@ impl App {
         self.agents[agent_idx].touch_activity();
         self.agents[agent_idx].partial_response_mut().clear();
         self.agents[agent_idx].pending_acp_permission = None;
-        self.status = crate::i18n::t("status.sending_message_to_ai").to_string();
+        self.status = if interrupt && was_active {
+            crate::i18n::t("status.interrupting_and_sending").to_string()
+        } else {
+            crate::i18n::t("status.sending_message_to_ai").to_string()
+        };
 
         if self.agents[agent_idx].backend.kind() == teshi_agent::backend::AgentBackendKind::Native
             && !crate::llm::is_configured()
@@ -15294,6 +15612,26 @@ impl App {
     }
 
     fn toggle_ai_sidebar(&mut self) {
+        if self.last_ai_panel_width > 0
+            && crate::ui::ai_sidebar_width(self.last_ai_panel_width).is_none()
+        {
+            self.ai_narrow_sidebar_open = !self.ai_narrow_sidebar_open;
+            if self.ai_narrow_sidebar_open {
+                self.ai_sidebar_focused = true;
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
+            } else {
+                self.ai_sidebar_focused = false;
+                self.ai_sidebar_searching = false;
+            }
+            self.status = if self.ai_narrow_sidebar_open {
+                crate::i18n::t("status.chat_sidebar_shown").to_string()
+            } else {
+                crate::i18n::t("status.chat_sidebar_hidden").to_string()
+            };
+            self.quit_pending_confirm = false;
+            return;
+        }
         self.ai_sidebar_collapsed = !self.ai_sidebar_collapsed;
         if self.ai_sidebar_collapsed {
             self.ai_sidebar_focused = false;
@@ -16747,6 +17085,31 @@ impl App {
             };
         }
 
+        // Narrow-screen overflow action sheet intercept.
+        if self.action_overflow_menu.is_some() {
+            return match action {
+                Action::OverflowMenuSelect(index) => {
+                    let chosen = self
+                        .action_overflow_menu
+                        .take()
+                        .and_then(|menu| menu.items.get(index).map(|entry| entry.action.clone()));
+                    if let Some(target_action) = chosen {
+                        self.handle_action(target_action)?;
+                    }
+                    Ok(())
+                }
+                Action::OverflowMenuClose | Action::ClearInputState => {
+                    self.action_overflow_menu = None;
+                    Ok(())
+                }
+                Action::Quit => {
+                    self.quit();
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+        }
+
         // App Settings overlay intercept.
         if self.settings_panel_active {
             return match action {
@@ -16776,7 +17139,9 @@ impl App {
         }
 
         // Modal User Guide intercept.
-        if self.help_guide.active {
+        if self.action_overflow_menu.is_some() {
+            self.action_overflow_menu = None;
+        } else if self.help_guide.active {
             return match action {
                 Action::HelpPanelClose | Action::ClearInputState => {
                     self.close_help_guide();
@@ -18887,6 +19252,21 @@ impl App {
             Action::NextTab => self.cycle_tab(true),
             Action::PrevTab => self.cycle_tab(false),
             Action::HelpPanelOpen => self.open_help_guide(),
+            Action::SelectMobilePane(index) => self.select_mobile_pane(index),
+            Action::OverflowMenuOpen(group_idx) => {
+                if let Some(items) = self.action_overflow_groups.get(group_idx).cloned()
+                    && !items.is_empty()
+                {
+                    self.action_overflow_menu = Some(ActionOverflowMenu {
+                        items,
+                        selection: 0,
+                    });
+                    self.quit_pending_confirm = false;
+                }
+            }
+            Action::OverflowMenuSelect(_) | Action::OverflowMenuClose => {
+                self.action_overflow_menu = None;
+            }
             Action::ActivateStepInput => self.begin_step_or_title_edit()?,
             Action::StepKeywordPickerUp => self.step_keyword_picker_move(-1),
             Action::StepKeywordPickerDown => self.step_keyword_picker_move(1),
@@ -19218,6 +19598,40 @@ impl App {
                 if self.dispatch_user_message_with_capsules(draft, capsules)? {
                     self.record_prompt_history(&prompt_body);
                 }
+            }
+            Action::AiSendImmediately => {
+                let input_empty = self.agent().input.trim().is_empty();
+                let has_capsules = !self.agent().attached_contexts.is_empty();
+                if input_empty && !has_capsules {
+                    if !self.agent().chat.queue.is_empty() {
+                        self.send_queued_message_immediately_at(0)?;
+                    }
+                    return Ok(());
+                }
+
+                let is_slash_command = self.agent().input.starts_with('/');
+                let draft = self.take_ai_draft();
+                if is_slash_command && let Some(cmd) = draft.strip_prefix('/') {
+                    self.slash_suggestion_active = false;
+                    self.slash_suggestion_selection = 0;
+                    return self.execute_slash_command(cmd);
+                }
+
+                let capsules = std::mem::take(&mut self.agent_mut().attached_contexts);
+                let prompt_body = if draft.trim().is_empty() && !capsules.is_empty() {
+                    crate::i18n::t("chat.context.default_prompt").to_string()
+                } else {
+                    draft.clone()
+                };
+                if self.dispatch_user_message_with_capsules_interrupt(draft, capsules)? {
+                    self.record_prompt_history(&prompt_body);
+                }
+            }
+            Action::AiSendQueuedAt(index) => {
+                self.send_queued_message_immediately_at(index)?;
+            }
+            Action::AiEditQueuedAt(index) => {
+                self.withdraw_queued_message_at(index);
             }
             Action::AiBackspace => {
                 self.active_composer_mut().backspace();
@@ -19900,9 +20314,13 @@ impl App {
                     }
                     self.ai_sidebar_searching = false;
                     self.ai_sidebar_follow_selection = true;
+                    let closing_narrow = self.ai_narrow_sidebar_open;
+                    self.ai_narrow_sidebar_open = false;
                     self.save_sidebar_workspace(false);
                     self.status = crate::i18n::fill(crate::i18n::t("status.switched_to"), &[("arg0", &crate::i18n::arg(&self.agent().title))]);
-                    if self.ai_input_focused {
+                    if closing_narrow {
+                        self.ai_sidebar_focused = false;
+                    } else if self.ai_input_focused {
                         self.focus_ai_input_preserving_unseen();
                     } else if self.ai_sidebar_visible {
                         self.ai_sidebar_focused = true;
@@ -20082,6 +20500,7 @@ impl App {
             | Action::WorkspaceCreateBegin
             | Action::WorkspaceInspect
             | Action::WorkspaceAttachMemberBegin
+            | Action::WorkspaceCreateWorktreeBegin
             | Action::WorkspaceArchiveMemberBegin
             | Action::WorkspaceAddRefBegin
             | Action::WorkspaceRemoveRefBegin
@@ -20334,6 +20753,12 @@ impl App {
     /// Open the quit confirmation without quitting, defaulting focus to Cancel
     /// (`[No]` / `[否]`) so an accidental Enter after Esc does not exit.
     fn request_quit_confirmation(&mut self) {
+        if self.active_tab == MainTab::Ai && self.ai_narrow_sidebar_open {
+            self.ai_narrow_sidebar_open = false;
+            self.ai_sidebar_focused = false;
+            self.ai_sidebar_searching = false;
+            return;
+        }
         if self
             .authoring_ui
             .guard_unsaved(crate::authoring_tab::RequirementsPendingAction::Action(
@@ -20406,6 +20831,7 @@ impl App {
         "sessions",
         "project",
         "workspace",
+        "worktree",
         "dir",
         "agents",
         "explore",
@@ -20505,6 +20931,11 @@ impl App {
             cmd if cmd.starts_with("dir ") => {
                 let arg = cmd.split_once(' ').map(|(_, rest)| rest);
                 self.cmd_dir(arg)?;
+            }
+            "worktree" | "worktrees" => self.cmd_worktree("")?,
+            cmd if cmd.starts_with("worktree ") => {
+                let arg = cmd.split_once(' ').map(|(_, rest)| rest).unwrap_or("");
+                self.cmd_worktree(arg)?;
             }
             "agent" | "agents" => self.handle_action(Action::AiOpenAgentSelector)?,
             "req" | "requirements" | "1" => self.select_tab(MainTab::Requirements),
@@ -21066,6 +21497,8 @@ impl App {
             return;
         }
         self.test_points_ui.editing = false;
+        self.ai_narrow_sidebar_open = false;
+        self.action_overflow_menu = None;
         self.clear_chat_selection();
         self.reset_mention_popup();
         self.ai_sidebar_focused = false;
@@ -23198,6 +23631,7 @@ impl App {
             || self.approval_panel_active
             || self.settings_panel_active
             || self.help_guide.active
+            || self.action_overflow_menu.is_some()
             || self.agent_profile_panel_active
             || self.quit_pending_confirm
             || self.ai_interrupt_confirm
@@ -23212,7 +23646,9 @@ impl App {
             || self.composer_editor.is_some()
         {
             let pos = ratatui::layout::Position::new(col, row);
-            if self.help_guide.active {
+            if self.action_overflow_menu.is_some() {
+                self.action_overflow_menu = None;
+            } else if self.help_guide.active {
                 if self.handle_vertical_scrollbar_mouse(kind, pos) {
                     return Ok(());
                 }
@@ -23264,6 +23700,7 @@ impl App {
                 || self.approval_panel_active
                 || self.settings_panel_active
                 || self.help_guide.active
+                || self.action_overflow_menu.is_some()
                 || self.agent_profile_panel_active
                 || self.change_summary_visible
                 || self.scenario_dropdown_open
@@ -24450,7 +24887,9 @@ impl App {
         {
             return Ok(());
         }
-        if self.help_guide.active {
+        if self.action_overflow_menu.is_some() {
+            self.action_overflow_menu = None;
+        } else if self.help_guide.active {
             self.close_help_guide();
         } else if self.settings_panel_active {
             self.handle_action(Action::SettingsPanelClose)?;
@@ -25576,6 +26015,7 @@ impl App {
             || self.agent_profile_panel_active
             || self.approval_panel_active
             || self.help_guide.active
+            || self.action_overflow_menu.is_some()
             || self.change_summary_visible
             || self.generation_scope_prompt.is_some()
             || self.step_keyword_picker.is_some()
@@ -25836,6 +26276,146 @@ impl App {
             self.requirement_linkage = settings.requirement_linkage;
         } else {
             crate::i18n::apply_preference(self.ui_locale);
+        }
+    }
+
+    /// Handles keyboard input while the narrow-screen overflow action sheet is open.
+    pub fn handle_action_overflow_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return Ok(false);
+        }
+        let Some(menu) = self.action_overflow_menu.as_mut() else {
+            return Ok(false);
+        };
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(false);
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.action_overflow_menu = None;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                menu.selection = menu.selection.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let last = menu.items.len().saturating_sub(1);
+                if menu.selection < last {
+                    menu.selection += 1;
+                }
+            }
+            KeyCode::Home => {
+                menu.selection = 0;
+            }
+            KeyCode::End => {
+                menu.selection = menu.items.len().saturating_sub(1);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                let idx = menu.selection;
+                let chosen = self
+                    .action_overflow_menu
+                    .take()
+                    .and_then(|m| m.items.get(idx).map(|entry| entry.action.clone()));
+                if let Some(action) = chosen {
+                    self.handle_action(action)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// Focuses a pane directly from the mobile single-pane switcher bar.
+    fn select_mobile_pane(&mut self, index: usize) {
+        self.quit_pending_confirm = false;
+        match self.active_tab {
+            MainTab::Requirements => {
+                self.authoring_ui.exit_insert_mode();
+                self.authoring_ui.shared_tree_focused = false;
+                match index {
+                    0 => {
+                        self.authoring_ui.tree_collapsed = false;
+                        self.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Tree;
+                    }
+                    1 => {
+                        self.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+                    }
+                    2 => {
+                        self.authoring_ui.focus =
+                            crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                    }
+                    _ => {}
+                }
+            }
+            MainTab::Explore => {
+                self.authoring_ui.shared_tree_focused = false;
+                if self.explore_edit_mode {
+                    match index {
+                        0 => {
+                            self.explore_focus = ColumnFocus::Step;
+                        }
+                        1 => {
+                            self.explore_details_collapsed = false;
+                            self.explore_focus = ColumnFocus::Details;
+                            self.ensure_detail_shots();
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match index {
+                        0 => {
+                            self.explore_features_collapsed = false;
+                            self.explore_focus = ColumnFocus::Feature;
+                        }
+                        1 => {
+                            self.explore_focus = ColumnFocus::Scenario;
+                        }
+                        2 => {
+                            self.explore_focus = ColumnFocus::Step;
+                        }
+                        3 => {
+                            self.explore_details_collapsed = false;
+                            self.explore_focus = ColumnFocus::Details;
+                            self.ensure_detail_shots();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            MainTab::TestPoints => {
+                self.authoring_ui.shared_tree_focused = false;
+                match index {
+                    0 => {
+                        self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+                    }
+                    1 => {
+                        self.test_points_ui.fullscreen_canvas = false;
+                        self.test_points_ui.focus =
+                            crate::test_points_tab::TestPointsFocus::Details;
+                    }
+                    2 => {
+                        self.authoring_ui.shared_tree_enabled = true;
+                        self.authoring_ui.tree_collapsed = false;
+                        self.authoring_ui.shared_tree_focused = true;
+                    }
+                    _ => {}
+                }
+            }
+            MainTab::MindMap => {
+                self.authoring_ui.shared_tree_focused = false;
+                match index {
+                    0 => {
+                        self.mindmap_tree_collapsed = false;
+                        self.mindmap_focus = MindMapFocus::Main;
+                        self.ai_input_focused = false;
+                    }
+                    1 => {
+                        self.mindmap_ai_panel_visible = true;
+                        self.mindmap_focus = MindMapFocus::AiPanel;
+                    }
+                    _ => {}
+                }
+            }
+            MainTab::Ai => {}
         }
     }
 
@@ -26489,9 +27069,7 @@ impl App {
             let start = crate::chat_state::turns(messages)
                 .last()
                 .filter(|turn| {
-                    agent.is_live_chat_turn(turn)
-                        || (agent.latest_chat_turn_completed()
-                            && turn.foldable_answer(messages).is_some())
+                    agent.is_live_chat_turn(turn) || turn.fold_resume(messages).is_some()
                 })
                 .map(|turn| turn.start);
             let status = match start.map(|start| self.toggle_chat_turn(start)) {
@@ -26985,6 +27563,10 @@ impl App {
                 }
                 Action::OverlayInsert('o' | 'O') | Action::DirPickerInputBegin => {
                     self.dir_picker.begin_input_path();
+                }
+                Action::OverlayInsert('w' | 'W') | Action::WorkspaceCreateWorktreeBegin => {
+                    self.dir_picker.close();
+                    self.begin_workspace_create_worktree(false);
                 }
                 Action::OverlayConfirm | Action::Enter | Action::AiSendMessage => {
                     if let Some(entry) = self.dir_picker.selected_entry().cloned() {
@@ -30463,6 +31045,153 @@ pub(crate) mod tests {
                     "TUI should switch to surviving primary directory before removing active worktree"
                 );
                 assert!(!wt_a.exists(), "clean active worktree should be archived");
+            });
+        });
+    }
+
+    #[test]
+    fn worktree_modal_creates_and_enters_worktree_from_slash_ex_workspace_and_dir_picker() {
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !git_ok {
+            return;
+        }
+        with_workspaces_dir(|_registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let root = tempdir().unwrap();
+                let main_repo = root.path().join("repo");
+                fs::create_dir_all(&main_repo).unwrap();
+                fs::write(
+                    main_repo.join("demo.feature"),
+                    "Feature: Demo\n  Scenario: S\n    Given ok\n",
+                )
+                .unwrap();
+
+                let run_git = |cwd: &Path, args: &[&str]| {
+                    let out = std::process::Command::new("git")
+                        .current_dir(cwd)
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "git {args:?} failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                };
+                run_git(&main_repo, &["init"]);
+                run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+                run_git(&main_repo, &["config", "user.name", "Test"]);
+                run_git(&main_repo, &["add", "."]);
+                run_git(&main_repo, &["commit", "-m", "init"]);
+
+                let (mut app, _unused, _store) = slash_test_app();
+                app.active_tab = MainTab::Ai;
+                app.request_project_switch(&main_repo).unwrap();
+
+                // 1) Bare `/worktree` opens the CreateWorktree modal instead of failing with usage text,
+                //    and Esc closes the standalone modal cleanly.
+                app.execute_slash_command("worktree").unwrap();
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::CreateWorktree
+                );
+                assert!(!app.workspace_panel.worktree_return_to_panel);
+                app.handle_action(Action::OverlayCancel).unwrap();
+                assert!(!app.workspace_panel.is_active());
+
+                // 2) `:worktree` in the Ex command line also opens the modal; submitting empty branch
+                //    keeps the modal open with an inline error.
+                app.command_line = Some(crate::authoring_tab::LineInput::new("worktree"));
+                app.execute_command_line().unwrap();
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::CreateWorktree
+                );
+                render_test_app(&mut app, 120);
+                click_action_button(&mut app, &Action::WorkspaceFocusField(1), true);
+                assert_eq!(app.workspace_panel.worktree_focus, 1);
+                click_action_button(&mut app, &Action::WorkspaceFocusField(0), true);
+                assert_eq!(app.workspace_panel.worktree_focus, 0);
+                app.handle_action(Action::OverlayConfirm).unwrap();
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::CreateWorktree
+                );
+                assert!(app.workspace_panel.form_error.is_some());
+
+                // 3) Entering a branch name auto-populates the default path; confirming creates the
+                //    worktree, switches `app.project.root_dir` into it, and enables project-scoped tools.
+                for ch in "feat/modal".chars() {
+                    app.workspace_panel.insert_char(ch);
+                }
+                let expected_wt =
+                    crate::workspace_panel::default_worktree_path(&main_repo, "feat/modal")
+                        .unwrap();
+                assert_eq!(
+                    app.workspace_panel.worktree_path.text(),
+                    expected_wt.display().to_string()
+                );
+                app.handle_action(Action::OverlayConfirm).unwrap();
+                assert!(!app.workspace_panel.is_active());
+                assert!(expected_wt.is_dir(), "worktree should exist on disk");
+                assert!(
+                    teshi_engine::workspace::path_matches(&app.project.root_dir, &expected_wt),
+                    "active project must switch to the new worktree"
+                );
+                assert!(
+                    teshi_engine::workspace::path_matches(
+                        app.agent_dir(app.selected_agent),
+                        &expected_wt
+                    ),
+                    "active conversation must be bound to the new worktree"
+                );
+                let agent_idx = app.selected_agent;
+                assert!(
+                    teshi_agent::execute_tool(
+                        &mut app,
+                        "get_project_info",
+                        "{}",
+                        "tc-wt",
+                        agent_idx,
+                    )
+                    .is_ok(),
+                    "project-scoped Teshi tools must work immediately inside the created worktree"
+                );
+
+                // 4) `Alt+W` -> Detail shows the `+Worktree [w]` button and member branch, and Esc from
+                //    CreateWorktree opened inside Detail returns to Detail.
+                app.cmd_workspace(None).unwrap();
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::Detail
+                );
+                render_test_app(&mut app, 120);
+                click_action_button(&mut app, &Action::WorkspaceCreateWorktreeBegin, true);
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::CreateWorktree
+                );
+                assert!(app.workspace_panel.worktree_return_to_panel);
+                app.handle_action(Action::OverlayCancel).unwrap();
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::Detail
+                );
+                app.workspace_panel.close();
+
+                // 5) DirPicker exposes `+Worktree [w]` and opens the CreateWorktree modal directly.
+                app.open_dir_picker();
+                render_test_app(&mut app, 120);
+                click_action_button(&mut app, &Action::WorkspaceCreateWorktreeBegin, true);
+                assert!(!app.dir_picker.is_active());
+                assert_eq!(
+                    app.workspace_panel.view,
+                    crate::workspace_panel::WorkspacePanelView::CreateWorktree
+                );
+                assert!(!app.workspace_panel.worktree_return_to_panel);
             });
         });
     }
@@ -35408,7 +36137,9 @@ pub(crate) mod tests {
 
     #[test]
     fn test_chat_title_keeps_session_id_before_optional_segments() {
-        for (width, label, hint) in [(120, true, true), (64, true, false), (40, false, false)] {
+        for (width, label, has_chats_btn) in
+            [(120, true, true), (64, false, true), (40, false, true)]
+        {
             let (mut app, _project, _store) = session_id_title_app();
             let rows = render_rows(&mut app, width);
             let rect = session_id_rect(&app)
@@ -35422,8 +36153,14 @@ pub(crate) mod tests {
             assert_eq!(shown, "18a3f2c9b1d04e5f", "width {width}: {row}");
             assert_eq!(row.contains("Session:"), label, "width {width}: {row}");
             assert_eq!(
-                row.contains(" Chats") || row.contains(" 会话"),
-                hint,
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::AiToggleSidebar,
+                        ..
+                    }
+                )),
+                has_chats_btn,
                 "width {width}: {row}"
             );
         }
@@ -39098,7 +39835,7 @@ pub(crate) mod tests {
     #[test]
     fn test_compact_tabs_remain_fully_clickable_at_narrow_width() {
         let mut app = App::from_args().expect("app init should work");
-        render_test_app(&mut app, 55);
+        render_test_app(&mut app, 72);
 
         let test_points_rect = app
             .clickable_regions
@@ -39112,7 +39849,7 @@ pub(crate) mod tests {
             })
             .expect("compact Test Points tab should be registered");
         assert_eq!(test_points_rect.width, "Points [2]".len() as u16);
-        assert!(test_points_rect.right() <= 55);
+        assert!(test_points_rect.right() <= 72);
         assert_eq!(
             app.clickable_regions
                 .iter()
@@ -39142,6 +39879,30 @@ pub(crate) mod tests {
         )
         .expect("padding click should succeed");
         assert_eq!(app.active_tab, MainTab::Explore);
+
+        // Mobile widths (< 68 cols) switch to short tab labels so all 5 tabs
+        // AND the Workspaces chip stay visible and clickable at 40..55 cols.
+        for width in [55, 40] {
+            render_test_app(&mut app, width);
+            assert_eq!(
+                app.clickable_regions
+                    .iter()
+                    .filter(|region| matches!(region, ClickableRegion::Tab { .. }))
+                    .count(),
+                5,
+                "width {width}: all 5 mobile tabs must remain clickable"
+            );
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::WorkspacePanelOpen,
+                        ..
+                    }
+                )),
+                "width {width}: Workspaces chip must remain clickable on mobile screens"
+            );
+        }
     }
 
     #[test]
@@ -40609,8 +41370,12 @@ pub(crate) mod tests {
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
+            ai_narrow_sidebar_open: false,
+            last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            action_overflow_menu: None,
+            action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
             ai_sidebar_working_scroll: 0,
             ai_sidebar_settled_scroll: 0,
@@ -40914,8 +41679,12 @@ Feature: B
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
+            ai_narrow_sidebar_open: false,
+            last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            action_overflow_menu: None,
+            action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
             ai_sidebar_working_scroll: 0,
             ai_sidebar_settled_scroll: 0,
@@ -43170,8 +43939,10 @@ Feature: B
         // Agent 0
         app.agents[0].selected_acp_id = Some("pooled-test".into());
         app.agents[0].backend_selected = true;
-        app.agents[0].backend =
-            teshi_agent_runtime::backend::AgentBackendRuntime::new(AgentBackendKind::Acp, 1);
+        app.agents[0].backend = teshi_agent_runtime::backend::AgentBackendRuntime::new(
+            teshi_agent::backend::AgentBackendKind::Acp,
+            1,
+        );
         let cfg0 = make_config(&app);
         app.agents[0].backend.configure_acp(cfg0).unwrap();
 
@@ -44938,6 +45709,158 @@ Feature: B
             app.agent_sidebar_location_label(0).as_deref(),
             Some(crate::i18n::t("workspace.sidebar.unspecified")),
             "unassigned directory keeps the unspecified label"
+        );
+    }
+
+    #[test]
+    fn test_send_immediately_interrupts_active_turn_and_keeps_queue_paused() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("partial answer before interrupt");
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("parked follow-up".into());
+        app.agents[0].chat.queue_ready = true;
+
+        app.agent_mut()
+            .input
+            .set_text("urgent replacement".to_string());
+        app.handle_action(Action::AiSendImmediately).unwrap();
+
+        assert!(
+            !app.agent().chat.queue_ready,
+            "immediate send must pause automatic queue draining"
+        );
+        assert_eq!(
+            app.agent()
+                .chat
+                .queue
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["parked follow-up"],
+            "existing queued messages must stay parked and not be overwritten"
+        );
+        let messages = app.agent().messages();
+        assert!(
+            messages.iter().any(|m| m.role == AiRole::Assistant
+                && m.content.contains("partial answer before interrupt")),
+            "partial output must be preserved before the replacement prompt: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == AiRole::User && m.content == "urgent replacement"),
+            "immediate prompt must be dispatched directly with clean user text: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn test_send_immediately_with_empty_input_rolls_back_when_backend_unconfigured() {
+        let (mut app, _project, store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("in-flight text");
+        // Force an unconfigured ACP backend in an isolated store so host profiles never satisfy it.
+        app.agents[0].backend = teshi_agent_runtime::backend::AgentBackendRuntime::new(
+            teshi_agent::backend::AgentBackendKind::Acp,
+            1,
+        );
+        app.agents[0].selected_acp_id = Some("unconfigured-test-acp".into());
+        app.agents[0].selection_root = Some(store.path().to_path_buf());
+        app.agents[0].chat.queue.push_back("first queued".into());
+        app.agents[0].chat.queue.push_back("second queued".into());
+        app.agents[0].chat.queue_ready = true;
+
+        // With no configured backend, fast-tracking must roll back the front item safely.
+        app.agent_mut().input.set_text(String::new());
+        app.handle_action(Action::AiSendImmediately).unwrap();
+
+        assert!(!app.agent().chat.queue_ready);
+        assert_eq!(
+            app.agent()
+                .chat
+                .queue
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["first queued", "second queued"],
+            "failed immediate dispatch must roll back the popped front item"
+        );
+    }
+
+    #[test]
+    fn test_send_immediately_validation_failure_does_not_cancel_active_turn() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("still streaming");
+        let missing_img = "Check @missing-nonexistent-image.png";
+        app.agent_mut().input.set_text(missing_img.to_string());
+
+        app.handle_action(Action::AiSendImmediately).unwrap();
+
+        assert_eq!(
+            app.agent().status,
+            AiStatus::Waiting,
+            "invalid attachment must abort before interrupting the running turn"
+        );
+        assert_eq!(
+            app.agent().partial_response(),
+            "still streaming",
+            "active turn partial output must remain untouched on preflight validation error"
+        );
+        let restored = app.take_ai_draft();
+        assert!(
+            restored.starts_with("Check @") && restored.ends_with("missing-nonexistent-image.png"),
+            "failed immediate send must restore the full user draft including image reference, got: {restored}"
+        );
+    }
+
+    #[test]
+    fn test_send_immediately_with_empty_input_and_queue_keeps_composer_focused() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agent_mut().input.set_text(String::new());
+        app.agent_mut().chat.queue.clear();
+
+        app.handle_action(Action::AiSendImmediately).unwrap();
+
+        assert!(
+            app.ai_input_focused,
+            "pressing SendImmediately on an empty composer with an empty queue must not blur input"
+        );
+    }
+
+    #[test]
+    fn test_worktree_create_switch_respects_dirty_confirmation() {
+        let (mut app, _project, _store) = slash_test_app();
+        let target = tempdir().unwrap();
+        let original_root = app.project.root_dir.clone();
+        app.buffer_dirty = vec![true];
+
+        app.request_project_switch_with(target.path(), super::ProjectSwitchOrigin::WorktreeCreate)
+            .unwrap();
+
+        assert!(
+            teshi_engine::workspace::path_matches(&app.project.root_dir, &original_root),
+            "worktree switch must not bypass dirty-state confirmation"
+        );
+        assert!(
+            app.project_switch.pending.is_some(),
+            "dirty worktree switch must enter pending confirmation state"
         );
     }
 }

@@ -242,25 +242,26 @@ fn clipped_footer_blank_space_does_not_trigger_hidden_action() {
     terminal.key("Ctrl+n").unwrap();
     terminal.expect_text("Document 1", true, 10000).unwrap();
     terminal
-        .expect_text("Requirements › Doc", true, 10000)
+        .expect_text("Tree   Doc   Linked", true, 10000)
         .unwrap();
     let screen = terminal.screen().unwrap();
     let footer = screen.lines().nth(15).unwrap();
     let blank = footer
-        .chars()
-        .collect::<Vec<_>>()
-        .iter()
-        .rposition(|c| *c != ' ')
-        .map(|i| i + 1)
-        .unwrap_or(0);
+        .find("Exit")
+        .and_then(|exit_col| footer[..exit_col].rfind(|c| c != ' ').map(|end| end + 2))
+        .unwrap_or_else(|| {
+            footer
+                .chars()
+                .collect::<Vec<_>>()
+                .iter()
+                .rposition(|c| *c != ' ')
+                .map(|i| i + 1)
+                .unwrap_or(0)
+        });
     assert!(blank < 50, "no unused footer cell: {screen}");
     let before = fs::read(store.join("_teshi.json")).ok();
     terminal
-        .write(&format!(
-            "\x1b[<0;{};16M\x1b[<0;{};16m",
-            blank + 1,
-            blank + 1
-        ))
+        .write(&format!("\x1b[<0;{};16M\x1b[<0;{};16m", blank, blank))
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(

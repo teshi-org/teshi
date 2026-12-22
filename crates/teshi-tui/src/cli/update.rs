@@ -13,6 +13,52 @@ fn parse_close_answer(line: &str) -> bool {
     matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+/// Restores Windows cooked line-input flags if a prior console process left
+/// raw or VT-input mode active on the shared terminal.
+#[cfg(windows)]
+fn restore_cooked_stdin() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
+        GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+    };
+
+    const COOKED_INPUT_FLAGS: u32 = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT;
+
+    // SAFETY: Standard input and `CONOUT$` handles are queried solely to
+    // re-enable cooked line input before reading the confirmation line.
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut mode = 0;
+        if GetConsoleMode(handle, &mut mode) == 0 {
+            return;
+        }
+        let cooked = (mode | COOKED_INPUT_FLAGS) & !ENABLE_VIRTUAL_TERMINAL_INPUT;
+        if cooked != mode {
+            if (mode & ENABLE_VIRTUAL_TERMINAL_INPUT) != 0
+                && let Ok(mut console) = std::fs::OpenOptions::new().write(true).open("CONOUT$")
+            {
+                let mut out_mode = 0;
+                if GetConsoleMode(console.as_raw_handle(), &mut out_mode) != 0
+                    && (out_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+                {
+                    let _ = console.write_all(b"\x1b[?9001l");
+                    let _ = console.flush();
+                }
+            }
+            SetConsoleMode(handle, cooked);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_cooked_stdin() {}
+
 /// Refuses before downloading when this installation still has running
 /// processes unless the caller already allowed a force close or consents here.
 ///
@@ -35,6 +81,7 @@ fn preflight_running_processes(
     }
     let interactive = !json && io::stdin().is_terminal() && io::stderr().is_terminal();
     let consent = if interactive && !force_close {
+        restore_cooked_stdin();
         eprintln!(
             "Teshi processes from this installation are still running:\n{}",
             teshi_update::processes::describe_processes(&processes)

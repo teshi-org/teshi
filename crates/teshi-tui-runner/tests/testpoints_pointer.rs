@@ -156,7 +156,7 @@ impl Fixture {
         let terminal = Terminal::launch(self.config.clone()).unwrap();
         terminal.expect_text("sample", true, 10000).unwrap();
         if self.config.cols < 60 {
-            terminal.click_text("Points [2]", 10000).unwrap();
+            terminal.click_text("Pts", 10000).unwrap();
             terminal
                 .expect_text("Test Points MindMap", true, 10000)
                 .unwrap();
@@ -647,7 +647,8 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
     terminal.resize(55, 16).unwrap();
     terminal
         .expect_screen("narrow 55x16 Test Points MindMap layout", 3000, |screen| {
-            screen.contains("Points [2]")
+            screen.contains("Pts")
+                && !screen.contains("Points [2]")
                 && !screen.contains("Test Points [2]")
                 && screen.contains("Test Points MindMap")
                 && ["+Child", "+Sib", "Edit", "Del"]

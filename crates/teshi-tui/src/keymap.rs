@@ -115,6 +115,8 @@ pub enum Action {
     WorkspaceInspect,
     /// Start attaching a directory inside the workspace detail view.
     WorkspaceAttachMemberBegin,
+    /// Start creating a linked git worktree from the workspace or directory picker.
+    WorkspaceCreateWorktreeBegin,
     /// Start archiving the selected directory inside the workspace detail view.
     WorkspaceArchiveMemberBegin,
     /// Start adding a reference directory inside the workspace detail view.
@@ -464,6 +466,12 @@ pub enum Action {
     /// Discard the fullscreen editor and keep the live composer unchanged.
     AiComposerEditorDismiss,
     AiSendMessage,
+    /// Interrupt any active turn and immediately send the composer message (or front queued prompt).
+    AiSendImmediately,
+    /// Interrupt any active turn and immediately send the queued follow-up at this zero-based index.
+    AiSendQueuedAt(usize),
+    /// Withdraw the queued follow-up at this zero-based index back into the composer for editing.
+    AiEditQueuedAt(usize),
     /// Continue an interrupted ACP task in the current session.
     AiContinueTask,
     AiBackspace,
@@ -629,6 +637,14 @@ pub enum Action {
     AgentPanelOpen,
     /// Open Teshi's app Settings overlay.
     SettingsPanelOpen,
+    /// Focus a pane by index from the narrow-screen single-pane switcher bar.
+    SelectMobilePane(usize),
+    /// Open the narrow-screen overflow action sheet for a per-frame group index.
+    OverflowMenuOpen(usize),
+    /// Activate an entry inside the open overflow action sheet.
+    OverflowMenuSelect(usize),
+    /// Close the narrow-screen overflow action sheet.
+    OverflowMenuClose,
     /// Close the model profile management overlay.
     ModelPanelClose,
     /// Activate the currently selected profile.
@@ -2319,6 +2335,12 @@ impl Action {
                 && context.ai_input_focused)
         {
             return match (event.code, event.modifiers) {
+                (KeyCode::Enter, modifiers)
+                    if modifiers.contains(KeyModifiers::ALT)
+                        || modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    Some(Self::AiSendImmediately)
+                }
                 (KeyCode::Enter, KeyModifiers::SHIFT)
                 | (KeyCode::Char('j'), KeyModifiers::CONTROL) => Some(Self::AiNewline),
                 (KeyCode::Enter, _) => Some(Self::AiSendMessage),
@@ -5600,6 +5622,46 @@ mod tests {
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), inline),
             Some(Action::TpExitInsert)
+        );
+    }
+
+    #[test]
+    fn test_ai_composer_send_immediately_keybindings() {
+        let context = KeyContext {
+            active_tab: MainTab::Ai,
+            ai_input_focused: true,
+            ..requirements_tree_context()
+        };
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), context),
+            Some(Action::AiSendImmediately),
+            "Alt+Enter must trigger immediate send"
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                context
+            ),
+            Some(Action::AiSendImmediately),
+            "Ctrl+Enter must trigger immediate send"
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+                context
+            ),
+            Some(Action::AiSendImmediately),
+            "Ctrl+Shift+Enter must trigger immediate send"
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), context),
+            Some(Action::AiNewline),
+            "Shift+Enter must remain newline"
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), context),
+            Some(Action::AiSendMessage),
+            "Enter must remain normal send/queue"
         );
     }
 }

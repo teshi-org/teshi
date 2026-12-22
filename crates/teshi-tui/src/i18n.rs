@@ -58,6 +58,11 @@ fn en(key: &str) -> Option<&'static str> {
         "tab.ai.compact" => "AI [3]",
         "tab.explore.compact" => "Explore [4]",
         "tab.mindmap.compact" => "Map [5]",
+        "tab.requirements.mobile" => "Req",
+        "tab.test_points.mobile" => "Pts",
+        "tab.ai.mobile" => "AI",
+        "tab.explore.mobile" => "Exp",
+        "tab.mindmap.mobile" => "Map",
         "settings.title" => " Settings ",
         "settings.section.requirements" => " Requirements ",
         "settings.requirement_linkage" => "Link requirement views",
@@ -98,15 +103,35 @@ fn en(key: &str) -> Option<&'static str> {
         "settings.close_btn" => " Close ",
         "settings.autosave" => " Changes are saved as you make them ",
         "footer.exit" => "Exit [Ctrl+Q]",
+        "footer.exit.compact" => "Exit",
         "footer.settings" => " Settings [F10]",
+        "footer.settings.compact" => " Settings",
         "footer.help" => " Help [?]",
+        "footer.help.compact" => " Help",
         "footer.sessions" => " Sessions",
         "footer.agents" => " Agents",
         "footer.models" => " Models",
         "footer.save" => " Save",
         "footer.save_key" => " Save",
         "topbar.workspace" => " Workspaces ",
+        "topbar.workspace.mobile" => " WS ",
         "topbar.workspace_named" => " Workspace: {name} ",
+        "mobile.pane.req.tree" => "Tree",
+        "mobile.pane.req.doc" => "Doc",
+        "mobile.pane.req.linked" => "Linked",
+        "mobile.pane.explore.features" => "Files",
+        "mobile.pane.explore.scenarios" => "Cases",
+        "mobile.pane.explore.steps" => "Steps",
+        "mobile.pane.explore.details" => "Details",
+        "mobile.pane.explore.source" => "Source",
+        "mobile.pane.tp.canvas" => "Map",
+        "mobile.pane.tp.inspector" => "Detail",
+        "mobile.pane.tp.req" => "Req",
+        "mobile.pane.mindmap.tree" => "Tree",
+        "mobile.pane.mindmap.ai" => "AI",
+        "overflow.more" => "⋯",
+        "overflow.title" => " More Actions ",
+        "overflow.run" => "Run [Enter]",
         "footer.explore.focus" => " Focus [Tab/←→] ",
         "footer.explore.navigate" => " Navigate [↑↓] ",
         "footer.explore.edit" => " Edit [e/→] ",
@@ -120,7 +145,9 @@ fn en(key: &str) -> Option<&'static str> {
         "footer.mindmap.focus_panel" => " Focus Panel [Enter] ",
         "footer.mindmap.toggle_panel" => " Toggle Panel [p] ",
         "footer.mindmap.show_panel" => " Show Panel [p] ",
-        "footer.ai.input" => "[INPUT] Enter send · Shift+Enter newline · Esc normal · Ctrl+v paste",
+        "footer.ai.input" => {
+            "[INPUT] Enter send · Alt+Enter send now · Shift+Enter newline · Esc normal · Ctrl+v paste"
+        }
         "footer.ai.normal_sidebar" => {
             "[NORMAL] i/Enter input · h chats · j/k/l/Arrows scroll · [/] agent · a new · x close"
         }
@@ -516,6 +543,7 @@ fn en(key: &str) -> Option<&'static str> {
         "workspace.panel.new" => "New [n]",
         "workspace.panel.inspect" => "Inspect [i]",
         "workspace.panel.add_member_btn" => "+Dir [m]",
+        "workspace.panel.create_worktree_btn" => "+Worktree [w]",
         "workspace.panel.archive_member_btn" => "-Dir [x]",
         "workspace.panel.add_ref_btn" => "+Ref [a]",
         "workspace.panel.remove_ref_btn" => "-Ref [x]",
@@ -539,6 +567,14 @@ fn en(key: &str) -> Option<&'static str> {
         "workspace.panel.add_member.dir" => "Directory",
         "workspace.panel.add_member.notes" => "Ctrl+U clear · Enter attach · Esc cancel",
         "workspace.panel.add_member.confirm" => "Add [Enter]",
+        "workspace.panel.create_worktree" => " Create worktree ",
+        "workspace.panel.create_worktree.branch" => "Branch",
+        "workspace.panel.create_worktree.base" => "Base",
+        "workspace.panel.create_worktree.path" => "Path",
+        "workspace.panel.create_worktree.notes" => {
+            "Tab/↑↓ switch fields · Base empty = HEAD · Enter create & open · Esc cancel"
+        }
+        "workspace.panel.create_worktree.confirm" => "Create & Enter [Enter]",
         "workspace.panel.rename" => " Rename {name} ",
         "workspace.panel.rename.field" => "Name",
         "workspace.panel.rename.notes" => "Ctrl+U clear · Enter save · Esc cancel",
@@ -571,6 +607,7 @@ fn en(key: &str) -> Option<&'static str> {
         "dir.picker.unassigned_hint" => "No directory (shared across workspaces)",
         "dir.picker.open_btn" => "Select [↵]",
         "dir.picker.input_btn" => "Path [o]",
+        "dir.picker.worktree_btn" => "+Worktree [w]",
         "dir.picker.input_title" => " Enter directory path ",
         "dir.picker.input_field" => "Directory",
         "dir.picker.input_notes" => "Ctrl+U clear · Ctrl+W delete word · Enter select · Esc back",
@@ -696,8 +733,11 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.role.teshi" => "Teshi",
         "chat.queued" => "Queued {count}: ",
         "chat.queued.tail" => " · /unqueue to edit · {state}",
-        "chat.queue.more" => "Enter queues another",
-        "chat.queue.resume" => "send a message to resume",
+        "chat.queue.more" => "Enter queues · Alt+Enter send now",
+        "chat.queue.resume" => "Enter to resume queue",
+        "chat.queue.btn.send_now" => " ▶ Now ",
+        "chat.queue.btn.edit" => " Edit ",
+        "chat.queue.overflow" => "… +{count} more queued",
         "chat.image.loading" => "Loading image…",
         "chat.image.error" => "Cannot show image: {reason}",
         "chat.image.scroll" => "Scroll to show the image",
@@ -705,9 +745,22 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.scroll.jump_streaming" => " ↓ New output · Jump to bottom ",
         "chat.scroll.jump_compact" => " ↓ Latest ",
         "chat.composer.send" => " Send ↵  ",
+        "chat.composer.send.compact" => " ↵ ",
         "chat.composer.queue" => " Queue ↵ ",
+        "chat.composer.queue.compact" => " +↵ ",
+        "chat.composer.send_now" => " ⚡ Now ",
+        "chat.composer.send_now.compact" => " ⚡ ",
         "chat.composer.stop" => " ■ Stop  ",
+        "chat.composer.stop.compact" => " ■ ",
+        "chat.queue.btn.send_now.compact" => " ⚡ ",
+        "chat.queue.btn.edit.compact" => " ✎ ",
+        "chat.chats_back" => " ‹ Chat ",
+        "chat.new.compact" => "+ New",
+        "chat.close.compact" => "Close",
+        "chat.agent.compact" => "Agent",
+        "chat.model.compact" => "Model",
         "chat.composer.placeholder" => "Type a message (Ctrl+O open editor)",
+        "chat.composer.placeholder.busy" => "Type follow-up (Enter queue · Alt+Enter send now)",
         "chat.composer.trigger.acp" => "# ACP",
         "chat.composer.trigger.slash" => "/ Command",
         "chat.composer.newline_hint" => "Ctrl+J newline",
@@ -1018,7 +1071,7 @@ fn en(key: &str) -> Option<&'static str> {
             "Workspace: Enter open · n new · i inspect · r rename · d delete · Esc close"
         }
         "status.workspace_panel_detail_hint" => {
-            "Workspace: Enter open · m add directory · a add ref · x remove · r rename · d delete · Esc back"
+            "Workspace: Enter open · m add directory · w new worktree · a add ref · x remove · r rename · d delete · Esc back"
         }
         "status.workspace_registry_unavailable" => "Workspace registry unavailable: {error}",
         "status.workspace_open_failed" => "Cannot open workspace: {error}",
@@ -1072,7 +1125,9 @@ fn en(key: &str) -> Option<&'static str> {
         "status.workspace_primary_member_missing" => {
             "Workspace {name} primary directory is missing: {path}"
         }
-        "status.dir_picker_hint" => "Directory: ↑/↓ select · Enter use · o enter path · Esc close",
+        "status.dir_picker_hint" => {
+            "Directory: ↑/↓ select · Enter use · o enter path · w new worktree · Esc close"
+        }
         "status.dir_picker_closed" => "Closed directory picker",
         "status.dir_selected" => "Working directory set to {path}",
         "status.dir_selected_new_chat" => "Started new chat in {path}",
@@ -1181,6 +1236,7 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "status.sending_mindmap_context_to_ai" => "Sending MindMap context to AI...",
         "status.sending_message_to_ai" => "Sending message to AI...",
+        "status.interrupting_and_sending" => "Interrupting current turn and sending message...",
         "status.daemon_session_not_ready" => {
             "Conversation is not ready yet; try sending again in a moment"
         }
@@ -1251,7 +1307,7 @@ fn en(key: &str) -> Option<&'static str> {
             "Usage: /copy-code [N] where N is a positive integer"
         }
         "status.usage_rename_title_rename_clear" => "Usage: /rename <title> · /rename --clear",
-        "status.usage_worktree_branch_path" => "Usage: /worktree <branch> [path]",
+        "status.usage_worktree_branch_path" => "Usage: /worktree [<branch> [path]]",
         "status.vim_pending_command" => "Vim pending command",
         "status.vim_pending_dd_delete" => "Vim pending: dd delete",
         "status.vim_pending_gg_top" => "Vim pending: gg top",
@@ -1464,6 +1520,11 @@ fn en(key: &str) -> Option<&'static str> {
         "status.view" => "View: {arg0}",
         "status.workspace_has_a_single_member" => "Workspace {arg0} has a single directory",
         "status.worktree_not_created" => "Worktree not created: {error}",
+        "status.worktree_branch_cannot_be_empty" => "Branch name cannot be empty",
+        "status.worktree_created_and_entered" => "Created and entered worktree {label} ({path})",
+        "status.worktree_created_workspace_and_entered" => {
+            "Created and entered worktree {label} in workspace {workspace} ({path})"
+        }
         "status.already_works_in_this_member_press_a_for_a_new_agent_in_anot" => {
             "{arg0} already works in this directory; press a for a new agent in another directory"
         }
@@ -1499,6 +1560,11 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "tab.ai.compact" => "灵犀 [3]",
         "tab.explore.compact" => "探索 [4]",
         "tab.mindmap.compact" => "导图 [5]",
+        "tab.requirements.mobile" => "需求",
+        "tab.test_points.mobile" => "测点",
+        "tab.ai.mobile" => "灵犀",
+        "tab.explore.mobile" => "探索",
+        "tab.mindmap.mobile" => "导图",
         "settings.title" => " 设置 ",
         "settings.section.requirements" => " 需求 ",
         "settings.requirement_linkage" => "需求联动",
@@ -1530,15 +1596,35 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.close_btn" => " 关闭 ",
         "settings.autosave" => " 更改会立即保存 ",
         "footer.exit" => "退出 [Ctrl+Q]",
+        "footer.exit.compact" => "退出",
         "footer.settings" => " 设置 [F10]",
+        "footer.settings.compact" => " 设置",
         "footer.help" => " 帮助 [?]",
+        "footer.help.compact" => " 帮助",
         "footer.sessions" => " 会话",
         "footer.agents" => " Agents",
         "footer.models" => " 模型",
         "footer.save" => " 保存",
         "footer.save_key" => " 保存",
         "topbar.workspace" => " 工作区 ",
+        "topbar.workspace.mobile" => " 工作区 ",
         "topbar.workspace_named" => " 工作区：{name} ",
+        "mobile.pane.req.tree" => "目录",
+        "mobile.pane.req.doc" => "文档",
+        "mobile.pane.req.linked" => "关联",
+        "mobile.pane.explore.features" => "功能",
+        "mobile.pane.explore.scenarios" => "场景",
+        "mobile.pane.explore.steps" => "步骤",
+        "mobile.pane.explore.details" => "详情",
+        "mobile.pane.explore.source" => "源码",
+        "mobile.pane.tp.canvas" => "导图",
+        "mobile.pane.tp.inspector" => "检查器",
+        "mobile.pane.tp.req" => "需求",
+        "mobile.pane.mindmap.tree" => "导图",
+        "mobile.pane.mindmap.ai" => "AI 面板",
+        "overflow.more" => "⋯",
+        "overflow.title" => " 更多操作 ",
+        "overflow.run" => "执行 [Enter]",
         "footer.explore.focus" => " 焦点 [Tab/←→] ",
         "footer.explore.navigate" => " 导航 [↑↓] ",
         "footer.explore.edit" => " 编辑 [e/→] ",
@@ -1552,7 +1638,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "footer.mindmap.focus_panel" => " 聚焦面板 [Enter] ",
         "footer.mindmap.toggle_panel" => " 切换面板 [p] ",
         "footer.mindmap.show_panel" => " 显示面板 [p] ",
-        "footer.ai.input" => "[输入] Enter 发送 · Shift+Enter 换行 · Esc 普通模式 · Ctrl+v 粘贴",
+        "footer.ai.input" => {
+            "[输入] Enter 发送 · Alt+Enter 立即发送 · Shift+Enter 换行 · Esc 普通模式 · Ctrl+v 粘贴"
+        }
         "footer.ai.normal_sidebar" => {
             "[普通] i/Enter 输入 · h 会话 · j/k/l/方向键 滚动 · [/] Agent · a 新建 · x 关闭"
         }
@@ -1937,6 +2025,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "workspace.panel.new" => "新建 [n]",
         "workspace.panel.inspect" => "查看 [i]",
         "workspace.panel.add_member_btn" => "+目录 [m]",
+        "workspace.panel.create_worktree_btn" => "+Worktree [w]",
         "workspace.panel.archive_member_btn" => "-目录 [x]",
         "workspace.panel.add_ref_btn" => "+参考 [a]",
         "workspace.panel.remove_ref_btn" => "-参考 [x]",
@@ -1958,6 +2047,14 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "workspace.panel.add_member.dir" => "目录",
         "workspace.panel.add_member.notes" => "Ctrl+U 清空 · Enter 添加 · Esc 取消",
         "workspace.panel.add_member.confirm" => "添加 [Enter]",
+        "workspace.panel.create_worktree" => " 创建 Worktree ",
+        "workspace.panel.create_worktree.branch" => "分支名",
+        "workspace.panel.create_worktree.base" => "基准分支",
+        "workspace.panel.create_worktree.path" => "路径",
+        "workspace.panel.create_worktree.notes" => {
+            "Tab/↑↓ 切换字段 · 基准留空为 HEAD · Enter 创建并进入 · Esc 取消"
+        }
+        "workspace.panel.create_worktree.confirm" => "创建并进入 [Enter]",
         "workspace.panel.rename" => " 重命名 {name} ",
         "workspace.panel.rename.field" => "名称",
         "workspace.panel.rename.notes" => "Ctrl+U 清空 · Enter 保存 · Esc 取消",
@@ -1988,6 +2085,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "dir.picker.unassigned_hint" => "不绑定目录（跨工作区共享）",
         "dir.picker.open_btn" => "选用 [↵]",
         "dir.picker.input_btn" => "输入路径 [o]",
+        "dir.picker.worktree_btn" => "+Worktree [w]",
         "dir.picker.input_title" => " 输入本地目录路径 ",
         "dir.picker.input_field" => "目录",
         "dir.picker.input_notes" => "Ctrl+U 清空 · Ctrl+W 删词 · Enter 选用 · Esc 返回",
@@ -2101,8 +2199,11 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.role.teshi" => "Teshi",
         "chat.queued" => "已排队 {count}：",
         "chat.queued.tail" => " · /unqueue 可编辑 · {state}",
-        "chat.queue.more" => "Enter 继续排队",
-        "chat.queue.resume" => "发送消息以继续",
+        "chat.queue.more" => "Enter 继续排队 · Alt+Enter 立即发送",
+        "chat.queue.resume" => "Enter 发送以恢复队列",
+        "chat.queue.btn.send_now" => " ▶ 立即发 ",
+        "chat.queue.btn.edit" => " 编辑 ",
+        "chat.queue.overflow" => "… 还有 {count} 条排队中",
         "chat.image.loading" => "正在加载图片…",
         "chat.image.error" => "无法显示图片：{reason}",
         "chat.image.scroll" => "滚动以显示图片",
@@ -2110,9 +2211,22 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.scroll.jump_streaming" => " ↓ 正在输出 · 回到底部 ",
         "chat.scroll.jump_compact" => " ↓ 到底部 ",
         "chat.composer.send" => " 发送 ↵  ",
+        "chat.composer.send.compact" => " 发送 ",
         "chat.composer.queue" => " 排队 ↵  ",
+        "chat.composer.queue.compact" => " 排队 ",
+        "chat.composer.send_now" => " ⚡ 立即发 ",
+        "chat.composer.send_now.compact" => " ⚡ ",
         "chat.composer.stop" => " ■ 中断  ",
+        "chat.composer.stop.compact" => " ■ ",
+        "chat.queue.btn.send_now.compact" => " ⚡ ",
+        "chat.queue.btn.edit.compact" => " ✎ ",
+        "chat.chats_back" => " ‹ 返回 ",
+        "chat.new.compact" => "+ 新建",
+        "chat.close.compact" => "关闭",
+        "chat.agent.compact" => "Agent",
+        "chat.model.compact" => "模型",
         "chat.composer.placeholder" => "输入消息 (Ctrl+O 打开编辑器)",
+        "chat.composer.placeholder.busy" => "输入追问 (Enter 排队 · Alt+Enter 立即发送)",
         "chat.composer.trigger.acp" => "# ACP",
         "chat.composer.trigger.slash" => "/ 命令",
         "chat.composer.newline_hint" => "Ctrl+J 换行",
@@ -2387,7 +2501,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "工作区：Enter 打开 · n 新建 · i 查看 · r 重命名 · d 注销 · Esc 关闭"
         }
         "status.workspace_panel_detail_hint" => {
-            "工作区：Enter 打开 · m 添加目录 · a 添加参考 · x 移除 · r 重命名 · d 注销 · Esc 返回"
+            "工作区：Enter 打开 · m 添加目录 · w 新建 worktree · a 添加参考 · x 移除 · r 重命名 · d 注销 · Esc 返回"
         }
         "status.workspace_registry_unavailable" => "无法读取工作区注册表：{error}",
         "status.workspace_open_failed" => "无法打开工作区：{error}",
@@ -2437,7 +2551,9 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "status.workspace_refs_missing" => "工作区参考目录缺失：{paths}",
         "status.workspace_primary_member_missing" => "工作区 {name} 的主目录缺失：{path}",
-        "status.dir_picker_hint" => "目录：↑/↓ 选择 · Enter 选用 · o 输入路径 · Esc 关闭",
+        "status.dir_picker_hint" => {
+            "目录：↑/↓ 选择 · Enter 选用 · o 输入路径 · w 新建 worktree · Esc 关闭"
+        }
         "status.dir_picker_closed" => "已关闭目录选择器",
         "status.dir_selected" => "当前对话工作目录已设为 {path}",
         "status.dir_selected_new_chat" => "已在新对话中使用目录 {path}",
@@ -2532,6 +2648,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "status.sending_mindmap_context_to_ai" => "正在向 AI 发送思维导图上下文...",
         "status.sending_message_to_ai" => "正在向 AI 发送消息...",
+        "status.interrupting_and_sending" => "正在中断当前轮次并发送消息...",
         "status.daemon_session_not_ready" => "会话尚未就绪，请稍后重试",
         "status.sessions_for_the_active_project_sessions_legacy_shows_unassi" => {
             "当前项目的会话。旧版历史请用 /sessions legacy"
@@ -2592,7 +2709,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
             "用法：/copy-code [N]，N 为正整数"
         }
         "status.usage_rename_title_rename_clear" => "用法：/rename <title> · /rename --clear",
-        "status.usage_worktree_branch_path" => "用法：/worktree <branch> [path]",
+        "status.usage_worktree_branch_path" => "用法：/worktree [<branch> [path]]",
         "status.vim_pending_command" => "Vim 待处理命令",
         "status.vim_pending_dd_delete" => "Vim 待处理：dd 删除",
         "status.vim_pending_gg_top" => "Vim 待处理：gg 顶部",
@@ -2787,6 +2904,11 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "status.view" => "视图：{arg0}",
         "status.workspace_has_a_single_member" => "工作区 {arg0} 只有一个目录",
         "status.worktree_not_created" => "未创建 worktree：{error}",
+        "status.worktree_branch_cannot_be_empty" => "分支名不能为空",
+        "status.worktree_created_and_entered" => "已创建并进入 worktree {label}（{path}）",
+        "status.worktree_created_workspace_and_entered" => {
+            "已创建并进入工作区 {workspace} 的 worktree {label}（{path}）"
+        }
         "status.already_works_in_this_member_press_a_for_a_new_agent_in_anot" => {
             "{arg0} 已在此目录中工作；按 a 在其他目录中新建 Agent"
         }
@@ -2976,7 +3098,7 @@ mod tests {
             ("agent.tools.enabled", "已启用 {count} 个"),
             ("chat.panel.title", " AI 对话 "),
             ("chat.role.you", "你"),
-            ("chat.queue.more", "Enter 继续排队"),
+            ("chat.queue.more", "Enter 继续排队 · Alt+Enter 立即发送"),
             ("chat.permission.reject", " 拒绝 [Esc]"),
             ("req.overlay.unsaved.title", "需求未保存"),
             ("req.overlay.tags.title", "{title} 的标签"),
