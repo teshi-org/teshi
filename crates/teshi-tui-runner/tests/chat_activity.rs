@@ -233,7 +233,7 @@ fn a_failed_turn_preserves_and_pauses_queued_messages() {
         .expect_text("ACTIVITY_FIXTURE_FAILURE", true, 10000)
         .unwrap();
     terminal
-        .expect_text("send a message to resume", true, 10000)
+        .expect_text("Enter to resume queue", true, 10000)
         .unwrap();
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(
