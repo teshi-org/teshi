@@ -1011,11 +1011,12 @@ pub fn run() -> Result<()> {
     // a frozen full-screen UI.
     drop(terminal_title);
     drop(terminal);
-    drop(guard);
-    // Only the Windows reader thread outlives the loop; elsewhere there is
-    // nothing to release and `drop` would just trip clippy::drop_non_drop.
+    // Stop the Windows VT reader and restore its saved console mode before
+    // `TerminalGuard` leaves raw mode; dropping `guard` first lets
+    // `ConsoleModeGuard` overwrite cooked mode back to crossterm's raw mode.
     #[cfg(windows)]
     drop(event_source);
+    drop(guard);
 
     if app.is_daemon_mode() {
         // Detach cleanly from the persistent user-level daemon without stopping
