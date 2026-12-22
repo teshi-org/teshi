@@ -874,14 +874,22 @@ pub fn collapse_mentions(text: &str, base: &Path) -> (String, DraftImages) {
     (out, images)
 }
 
-/// Stored message text with its image mentions removed, for the agent: the
-/// images themselves travel as image blocks.
-pub fn strip_image_mentions(text: &str, base: &Path) -> String {
-    let mut out = text.to_string();
-    for mention in image_mentions(text, base).into_iter().rev() {
-        let range = with_adjoining_space(&out, mention.range);
-        out.replace_range(range, "");
+/// Stored message text with its `@path` image mentions resolved to full
+/// absolute paths, so the agent receives both the image blocks and the exact
+/// local path of each image for follow-up reads.
+pub fn resolve_image_mentions(text: &str, base: &Path) -> String {
+    let mentions = image_mentions(text, base);
+    if mentions.is_empty() {
+        return text.trim().to_string();
     }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for mention in mentions {
+        out.push_str(&text[last..mention.range.start]);
+        out.push_str(&display_path(&mention.path));
+        last = mention.range.end;
+    }
+    out.push_str(&text[last..]);
     out.trim().to_string()
 }
 
@@ -940,6 +948,34 @@ fn pasted_image_path(candidate: &str, base: &Path) -> Option<PathBuf> {
         base.join(path)
     };
     path.is_file().then_some(path)
+}
+
+/// Resolve `path` to a clean absolute path without requiring it to exist.
+pub fn absolute_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let abs = teshi_engine::path_util::simplify_fs_path(&abs);
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    normalized.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// Full absolute path shown for an attached image.
+pub fn display_path(path: &Path) -> String {
+    absolute_path(path).display().to_string()
 }
 
 /// File name shown for an attachment.
@@ -1328,8 +1364,21 @@ mod tests {
         let (shown, restored) = collapse_mentions(&stored, base);
         assert_eq!(shown, "look [Image #1] and [Image #2], ok");
         assert_eq!(restored.path(1), Some(Path::new("/p/a b.png")));
-        assert_eq!(strip_image_mentions(&stored, base), "look and, ok");
-        assert_eq!(strip_image_mentions("@/p/c.png", base), "");
+        let expected_first = display_path(&base.join("a b.png"));
+        let expected_second = display_path(&base.join("c.png"));
+        assert!(Path::new(&expected_first).is_absolute());
+        assert!(Path::new(&expected_second).is_absolute());
+        assert_eq!(
+            resolve_image_mentions(&stored, base),
+            format!("look {expected_first} and {expected_second}, ok")
+        );
+        assert_eq!(resolve_image_mentions("@c.png", base), expected_second);
+        assert_eq!(
+            display_path(&base.join("sub").join("..").join("c.png")),
+            expected_second
+        );
+        #[cfg(unix)]
+        assert_eq!(expected_second, "/p/c.png");
     }
 
     #[test]

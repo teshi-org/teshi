@@ -428,6 +428,26 @@ fn render_shelf_header_row(
     });
 }
 
+/// Shared surface fill and left rail for focusable non-card sidebar rows
+/// (shelves, workspace group headers, and `+N more` toggles).
+fn sidebar_focus_row_chrome(
+    focused: bool,
+    rest_bg: ratatui::style::Color,
+) -> (Style, &'static str, Style) {
+    let bg = if focused {
+        theme::SIDEBAR_FOCUSED_BG
+    } else {
+        rest_bg
+    };
+    let bar = Style::default().bg(bg);
+    let (rail, rail_style) = if focused {
+        ("▌", bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD))
+    } else {
+        (" ", bar)
+    };
+    (bar, rail, rail_style)
+}
+
 fn shelf_header_line(
     label: &'static str,
     count: usize,
@@ -436,6 +456,10 @@ fn shelf_header_line(
     focused: bool,
     width: u16,
 ) -> Line<'static> {
+    let (bar, rail, rail_style) = sidebar_focus_row_chrome(focused, theme::SIDEBAR_BG);
+    if width == 0 {
+        return Line::raw("").style(bar);
+    }
     let chevron = if expanded { "⌄" } else { ">" };
     let right = format!("{count} {chevron}");
     let content_w = width.saturating_sub(2) as usize;
@@ -453,45 +477,29 @@ fn shelf_header_line(
         };
     let gap = content_w.saturating_sub(left_w + right_w);
     let label_style = if focused {
-        Style::default()
-            .fg(theme::PRIMARY)
-            .add_modifier(Modifier::BOLD)
+        bar.fg(theme::FG).add_modifier(Modifier::BOLD)
     } else {
-        Style::default()
-            .fg(theme::MUTED)
-            .add_modifier(Modifier::BOLD)
+        bar.fg(theme::MUTED).add_modifier(Modifier::BOLD)
     };
     let right_style = if focused {
-        Style::default().fg(theme::PRIMARY)
+        bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme::MUTED)
+        bar.fg(theme::MUTED)
     };
-    let rail = if focused { "▎" } else { " " };
     let mut spans = vec![
-        Span::styled(
-            rail,
-            if focused {
-                Style::default()
-                    .fg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            },
-        ),
+        Span::styled(rail, rail_style),
         Span::styled(label, label_style),
     ];
     if show_awaiting && let Some(text) = awaiting_text {
         spans.push(Span::styled(
             text,
-            Style::default()
-                .fg(theme::ACCENT)
-                .add_modifier(Modifier::BOLD),
+            bar.fg(theme::ACCENT).add_modifier(Modifier::BOLD),
         ));
     }
-    spans.push(Span::raw(" ".repeat(gap)));
+    spans.push(Span::styled(" ".repeat(gap), bar));
     spans.push(Span::styled(right, right_style));
-    spans.push(Span::raw(" "));
-    Line::from(spans)
+    spans.push(Span::styled(" ", bar));
+    Line::from(spans).style(bar)
 }
 
 fn sidebar_focus_on_other_row(app: &App) -> bool {
@@ -844,12 +852,7 @@ fn render_sidebar_search_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16) {
-    let bg = if header.focused {
-        theme::HOVER_BG
-    } else {
-        theme::CURRENT_LINE_BG
-    };
-    let bar = Style::default().bg(bg);
+    let (bar, rail, rail_style) = sidebar_focus_row_chrome(header.focused, theme::CURRENT_LINE_BG);
     if width == 0 {
         return (Line::raw("").style(bar), 0);
     }
@@ -860,7 +863,6 @@ fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16
     let count = header.count.to_string();
     let show_count = show_plus && width as usize >= plus_w + count.width() + 8;
     let chevron = if header.expanded { "⌄" } else { ">" };
-    let rail = if header.focused { "▎" } else { " " };
     let prefix_w = rail.width() + chevron.width() + 1;
     let count_gap = usize::from(show_count);
     let right_w = if show_plus {
@@ -878,14 +880,24 @@ fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16
     if header.active {
         label_style = label_style.add_modifier(Modifier::UNDERLINED);
     }
+    let chevron_style = if header.focused {
+        bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+    } else {
+        bar.fg(theme::FG)
+    };
+    let count_style = if header.focused {
+        bar.fg(theme::FG).add_modifier(Modifier::BOLD)
+    } else {
+        bar.fg(theme::TAB_INACTIVE)
+    };
     let mut spans = vec![
-        Span::styled(rail, bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{chevron} "), bar.fg(theme::FG)),
+        Span::styled(rail, rail_style),
+        Span::styled(format!("{chevron} "), chevron_style),
         Span::styled(label, label_style),
         Span::styled(" ".repeat(gap), bar),
     ];
     if show_count {
-        spans.push(Span::styled(count, bar.fg(theme::TAB_INACTIVE)));
+        spans.push(Span::styled(count, count_style));
     }
     if show_plus {
         spans.push(Span::styled(
@@ -897,12 +909,7 @@ fn group_header_line(header: &GroupHeaderRow, width: u16) -> (Line<'static>, u16
 }
 
 fn group_more_line(more: &GroupMoreRow, width: u16) -> Line<'static> {
-    let bg = if more.focused {
-        theme::HOVER_BG
-    } else {
-        theme::SIDEBAR_BG
-    };
-    let bar = Style::default().bg(bg);
+    let (bar, rail_char, rail_style) = sidebar_focus_row_chrome(more.focused, theme::SIDEBAR_BG);
     if width == 0 {
         return Line::raw("").style(bar);
     }
@@ -914,20 +921,15 @@ fn group_more_line(more: &GroupMoreRow, width: u16) -> Line<'static> {
             &[("count", &more.hidden_count.to_string())],
         )
     };
-    let rail = if more.focused { "▎ " } else { "  " };
+    let rail = format!("{rail_char} ");
     let rail_w = rail.width();
     let label_budget = (width as usize).saturating_sub(rail_w);
     let label = super::ellipsize_to_cols(&text, label_budget as u16);
     let pad = (width as usize).saturating_sub(rail_w + label.width());
     let text_style = if more.focused {
-        bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+        bar.fg(theme::FG).add_modifier(Modifier::BOLD)
     } else {
         bar.fg(theme::MUTED)
-    };
-    let rail_style = if more.focused {
-        bar.fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
-    } else {
-        bar
     };
     Line::from(vec![
         Span::styled(rail, rail_style),

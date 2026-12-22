@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -116,6 +116,56 @@ impl AcpPoolMode {
     }
 }
 
+/// Default idle timeout for cached ACP processes with no active session leases.
+const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Default global cap on cached idle ACP processes across all connection keys.
+const DEFAULT_MAX_TOTAL_IDLE: usize = 4;
+
+/// Automatic idle-connection reaping and global capacity limits for [`AcpConnectionPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpPoolLimits {
+    /// How long an idle connection (`active_sessions == 0`) stays cached before
+    /// automatic shutdown (`None` disables time-based reaping).
+    pub idle_ttl: Option<Duration>,
+    /// Maximum number of idle connections (`active_sessions == 0`) retained
+    /// across all [`AcpConnectionKey`]s (`None` disables global idle capping).
+    pub max_total_idle: Option<usize>,
+}
+
+impl Default for AcpPoolLimits {
+    fn default() -> Self {
+        Self {
+            idle_ttl: Some(DEFAULT_IDLE_TTL),
+            max_total_idle: Some(DEFAULT_MAX_TOTAL_IDLE),
+        }
+    }
+}
+
+impl AcpPoolLimits {
+    /// Build limits from defaults, honoring optional `TESHI_ACP_POOL_IDLE_TTL_SECS`
+    /// and `TESHI_ACP_POOL_MAX_IDLE` overrides.
+    pub fn from_env() -> Self {
+        let mut limits = Self::default();
+        if let Ok(raw) = std::env::var("TESHI_ACP_POOL_IDLE_TTL_SECS") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+                limits.idle_ttl = None;
+            } else if let Ok(secs) = trimmed.parse::<u64>() {
+                limits.idle_ttl = Some(Duration::from_secs(secs));
+            }
+        }
+        if let Ok(raw) = std::env::var("TESHI_ACP_POOL_MAX_IDLE") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unlimited") {
+                limits.max_total_idle = None;
+            } else if let Ok(cap) = trimmed.parse::<usize>() {
+                limits.max_total_idle = Some(cap);
+            }
+        }
+        limits
+    }
+}
+
 #[derive(Clone)]
 struct SpawnSpec {
     command: AcpAgentCommand,
@@ -133,6 +183,45 @@ struct PoolEntry {
     exclusive: bool,
     max_idle: usize,
     invalidated: AtomicBool,
+    origin: Instant,
+    last_used_ms: AtomicU64,
+}
+
+impl PoolEntry {
+    fn new(
+        conn_id: u64,
+        key: AcpConnectionKey,
+        client: Arc<AcpClient<ChildStdin>>,
+        initialized: InitializeResult,
+        active_sessions: usize,
+        exclusive_max_idle: Option<usize>,
+        origin: Instant,
+    ) -> Self {
+        let now_ms = origin.elapsed().as_millis() as u64;
+        Self {
+            conn_id,
+            key,
+            client,
+            initialized,
+            active_sessions: AtomicUsize::new(active_sessions),
+            exclusive: exclusive_max_idle.is_some(),
+            max_idle: exclusive_max_idle.unwrap_or(1),
+            invalidated: AtomicBool::new(false),
+            origin,
+            last_used_ms: AtomicU64::new(now_ms),
+        }
+    }
+
+    fn touch(&self) {
+        let now_ms = self.origin.elapsed().as_millis() as u64;
+        self.last_used_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    fn idle_elapsed(&self) -> Duration {
+        let now_ms = self.origin.elapsed().as_millis() as u64;
+        let last_ms = self.last_used_ms.load(Ordering::SeqCst);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
 }
 
 struct InFlightPrewarm {
@@ -232,6 +321,9 @@ struct PoolInner {
     connect_locks: AsyncMutex<HashMap<AcpConnectionKey, Arc<AsyncMutex<()>>>>,
     next_conn_id: Arc<AtomicU64>,
     epoch_tx: watch::Sender<u64>,
+    origin: Instant,
+    limits: AcpPoolLimits,
+    reaper_task: StdMutex<Option<JoinHandle<()>>>,
 }
 
 impl PoolInner {
@@ -323,17 +415,120 @@ fn trim_excess_idle_locked(
     removed_dead
 }
 
+fn trim_global_idle_locked(
+    guard: &mut PoolState,
+    handle: &tokio::runtime::Handle,
+    max_total_idle: Option<usize>,
+) -> Vec<Arc<PoolEntry>> {
+    let mut removed = Vec::new();
+    let mut to_shutdown = Vec::new();
+    let mut empty_keys = Vec::new();
+    let mut idle = Vec::new();
+    for (key, list) in &mut guard.entries {
+        let mut idx = 0;
+        while idx < list.len() {
+            let entry = &list[idx];
+            let alive = entry.client.is_alive() && !entry.invalidated.load(Ordering::SeqCst);
+            let sessions = entry.active_sessions.load(Ordering::SeqCst);
+            if !alive {
+                let dead = list.remove(idx);
+                if sessions == 0 {
+                    to_shutdown.push(Arc::clone(&dead));
+                }
+                removed.push(dead);
+            } else {
+                if sessions == 0 {
+                    idle.push((
+                        entry.last_used_ms.load(Ordering::SeqCst),
+                        key.clone(),
+                        entry.conn_id,
+                    ));
+                }
+                idx += 1;
+            }
+        }
+        if list.is_empty() {
+            empty_keys.push(key.clone());
+        }
+    }
+    for key in empty_keys {
+        guard.entries.remove(&key);
+    }
+    for entry in to_shutdown {
+        let task = spawn_entry_shutdown(handle, entry);
+        guard.record_shutdown_task(task);
+    }
+    let Some(cap) = max_total_idle else {
+        return removed;
+    };
+    if idle.len() <= cap {
+        return removed;
+    }
+    idle.sort_by_key(|(last_used_ms, _, _)| *last_used_ms);
+    let excess = idle.len() - cap;
+    for (_, key, conn_id) in idle.into_iter().take(excess) {
+        if let Some(entry) = guard.remove_entry(&key, conn_id) {
+            let task = spawn_entry_shutdown(handle, Arc::clone(&entry));
+            guard.record_shutdown_task(task);
+            removed.push(entry);
+        }
+    }
+    removed
+}
+
+fn reap_expired_idle_locked(
+    guard: &mut PoolState,
+    handle: &tokio::runtime::Handle,
+    idle_ttl: Duration,
+) -> Vec<Arc<PoolEntry>> {
+    let mut removed = Vec::new();
+    let mut to_shutdown = Vec::new();
+    let mut empty_keys = Vec::new();
+    for (key, list) in &mut guard.entries {
+        let mut idx = 0;
+        while idx < list.len() {
+            let entry = &list[idx];
+            let sessions = entry.active_sessions.load(Ordering::SeqCst);
+            let alive = entry.client.is_alive() && !entry.invalidated.load(Ordering::SeqCst);
+            let expired = sessions == 0 && entry.idle_elapsed() >= idle_ttl;
+            if !alive || expired {
+                let evicted = list.remove(idx);
+                if sessions == 0 {
+                    to_shutdown.push(Arc::clone(&evicted));
+                }
+                removed.push(evicted);
+            } else {
+                idx += 1;
+            }
+        }
+        if list.is_empty() {
+            empty_keys.push(key.clone());
+        }
+    }
+    for key in empty_keys {
+        guard.entries.remove(&key);
+    }
+    for entry in to_shutdown {
+        let task = spawn_entry_shutdown(handle, entry);
+        guard.record_shutdown_task(task);
+    }
+    removed
+}
+
 fn trim_excess_idle_with(
     state: &Arc<StdMutex<PoolState>>,
     handle: &tokio::runtime::Handle,
     key: &AcpConnectionKey,
     max_idle: usize,
+    max_total_idle: Option<usize>,
 ) {
     let removed = {
         let Ok(mut guard) = state.lock() else {
             return;
         };
-        trim_excess_idle_locked(&mut guard, handle, key, max_idle)
+        let mut removed = trim_excess_idle_locked(&mut guard, handle, key, max_idle);
+        removed.extend(trim_global_idle_locked(&mut guard, handle, max_total_idle));
+        removed
     };
     drop(removed);
 }
@@ -513,6 +708,8 @@ fn schedule_exclusive_prewarm(
         let key_clone = key.clone();
         let spec = spec.clone();
         let operation = prewarm.operation;
+        let origin = inner.origin;
+        let max_total_idle = inner.limits.max_total_idle;
         let task = handle.spawn(async move {
             let auth_method = key_clone.auth_method.clone();
             let result = operation
@@ -554,16 +751,15 @@ fn schedule_exclusive_prewarm(
                         Ok((client, initialized)) => {
                             let conn_id = next_conn_id.fetch_add(1, Ordering::SeqCst);
                             let initial_sessions = usize::from(waiter.is_some());
-                            let entry = Arc::new(PoolEntry {
+                            let entry = Arc::new(PoolEntry::new(
                                 conn_id,
-                                key: key_clone.clone(),
+                                key_clone.clone(),
                                 client,
                                 initialized,
-                                active_sessions: AtomicUsize::new(initial_sessions),
-                                exclusive: true,
-                                max_idle: effective_max_idle,
-                                invalidated: AtomicBool::new(false),
-                            });
+                                initial_sessions,
+                                Some(effective_max_idle),
+                                origin,
+                            ));
                             guard
                                 .entries
                                 .entry(key_clone.clone())
@@ -575,6 +771,11 @@ fn schedule_exclusive_prewarm(
                                     &task_handle,
                                     &key_clone,
                                     effective_max_idle,
+                                ));
+                                drop_outside_lock.extend(trim_global_idle_locked(
+                                    &mut guard,
+                                    &task_handle,
+                                    max_total_idle,
                                 ));
                             }
                             Action::Deliver(entry, waiter)
@@ -622,11 +823,17 @@ fn schedule_exclusive_prewarm(
                                             spawn_entry_shutdown(&task_handle, Arc::clone(&entry));
                                         guard.record_shutdown_task(task);
                                     } else {
+                                        entry.touch();
                                         drop_outside_lock.extend(trim_excess_idle_locked(
                                             &mut guard,
                                             &task_handle,
                                             &key_clone,
                                             effective_max_idle,
+                                        ));
+                                        drop_outside_lock.extend(trim_global_idle_locked(
+                                            &mut guard,
+                                            &task_handle,
+                                            max_total_idle,
                                         ));
                                     }
                                 }
@@ -636,7 +843,13 @@ fn schedule_exclusive_prewarm(
                             drop(drop_outside_lock);
                         }
                     } else {
-                        trim_excess_idle_with(&state, &task_handle, &key_clone, effective_max_idle);
+                        trim_excess_idle_with(
+                            &state,
+                            &task_handle,
+                            &key_clone,
+                            effective_max_idle,
+                            max_total_idle,
+                        );
                     }
                 }
                 Action::NotifyErr(err, waiter) => {
@@ -652,6 +865,10 @@ fn schedule_exclusive_prewarm(
 
 impl Drop for PoolInner {
     fn drop(&mut self) {
+        let reaper = self.reaper_task.get_mut().ok().and_then(|slot| slot.take());
+        if let Some(task) = &reaper {
+            task.abort();
+        }
         let (remaining_entries, remaining_prewarms, remaining_acquires, remaining_tasks) = {
             if let Ok(mut guard) = self.state.lock() {
                 guard.epoch = guard.epoch.wrapping_add(1);
@@ -745,25 +962,73 @@ impl AcpConnectionPool {
         Self::try_new().expect("failed to build ACP connection pool Tokio runtime")
     }
 
+    /// Create a pool with explicit [`AcpPoolLimits`].
+    ///
+    /// # Panics
+    /// Panics if the OS refuses to create the pool's Tokio runtime.
+    pub fn with_limits(limits: AcpPoolLimits) -> Self {
+        Self::try_new_with_limits(limits)
+            .expect("failed to build ACP connection pool Tokio runtime")
+    }
+
     /// Fallible constructor for [`Self::new`].
     ///
     /// # Errors
     /// Returns an error if the Tokio runtime cannot be built.
     pub fn try_new() -> AcpResult<Self> {
+        Self::try_new_with_limits(AcpPoolLimits::from_env())
+    }
+
+    /// Fallible constructor for [`Self::with_limits`].
+    ///
+    /// # Errors
+    /// Returns an error if the Tokio runtime cannot be built.
+    pub fn try_new_with_limits(limits: AcpPoolLimits) -> AcpResult<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("teshi-acp-pool")
             .enable_all()
             .build()
             .map_err(|e| AcpError::Shutdown(format!("failed to create ACP pool runtime: {e}")))?;
-        let (epoch_tx, _epoch_rx) = watch::channel(0_u64);
+        let state = Arc::new(StdMutex::new(PoolState::new()));
+        let (epoch_tx, mut epoch_rx) = watch::channel(0_u64);
+        let reaper_task = limits.idle_ttl.map(|idle_ttl| {
+            let task_handle = runtime.handle().clone();
+            let state_clone = Arc::clone(&state);
+            let interval_dur =
+                (idle_ttl / 4).clamp(Duration::from_millis(50), Duration::from_secs(30));
+            runtime.handle().spawn(async move {
+                let mut interval = tokio::time::interval(interval_dur);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        () = wait_epoch_change(&mut epoch_rx, 0) => break,
+                        _ = interval.tick() => {
+                            let removed = {
+                                let Ok(mut guard) = state_clone.lock() else {
+                                    break;
+                                };
+                                if guard.epoch != 0 {
+                                    break;
+                                }
+                                reap_expired_idle_locked(&mut guard, &task_handle, idle_ttl)
+                            };
+                            drop(removed);
+                        }
+                    }
+                }
+            })
+        });
         Ok(Self {
             inner: Arc::new(PoolInner {
                 runtime: StdMutex::new(Some(runtime)),
-                state: Arc::new(StdMutex::new(PoolState::new())),
+                state,
                 connect_locks: AsyncMutex::new(HashMap::new()),
                 next_conn_id: Arc::new(AtomicU64::new(1)),
                 epoch_tx,
+                origin: Instant::now(),
+                limits,
+                reaper_task: StdMutex::new(reaper_task),
             }),
         })
     }
@@ -922,6 +1187,7 @@ impl AcpConnectionPool {
         };
         drop(removed_dead);
         let entry = chosen?;
+        entry.touch();
         Some(PooledAcpConnection {
             entry,
             pool: Arc::clone(&self.inner),
@@ -971,6 +1237,7 @@ impl AcpConnectionPool {
                     })
                 })
         }?;
+        entry.touch();
         Some(PooledAcpConnection {
             entry,
             pool: Arc::clone(&self.inner),
@@ -1265,6 +1532,7 @@ async fn acquire_shared(
                 }
             };
             if still_valid {
+                entry.touch();
                 return Ok(PooledAcpConnection { entry, pool: inner });
             }
         } else {
@@ -1298,16 +1566,15 @@ async fn acquire_shared(
         spawn_and_init_client(spec, key.auth_method.as_deref(), epoch_rx, start_epoch).await?;
 
     let conn_id = inner.next_conn_id.fetch_add(1, Ordering::SeqCst);
-    let entry = Arc::new(PoolEntry {
+    let entry = Arc::new(PoolEntry::new(
         conn_id,
-        key: key.clone(),
-        client: Arc::clone(&client),
+        key.clone(),
+        Arc::clone(&client),
         initialized,
-        active_sessions: AtomicUsize::new(1),
-        exclusive: false,
-        max_idle: 1,
-        invalidated: AtomicBool::new(false),
-    });
+        1,
+        None,
+        inner.origin,
+    ));
     let cancelled = {
         let mut guard = inner
             .state
@@ -1450,6 +1717,7 @@ async fn acquire_exclusive(
                             && guard.contains_entry(&key, entry.conn_id)
                     };
                     if still_valid {
+                        entry.touch();
                         schedule_exclusive_prewarm(
                             &inner,
                             &handle,
@@ -1501,6 +1769,7 @@ async fn acquire_exclusive(
                                     && guard.contains_entry(&key, entry.conn_id)
                             };
                             if still_valid {
+                                entry.touch();
                                 schedule_exclusive_prewarm(
                                     &inner,
                                     &handle,
@@ -1545,16 +1814,15 @@ async fn acquire_exclusive(
                 .await?;
 
                 let conn_id = inner.next_conn_id.fetch_add(1, Ordering::SeqCst);
-                let entry = Arc::new(PoolEntry {
+                let entry = Arc::new(PoolEntry::new(
                     conn_id,
-                    key: key.clone(),
-                    client: Arc::clone(&client),
+                    key.clone(),
+                    Arc::clone(&client),
                     initialized,
-                    active_sessions: AtomicUsize::new(1),
-                    exclusive: true,
-                    max_idle: effective_max_idle,
-                    invalidated: AtomicBool::new(false),
-                });
+                    1,
+                    Some(effective_max_idle),
+                    inner.origin,
+                ));
                 let cancelled = {
                     let mut guard = inner
                         .state
@@ -1673,15 +1941,23 @@ impl Drop for PooledAcpConnection {
                     let task = spawn_entry_shutdown(&handle, Arc::clone(&self.entry));
                     guard.record_shutdown_task(task);
                 }
-            } else if self.entry.exclusive
-                && let Some(handle) = handle
-            {
-                drop_outside_lock.extend(trim_excess_idle_locked(
-                    &mut guard,
-                    &handle,
-                    &self.entry.key,
-                    self.entry.max_idle,
-                ));
+            } else {
+                self.entry.touch();
+                if let Some(handle) = handle {
+                    if self.entry.exclusive {
+                        drop_outside_lock.extend(trim_excess_idle_locked(
+                            &mut guard,
+                            &handle,
+                            &self.entry.key,
+                            self.entry.max_idle,
+                        ));
+                    }
+                    drop_outside_lock.extend(trim_global_idle_locked(
+                        &mut guard,
+                        &handle,
+                        self.pool.limits.max_total_idle,
+                    ));
+                }
             }
         }
         drop(drop_outside_lock);

@@ -99,6 +99,11 @@ impl AgentThread {
     /// Hydrate this `AgentThread` from a daemon [`SessionSnapshot`], preserving
     /// window-local UI state (composer draft, scroll, folding).
     pub(crate) fn apply_daemon_snapshot(&mut self, snap: &SessionSnapshot) {
+        let was_connected = self.mirrored_connected
+            || self
+                .mirrored_acp_controls
+                .as_ref()
+                .is_some_and(|controls| controls.ready);
         self.daemon_session_id = Some(snap.id.clone());
         self.title = snap.title.clone();
         self.status = daemon_status_to_ai_status(snap.status);
@@ -182,6 +187,15 @@ impl AgentThread {
                     selected: prev_selected.min(p.options.len().saturating_sub(1)),
                 });
         self.chat.revision = self.chat.revision.wrapping_add(1);
+        if was_connected
+            && !snap.is_connected
+            && snap.acp_controls.is_none()
+            && snap.status == SessionStatus::Idle
+            && snap.last_error.is_none()
+        {
+            self.acp_controls_ui.discovery_started = false;
+            self.acp_controls_ui.discovery_error = None;
+        }
     }
 
     fn reset_as_unbacked_placeholder(&mut self) {

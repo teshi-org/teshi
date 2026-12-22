@@ -37,7 +37,9 @@ pub use client::{
 pub use command::{AcpAgentCommand, CursorAcpConfig, EnvironmentRedaction, resolve_executable};
 pub use error::{AcpError, AcpResult};
 pub use permission::{PermissionDecision, PermissionHost, PermissionOption, PermissionPolicy};
-pub use pool::{AcpConnectionKey, AcpConnectionPool, AcpPoolMode, PooledAcpConnection};
+pub use pool::{
+    AcpConnectionKey, AcpConnectionPool, AcpPoolLimits, AcpPoolMode, PooledAcpConnection,
+};
 pub use profile::{AcpAgentProfile, RuntimeMode};
 pub use prompt::PromptBlock;
 pub use runtime::{ResolvedRuntime, RuntimeResolver, RuntimeSource};

@@ -1354,3 +1354,131 @@ fn test_prompt_queued_before_auth_gate_is_sent_after_login() {
         std::env::remove_var("TESHI_ACP_ARGS_JSON");
     }
 }
+
+#[test]
+fn test_idle_and_settled_acp_sessions_are_retired_and_reap_processes() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp_sessions = tempfile::tempdir().unwrap();
+    let temp_acp = tempfile::tempdir().unwrap();
+    let project_a = tempfile::tempdir().unwrap();
+    let project_b = tempfile::tempdir().unwrap();
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+
+    // Install a pooled ACP profile so connections go through AcpConnectionPool.
+    let profile = teshi_acp::AcpAgentProfile {
+        id: "pooled-reap-test".into(),
+        name: "Pooled Reap Test".into(),
+        program: PathBuf::from(python),
+        args: vec![script.to_string_lossy().to_string(), "pooled_reuse".into()],
+        ..Default::default()
+    };
+    teshi_acp::profile::upsert(temp_acp.path(), profile).unwrap();
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
+        std::env::set_var("TESHI_ACP_STORE_DIR", temp_acp.path());
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+        std::env::set_var("TESHI_ACP_SESSION_IDLE_SECS", "1");
+        std::env::set_var("TESHI_ACP_SETTLED_IDLE_SECS", "1");
+        std::env::set_var("TESHI_ACP_POOL_IDLE_TTL_SECS", "1");
+        std::env::set_var("TESHI_ACP_POOL_MAX_IDLE", "2");
+    }
+
+    let server = TestServer::start();
+    let temp_daemon = tempfile::tempdir().unwrap();
+    teshi_agent_daemon::save_manifest(temp_daemon.path(), &server.manifest).unwrap();
+    let client = DaemonClient::connect(
+        server.manifest.clone(),
+        Some(project_a.path().to_path_buf()),
+    )
+    .unwrap();
+    let _ = wait_for_snapshot(&client);
+
+    for (sid, proj) in [
+        ("reap-idle", project_a.path()),
+        ("reap-settled", project_b.path()),
+    ] {
+        client.send_command(DaemonCommand::CreateSession {
+            session_id: Some(sid.into()),
+            project_root: Some(proj.to_path_buf()),
+            member_dir: None,
+            workspace_id: None,
+            unassigned_dir: false,
+            backend_kind: AgentBackendKind::Acp,
+            backend_selected: true,
+            acp_agent_id: Some("pooled-reap-test".into()),
+            profile_id: None,
+        });
+        let _ = wait_for_event(
+            &client,
+            |e| matches!(e, DaemonEvent::SessionCreated { session } if session.id == sid),
+        );
+        client.send_command(DaemonCommand::SendPrompt {
+            session_id: sid.into(),
+            display_text: format!("hello {sid}"),
+            system_prompt: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            project_root: Some(proj.to_path_buf()),
+            approval_mode: ApprovalMode::Auto,
+            inject_prompt_sections: false,
+        });
+        let _ = wait_for_event(
+            &client,
+            |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == sid),
+        );
+    }
+
+    client.send_command(DaemonCommand::SetSettled {
+        session_id: "reap-settled".into(),
+        settled: true,
+    });
+
+    let status_before = teshi_agent_daemon::query_daemon_status(temp_daemon.path()).unwrap();
+    assert!(
+        status_before.active_acp_connections >= 2,
+        "expected 2 live ACP connections before idle retirement: {status_before:?}"
+    );
+
+    // Wait for both the idle session retirement (1s) and pool idle TTL reaper (1s) to clear all ACP connections.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let status = teshi_agent_daemon::query_daemon_status(temp_daemon.path()).unwrap();
+        if status.active_acp_connections == 0 && status.idle_acp_connections == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "idle/settled ACP sessions and pooled processes were not reaped: {status:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Sending another prompt on a retired session must transparently reconnect and complete.
+    client.send_command(DaemonCommand::SendPrompt {
+        session_id: "reap-idle".into(),
+        display_text: "follow-up after reap".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project_a.path().to_path_buf()),
+        approval_mode: ApprovalMode::Auto,
+        inject_prompt_sections: false,
+    });
+    let _ = wait_for_event(
+        &client,
+        |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "reap-idle"),
+    );
+
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::remove_var("TESHI_ACP_STORE_DIR");
+        std::env::remove_var("TESHI_ACP_SESSION_IDLE_SECS");
+        std::env::remove_var("TESHI_ACP_SETTLED_IDLE_SECS");
+        std::env::remove_var("TESHI_ACP_POOL_IDLE_TTL_SECS");
+        std::env::remove_var("TESHI_ACP_POOL_MAX_IDLE");
+    }
+}

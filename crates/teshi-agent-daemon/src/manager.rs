@@ -38,6 +38,49 @@ use crate::tool_host::{
 
 const MAX_JOURNAL_EVENTS: usize = 2048;
 const STREAM_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+const DEFAULT_ACP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const DEFAULT_SETTLED_ACP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Idle retirement policy for live ACP backend workers held by managed sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcpIdlePolicy {
+    /// How long an idle, non-settled ACP session keeps its backend worker alive.
+    pub session_idle_timeout: Option<Duration>,
+    /// How long a settled (archived) ACP session keeps its backend worker alive.
+    pub settled_idle_timeout: Option<Duration>,
+}
+
+impl Default for AcpIdlePolicy {
+    fn default() -> Self {
+        Self {
+            session_idle_timeout: Some(DEFAULT_ACP_SESSION_IDLE_TIMEOUT),
+            settled_idle_timeout: Some(DEFAULT_SETTLED_ACP_IDLE_TIMEOUT),
+        }
+    }
+}
+
+impl AcpIdlePolicy {
+    fn from_env() -> Self {
+        let mut policy = Self::default();
+        if let Ok(raw) = std::env::var("TESHI_ACP_SESSION_IDLE_SECS") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+                policy.session_idle_timeout = None;
+            } else if let Ok(secs) = trimmed.parse::<u64>() {
+                policy.session_idle_timeout = Some(Duration::from_secs(secs));
+            }
+        }
+        if let Ok(raw) = std::env::var("TESHI_ACP_SETTLED_IDLE_SECS") {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") {
+                policy.settled_idle_timeout = None;
+            } else if let Ok(secs) = trimmed.parse::<u64>() {
+                policy.settled_idle_timeout = Some(Duration::from_secs(secs));
+            }
+        }
+        policy
+    }
+}
 
 /// Connected WebSocket client metadata tracked by the daemon.
 #[derive(Debug, Clone)]
@@ -122,7 +165,9 @@ struct ManagedSession {
     agent_title: Option<String>,
     custom_title: Option<String>,
     settled: bool,
+    settled_at: Option<Instant>,
     last_activity_ms: u64,
+    last_runtime_activity: Instant,
     queue: VecDeque<(String, Option<Operation>)>,
     turn_operation: Option<Operation>,
     failed_operation: Option<teshi_core::diagnostics::Id>,
@@ -214,7 +259,9 @@ impl ManagedSession {
             agent_title: session.agent_title,
             custom_title: session.custom_title,
             settled: session.settled,
+            settled_at: session.settled.then(Instant::now),
             last_activity_ms,
+            last_runtime_activity: Instant::now(),
             queue: session
                 .pending_messages
                 .into_iter()
@@ -289,7 +336,9 @@ impl ManagedSession {
             agent_title: tab.agent_title,
             custom_title: tab.custom_title,
             settled: tab.settled,
+            settled_at: tab.settled.then(Instant::now),
             last_activity_ms: now,
+            last_runtime_activity: Instant::now(),
             queue: VecDeque::new(),
             turn_operation: None,
             failed_operation: None,
@@ -558,6 +607,33 @@ impl ManagedSession {
         })
     }
 
+    fn touch_runtime(&mut self) {
+        self.last_runtime_activity = Instant::now();
+    }
+
+    fn retire_idle_acp_backend(&mut self) {
+        if self.backend_kind != AgentBackendKind::Acp || !self.backend.is_connected() {
+            return;
+        }
+        self.acp_session_id = self.effective_acp_session_id();
+        self.acp_model = self.effective_acp_model();
+        let existing_messages = self.backend.messages().to_vec();
+        let mut replacement = AgentBackendRuntime::new(
+            AgentBackendKind::Acp,
+            teshi_agent_runtime::max_agent_iterations(),
+        );
+        *replacement.messages_mut() = existing_messages;
+        let mut previous = std::mem::replace(&mut self.backend, replacement);
+        previous.request_shutdown();
+        previous.poll_shutdown();
+        if previous.shutdown_pending() {
+            self.retiring_backends.push(previous);
+        }
+        self.last_acp_controls = None;
+        self.acp_commands.clear();
+        self.dirty = true;
+    }
+
     fn replace_backend(&mut self, kind: AgentBackendKind) {
         self.backend_kind = kind;
         self.acp_commands.clear();
@@ -628,6 +704,7 @@ impl ManagedSession {
         self.approval_mode = approval_mode;
         self.inject_prompt_sections = inject_prompt_sections;
         self.host_tools_catalog = host_tools;
+        self.touch_runtime();
         self.backend.configure_acp(config)?;
         Ok(())
     }
@@ -782,6 +859,7 @@ pub struct SessionManager {
     started_at: Instant,
     port: u16,
     acp_pool: Arc<AcpConnectionPool>,
+    acp_idle_policy: AcpIdlePolicy,
     sessions: Vec<ManagedSession>,
     settled_expanded: bool,
     sidebar_collapsed: bool,
@@ -808,6 +886,7 @@ impl SessionManager {
             started_at: Instant::now(),
             port,
             acp_pool: Arc::new(AcpConnectionPool::new()),
+            acp_idle_policy: AcpIdlePolicy::from_env(),
             sessions: Vec::new(),
             settled_expanded: false,
             sidebar_collapsed: false,
@@ -1064,7 +1143,9 @@ impl SessionManager {
                     agent_title: None,
                     custom_title: None,
                     settled: false,
+                    settled_at: None,
                     last_activity_ms: now,
+                    last_runtime_activity: Instant::now(),
                     queue: VecDeque::new(),
                     turn_operation: None,
                     failed_operation: None,
@@ -1169,6 +1250,7 @@ impl SessionManager {
                     job.cancel();
                 }
                 self.sessions[idx].custom_title = cleaned;
+                self.sessions[idx].touch_runtime();
                 self.sessions[idx].dirty = true;
                 let snap = self.sessions[idx].snapshot();
                 self.flush_session(idx, true);
@@ -1184,8 +1266,12 @@ impl SessionManager {
                 let idx = self.find_session_idx(&session_id)?;
                 if settled && !self.sessions[idx].settled {
                     self.record_settled(idx);
+                    self.sessions[idx].settled_at = Some(Instant::now());
+                } else if !settled {
+                    self.sessions[idx].settled_at = None;
                 }
                 self.sessions[idx].settled = settled;
+                self.sessions[idx].touch_runtime();
                 self.sessions[idx].dirty = true;
                 self.sidebar_dirty = true;
                 let snap = self.sessions[idx].snapshot();
@@ -1294,6 +1380,8 @@ impl SessionManager {
                     if !session.status.is_active() {
                         session.status = SessionStatus::Connecting;
                     }
+                } else {
+                    session.touch_runtime();
                 }
                 let snap = session.snapshot();
                 self.emit(DaemonEvent::SessionUpdated {
@@ -1362,6 +1450,7 @@ impl SessionManager {
                 revision,
             } => {
                 let idx = self.find_session_idx(&session_id)?;
+                self.sessions[idx].touch_runtime();
                 self.sessions[idx]
                     .backend
                     .set_acp_option(&option_id, value, revision)?;
@@ -1397,6 +1486,7 @@ impl SessionManager {
                     let policy = approval_to_permission_policy(approval_mode);
                     let _ = self.sessions[idx].backend.set_acp_policy(policy);
                 }
+                self.sessions[idx].touch_runtime();
                 self.sessions[idx].dirty = true;
                 let snap = self.sessions[idx].snapshot();
                 self.flush_session(idx, false);
@@ -1426,6 +1516,7 @@ impl SessionManager {
                     self.sessions[idx].acp_session_id = None;
                     self.sessions[idx].last_acp_controls = None;
                     self.sessions[idx].status = SessionStatus::Connecting;
+                    self.sessions[idx].touch_runtime();
                     self.sessions[idx].dirty = true;
                     let snap = self.sessions[idx].snapshot();
                     self.emit(DaemonEvent::SessionUpdated {
@@ -1465,6 +1556,7 @@ impl SessionManager {
                         Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
                     op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
                     self.sessions[idx].queue.push_back((display_text, Some(op)));
+                    self.sessions[idx].touch_runtime();
                     self.sessions[idx].dirty = true;
                     let queue: Vec<String> = self.sessions[idx]
                         .queue
@@ -1503,6 +1595,7 @@ impl SessionManager {
                     Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
                 op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
                 self.sessions[idx].queue.push_back((text, Some(op)));
+                self.sessions[idx].touch_runtime();
                 self.sessions[idx].dirty = true;
                 let queue: Vec<String> = self.sessions[idx]
                     .queue
@@ -1547,6 +1640,7 @@ impl SessionManager {
                 }
                 let removed = removed.map(|(text, _)| text);
                 if removed.is_some() {
+                    self.sessions[idx].touch_runtime();
                     self.sessions[idx].dirty = true;
                     let queue: Vec<String> = self.sessions[idx]
                         .queue
@@ -1570,6 +1664,7 @@ impl SessionManager {
                         );
                     }
                 }
+                self.sessions[idx].touch_runtime();
                 self.sessions[idx].dirty = true;
                 self.flush_session(idx, true);
                 self.emit(DaemonEvent::QueueUpdated {
@@ -1764,7 +1859,9 @@ impl SessionManager {
             .messages_mut()
             .push(user_msg.clone());
         self.sessions[idx].settled = false;
+        self.sessions[idx].settled_at = None;
         self.sessions[idx].last_activity_ms = ManagedSession::now_ms();
+        self.sessions[idx].touch_runtime();
         self.sessions[idx].dirty = true;
 
         self.emit(DaemonEvent::MessageAppended {
@@ -2044,6 +2141,7 @@ impl SessionManager {
                     );
                 }
             }
+            self.sessions[idx].touch_runtime();
             self.sessions[idx].dirty = true;
         }
     }
@@ -2439,8 +2537,55 @@ impl SessionManager {
             self.poll_session_title_job(idx);
             self.flush_session(idx, false);
         }
+        self.reap_idle_acp_sessions();
         if self.sidebar_dirty {
             self.flush_sidebar();
+        }
+    }
+
+    fn reap_idle_acp_sessions(&mut self) {
+        let now = Instant::now();
+        let policy = self.acp_idle_policy;
+        let mut retired = Vec::new();
+        for idx in 0..self.sessions.len() {
+            let session = &self.sessions[idx];
+            if session.backend_kind != AgentBackendKind::Acp || !session.backend.is_connected() {
+                continue;
+            }
+            if session.status.is_active()
+                || session.pending_permission.is_some()
+                || session.pending_host_tool.is_some()
+                || session.pending_file_change.is_some()
+                || session.pending_bg_tool.is_some()
+                || !session.queue.is_empty()
+            {
+                continue;
+            }
+            let expired = if session.settled {
+                policy.settled_idle_timeout.is_some_and(|timeout| {
+                    let idle_since = session
+                        .settled_at
+                        .map_or(session.last_runtime_activity, |settled_at| {
+                            settled_at.max(session.last_runtime_activity)
+                        });
+                    now.saturating_duration_since(idle_since) >= timeout
+                })
+            } else {
+                policy.session_idle_timeout.is_some_and(|timeout| {
+                    now.saturating_duration_since(session.last_runtime_activity) >= timeout
+                })
+            };
+            if expired {
+                self.sessions[idx].retire_idle_acp_backend();
+                let snap = self.sessions[idx].snapshot();
+                self.flush_session(idx, true);
+                retired.push(snap);
+            }
+        }
+        for snap in retired {
+            self.emit(DaemonEvent::SessionUpdated {
+                session: Box::new(snap),
+            });
         }
     }
 
@@ -2465,11 +2610,13 @@ impl SessionManager {
         if self.sessions[idx].last_acp_controls.as_ref() == Some(&controls) {
             return;
         }
+        self.sessions[idx].touch_runtime();
         let session_id = self.sessions[idx].id.clone();
         if let Some(remote_id) = controls.session_id.clone()
             && self.sessions[idx].acp_session_id.as_deref() != Some(remote_id.as_str())
         {
             self.sessions[idx].acp_session_id = Some(remote_id);
+            self.sessions[idx].touch_runtime();
             self.sessions[idx].dirty = true;
             self.sidebar_dirty = true;
         }
@@ -2481,6 +2628,7 @@ impl SessionManager {
             .map(|o| o.current.clone())
         {
             self.sessions[idx].acp_model = Some(model);
+            self.sessions[idx].touch_runtime();
             self.sessions[idx].dirty = true;
         }
         let status = self.sessions[idx].status;
@@ -2736,6 +2884,7 @@ impl SessionManager {
                 Ok(Some(event)) => event,
             };
 
+            self.sessions[idx].touch_runtime();
             self.sessions[idx].dirty = true;
             // Emit any messages newly appended inside `AgentBackendRuntime::try_next_event`
             // (for example, ACP reasoning/activity records or completed assistant replies).
@@ -2888,6 +3037,7 @@ impl SessionManager {
                     self.sessions[idx].agent_title = title
                         .map(|t| t.trim().to_string())
                         .filter(|t| !t.is_empty());
+                    self.sessions[idx].touch_runtime();
                     self.sessions[idx].dirty = true;
                     let snap = self.sessions[idx].snapshot();
                     self.emit(DaemonEvent::SessionUpdated {
@@ -3105,6 +3255,7 @@ impl SessionManager {
                 self.sessions[idx].title_job = None;
                 if !title.is_empty() && self.sessions[idx].allows_auto_title() {
                     self.sessions[idx].generated_title = Some(title);
+                    self.sessions[idx].touch_runtime();
                     self.sessions[idx].dirty = true;
                     let snap = self.sessions[idx].snapshot();
                     self.flush_session(idx, true);
