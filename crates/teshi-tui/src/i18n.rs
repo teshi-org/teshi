@@ -80,6 +80,11 @@ fn en(key: &str) -> Option<&'static str> {
              server. Off sends only the agent profile prompt to Native models \
              and raw user messages without Teshi MCP to ACP agents."
         }
+        "settings.ai_sidebar_group_limit" => "Chats per sidebar group",
+        "settings.ai_sidebar_group_limit.hint" => {
+            "Default conversation cards shown per workspace group in the AI \
+             sidebar before +N more collapses the rest (3 or 5)."
+        }
         "settings.ui_locale" => "UI Language",
         "settings.ui_locale.hint" => {
             "TUI labels and the default features/<locale>/ directory. Switching \
@@ -94,6 +99,7 @@ fn en(key: &str) -> Option<&'static str> {
         "settings.status.inject_off" => {
             "System-prompt sections: Off (ACP raw prompts, no Teshi MCP)"
         }
+        "settings.status.ai_sidebar_group_limit" => "Chats per sidebar group: {value}",
         "settings.status.locale" => "UI language: {value}",
         "settings.status.locale_dir_switched" => "Feature directory: {path}",
         "settings.status.locale_dir_missing" => "No Feature directory matches the UI language",
@@ -116,6 +122,19 @@ fn en(key: &str) -> Option<&'static str> {
         "topbar.workspace" => " Workspaces ",
         "topbar.workspace.mobile" => " WS ",
         "topbar.workspace_named" => " Workspace: {name} ",
+        "topbar.req_link.linked" => " ◈ Req: {title}",
+        "topbar.req_link.linked.compact" => " ◈ Req",
+        "topbar.req_link.unlinked" => " + Link Req ",
+        "topbar.req_link.unlinked.compact" => " + Req ",
+        "req.picker.title" => " Link Requirement · / search ",
+        "req.picker.linked_status" => " Linked: {title} ",
+        "req.picker.unlinked_status" => " Not linked — pick a requirement to link ",
+        "req.picker.btn.link" => " Link [Enter] ",
+        "req.picker.btn.open_tab" => " Open Req [o] ",
+        "req.picker.btn.unlink" => " Unlink [x] ",
+        "req.picker.btn.close" => " Close [Esc] ",
+        "status.req_linked" => "Linked requirement: {title}",
+        "status.req_unlinked" => "Requirement linkage cleared",
         "mobile.pane.req.tree" => "Tree",
         "mobile.pane.req.doc" => "Doc",
         "mobile.pane.req.linked" => "Linked",
@@ -126,7 +145,6 @@ fn en(key: &str) -> Option<&'static str> {
         "mobile.pane.explore.source" => "Source",
         "mobile.pane.tp.canvas" => "Map",
         "mobile.pane.tp.inspector" => "Detail",
-        "mobile.pane.tp.req" => "Req",
         "mobile.pane.mindmap.tree" => "Tree",
         "mobile.pane.mindmap.ai" => "AI",
         "overflow.more" => "⋯",
@@ -774,6 +792,7 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.reopen.key" => "↺ Reopen [s]",
         "chat.sidebar.search" => "Filter chats…",
         "chat.sidebar.working" => "Working",
+        "chat.sidebar.draft" => "Draft",
         "chat.sidebar.awaiting_approval" => "◆ Approval",
         "chat.sidebar.awaiting_approval_compact" => "◆ Ask",
         "chat.sidebar.settled" => "Settled",
@@ -1577,6 +1596,10 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.inject_prompt.hint" => {
             "向每次 AI 对话附加项目上下文、编写流水线、生成状态、探索说明、ACP 任务指令与 Teshi authoring MCP 服务。关闭后 Native 仅发送 Agent 配置提示词，ACP 仅发送原始用户消息且不挂载 Teshi MCP。"
         }
+        "settings.ai_sidebar_group_limit" => "左侧分组默认显示对话数",
+        "settings.ai_sidebar_group_limit.hint" => {
+            "AI 页左侧每个工作区分组默认显示的对话数，超出后折叠为 +N 更多（可选 3 或 5）。"
+        }
         "settings.ui_locale" => "界面语言",
         "settings.ui_locale.hint" => {
             "影响 TUI 文案，以及存在 features/<locale>/ 时默认打开的目录。切换语言会立即改换该目录。不会改写 .feature 文件中的 Gherkin 关键字。"
@@ -1587,6 +1610,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.status.open" => "设置：↑↓ 移动 · Enter/Space 切换或更改 · Esc 关闭",
         "settings.status.inject_on" => "系统提示附加段：开",
         "settings.status.inject_off" => "系统提示附加段：关（ACP 仅发原始消息，不挂载 Teshi MCP）",
+        "settings.status.ai_sidebar_group_limit" => "左侧分组默认显示对话数：{value}",
         "settings.status.locale" => "界面语言：{value}",
         "settings.status.locale_dir_switched" => "Feature 目录：{path}",
         "settings.status.locale_dir_missing" => "没有与界面语言匹配的 Feature 目录",
@@ -1609,6 +1633,19 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "topbar.workspace" => " 工作区 ",
         "topbar.workspace.mobile" => " 工作区 ",
         "topbar.workspace_named" => " 工作区：{name} ",
+        "topbar.req_link.linked" => " ◈ 需求：{title}",
+        "topbar.req_link.linked.compact" => " ◈ 需求",
+        "topbar.req_link.unlinked" => " + 关联需求 ",
+        "topbar.req_link.unlinked.compact" => " + 需求 ",
+        "req.picker.title" => " 联动需求 · / 搜索 ",
+        "req.picker.linked_status" => " 当前联动：{title} ",
+        "req.picker.unlinked_status" => " 未联动 — 选择一个需求进行联动 ",
+        "req.picker.btn.link" => " 联动 [Enter] ",
+        "req.picker.btn.open_tab" => " 跳转需求页 [o] ",
+        "req.picker.btn.unlink" => " 取消联动 [x] ",
+        "req.picker.btn.close" => " 关闭 [Esc] ",
+        "status.req_linked" => "已联动需求：{title}",
+        "status.req_unlinked" => "已取消需求联动",
         "mobile.pane.req.tree" => "目录",
         "mobile.pane.req.doc" => "文档",
         "mobile.pane.req.linked" => "关联",
@@ -1619,7 +1656,6 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "mobile.pane.explore.source" => "源码",
         "mobile.pane.tp.canvas" => "导图",
         "mobile.pane.tp.inspector" => "检查器",
-        "mobile.pane.tp.req" => "需求",
         "mobile.pane.mindmap.tree" => "导图",
         "mobile.pane.mindmap.ai" => "AI 面板",
         "overflow.more" => "⋯",
@@ -2240,6 +2276,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.reopen.key" => "↺ 恢复 [s]",
         "chat.sidebar.search" => "筛选会话列表…",
         "chat.sidebar.working" => "运行中",
+        "chat.sidebar.draft" => "草稿",
         "chat.sidebar.awaiting_approval" => "◆ 待确认",
         "chat.sidebar.awaiting_approval_compact" => "◆ 问",
         "chat.sidebar.settled" => "已收尾",

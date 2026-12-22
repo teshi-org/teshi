@@ -209,11 +209,12 @@ fn grouped_section_rows(
     build_grouped_section_card_rows(
         section,
         &groups,
-        app.selected_agent,
+        (!app.ai_chat_empty).then_some(app.selected_agent),
         settled,
         &app.ai_sidebar_collapsed_groups,
         &app.ai_sidebar_expanded_groups,
         focused_cursor.as_ref(),
+        app.ai_sidebar_group_limit(),
     )
 }
 
@@ -249,16 +250,17 @@ fn group_anchor(group: &crate::workspace_panel::SidebarGroup) -> NewChatAnchor {
 fn build_grouped_section_card_rows(
     section: AiSidebarSection,
     groups: &[crate::workspace_panel::SidebarGroup],
-    selected_agent: usize,
+    selected_agent: Option<usize>,
     settled: bool,
     collapsed: &std::collections::HashSet<String>,
     expanded_more: &std::collections::HashSet<String>,
     focused_cursor: Option<&AiSidebarCursor>,
+    cap: usize,
 ) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
     let mut rows = Vec::new();
     let mut cursor_span = None;
     let mut selected_card_span = None;
-    let cap = crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS;
+    let cap = teshi_engine::normalize_ai_sidebar_group_limit(cap);
     for group in groups {
         let expanded = group.label.is_empty() || !collapsed.contains(&group.key);
         if !group.label.is_empty() {
@@ -299,7 +301,7 @@ fn build_grouped_section_card_rows(
             }
             first_card = false;
             let card_start = rows.len();
-            let selected = agent_idx == selected_agent;
+            let selected = selected_agent == Some(agent_idx);
             if selected {
                 selected_card_span = Some((card_start, 2));
             }
@@ -363,7 +365,8 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<(usize, usiz
         let selected = if app.ai_sidebar_searching {
             pos == selected_pos
         } else {
-            matches!(hit, SidebarSearchHit::OpenThread { agent_idx, .. } if agent_idx == app.selected_agent)
+            !app.ai_chat_empty
+                && matches!(hit, SidebarSearchHit::OpenThread { agent_idx, .. } if agent_idx == app.selected_agent)
         };
         if selected {
             selected_start = Some((card_start, 2));
@@ -663,6 +666,11 @@ fn sidebar_card_top_line(
                     crate::i18n::t("chat.sidebar.done").to_string(),
                     row_bg.fg(theme::SUCCESS).add_modifier(Modifier::BOLD),
                 )
+            } else if !agent.input.text().trim().is_empty() {
+                (
+                    crate::i18n::t("chat.sidebar.draft").to_string(),
+                    row_bg.fg(theme::MUTED),
+                )
             } else {
                 let fg = if agent.status == AiStatus::Error {
                     theme::ERROR
@@ -713,7 +721,7 @@ fn sidebar_card_bottom_line(
                 .unwrap_or_default();
             let is_acp = app.agents.get(*agent_idx).is_some_and(|agent| {
                 agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
-                    || agent.selected_acp_id.is_some()
+                    && agent.effective_is_connected()
             });
             (left, right, is_acp)
         }
@@ -749,9 +757,7 @@ fn sidebar_card_bottom_line(
         theme::MUTED
     };
     let left_style = row_bg.fg(meta_fg);
-    let right_style = if settled && !selected {
-        row_bg.fg(theme::MUTED)
-    } else if is_acp {
+    let right_style = if is_acp {
         row_bg.fg(theme::INFO)
     } else {
         row_bg.fg(meta_fg)
@@ -1750,6 +1756,7 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
         || app.ai_interrupt_confirm
         || app.approval_panel_active
         || app.settings_panel_active
+        || app.authoring_ui.requirement_picker_open
         || app.help_guide.active
         || app.agent_profile_panel_active
         || app.authoring_ui.overlay_active()

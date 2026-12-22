@@ -355,9 +355,23 @@ fn refined_dock_keeps_model_controls_and_narrow_composers_accessible() {
     capture(&terminal, "refined-config-and-input");
     for width in [150, 88, 48, 32, 110] {
         terminal.resize(width, 32).unwrap();
-        terminal.expect_text("Chats", width >= 90, 10000).unwrap();
-        terminal.expect_text("ctx", false, 10000).unwrap();
-        terminal.expect_text("Send ↵", true, 10000).unwrap();
+        terminal
+            .expect_screen(
+                &format!("responsive chat layout at width {width}"),
+                10000,
+                |screen| {
+                    let sidebar_visible = screen.contains("╭ Chats");
+                    let layout_ok = if width >= 92 {
+                        sidebar_visible
+                    } else if width >= 44 {
+                        !sidebar_visible && screen.contains("Chats")
+                    } else {
+                        !screen.contains("Chats") && screen.contains("≡")
+                    };
+                    layout_ok && !screen.contains("ctx") && screen.contains("Send ↵")
+                },
+            )
+            .unwrap();
         capture(&terminal, &format!("refined-width-{width}"));
     }
     terminal.expect_text("Model Fast", true, 10000).unwrap();

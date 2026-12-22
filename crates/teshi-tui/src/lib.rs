@@ -638,6 +638,9 @@ pub fn run() -> Result<()> {
                     if app.handle_help_guide_key(key_event) {
                         continue;
                     }
+                    if app.handle_requirement_picker_key(key_event) {
+                        continue;
+                    }
                     if app.handle_acp_controls_key(key_event) {
                         continue;
                     }
@@ -918,6 +921,8 @@ pub fn run() -> Result<()> {
                         || app.agent_profile_panel_active
                         || app.approval_panel_active
                         || app.settings_panel_active
+                        || (app.authoring_ui.requirement_picker_open
+                            && !app.authoring_ui.search_active)
                         || app.help_guide.active
                         || (app.model_panel_active
                             && app.model_panel_mode == app::ModelPanelMode::List)
@@ -943,7 +948,7 @@ pub fn run() -> Result<()> {
                 }
                 Event::Paste(text)
                     if (app.active_tab == crate::app::MainTab::Requirements
-                        || app.authoring_ui.shared_tree_focused)
+                        || app.authoring_ui.requirement_picker_open)
                         && app.authoring_ui.search_active =>
                 {
                     app.paste_requirement_search(&text);

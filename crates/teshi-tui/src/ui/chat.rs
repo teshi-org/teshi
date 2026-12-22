@@ -900,6 +900,14 @@ pub(super) fn render_chat_panel(
         return;
     }
 
+    if placement == ChatPlacement::Tab && app.ai_chat_empty {
+        let block = theme::panel_block(Line::raw(""), false);
+        frame.render_widget(block, area);
+        render_chats_chip(frame, app, area, placement);
+        app.mention_popup_clipped = false;
+        return;
+    }
+
     let title = chat_panel_title(app, area, placement);
     // A focused pane owns the bright outline. The live composer draws its own,
     // so the enclosing frame stays quiet while the user is typing and only
@@ -6822,6 +6830,35 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_marks_draft_without_showing_its_contents() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agent_mut()
+            .input
+            .set_text("draft preview\nsecond line".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let sidebar = |terminal: &Terminal<TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (0..30)
+                .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = sidebar(&terminal);
+        assert!(text.contains(crate::i18n::t("chat.sidebar.draft")));
+        assert!(!text.contains("draft preview"));
+        app.agent_mut().input.set_text(String::new());
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(!sidebar(&terminal).contains(crate::i18n::t("chat.sidebar.draft")));
+    }
+
+    #[test]
     fn the_chat_list_uses_two_line_cards_and_lifecycle_sections_without_completion_dots() {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
@@ -6981,6 +7018,9 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
         app.active_tab = crate::app::MainTab::Ai;
+        // Raise the per-group card cap to 5 so one workspace group renders >4 cards
+        // and exercises the Working shelf's 4-card viewport height cap and scrollbar.
+        app.set_ai_sidebar_group_limit(5);
         app.agents[0].status = AiStatus::Waiting;
         app.agents[0].task_started = Some(std::time::Instant::now());
         for i in 1..6 {
@@ -8458,6 +8498,50 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_acp_label_tracks_connection_state() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use teshi_agent::backend::AgentBackendKind;
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_visible = true;
+        app.ai_sidebar_collapsed = false;
+        app.agents[0] = crate::app::AgentThread::new_with_backend(0, "ACP", AgentBackendKind::Acp);
+        app.agents[0].daemon_session_id = Some("test-session".into());
+        app.agents[0].selected_acp_id = Some("TestAgent".into());
+        let mut terminal = Terminal::new(TestBackend::new(120, 26)).unwrap();
+
+        for (connected, expected) in [
+            (false, theme::FOOTER_DESC),
+            (true, theme::INFO),
+            (false, theme::FOOTER_DESC),
+        ] {
+            app.agents[0].mirrored_connected = connected;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let rect = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AgentSelect(0),
+                        ..
+                    } => Some(*rect),
+                    _ => None,
+                })
+                .expect("sidebar card");
+            let buf = terminal.backend().buffer();
+            let y = rect.y + 1;
+            let x = (rect.x..rect.right())
+                .find(|&x| buf[(x, y)].symbol() == "T")
+                .expect("agent label");
+            assert_eq!(buf[(x, y)].fg, expected, "connected={connected}");
+        }
+    }
+
+    #[test]
     fn sidebar_focus_contrast_shows_distinct_title_marker_and_card_indicator() {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
@@ -9481,6 +9565,18 @@ mod tests {
                 .join("\n")
         };
 
+        let text = sidebar_text(terminal.backend().buffer());
+        assert!(text.contains("Chat 7"), "{text}");
+        assert!(text.contains("Chat 5"), "{text}");
+        assert!(
+            !text.contains("Chat 4"),
+            "4th card is hidden behind +4 more by default:\n{text}"
+        );
+        assert!(text.contains("+4 more"), "expected +4 more toggle:\n{text}");
+
+        // Switching the configurable cap to 5 reveals 5 cards behind `+2 more`.
+        app.set_ai_sidebar_group_limit(5);
+        draw_frame(&mut terminal, &mut app);
         let text = sidebar_text(terminal.backend().buffer());
         assert!(text.contains("Chat 7"), "{text}");
         assert!(text.contains("Chat 3"), "{text}");

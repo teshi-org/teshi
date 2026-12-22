@@ -310,9 +310,9 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
         terminal.click_text(label, 10000).unwrap();
         terminal.expect_text(body, true, 10000).unwrap();
         if tab == "4" {
-            // Visiting Requirements enables the shared tree with linkage filtering;
-            // collapse it with Ctrl+G so Explore displays the unlinked sample fixture.
-            terminal.key("Ctrl+g").unwrap();
+            // Visiting Requirements enables requirement linkage; click the topbar ×
+            // badge to unlink so Explore displays the unlinked sample fixture.
+            terminal.click_text(" × ", 10000).unwrap();
             terminal.expect_text("Scenarios (30)", true, 10000).unwrap();
         }
         prefix(&terminal, "l");

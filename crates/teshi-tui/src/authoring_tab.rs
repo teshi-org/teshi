@@ -345,10 +345,20 @@ pub struct AuthoringUiState {
     pub tree_items: Vec<TreeItem<'static, String>>,
     pub tree_state: TreeState<String>,
     pub focus: RequirementsFocus,
-    /// Whether the left requirement tree is hidden (`Ctrl+G`).
+    /// Whether the left requirement tree is hidden (`Ctrl+G`) in the Requirements tab.
     pub tree_collapsed: bool,
-    pub(crate) shared_tree_enabled: bool,
-    pub(crate) shared_tree_focused: bool,
+    /// Whether non-Requirements tabs (TestPoints / Explore / MindMap) are linked
+    /// to the currently selected requirement.
+    pub(crate) requirement_link_active: bool,
+    /// Whether the current linkage was explicitly requested via the Requirement
+    /// Link Picker modal, allowing manual linkage without overwriting the F10
+    /// auto-link preference (`requirement_linkage`).
+    pub(crate) requirement_link_manual: bool,
+    /// Whether the floating Requirement Link Picker modal is currently open.
+    pub(crate) requirement_picker_open: bool,
+    /// Document selected before opening the Requirement Link Picker modal,
+    /// restored if the user cancels the modal.
+    pub(crate) requirement_picker_prev_doc: Option<String>,
     pub(crate) requirement_filter: Option<HashMap<PathBuf, std::collections::HashSet<usize>>>,
     pub(crate) requirement_filter_revision: u64,
     pub(crate) mindmap_source: Option<teshi_core::gherkin::BddProject>,
@@ -1252,8 +1262,10 @@ impl AuthoringUiState {
             tree_state: TreeState::default(),
             focus: RequirementsFocus::Tree,
             tree_collapsed: false,
-            shared_tree_enabled: false,
-            shared_tree_focused: false,
+            requirement_link_active: false,
+            requirement_link_manual: false,
+            requirement_picker_open: false,
+            requirement_picker_prev_doc: None,
             requirement_filter: None,
             requirement_filter_revision: 0,
             mindmap_source: None,
@@ -3517,10 +3529,169 @@ pub fn review_state_style(state: ReviewState) -> Style {
 /// Requirements tree text search, mirroring the Explore Feature search state
 /// machine: `/` starts typing, Enter keeps the filter, Esc clears it.
 impl App {
+    pub(crate) fn handle_requirement_picker_key(&mut self, event: KeyEvent) -> bool {
+        if !self.authoring_ui.requirement_picker_open
+            || self.pending_delete.is_some()
+            || self.quit_pending_confirm
+            || self.ai_interrupt_confirm
+            || self.command_line.is_some()
+            || self.auth_panel_active
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.help_guide.active
+            || self.agent_profile_panel_active
+            || self.has_external_change_prompt()
+            || self.has_agent_change_prompt()
+            || self.has_acp_permission_prompt()
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+        {
+            return false;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(event.code, KeyCode::Char('q' | 'Q'))
+        {
+            let _ = self.handle_action(crate::keymap::Action::Quit);
+            return true;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(event.code, KeyCode::Char('g' | 'G'))
+        {
+            self.close_requirement_picker();
+            return true;
+        }
+        if self.authoring_ui.search_active {
+            if event.modifiers.contains(KeyModifiers::CONTROL)
+                && matches!(
+                    event.code,
+                    KeyCode::Char('a' | 'z' | 'y' | 'A' | 'Z' | 'Y')
+                        | KeyCode::Backspace
+                        | KeyCode::Left
+                        | KeyCode::Right
+                )
+            {
+                let query = &mut self.authoring_ui.search_query;
+                match event.code {
+                    KeyCode::Char('a' | 'A') => query.select_all(),
+                    KeyCode::Char('z' | 'Z') if event.modifiers.contains(KeyModifiers::SHIFT) => {
+                        let _ = query.redo();
+                    }
+                    KeyCode::Char('z' | 'Z') => {
+                        let _ = query.undo();
+                    }
+                    KeyCode::Char('y' | 'Y') => {
+                        let _ = query.redo();
+                    }
+                    KeyCode::Backspace => query.delete_word_back(),
+                    KeyCode::Left => {
+                        query.move_word(false, event.modifiers.contains(KeyModifiers::SHIFT))
+                    }
+                    KeyCode::Right => {
+                        query.move_word(true, event.modifiers.contains(KeyModifiers::SHIFT))
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    event.code,
+                    KeyCode::Char('a' | 'z' | 'y' | 'A' | 'Z' | 'Y') | KeyCode::Backspace
+                ) {
+                    self.authoring_ui.schedule_requirement_search();
+                }
+                return true;
+            }
+            match event.code {
+                KeyCode::Esc => {
+                    self.authoring_ui.search_query = LineInput::default();
+                    self.authoring_ui.search_active = false;
+                    self.authoring_ui.commit_requirement_search();
+                }
+                KeyCode::Enter => {
+                    self.authoring_ui.search_active = false;
+                    self.authoring_ui.commit_requirement_search();
+                }
+                KeyCode::Backspace => {
+                    self.authoring_ui.search_query.backspace();
+                    self.authoring_ui.schedule_requirement_search();
+                }
+                KeyCode::Delete => {
+                    self.authoring_ui.search_query.delete();
+                    self.authoring_ui.schedule_requirement_search();
+                }
+                KeyCode::Left => self.authoring_ui.search_query.move_cursor_select(
+                    CursorMotion::Left,
+                    event.modifiers.contains(KeyModifiers::SHIFT),
+                ),
+                KeyCode::Right => self.authoring_ui.search_query.move_cursor_select(
+                    CursorMotion::Right,
+                    event.modifiers.contains(KeyModifiers::SHIFT),
+                ),
+                KeyCode::Home => self.authoring_ui.search_query.move_cursor_select(
+                    CursorMotion::Home,
+                    event.modifiers.contains(KeyModifiers::SHIFT),
+                ),
+                KeyCode::End => self.authoring_ui.search_query.move_cursor_select(
+                    CursorMotion::End,
+                    event.modifiers.contains(KeyModifiers::SHIFT),
+                ),
+                KeyCode::Up => self.authoring_ui.move_tree_selection(-1),
+                KeyCode::Down => self.authoring_ui.move_tree_selection(1),
+                KeyCode::Char(ch)
+                    if !event
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.authoring_ui.search_query.insert(ch);
+                    self.authoring_ui.schedule_requirement_search();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if event.modifiers == KeyModifiers::NONE || event.modifiers == KeyModifiers::SHIFT {
+            match event.code {
+                KeyCode::Up | KeyCode::Char('k') => self.authoring_ui.move_tree_selection(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.authoring_ui.move_tree_selection(1),
+                KeyCode::Left | KeyCode::Char('h') => self.authoring_ui.collapse_tree_selection(),
+                KeyCode::Right | KeyCode::Char('l') => self.authoring_ui.expand_tree_selection(),
+                KeyCode::Char('/') => self.authoring_ui.begin_search(),
+                KeyCode::Char(' ') => {
+                    if let Some(id) = self.authoring_ui.tree_state.selected().last().cloned()
+                        && !id.starts_with(TREE_DOC_PREFIX)
+                    {
+                        self.authoring_ui.tree_state.toggle_selected();
+                    }
+                }
+                KeyCode::Enter => self.confirm_requirement_picker(),
+                KeyCode::Char('o') => self.jump_from_requirement_picker(),
+                KeyCode::Char('b') if self.active_tab == crate::app::MainTab::TestPoints => {
+                    self.close_requirement_picker();
+                }
+                KeyCode::Char('x') if self.is_requirement_linked() => {
+                    self.clear_requirement_linkage();
+                }
+                KeyCode::Esc => {
+                    if !self.authoring_ui.search_query.text().is_empty() {
+                        self.authoring_ui.clear_search();
+                    } else {
+                        self.close_requirement_picker();
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     pub(crate) fn handle_requirement_search_key(&mut self, event: KeyEvent) -> bool {
-        if !(self.active_tab == MainTab::Requirements
-            && self.authoring_ui.focus == RequirementsFocus::Tree
-            || self.authoring_ui.shared_tree_focused)
+        if self.active_tab != MainTab::Requirements
+            || self.authoring_ui.focus != RequirementsFocus::Tree
+            || self.authoring_ui.requirement_picker_open
             || self.authoring_ui.overlay_active()
             || self.pending_delete.is_some()
             || self.quit_pending_confirm
@@ -3550,34 +3721,6 @@ impl App {
         {
             return false;
         }
-        if self.authoring_ui.shared_tree_focused
-            && !self.authoring_ui.search_active
-            && event.modifiers == KeyModifiers::NONE
-        {
-            match event.code {
-                KeyCode::Up | KeyCode::Char('k') => self.authoring_ui.move_tree_selection(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.authoring_ui.move_tree_selection(1),
-                KeyCode::Left | KeyCode::Char('h') => self.authoring_ui.collapse_tree_selection(),
-                KeyCode::Right | KeyCode::Char('l') => self.authoring_ui.expand_tree_selection(),
-                KeyCode::Esc if !self.authoring_ui.search_query.text().is_empty() => {
-                    self.authoring_ui.clear_search();
-                }
-                KeyCode::Tab | KeyCode::Esc | KeyCode::Enter => {
-                    self.authoring_ui.shared_tree_focused = false;
-                    return true;
-                }
-                KeyCode::Char('/') => {
-                    self.authoring_ui.begin_search();
-                    return true;
-                }
-                _ => return false,
-            }
-            if self.active_tab != MainTab::TestPoints || self.commit_test_point_field_edit().is_ok()
-            {
-                self.follow_requirement_selection();
-            }
-            return true;
-        }
         if self.authoring_ui.search_active {
             // Control chords are commands, not query text. Leave input mode
             // before handing them to the keymap, so a following chord key
@@ -3593,7 +3736,6 @@ impl App {
                         | KeyCode::Right
                 )
             {
-                let before = self.authoring_ui.selected_document_id.clone();
                 let query = &mut self.authoring_ui.search_query;
                 match event.code {
                     KeyCode::Char('a' | 'A') => query.select_all(),
@@ -3620,11 +3762,6 @@ impl App {
                     KeyCode::Char('a' | 'z' | 'y' | 'A' | 'Z' | 'Y') | KeyCode::Backspace
                 ) {
                     self.authoring_ui.schedule_requirement_search();
-                    if self.authoring_ui.shared_tree_focused
-                        && self.authoring_ui.selected_document_id != before
-                    {
-                        self.follow_requirement_selection();
-                    }
                 }
                 return true;
             }
@@ -3632,17 +3769,10 @@ impl App {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
-                let before = self.authoring_ui.selected_document_id.clone();
                 self.authoring_ui.search_active = false;
                 self.authoring_ui.commit_requirement_search();
-                if self.authoring_ui.shared_tree_focused
-                    && self.authoring_ui.selected_document_id != before
-                {
-                    self.follow_requirement_selection();
-                }
                 return false;
             }
-            let before = self.authoring_ui.selected_document_id.clone();
             match event.code {
                 KeyCode::Esc => {
                     self.authoring_ui.search_query = LineInput::default();
@@ -3668,16 +3798,6 @@ impl App {
                     event.modifiers.contains(KeyModifiers::SHIFT),
                 ),
                 KeyCode::Char(ch) => self.authoring_ui.search_query.insert(ch),
-                KeyCode::Up | KeyCode::Down if self.authoring_ui.shared_tree_focused => {
-                    let delta = if event.code == KeyCode::Up { -1 } else { 1 };
-                    self.authoring_ui.move_tree_selection(delta);
-                    if self.active_tab != MainTab::TestPoints
-                        || self.commit_test_point_field_edit().is_ok()
-                    {
-                        self.follow_requirement_selection();
-                    }
-                    return true;
-                }
                 KeyCode::Up | KeyCode::Down => return false,
                 _ => return true,
             }
@@ -3688,11 +3808,6 @@ impl App {
                 }
                 // Cursor motion only moves the caret; the query is unchanged.
                 _ => {}
-            }
-            if self.authoring_ui.shared_tree_focused
-                && self.authoring_ui.selected_document_id != before
-            {
-                self.follow_requirement_selection();
             }
             return true;
         }
@@ -3715,24 +3830,20 @@ impl App {
 
     pub(crate) fn paste_requirement_search(&mut self, text: &str) {
         for ch in text.chars().filter(|ch| !ch.is_control()) {
-            if !self
-                .handle_requirement_search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
-            {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            let handled = if self.authoring_ui.requirement_picker_open {
+                self.handle_requirement_picker_key(key)
+            } else {
+                self.handle_requirement_search_key(key)
+            };
+            if !handled {
                 break;
             }
         }
     }
 
     pub(crate) fn poll_requirement_search(&mut self) -> bool {
-        let before = self.authoring_ui.selected_document_id.clone();
-        let changed = self.authoring_ui.poll_search();
-        if changed
-            && self.active_tab != MainTab::Requirements
-            && self.authoring_ui.selected_document_id != before
-        {
-            self.follow_requirement_selection();
-        }
-        changed
+        self.authoring_ui.poll_search()
     }
 }
 

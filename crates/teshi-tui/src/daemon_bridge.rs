@@ -107,6 +107,7 @@ impl AgentThread {
         self.daemon_session_id = Some(snap.id.clone());
         self.title = snap.title.clone();
         self.status = daemon_status_to_ai_status(snap.status);
+        self.mirrored_connecting = snap.status == SessionStatus::Connecting;
         if snap.status.is_active() {
             self.set_unseen_completion(false);
         }
@@ -205,6 +206,7 @@ impl AgentThread {
         self.last_error = None;
         self.selection_warning = None;
         self.mirrored_connected = false;
+        self.mirrored_connecting = false;
         self.mirrored_acp_controls = None;
         self.mirrored_partial_reasoning.clear();
         self.backend.messages_mut().clear();
@@ -311,7 +313,12 @@ impl App {
                 let needs_initial_session = sessions.is_empty()
                     && self.daemon_pending_select_ids.is_empty()
                     && self.agents.iter().all(|a| a.daemon_session_id.is_none());
+                let has_existing_chats =
+                    sessions.len() > 1 || sessions.iter().any(|s| !s.messages.is_empty());
                 self.reconcile_daemon_snapshot(sidebar, sessions);
+                if has_existing_chats && self.active_tab != crate::app::MainTab::Ai {
+                    self.ai_chat_empty = true;
+                }
                 if needs_initial_session {
                     self.create_initial_daemon_session();
                 }
@@ -521,6 +528,7 @@ impl App {
                     }
                     if is_newly_requested {
                         self.selected_agent = idx;
+                        self.ai_chat_empty = false;
                     }
                     return;
                 }
@@ -545,6 +553,7 @@ impl App {
                         let last = self.agents.len() - 1;
                         if is_newly_requested {
                             self.selected_agent = last;
+                            self.ai_chat_empty = false;
                         }
                         last
                     };
@@ -705,6 +714,7 @@ impl App {
             } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
                     self.agents[idx].status = daemon_status_to_ai_status(status);
+                    self.agents[idx].mirrored_connecting = status == SessionStatus::Connecting;
                     if self.agents[idx].status == AiStatus::Error {
                         self.agents[idx].last_error = last_error.as_deref().map(|error| {
                             crate::i18n::fill(
