@@ -138,7 +138,8 @@ impl Fixture {
         })
         .unwrap();
         terminal.expect_text("sample", true, 10000).unwrap();
-        self.click(&terminal, "AI [3]", "ai-tab");
+        let ai_tab = if self.narrow { "AI" } else { "AI [3]" };
+        self.click(&terminal, ai_tab, "ai-tab");
         terminal
     }
 
@@ -761,7 +762,8 @@ fn pending_change(narrow: bool, accept: bool, inspect_diff: bool) {
     } else {
         assert_eq!(fs::read_to_string(&fixture.source).unwrap(), ORIGINAL);
     }
-    fixture.click(&terminal, "AI [3]", "return-ai");
+    let ai_tab = if fixture.narrow { "AI" } else { "AI [3]" };
+    fixture.click(&terminal, ai_tab, "return-ai");
     expect_wrapped_marker(&terminal, "POINTER_REPLY_COMPLETE");
     fs::write(
         fixture.artifacts.join("source-after.feature.txt"),
