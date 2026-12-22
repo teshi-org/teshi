@@ -165,17 +165,32 @@ cargo fmt --all --check                                           # check format
 
 ### Preflight and hooks
 
-`scripts/preflight.sh` (POSIX) and `scripts/preflight.ps1` (Windows) run the same
-fast and Rust checks CI enforces: workspace and terminal-runner formatting, fast
-Python catalog/partition/workflow contract checks, both test suites (`--no-tests` /
-`-NoTests` skips the Rust test runs), and both clippy runs. Successful runs record
-a content-addressed pass stamp (working-tree Git SHA plus toolchain versions) inside
-Git's common directory via `scripts/preflight_stamp.py`, so running `git push` after
-a manual preflight on the same tree does not repeat the suite; pass `--force` /
-`-Force` or set `TESHI_PREFLIGHT_FORCE=1` to bypass the cache. Enable the optional
-hooks once with `git config core.hooksPath .githooks`; `pre-commit` keeps the
-formatting, compilation, version, and `dbg!` checks, and `pre-push` runs the
-preflight before the release-tag gate.
+`scripts/preflight.sh` (POSIX) and `scripts/preflight.ps1` (Windows) mirror the
+quality gates CI enforces: workspace and terminal-runner formatting, fast Python
+catalog/UI-string/ACP-parity/private-term/CI-parity/partition/workflow contract
+checks, browser broker and bridge extension tests, Gherkin validation, both Rust
+test suites, both clippy runs, `cargo doc`, `scripts/run-local-tui-gate.py`
+(which compiles once and runs the `directory` and `terminal-*` PTY acceptance
+shards in parallel whenever TUI/CLI/runtime/feature files changed), and
+`scripts/run-local-acp-gate.py` (which runs opt-in live local ACP suites when
+ACP/daemon/IM-bridge files changed). Configure a local ACP agent via
+`~/.config/teshi/live-acp.json` (or `TESHI_LIVE_ACP_PROGRAM`); on machines
+without a local ACP agent, set `TESHI_ALLOW_SKIP_LIVE_ACP=1` to bypass (bypassed
+runs do not record a `full` pre-push stamp). Optional user-local private terms
+can be listed in `~/.config/teshi/forbidden-terms.txt` for
+`scripts/check-private-terms.py`. Pass `--terminal` / `-Terminal`
+to force the parallel PTY gate on any tree, `--no-terminal` / `-NoTerminal` to
+skip PTY tests during local iteration (does not satisfy a `full` pre-push
+stamp), or `--no-tests` / `-NoTests` for lint-only runs. Successful runs record
+a content-addressed pass stamp (working-tree Git SHA plus toolchain versions)
+inside Git's common directory via `scripts/preflight_stamp.py`, so running
+`git push` after a manual preflight on the same tree does not repeat the suite;
+pass `--force` / `-Force` or set `TESHI_PREFLIGHT_FORCE=1` to bypass the cache.
+Enable the optional hooks once with `git config core.hooksPath .githooks`;
+`pre-commit` enforces toolchain alignment, formatting, compilation, version
+sync, `dbg!`, and the fast UI-string/ACP/private-term/CI-parity lints, and
+`pre-push` enforces pinned toolchain alignment and runs full preflight before
+the release-tag gate.
 
 ### Test layout
 

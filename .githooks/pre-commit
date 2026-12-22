@@ -7,14 +7,30 @@ GREEN='\033[0;32m'
 NC='\033[0m'
 PASS=true
 
+# Avoid inheriting Cargo/rustup overrides from a parent shell or `cargo run`
+# session; keep GIT_* intact so `git diff --cached` sees the commit index.
+unset CARGO CARGO_TARGET_DIR CARGO_MANIFEST_DIR CARGO_MANIFEST_PATH RUSTC RUSTUP_TOOLCHAIN
+export PYTHONUTF8=1
+
+# Git Bash and WSL do not always inherit the Windows cargo location.
+[[ -d "$HOME/.cargo/bin" ]] && PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1 && [[ -n "${USERPROFILE:-}" ]]; then
+    cargo_bin="$USERPROFILE/.cargo/bin"
+    command -v cygpath >/dev/null 2>&1 && cargo_bin="$(cygpath -u "$USERPROFILE")/.cargo/bin"
+    [[ -d "$cargo_bin" ]] && PATH="$cargo_bin:$PATH"
+fi
+
 # ---- 0. Toolchain alignment check -----------------------------------------
 echo ":: Toolchain check ..."
-RUSTUP_CHECK=$(rustup check 2>/dev/null || true)
-if echo "$RUSTUP_CHECK" | grep -q "Update available"; then
-    echo -e "${YELLOW}   !  Stable toolchain update available. Run 'rustup update stable' to match CI.${NC}"
-    echo -e "${YELLOW}      (Not a hard failure)${NC}"
+PINNED_RUST=$(grep -m1 '^channel = ' rust-toolchain.toml 2>/dev/null | tr -d '\r' | sed -E 's/^channel = "([^"]+)".*/\1/' || true)
+ACTIVE_RUST=$(rustc --version 2>/dev/null | awk '{print $2}' || true)
+if [ -n "$PINNED_RUST" ] && { [ -z "$ACTIVE_RUST" ] || [ "$PINNED_RUST" != "$ACTIVE_RUST" ]; }; then
+    echo -e "${RED}   x  Active rustc (${ACTIVE_RUST:-unavailable}) does not match pinned rust-toolchain.toml ($PINNED_RUST).${NC}"
+    echo -e "${RED}      Run 'rustup toolchain install ${PINNED_RUST} --component clippy --component rustfmt'.${NC}"
+    PASS=false
+else
+    echo -e "${GREEN}   - OK (${ACTIVE_RUST:-unknown})${NC}"
 fi
-echo -e "${GREEN}   - OK${NC}"
 
 # ---- 1. cargo fmt ----------------------------------------------------------
 echo ":: Formatting check (cargo fmt --all --check) ..."
@@ -135,6 +151,43 @@ if [ -n "$STAGED_DBG" ]; then
     PASS=false
 else
     echo -e "${GREEN}   - No dbg!() in staged files${NC}"
+fi
+
+# ---- 4. Fast static UI-string and CI/preflight parity lints -----------------
+PYTHON_BIN=""
+for candidate in python3 python python3.13 python3.12 python3.11; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+        PYTHON_BIN="$candidate"
+        break
+    fi
+done
+if [ -z "$PYTHON_BIN" ]; then
+    for candidate in python3 python; do
+        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c "import sys" >/dev/null 2>&1; then
+            PYTHON_BIN="$candidate"
+            break
+        fi
+    done
+fi
+if [ -n "$PYTHON_BIN" ]; then
+    echo ":: TUI runner string gate ..."
+    if ! "$PYTHON_BIN" scripts/check-tui-runner-strings.py; then
+        PASS=false
+    fi
+    echo ":: ACP architecture & packaging gate ..."
+    if ! "$PYTHON_BIN" scripts/check-acp-gates.py; then
+        PASS=false
+    fi
+    echo ":: Private term & personal path gate ..."
+    if ! "$PYTHON_BIN" scripts/check-private-terms.py --staged; then
+        PASS=false
+    fi
+    echo ":: CI/preflight parity gate ..."
+    if ! "$PYTHON_BIN" scripts/check-ci-preflight-parity.py; then
+        PASS=false
+    fi
+else
+    echo -e "${YELLOW}   !  python not found on PATH; skipping static Python gates (will run in preflight/CI)${NC}"
 fi
 
 # ---- Result ----------------------------------------------------------------
