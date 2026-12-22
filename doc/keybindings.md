@@ -40,18 +40,22 @@ below it; layouts with no vertical neighbor ignore `Ctrl+W j/k` and
 All five tab labels and the top-right Workspaces chip are clickable; in AI Chat,
 the right side of the composer toolbar (below the input) shows the active
 directory and opens the directory picker (`/dir` / `:dir`). Narrow terminals use
-Req, Points, AI, Explore, and Map labels. Wheels target the pane beneath the
-pointer; Shift+wheel scrolls horizontally where supported.
+compact (`Req [1]`..`Map [5]`) and mobile (`Req`, `Pts`, `AI`, `Exp`, `Map`)
+labels with progressive Workspaces compaction (`Workspace: <name>` → `⊞ <name>` →
+`Workspaces` → `WS` → `⊞`) so all five tabs and Workspaces stay clickable even on
+phone screens. Wheels target the pane beneath the pointer; Shift+wheel scrolls
+horizontally where supported.
 
 ### Global footer
 
-Every tab shares one application action bar with **Settings [F10]** only.
+Every tab shares one application action bar with **Settings [F10]** and **Help [?]**.
 **Exit [Ctrl+Q]** stays pinned at the bottom-right (`:q` remains the host-safe
 route). Sessions, Agents, Models, and Save stay reachable through their existing
 slash commands, Normal-mode keys, and pane strips rather than the footer.
 Tab-specific workflow controls live in pane action strips (Explore Scenarios
 bottom row; Requirements / Test Points tree bottom rows; AI title-bar **Chats**
-chip). On narrow terminals the Settings control may hide.
+chip). On narrow phone screens the footer steps down to compact labels (`Settings`,
+`Help`, `Exit`, or icons on tiny widths) rather than hiding controls.
 
 ### Command line
 
@@ -323,7 +327,8 @@ and aligns navigation to that row's level.
 | Key | Action |
 |-----|--------|
 | Printable characters | Insert text |
-| Enter | Send; empty input returns to Normal |
+| Enter | Send (or queue if a turn is already running); empty input returns to Normal |
+| Alt+Enter / Ctrl+Enter / Ctrl+Shift+Enter | Send immediately: interrupt any active turn (keeping the ACP session alive and partial output preserved) and send the current draft ahead of queued messages; when the input is empty and messages are queued, immediately interrupt and send the front queued message |
 | Ctrl+J / Shift+Enter | Insert a newline |
 | Left/Right, Up/Down | Move input cursor; Up/Down move by wrapped display row, then recall earlier/later prompts on the first/last row (Down past the newest restores the draft) |
 | Home/End | Move to the start/end of the current input line |
@@ -643,12 +648,15 @@ button; continuing is explicit and does not bypass generation review.
   moving focus. Existing scrollbar pointer controls remain available.
 - **j / k** in Step changes selects individual additions/removals. Removed Steps
   are read-only; ambiguous modified text is not used to guess an edit target.
-- Requirements, Testpoints and Explore use two columns with vertically combined
-  details. Below 70 columns or 12 body rows only the focused pane is shown; normal
-  pane navigation still reaches every pane. AI hides its chat sidebar below 90
-  columns or when the conversation would drop under 50 columns; **[ / ]** still
-  switches conversations at these widths, and **Ctrl+G** collapses the sidebar
-  on demand.
+- Requirements, Testpoints, Explore, and MindMap (when its AI panel is open)
+  switch to single-pane mode below 70 columns and display a clickable top pane
+  switcher strip so every pane remains one tap away without `Ctrl+W` chords.
+  Pane action strips automatically wrap to multiple rows when narrow and expose
+  a clickable `⋯` overflow action sheet whenever any button still cannot fit.
+  Below 92 columns, AI collapses its sidebar into a full-width **Chats** drawer
+  toggled via the title-bar **Chats** (`≡`) chip or **Ctrl+G**; selecting a chat
+  or pressing `Esc` returns to the conversation. **[ / ]** still switches
+  conversations directly at these widths.
 - The input focus border no longer adds a transient shortcut title. **Enter**
   sends; **Ctrl+J / Shift+Enter** inserts a newline, as before.
 
@@ -681,10 +689,14 @@ has no text or tool animation to show, a breathing dot appears where its next ou
 will arrive. Neither the wait indicator nor process controls enter copied messages.
 
 The input remains editable during a response or approval wait. **Enter** queues a
-follow-up, and successful completion submits queued messages in order. Failed or
-cancelled turns pause the queue; sending another message appends it and resumes the
-queue in order, and `/unqueue` returns the latest queued message to the input for
-editing. Unsent messages survive session checkpoints and are paused on restore. Queuing never approves tools or test points.
+follow-up, and successful completion submits queued messages in order. **Alt+Enter**
+(also **Ctrl+Enter** / **Ctrl+Shift+Enter**) sends immediately: it cancels the active
+turn without closing the ACP session, preserves partial output, keeps existing queued
+items parked, and submits the current draft (or the front queued item when the input
+is empty). Failed or cancelled turns pause the queue; sending another message appends
+it and resumes the queue in order, and `/unqueue` returns the latest queued message to
+the input for editing. Unsent messages survive session checkpoints and are paused on
+restore. Queuing never approves tools or test points.
 
 The configuration row shows an approximate live output rate, such as `~42 tok/s`, while
 text or readable reasoning arrives. The estimate uses recent text, disappears during
@@ -711,5 +723,9 @@ optional token totals use complete fields rather than clipped numbers. A compact
 context percentage preserves the warning in narrow layouts.
 
 The input border contains no statistics. The visible `Send` or `Queue` button uses
-the same action as Enter; very narrow inputs retain keyboard submission. Clicking
-an empty button focuses the input without sending an empty message.
+the same action as Enter; while a turn is active with draft text, a companion
+`⚡ Now` button sends immediately (same as `Alt+Enter`). Multiple queued follow-ups
+display as a numbered list above the composer (up to 4 rows, with a `+N more queued`
+summary when deeper), and each visible row exposes clickable `▶ Now` and `Edit`
+chips. Very narrow inputs retain keyboard submission. Clicking an empty button
+focuses the input without sending an empty message.

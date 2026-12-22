@@ -1534,44 +1534,68 @@ impl SessionManager {
                 project_root,
                 approval_mode,
                 inject_prompt_sections,
+                interrupt,
             } => {
                 let idx = self.find_session_idx(&session_id)?;
+                let mut interrupted = false;
                 if self.sessions[idx].status.is_active() {
-                    // Dequeue replays only the text, using the session's stored turn
-                    // context; record this request's context so a first prompt queued
-                    // while connecting is not sent without its system prompt or tools.
-                    let session = &mut self.sessions[idx];
-                    if system_prompt.is_some() {
-                        session.last_system_prompt = system_prompt;
+                    if interrupt && self.sessions[idx].status != SessionStatus::Connecting {
+                        // Cancel the active turn cleanly (without draining the queue)
+                        // and submit the immediate prompt in the same ACP session.
+                        self.cancel_session_turn(idx);
+                        interrupted = true;
+                    } else {
+                        // Dequeue replays only the text, using the session's stored turn
+                        // context; record this request's context so a first prompt queued
+                        // while connecting is not sent without its system prompt or tools.
+                        let session = &mut self.sessions[idx];
+                        if system_prompt.is_some() {
+                            session.last_system_prompt = system_prompt;
+                        }
+                        if !tools.is_empty() {
+                            session.host_tools_catalog = tools;
+                        }
+                        session.approval_mode = approval_mode;
+                        session.inject_prompt_sections = inject_prompt_sections;
+                        if session.project_root.is_none() && !session.unassigned_dir {
+                            session.project_root = project_root;
+                        }
+                        let op = Operation::current()
+                            .unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+                        op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
+                        self.sessions[idx].queue.push_back((display_text, Some(op)));
+                        self.sessions[idx].touch_runtime();
+                        self.sessions[idx].dirty = true;
+                        let queue: Vec<String> = self.sessions[idx]
+                            .queue
+                            .iter()
+                            .map(|(text, _)| text.clone())
+                            .collect();
+                        self.flush_session(idx, true);
+                        self.emit(DaemonEvent::QueueUpdated { session_id, queue });
+                        return Ok(serde_json::json!({ "queued": true }));
                     }
-                    if !tools.is_empty() {
-                        session.host_tools_catalog = tools;
-                    }
-                    session.approval_mode = approval_mode;
-                    session.inject_prompt_sections = inject_prompt_sections;
-                    if session.project_root.is_none() && !session.unassigned_dir {
-                        session.project_root = project_root;
-                    }
-                    let op =
-                        Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, true));
-                    op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
-                    self.sessions[idx].queue.push_back((display_text, Some(op)));
-                    self.sessions[idx].touch_runtime();
-                    self.sessions[idx].dirty = true;
-                    let queue: Vec<String> = self.sessions[idx]
-                        .queue
-                        .iter()
-                        .map(|(text, _)| text.clone())
-                        .collect();
-                    self.flush_session(idx, true);
-                    self.emit(DaemonEvent::QueueUpdated { session_id, queue });
-                    return Ok(serde_json::json!({ "queued": true }));
                 }
                 let explicit = (!messages.is_empty()).then(|| {
-                    messages
+                    let wire_msgs: Vec<ChatMessage> = messages
                         .into_iter()
                         .map(WireChatMessage::into_chat_message)
-                        .collect()
+                        .collect();
+                    if interrupted {
+                        // Rebuild the transcript prefix from daemon state so any partial
+                        // assistant output preserved by `cancel_session_turn` stays intact
+                        // while keeping the caller's final user message (including images).
+                        let mut projected = build_projected_chat_messages(
+                            self.sessions[idx].backend.messages(),
+                            self.sessions[idx].latest_visual_observation.as_ref(),
+                        );
+                        if let Some(last_user) = wire_msgs.into_iter().last() {
+                            projected.push(last_user);
+                        }
+                        projected
+                    } else {
+                        wire_msgs
+                    }
                 });
                 self.submit_turn_now(
                     idx,
@@ -1583,7 +1607,7 @@ impl SessionManager {
                     approval_mode,
                     inject_prompt_sections,
                 )?;
-                Ok(serde_json::json!({ "queued": false }))
+                Ok(serde_json::json!({ "queued": false, "interrupted": interrupted }))
             }
             DaemonCommand::QueuePrompt {
                 session_id,
@@ -1651,6 +1675,83 @@ impl SessionManager {
                     self.emit(DaemonEvent::QueueUpdated { session_id, queue });
                 }
                 Ok(serde_json::json!({ "removed": removed }))
+            }
+            DaemonCommand::SendQueuedPromptNow {
+                session_id,
+                expected_text,
+            } => {
+                let idx = self.find_session_idx(&session_id)?;
+                anyhow::ensure!(
+                    self.sessions[idx].status != SessionStatus::Connecting,
+                    "agent still connecting"
+                );
+                let popped = if let Some(expected) = expected_text {
+                    if let Some(pos) = self.sessions[idx]
+                        .queue
+                        .iter()
+                        .position(|(item, _)| item == &expected)
+                    {
+                        self.sessions[idx].queue.remove(pos).map(|item| (pos, item))
+                    } else {
+                        None
+                    }
+                } else {
+                    self.sessions[idx].queue.pop_front().map(|item| (0, item))
+                };
+                let Some((popped_pos, (next_prompt, queued_op))) = popped else {
+                    return Ok(serde_json::json!({ "sent": false }));
+                };
+                let was_active = self.sessions[idx].status.is_active();
+                if was_active {
+                    self.cancel_session_turn(idx);
+                }
+                let system_prompt = self.sessions[idx].last_system_prompt.clone();
+                let tools = self.sessions[idx].host_tools_catalog.clone();
+                let project = self.sessions[idx].project_root.clone();
+                let approval = self.sessions[idx].approval_mode;
+                let inject = self.sessions[idx].inject_prompt_sections;
+                let op = queued_op
+                    .or_else(Operation::current)
+                    .unwrap_or_else(|| Operation::new(Entry::Daemon, true));
+                let submit_result = op.enter(|| {
+                    self.submit_turn_now(
+                        idx,
+                        next_prompt.clone(),
+                        system_prompt,
+                        None,
+                        tools,
+                        project.as_deref(),
+                        approval,
+                        inject,
+                    )
+                });
+                if let Err(err) = submit_result {
+                    // Roll back the popped item to its original position so a failed dispatch preserves queue order.
+                    let restore_at = popped_pos.min(self.sessions[idx].queue.len());
+                    self.sessions[idx]
+                        .queue
+                        .insert(restore_at, (next_prompt, Some(op)));
+                    self.sessions[idx].dirty = true;
+                    let queue: Vec<String> = self.sessions[idx]
+                        .queue
+                        .iter()
+                        .map(|(text, _)| text.clone())
+                        .collect();
+                    self.flush_session(idx, true);
+                    self.emit(DaemonEvent::QueueUpdated { session_id, queue });
+                    return Err(err);
+                }
+                let remaining: Vec<String> = self.sessions[idx]
+                    .queue
+                    .iter()
+                    .map(|(text, _)| text.clone())
+                    .collect();
+                self.flush_session(idx, true);
+                self.emit(DaemonEvent::QueueUpdated {
+                    session_id,
+                    queue: remaining,
+                });
+                Ok(serde_json::json!({ "sent": true, "interrupted": was_active }))
             }
             DaemonCommand::ClearQueue { session_id } => {
                 let idx = self.find_session_idx(&session_id)?;

@@ -929,7 +929,7 @@ pub(super) fn render_chat_panel(
     // its own quiet row above the capsule strip; otherwise status shares the
     // single meta strip directly above the composer.
     let status_above_height = u16::from(has_status && has_context_bar && inner.height >= 8);
-    let queue_height = u16::from(!app.agent().chat.queue.is_empty() && inner.height >= 8);
+    let queue_height = queue_dock_height(app.agent().chat.queue.len(), inner.height);
     let meta_height = 1u16;
     let toolbar_height = u16::from(inner.height >= 5);
     // The draft already shows `[Image #N]`. Polling here still starts the
@@ -948,7 +948,13 @@ pub(super) fn render_chat_panel(
         })
         .collect();
     let dock_height = status_above_height + queue_height + meta_height + toolbar_height;
-    let input_width = composer_text_width(inner.width);
+    let busy_with_payload = matches!(
+        app.agent().status,
+        AiStatus::Waiting | AiStatus::AwaitingApproval
+    ) && (!app.agent().input.is_empty()
+        || !app.agent().attached_contexts.is_empty());
+    let input_width =
+        composer_text_width_for_state(inner.width, app.agent().input.is_empty(), busy_with_payload);
     let input_rows =
         visual_line_count_for_width(&app.agent().input, input_width).min((inner.height / 3).max(3));
     let input_height = (input_rows + 2).min(inner.height.saturating_sub(dock_height));
@@ -1003,35 +1009,17 @@ pub(super) fn render_chat_panel(
         dock_y += 1;
     }
     if queue_height > 0 {
-        let count = app.agent().chat.queue.len();
-        let state = if matches!(
-            app.agent().status,
-            AiStatus::Waiting | AiStatus::AwaitingApproval
-        ) {
-            crate::i18n::t("chat.queue.more")
-        } else {
-            crate::i18n::t("chat.queue.resume")
-        };
-        let preview = app
-            .agent()
-            .chat
-            .queue
-            .front()
-            .map(|message| crate::chat_images::collapse_mentions(message, &app.project.root_dir).0)
-            .unwrap_or_default();
-        frame.render_widget(
-            Paragraph::new(Line::styled(
-                queue_summary(
-                    count,
-                    &preview,
-                    state,
-                    inner.width.saturating_sub(1) as usize,
-                ),
-                fg(theme::WARNING),
-            )),
-            Rect::new(inner.x + 1, dock_y, inner.width.saturating_sub(1), 1),
+        render_queue_dock(
+            frame,
+            app,
+            Rect::new(
+                inner.x + 1,
+                dock_y,
+                inner.width.saturating_sub(1),
+                queue_height,
+            ),
         );
-        dock_y += 1;
+        dock_y += queue_height;
     }
     if suggestion_height > 0 {
         render_slash_suggestions(
@@ -1196,8 +1184,13 @@ fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line
         .width
         .saturating_sub(2 + approval_reserve + chats_reserve) as usize;
 
+    let panel_heading = if area.width < 48 {
+        "AI "
+    } else {
+        crate::i18n::t("chat.panel.title")
+    };
     let mut title = Line::from(Span::styled(
-        crate::i18n::t("chat.panel.title"),
+        panel_heading,
         fg(theme::FG).add_modifier(Modifier::BOLD),
     ));
     // The conversation title is the panel's identity, but the session ID must
@@ -1405,64 +1398,100 @@ fn render_chat_toolbar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn render_native_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let model = app
-        .active_model_label
-        .as_deref()
-        .unwrap_or(crate::i18n::t("chat.model.select"));
-    let model = activity_summary(model, area.width.saturating_sub(27) as usize);
-    let controls = [
-        (
-            if app.agent().backend_selected || app.agent().effective_is_connected() {
-                crate::i18n::t("chat.agent_native")
-            } else {
-                crate::i18n::t("chat.agent")
-            }
-            .to_string(),
-            crate::keymap::Action::AiOpenAgentSelector,
-            theme::PRIMARY,
-            true,
-        ),
-        (
-            crate::i18n::fill(crate::i18n::t("chat.model"), &[("model", &model)]),
-            crate::keymap::Action::ModelPanelOpen,
-            theme::FG,
-            false,
-        ),
-    ];
+    if area.is_empty() {
+        return;
+    }
+    let full_agent = if app.agent().backend_selected || app.agent().effective_is_connected() {
+        crate::i18n::t("chat.agent_native")
+    } else {
+        crate::i18n::t("chat.agent")
+    };
+    let compact_agent = crate::i18n::t("chat.agent.compact");
+    let full_agent_display = format!(" {} ", full_agent.trim());
+    let compact_agent_display = format!(" {} ", compact_agent.trim());
+    let min_model_slot = (crate::i18n::t("chat.model.compact").width() as u16).saturating_add(3);
+    // Step down the Agent label when narrow so the Model picker stays beside it.
+    let agent_display =
+        if (full_agent_display.width() as u16).saturating_add(min_model_slot) <= area.width {
+            full_agent_display
+        } else if (compact_agent_display.width() as u16) <= area.width {
+            compact_agent_display
+        } else {
+            full_agent_display
+        };
+
     let mut x = area.x;
-    for (idx, (label, action, color, bold)) in controls.into_iter().enumerate() {
-        let trimmed = label.trim();
-        let display = format!(" {trimmed} ");
-        let width = display.width() as u16;
-        let sep_width = if idx > 0 { 1 } else { 0 };
-        if x.saturating_add(sep_width + width) > area.right() {
-            continue;
-        }
-        if idx > 0 {
-            frame.render_widget(
-                Paragraph::new("·").style(fg(theme::BORDER)),
-                Rect::new(x, area.y, 1, 1),
-            );
-            x += 1;
-        }
-        let rect = Rect::new(x, area.y, width, 1);
+    let agent_w = agent_display.width() as u16;
+    if x.saturating_add(agent_w) <= area.right() {
+        let rect = Rect::new(x, area.y, agent_w, 1);
         let hovered = app
             .mouse_position
             .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
-        let mut style = fg(color);
-        if bold {
-            style = style.add_modifier(Modifier::BOLD);
-        }
+        let mut style = fg(theme::PRIMARY).add_modifier(Modifier::BOLD);
         if hovered {
             style = style.bg(theme::HOVER_BG);
         }
-        frame.render_widget(Paragraph::new(display).style(style), rect);
+        frame.render_widget(Paragraph::new(agent_display).style(style), rect);
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect,
-            action,
+            action: crate::keymap::Action::AiOpenAgentSelector,
             modal: false,
         });
-        x += width;
+        x += agent_w;
+    }
+
+    // Dynamically size the Model chip from the remaining toolbar columns so it
+    // stays clickable even on 36-col phone screens.
+    let remaining = area.right().saturating_sub(x);
+    let has_sep = x > area.x;
+    let sep_w = u16::from(has_sep);
+    if remaining > sep_w + 3 {
+        let model_raw = app
+            .active_model_label
+            .as_deref()
+            .unwrap_or(crate::i18n::t("chat.model.select"));
+        let chip_budget = remaining.saturating_sub(sep_w);
+        let prefix_template = crate::i18n::fill(crate::i18n::t("chat.model"), &[("model", "")]);
+        let prefix_w = prefix_template.trim().width() as u16;
+        let model_display = if chip_budget >= prefix_w + 5 {
+            let name_budget = chip_budget.saturating_sub(prefix_w + 2) as usize;
+            let short = activity_summary(model_raw, name_budget);
+            let filled = crate::i18n::fill(crate::i18n::t("chat.model"), &[("model", &short)]);
+            format!(" {} ", filled.trim())
+        } else {
+            let name_budget = chip_budget.saturating_sub(2) as usize;
+            let short = if app.active_model_label.is_some() && name_budget >= 4 {
+                activity_summary(model_raw, name_budget)
+            } else {
+                activity_summary(crate::i18n::t("chat.model.compact"), name_budget)
+            };
+            format!(" {} ", short.trim())
+        };
+        let model_w = model_display.width() as u16;
+        if x.saturating_add(sep_w + model_w) <= area.right() {
+            if has_sep {
+                frame.render_widget(
+                    Paragraph::new("·").style(fg(theme::BORDER)),
+                    Rect::new(x, area.y, 1, 1),
+                );
+                x += 1;
+            }
+            let rect = Rect::new(x, area.y, model_w, 1);
+            let hovered = app
+                .mouse_position
+                .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
+            let mut style = fg(theme::FG);
+            if hovered {
+                style = style.bg(theme::HOVER_BG);
+            }
+            frame.render_widget(Paragraph::new(model_display).style(style), rect);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect,
+                action: crate::keymap::Action::ModelPanelOpen,
+                modal: false,
+            });
+            x += model_w;
+        }
     }
     if app.agent().effective_is_connected()
         && app.agent().status == AiStatus::Idle
@@ -1529,26 +1558,70 @@ fn render_approval_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     );
 }
 
-/// Columns reserved on the chat title for the Chats chip, including a gap.
-fn chats_chip_reserve(_app: &App, area: Rect, placement: ChatPlacement) -> u16 {
-    if placement != ChatPlacement::Tab || super::ai_sidebar_width(area.width).is_none() {
-        return 0;
+/// Builds the title-bar Chats chip label, adding a compact background-activity
+/// indicator when other conversations are working or awaiting approval.
+fn chats_chip_label(app: &App, area: Rect, placement: ChatPlacement) -> Option<String> {
+    if placement != ChatPlacement::Tab || area.width < 18 {
+        return None;
     }
-    let width = crate::i18n::t("chat.chats_chip").width() as u16;
+    let mut awaiting = 0usize;
+    let mut working = 0usize;
+    for (idx, agent) in app.agents.iter().enumerate() {
+        if idx == app.selected_agent {
+            continue;
+        }
+        if agent.is_awaiting_approval() {
+            awaiting += 1;
+        } else if agent.is_working() {
+            working += 1;
+        }
+    }
+    let base = crate::i18n::t("chat.chats_chip");
+    let badge = if awaiting > 0 {
+        format!(" ◆{awaiting}")
+    } else if working > 0 {
+        format!(" ·{working}")
+    } else {
+        String::new()
+    };
+    let with_badge = if badge.is_empty() {
+        format!("{base} ")
+    } else {
+        format!("{base}{badge} ")
+    };
+    if area.width >= 44 {
+        Some(with_badge)
+    } else if awaiting > 0 {
+        Some(" ≡◆ ".to_string())
+    } else if working > 0 {
+        Some(format!(" ≡·{working} "))
+    } else {
+        Some(" ≡ ".to_string())
+    }
+}
+
+/// Columns reserved on the chat title for the Chats chip, including a gap.
+fn chats_chip_reserve(app: &App, area: Rect, placement: ChatPlacement) -> u16 {
+    let Some(label) = chats_chip_label(app, area, placement) else {
+        return 0;
+    };
+    let width = label.width() as u16;
     if width == 0 { 0 } else { width + 1 }
 }
 
 /// Title-bar toggle for the agent sidebar on the AI tab.
 ///
 /// Sits immediately left of the approval badge (or at the right edge when the
-/// badge is absent). Only drawn when this chat panel is wide enough for a sidebar.
+/// badge is absent). Always shown on the AI tab — on narrow screens (< 92 cols)
+/// it opens the full-width Chats drawer so mobile users can still switch chats.
 fn render_chats_chip(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement: ChatPlacement) {
-    let reserve = chats_chip_reserve(app, area, placement);
-    if reserve == 0 {
+    let Some(label) = chats_chip_label(app, area, placement) else {
+        return;
+    };
+    let width = label.width() as u16;
+    if width == 0 {
         return;
     }
-    let label = crate::i18n::t("chat.chats_chip");
-    let width = label.width() as u16;
     let approval_width = approval_badge_label(app)
         .map(|badge| badge.width() as u16 + 2)
         .unwrap_or(0);
@@ -2210,6 +2283,39 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     Some(hasher.finish())
 }
 
+fn turn_process_summary(messages: &[AiChatMessage], turn: &crate::chat_state::Turn) -> String {
+    if messages[turn.start].source.as_deref() == Some("compacted") {
+        return crate::i18n::t("chat.activity").into();
+    }
+    let summary = crate::chat_state::process_summary(&messages[turn.start + 1..turn.end]);
+    if summary == "Activity" {
+        crate::i18n::t("chat.activity").into()
+    } else {
+        summary
+    }
+}
+
+fn push_turn_header(
+    out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
+    expanded: bool,
+    summary: &str,
+    turn_start: usize,
+    width: usize,
+) {
+    let prefix = if expanded { "▾ " } else { "▸ " };
+    let label = fit_activity_header(prefix, summary, rail_body_width(width) as usize);
+    out.push(std::rc::Rc::new(ChatProjectedLine {
+        line: Line::from(vec![
+            Span::styled(QUIET_RAIL, fg(theme::BORDER)),
+            Span::styled(label, muted()),
+        ]),
+        source: None,
+        action: Some(crate::keymap::Action::AiToggleTurn(turn_start)),
+        image: None,
+    }));
+    append_blank(out);
+}
+
 fn build_chat_projection(
     app: &App,
     width: usize,
@@ -2341,6 +2447,7 @@ fn build_chat_projection(
             .unwrap_or(agent.activity_details_expanded)
     });
     let active_turn_folded = active_turn_start.is_some() && !active_turn_expanded;
+    let mut latest_turn_folded = active_turn_folded;
     let mut active_header_emitted = false;
     let mut turn_index = 0;
     let mut folded_answer = None;
@@ -2359,25 +2466,14 @@ fn build_chat_projection(
             if active_turn_folded {
                 break;
             }
-            let summary = crate::chat_state::process_summary(&messages[turn.start + 1..turn.end]);
-            let label = fit_activity_header("▾ ", &summary, rail_body_width(width) as usize);
-            out.push(std::rc::Rc::new(ChatProjectedLine {
-                line: Line::from(vec![
-                    Span::styled(QUIET_RAIL, fg(theme::BORDER)),
-                    Span::styled(label, muted()),
-                ]),
-                source: None,
-                action: Some(crate::keymap::Action::AiToggleTurn(turn.start)),
-                image: None,
-            }));
-            append_blank(&mut out);
+            let summary = turn_process_summary(messages, turn);
+            push_turn_header(&mut out, true, &summary, turn.start, width);
             active_header_emitted = true;
         }
         if let Some(turn) = turns.get(turn_index)
             && Some(turn.start) != active_turn_start
             && message_index == turn.start + 1
-            && let Some(answer) = turn.foldable_answer(messages)
-            && (turn_index + 1 < turns.len() || agent.latest_chat_turn_completed())
+            && let Some(resume) = turn.fold_resume(messages)
         {
             let expanded = agent
                 .chat
@@ -2385,31 +2481,24 @@ fn build_chat_projection(
                 .get(&turn.start)
                 .copied()
                 .unwrap_or(agent.activity_details_expanded);
-            let summary = if messages[turn.start].source.as_deref() == Some("compacted") {
-                crate::i18n::t("chat.activity").into()
-            } else {
-                crate::chat_state::process_summary(&messages[turn.start + 1..turn.end])
-            };
-            let label = fit_activity_header(
-                if expanded { "▾ " } else { "▸ " },
-                &summary,
-                rail_body_width(width) as usize,
-            );
-            out.push(std::rc::Rc::new(ChatProjectedLine {
-                line: Line::from(vec![
-                    Span::styled(QUIET_RAIL, fg(theme::BORDER)),
-                    Span::styled(label, muted()),
-                ]),
-                source: None,
-                action: Some(crate::keymap::Action::AiToggleTurn(turn.start)),
-                image: None,
-            }));
-            append_blank(&mut out);
+            let summary = turn_process_summary(messages, turn);
+            push_turn_header(&mut out, expanded, &summary, turn.start, width);
             if !expanded {
-                message_index = answer;
-                folded_answer = Some(answer);
-                if answer > turn.start + 1 {
-                    continue;
+                if turn_index + 1 == turns.len() {
+                    latest_turn_folded = true;
+                }
+                match resume {
+                    crate::chat_state::TurnFoldResume::Answer(answer) => {
+                        message_index = answer;
+                        folded_answer = Some(answer);
+                        if answer > turn.start + 1 {
+                            continue;
+                        }
+                    }
+                    crate::chat_state::TurnFoldResume::End(end) => {
+                        message_index = end;
+                        continue;
+                    }
                 }
             }
         }
@@ -2658,18 +2747,11 @@ fn build_chat_projection(
             }));
             append_blank(&mut out);
         } else if !active_header_emitted {
-            let summary = crate::chat_state::process_summary(&messages[start + 1..]);
-            let label = fit_activity_header("▾ ", &summary, rail_body_width(width) as usize);
-            out.push(std::rc::Rc::new(ChatProjectedLine {
-                line: Line::from(vec![
-                    Span::styled(QUIET_RAIL, fg(theme::BORDER)),
-                    Span::styled(label, muted()),
-                ]),
-                source: None,
-                action: Some(crate::keymap::Action::AiToggleTurn(start)),
-                image: None,
-            }));
-            append_blank(&mut out);
+            let summary = turns
+                .last()
+                .map(|turn| turn_process_summary(messages, turn))
+                .unwrap_or_else(|| crate::i18n::t("chat.activity").into());
+            push_turn_header(&mut out, true, &summary, start, width);
         }
     }
 
@@ -2677,7 +2759,7 @@ fn build_chat_projection(
     push_pending_diff(&mut pending, app, width, view_height);
     append_unselectable(&mut out, pending);
 
-    if !active_turn_folded && !agent.effective_partial_reasoning().is_empty() {
+    if !latest_turn_folded && !agent.effective_partial_reasoning().is_empty() {
         let mut reasoning = Vec::new();
         let live = agent.partial_response().is_empty().then(|| {
             live_stream_metrics(
@@ -2704,7 +2786,7 @@ fn build_chat_projection(
         }
     }
 
-    if !active_turn_folded && !agent.partial_response().is_empty() {
+    if !latest_turn_folded && !agent.partial_response().is_empty() {
         let partial = agent.partial_response();
         let partial_hash = fingerprint(partial);
         let is_waiting = agent.status == AiStatus::Waiting;
@@ -3401,6 +3483,294 @@ fn queue_summary(count: usize, preview: &str, state: &str, width: usize) -> Stri
     format!("{prefix}{}{tail}", activity_summary(&preview, budget))
 }
 
+/// Computes how many rows the queued-message dock takes without starving chat history.
+///
+/// One queued item keeps a compact single row; multiple items expand up to four rows
+/// on taller terminals so each pending follow-up is visible and individually actionable.
+fn queue_dock_height(queue_len: usize, inner_height: u16) -> u16 {
+    if queue_len == 0 || inner_height < 8 {
+        return 0;
+    }
+    let max_rows = if inner_height >= 16 {
+        4
+    } else if inner_height >= 12 {
+        2
+    } else {
+        1
+    };
+    queue_len.min(max_rows) as u16
+}
+
+/// Fit a queue row's message preview before its optional suffix so narrow
+/// terminals always keep the message text readable instead of hiding it behind hints.
+fn fit_queue_preview_and_suffix(preview: &str, suffix: &str, available: usize) -> (String, String) {
+    if available < 2 {
+        return (String::new(), String::new());
+    }
+    if suffix.is_empty() {
+        return (activity_summary(preview, available), String::new());
+    }
+    if preview.width() + suffix.width() <= available {
+        return (preview.to_string(), suffix.to_string());
+    }
+    let min_preview = preview.width().min(12);
+    if available >= min_preview + 6 {
+        let preview_budget = if preview.width() <= min_preview {
+            preview.width()
+        } else {
+            available.saturating_sub(suffix.width()).max(min_preview)
+        };
+        let clipped_preview = activity_summary(preview, preview_budget);
+        let tail_budget = available.saturating_sub(clipped_preview.width());
+        let clipped_suffix = if tail_budget >= 6 {
+            activity_summary(suffix, tail_budget)
+        } else {
+            String::new()
+        };
+        (clipped_preview, clipped_suffix)
+    } else {
+        (activity_summary(preview, available), String::new())
+    }
+}
+
+/// Renders one or more queued follow-up rows with per-item clickable `Now` and `Edit` chips.
+fn render_queue_dock(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let count = app.agent().chat.queue.len();
+    if count == 0 {
+        return;
+    }
+    let running = matches!(
+        app.agent().status,
+        AiStatus::Waiting | AiStatus::AwaitingApproval
+    );
+    let rows = usize::from(area.height);
+    let full_now_label = crate::i18n::t("chat.queue.btn.send_now");
+    let full_edit_label = crate::i18n::t("chat.queue.btn.edit");
+    let compact_now_label = crate::i18n::t("chat.queue.btn.send_now.compact");
+    let compact_edit_label = crate::i18n::t("chat.queue.btn.edit.compact");
+    let full_now_w = full_now_label.width() as u16;
+    let full_edit_w = full_edit_label.width() as u16;
+    let full_both_w = full_now_w.saturating_add(1).saturating_add(full_edit_w);
+    let compact_now_w = compact_now_label.width() as u16;
+    let compact_edit_w = compact_edit_label.width() as u16;
+    let compact_both_w = compact_now_w
+        .saturating_add(1)
+        .saturating_add(compact_edit_w);
+    let (send_now_label, edit_label, send_now_w, edit_w, show_now, show_edit, buttons_w) =
+        if area.width >= full_both_w.saturating_add(20) {
+            (
+                full_now_label,
+                full_edit_label,
+                full_now_w,
+                full_edit_w,
+                true,
+                true,
+                full_both_w,
+            )
+        } else if area.width >= compact_both_w.saturating_add(10) {
+            (
+                compact_now_label,
+                compact_edit_label,
+                compact_now_w,
+                compact_edit_w,
+                true,
+                true,
+                compact_both_w,
+            )
+        } else if area.width >= compact_now_w.saturating_add(8) {
+            (
+                compact_now_label,
+                compact_edit_label,
+                compact_now_w,
+                compact_edit_w,
+                true,
+                false,
+                compact_now_w,
+            )
+        } else {
+            (
+                full_now_label,
+                full_edit_label,
+                full_now_w,
+                full_edit_w,
+                false,
+                false,
+                0,
+            )
+        };
+    let previews: Vec<String> = app
+        .agent()
+        .chat
+        .queue
+        .iter()
+        .take(rows)
+        .map(|message| {
+            crate::chat_images::collapse_mentions(message, &app.project.root_dir)
+                .0
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let has_overflow = count > rows && rows >= 2;
+    let visible_items = if has_overflow {
+        rows - 1
+    } else {
+        count.min(rows)
+    };
+    let header_prefix = crate::i18n::t("chat.queued").replace("{count}", &count.to_string());
+    let resume_hint = crate::i18n::t("chat.queue.resume");
+    let more_hint = crate::i18n::t("chat.queue.more");
+
+    for (idx, preview) in previews.iter().take(visible_items).enumerate() {
+        let row_y = area.y + idx as u16;
+        let text_width = area
+            .width
+            .saturating_sub(buttons_w.saturating_add(u16::from(buttons_w > 0)));
+        let text_rect = Rect::new(area.x, row_y, text_width, 1);
+
+        if rows == 1 {
+            // Single-row mode (one queued message, or compact terminal height):
+            // keep the full legacy `Queued N:` summary text on the left and
+            // clickable action chips on the right when width allows.
+            let line_text = if buttons_w == 0 {
+                let state = if running { more_hint } else { resume_hint };
+                queue_summary(count, preview, state, usize::from(text_width))
+            } else if !running {
+                let tail = format!(" · {resume_hint}");
+                let available = usize::from(text_width).saturating_sub(header_prefix.width());
+                let (clipped_preview, clipped_tail) =
+                    fit_queue_preview_and_suffix(preview, &tail, available);
+                if available < 2 {
+                    activity_summary(
+                        &format!("{header_prefix}{preview}{tail}"),
+                        usize::from(text_width),
+                    )
+                } else {
+                    format!("{header_prefix}{clipped_preview}{clipped_tail}")
+                }
+            } else {
+                let budget = usize::from(text_width).saturating_sub(header_prefix.width());
+                if budget < 2 {
+                    activity_summary(
+                        &format!("{header_prefix}{preview}"),
+                        usize::from(text_width),
+                    )
+                } else {
+                    format!("{header_prefix}{}", activity_summary(preview, budget))
+                }
+            };
+            frame.render_widget(
+                Paragraph::new(Line::styled(line_text, fg(theme::WARNING))),
+                text_rect,
+            );
+        } else {
+            // Multi-row mode: show numbered entries so every queued follow-up is visible.
+            let number_prefix = if idx == 0 {
+                format!("{header_prefix}1. ")
+            } else {
+                format!("  {}. ", idx + 1)
+            };
+            let suffix = if idx == 0 && !running {
+                format!(" · {resume_hint}")
+            } else {
+                String::new()
+            };
+            let available = usize::from(text_width).saturating_sub(number_prefix.width());
+            let (clipped_preview, clipped_suffix) =
+                fit_queue_preview_and_suffix(preview, &suffix, available);
+            let mut spans = vec![Span::styled(
+                number_prefix,
+                if idx == 0 {
+                    fg(theme::WARNING).add_modifier(Modifier::BOLD)
+                } else {
+                    fg(theme::WARNING)
+                },
+            )];
+            if !clipped_preview.is_empty() {
+                spans.push(Span::styled(
+                    clipped_preview,
+                    if idx == 0 {
+                        fg(theme::WARNING)
+                    } else {
+                        fg(theme::FG)
+                    },
+                ));
+            }
+            if !clipped_suffix.is_empty() {
+                spans.push(Span::styled(clipped_suffix, muted()));
+            }
+            frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
+        }
+
+        if show_now {
+            let mut cursor_x = area.right();
+            if show_edit {
+                cursor_x = cursor_x.saturating_sub(edit_w);
+                let edit_rect = Rect::new(cursor_x, row_y, edit_w, 1);
+                let hovered = app.mouse_position.is_some_and(|(mx, my)| {
+                    edit_rect.contains(ratatui::layout::Position::new(mx, my))
+                });
+                let edit_style = if hovered {
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .bg(theme::HOVER_BG)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    muted()
+                };
+                frame.render_widget(Paragraph::new(edit_label).style(edit_style), edit_rect);
+                app.clickable_regions.push(ClickableRegion::ActionButton {
+                    rect: edit_rect,
+                    action: crate::keymap::Action::AiEditQueuedAt(idx),
+                    modal: false,
+                });
+                cursor_x = cursor_x.saturating_sub(1);
+            }
+            cursor_x = cursor_x.saturating_sub(send_now_w);
+            let now_rect = Rect::new(cursor_x, row_y, send_now_w, 1);
+            let hovered = app
+                .mouse_position
+                .is_some_and(|(mx, my)| now_rect.contains(ratatui::layout::Position::new(mx, my)));
+            let (_, mut now_style) = theme::action_chip_styles(theme::ActionTone::Success);
+            if hovered {
+                now_style = Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::SUCCESS)
+                    .add_modifier(Modifier::BOLD);
+            }
+            frame.render_widget(Paragraph::new(send_now_label).style(now_style), now_rect);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect: now_rect,
+                action: crate::keymap::Action::AiSendQueuedAt(idx),
+                modal: false,
+            });
+        }
+    }
+
+    if has_overflow {
+        let hidden = count - visible_items;
+        let overflow = format!(
+            "  {}",
+            crate::i18n::fill(
+                crate::i18n::t("chat.queue.overflow"),
+                &[("count", &hidden.to_string())],
+            )
+        );
+        let row_y = area.y + visible_items as u16;
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                activity_summary(&overflow, usize::from(area.width)),
+                muted(),
+            )),
+            Rect::new(area.x, row_y, area.width, 1),
+        );
+    }
+}
+
 /// Keep failure and interruption outcomes visible before clipping less useful details.
 fn fit_activity_header(prefix: &str, summary: &str, width: usize) -> String {
     let (body, tail) = summary.split(" · ").fold(
@@ -3854,12 +4224,14 @@ fn render_slash_suggestions(
     super::pointer_controls::render_slash_suggestions(frame, app, area, filtered);
 }
 
-/// Right-side controls disappear as a unit in very narrow composers.
+/// Right-side Send/Queue/Stop button sizing.
 ///
-/// The reservation tracks the widest Send/Queue/Stop label so a longer
-/// translation is not clipped, and still hides the button below 26 columns.
-fn composer_button_width(inner_width: u16) -> u16 {
-    let needed = [
+/// Uses the full label when roomy (`inner_width >= widest + 17`, min 26),
+/// steps down to a compact mobile button (`↵` / `+↵` / `■`) between 14 and
+/// that threshold so phone screens keep a tappable Send/Stop control, and
+/// hides only below 14 columns.
+fn composer_button_layout(inner_width: u16) -> (u16, bool) {
+    let widest_full = [
         crate::i18n::t("chat.composer.send"),
         crate::i18n::t("chat.composer.queue"),
         crate::i18n::t("chat.composer.stop"),
@@ -3868,34 +4240,56 @@ fn composer_button_width(inner_width: u16) -> u16 {
     .map(|label| label.width() as u16)
     .max()
     .unwrap_or(0);
-    let reserve = needed.saturating_add(17).max(26);
-    if needed > 0 && inner_width >= reserve {
-        needed
-    } else {
-        0
+    let full_reserve = widest_full.saturating_add(17).max(26);
+    if widest_full > 0 && inner_width >= full_reserve {
+        return (widest_full, false);
     }
+    let widest_compact = [
+        crate::i18n::t("chat.composer.send.compact"),
+        crate::i18n::t("chat.composer.queue.compact"),
+        crate::i18n::t("chat.composer.stop.compact"),
+    ]
+    .into_iter()
+    .map(|label| label.width() as u16)
+    .max()
+    .unwrap_or(0);
+    if widest_compact > 0 && inner_width >= widest_compact.saturating_add(8).max(14) {
+        return (widest_compact, true);
+    }
+    (0, false)
+}
+
+fn composer_button_width(inner_width: u16) -> u16 {
+    composer_button_layout(inner_width).0
 }
 
 /// Trigger chips and newline hint shown only while the draft text is empty.
-fn composer_empty_trigger_labels() -> [(&'static str, crate::keymap::Action); 2] {
-    [
-        (
-            crate::i18n::t("chat.composer.trigger.acp"),
-            crate::keymap::Action::AiSendChar('#'),
-        ),
-        (
-            crate::i18n::t("chat.composer.trigger.slash"),
-            crate::keymap::Action::AiSendChar('/'),
-        ),
-    ]
+fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap::Action); 2] {
+    if compact {
+        [
+            (" # ", crate::keymap::Action::AiSendChar('#')),
+            (" / ", crate::keymap::Action::AiSendChar('/')),
+        ]
+    } else {
+        [
+            (
+                crate::i18n::t("chat.composer.trigger.acp"),
+                crate::keymap::Action::AiSendChar('#'),
+            ),
+            (
+                crate::i18n::t("chat.composer.trigger.slash"),
+                crate::keymap::Action::AiSendChar('/'),
+            ),
+        ]
+    }
 }
 
 /// Columns reserved on the empty first row for `#`/`/` chips and the newline hint.
 ///
-/// Narrow composers drop the newline hint first, then the chips, so the Send
-/// button and caret keep priority.
-fn composer_empty_affordance_width(inner_width: u16, button_width: u16) -> (u16, bool, bool) {
-    let triggers = composer_empty_trigger_labels();
+/// Narrow composers drop the newline hint first, then fall back to compact
+/// `#` / `/` chips so mobile screens keep 1-tap ACP and command triggers.
+fn composer_empty_affordance_width(inner_width: u16, button_width: u16) -> (u16, bool, bool, bool) {
+    let triggers = composer_empty_trigger_labels(false);
     let chip_gap = 2u16;
     let chips_width = triggers
         .iter()
@@ -3909,46 +4303,94 @@ fn composer_empty_affordance_width(inner_width: u16, button_width: u16) -> (u16,
     let with_all =
         base + chips_width + 2 + newline_width + u16::from(button_width > 0) + button_width;
     if inner_width >= with_all {
-        return (chips_width + 2 + newline_width, true, true);
+        return (chips_width + 2 + newline_width, true, false, true);
     }
     let with_chips = base + chips_width + u16::from(button_width > 0) + button_width;
     if inner_width >= with_chips {
-        return (chips_width, true, false);
+        return (chips_width, true, false, false);
     }
-    (0, false, false)
+    let compact_triggers = composer_empty_trigger_labels(true);
+    let compact_gap = 1u16;
+    let compact_chips_w = compact_triggers
+        .iter()
+        .map(|(label, _)| label.width() as u16)
+        .sum::<u16>()
+        .saturating_add(compact_gap);
+    let with_compact = base + compact_chips_w + u16::from(button_width > 0) + button_width;
+    if inner_width >= with_compact {
+        return (compact_chips_w, true, true, false);
+    }
+    (0, false, false, false)
 }
 
-fn composer_text_width(outer_width: u16) -> u16 {
-    let inner = outer_width.saturating_sub(2);
-    inner
-        .saturating_sub(
-            2 + composer_button_width(inner) + u16::from(composer_button_width(inner) > 0),
-        )
-        .max(1)
+fn composer_send_now_button_layout(
+    inner_width: u16,
+    primary_button_width: u16,
+    busy_with_payload: bool,
+) -> (u16, bool) {
+    if !busy_with_payload || primary_button_width == 0 {
+        return (0, false);
+    }
+    let full_w = crate::i18n::t("chat.composer.send_now").width() as u16;
+    let full_needed = primary_button_width
+        .saturating_add(1)
+        .saturating_add(full_w)
+        .saturating_add(14);
+    if full_w > 0 && inner_width >= full_needed {
+        return (full_w, false);
+    }
+    let compact_w = crate::i18n::t("chat.composer.send_now.compact").width() as u16;
+    let compact_needed = primary_button_width
+        .saturating_add(1)
+        .saturating_add(compact_w)
+        .saturating_add(8);
+    if compact_w > 0 && inner_width >= compact_needed {
+        return (compact_w, true);
+    }
+    (0, false)
+}
+
+fn composer_send_now_button_width(
+    inner_width: u16,
+    primary_button_width: u16,
+    busy_with_payload: bool,
+) -> u16 {
+    composer_send_now_button_layout(inner_width, primary_button_width, busy_with_payload).0
 }
 
 /// Editing width for the current draft. An empty composer reserves columns for
-/// the discovery chips / newline hint so they do not collide with the caret.
-fn composer_text_width_for_draft(outer_width: u16, empty: bool) -> u16 {
-    if !empty {
-        return composer_text_width(outer_width);
-    }
+/// the discovery chips / newline hint, while a busy composer with draft content
+/// reserves room for the companion immediate-send button when width permits.
+fn composer_text_width_for_state(outer_width: u16, empty: bool, busy_with_payload: bool) -> u16 {
     let inner = outer_width.saturating_sub(2);
     let button_width = composer_button_width(inner);
-    let (affordance_width, _, _) = composer_empty_affordance_width(inner, button_width);
+    if empty {
+        let (affordance_width, _, _, _) = composer_empty_affordance_width(inner, button_width);
+        return inner
+            .saturating_sub(2 + button_width + u16::from(button_width > 0) + affordance_width)
+            .max(1);
+    }
+    let send_now_width = composer_send_now_button_width(inner, button_width, busy_with_payload);
     inner
-        .saturating_sub(2 + button_width + u16::from(button_width > 0) + affordance_width)
+        .saturating_sub(
+            2 + button_width
+                + u16::from(button_width > 0)
+                + send_now_width
+                + u16::from(send_now_width > 0),
+        )
         .max(1)
 }
 
 /// Draws the empty-composer discovery row: muted placeholder, `#`/`/` chips,
 /// and an optional newline hint before the Send button.
+#[allow(clippy::too_many_arguments)]
 fn render_empty_composer_affordances(
     frame: &mut Frame<'_>,
     app: &mut App,
     text_area: Rect,
     button_width: u16,
     show_chips: bool,
+    compact_chips: bool,
     show_newline: bool,
 ) {
     if text_area.width == 0 || text_area.height == 0 {
@@ -3969,7 +4411,8 @@ fn render_empty_composer_affordances(
         }
     }
     if show_chips {
-        let triggers = composer_empty_trigger_labels();
+        let triggers = composer_empty_trigger_labels(compact_chips);
+        let gap = if compact_chips { 1u16 } else { 2u16 };
         for (label, action) in triggers.iter().rev() {
             let width = (label.width() as u16).min(cursor_x.saturating_sub(text_area.x));
             if width == 0 {
@@ -3985,6 +4428,8 @@ fn render_empty_composer_affordances(
                     .fg(theme::PRIMARY)
                     .bg(theme::HOVER_BG)
                     .add_modifier(Modifier::BOLD)
+            } else if compact_chips {
+                Style::default().fg(theme::PRIMARY).bg(theme::CHAT_CHIP_BG)
             } else {
                 muted()
             };
@@ -3994,15 +4439,24 @@ fn render_empty_composer_affordances(
                 action: action.clone(),
                 modal: false,
             });
-            cursor_x = cursor_x.saturating_sub(2.min(cursor_x.saturating_sub(text_area.x)));
+            cursor_x = cursor_x.saturating_sub(gap.min(cursor_x.saturating_sub(text_area.x)));
         }
     }
     let placeholder_budget = cursor_x.saturating_sub(text_area.x);
     if placeholder_budget == 0 {
         return;
     }
+    let busy = matches!(
+        app.agent().status,
+        AiStatus::Waiting | AiStatus::AwaitingApproval
+    );
+    let placeholder_key = if busy {
+        "chat.composer.placeholder.busy"
+    } else {
+        "chat.composer.placeholder"
+    };
     let placeholder = super::truncate_str(
-        crate::i18n::t("chat.composer.placeholder"),
+        crate::i18n::t(placeholder_key),
         usize::from(placeholder_budget),
     );
     if placeholder.is_empty() {
@@ -4107,7 +4561,13 @@ fn composer_dir_badge_for_area(app: &mut App, area: Rect) -> Option<(String, u16
     if area.width < 16 {
         return None;
     }
-    let max_text = area.width.saturating_sub(10).min(area.width / 2);
+    // On narrow phone widths (< 60 cols), cap the directory badge to one third
+    // of the toolbar so Agent, Model, and ACP Settings stay clickable on the left.
+    let max_text = if area.width < 60 {
+        (area.width / 3).clamp(6, 14)
+    } else {
+        area.width.saturating_sub(10).min(area.width / 2)
+    };
     let label = composer_dir_badge_text(app, max_text)?;
     let width = (label.width() as u16).min(area.width.saturating_sub(8));
     (width > 0).then_some((label, width))
@@ -4163,15 +4623,23 @@ fn render_chat_input(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let button_width = composer_button_width(inner.width);
+    let busy = matches!(
+        app.agent().status,
+        AiStatus::Waiting | AiStatus::AwaitingApproval
+    );
+    let has_payload = !app.agent().input.is_empty() || !app.agent().attached_contexts.is_empty();
+    let (button_width, button_compact) = composer_button_layout(inner.width);
+    let (send_now_width, send_now_compact) =
+        composer_send_now_button_layout(inner.width, button_width, busy && has_payload);
     let draft_empty = app.agent().input.is_empty();
-    let (affordance_width, show_trigger_chips, show_newline_hint) = if draft_empty {
-        composer_empty_affordance_width(inner.width, button_width)
-    } else {
-        (0, false, false)
-    };
-    let text_width =
-        composer_text_width_for_draft(area.width, draft_empty).min(inner.width.saturating_sub(2));
+    let (affordance_width, show_trigger_chips, compact_trigger_chips, show_newline_hint) =
+        if draft_empty {
+            composer_empty_affordance_width(inner.width, button_width)
+        } else {
+            (0, false, false, false)
+        };
+    let text_width = composer_text_width_for_state(area.width, draft_empty, busy && has_payload)
+        .min(inner.width.saturating_sub(2));
     let text_x = inner.x + 2.min(inner.width);
     let text_area = Rect::new(text_x, inner.y, text_width, inner.height);
     // Register `ChatInput` before Send / trigger chips so reverse-order
@@ -4183,6 +4651,8 @@ fn render_chat_input(
             area.width.saturating_sub(
                 button_width
                     + u16::from(button_width > 0)
+                    + send_now_width
+                    + u16::from(send_now_width > 0)
                     + affordance_width
                     + u16::from(affordance_width > 0),
             ),
@@ -4200,11 +4670,6 @@ fn render_chat_input(
     let draft_cursor = app.agent().input.cursor();
     let draft_selection = app.agent().input.selection();
     let under_char = app.agent().input.chars().nth(draft_cursor);
-    let busy = matches!(
-        app.agent().status,
-        AiStatus::Waiting | AiStatus::AwaitingApproval
-    );
-    let has_payload = !app.agent().input.is_empty() || !app.agent().attached_contexts.is_empty();
     let wrapped_layout = input_layout(&draft_text, text_width);
     let (rows, cursor) = input_rows_from_layout(&draft_text, draft_cursor, &wrapped_layout, &chips);
     let scroll = cursor.0.saturating_sub(inner.height - 1);
@@ -4226,6 +4691,7 @@ fn render_chat_input(
             affordance_area,
             button_width,
             show_trigger_chips,
+            compact_trigger_chips,
             show_newline_hint,
         );
     } else {
@@ -4278,25 +4744,41 @@ fn render_chat_input(
     if button_width > 0 {
         let (label, action, tone) = if busy && !has_payload {
             (
-                crate::i18n::t("chat.composer.stop"),
+                crate::i18n::t(if button_compact {
+                    "chat.composer.stop.compact"
+                } else {
+                    "chat.composer.stop"
+                }),
                 crate::keymap::Action::AiCancel,
                 theme::ActionTone::Danger,
             )
         } else if busy {
             (
-                crate::i18n::t("chat.composer.queue"),
+                crate::i18n::t(if button_compact {
+                    "chat.composer.queue.compact"
+                } else {
+                    "chat.composer.queue"
+                }),
                 crate::keymap::Action::AiSendMessage,
                 theme::ActionTone::Warning,
             )
         } else if has_payload {
             (
-                crate::i18n::t("chat.composer.send"),
+                crate::i18n::t(if button_compact {
+                    "chat.composer.send.compact"
+                } else {
+                    "chat.composer.send"
+                }),
                 crate::keymap::Action::AiSendMessage,
                 theme::ActionTone::Success,
             )
         } else {
             (
-                crate::i18n::t("chat.composer.send"),
+                crate::i18n::t(if button_compact {
+                    "chat.composer.send.compact"
+                } else {
+                    "chat.composer.send"
+                }),
                 crate::keymap::Action::AiFocusInput,
                 theme::ActionTone::Primary,
             )
@@ -4341,6 +4823,35 @@ fn render_chat_input(
             action,
             modal: false,
         });
+        if send_now_width > 0 {
+            let now_button = Rect::new(
+                button.x.saturating_sub(send_now_width.saturating_add(1)),
+                button.y,
+                send_now_width,
+                1,
+            );
+            let now_hovered = app.mouse_position.is_some_and(|(mx, my)| {
+                now_button.contains(ratatui::layout::Position::new(mx, my))
+            });
+            let (_, mut now_style) = theme::action_chip_styles(theme::ActionTone::Danger);
+            if now_hovered {
+                now_style = Style::default()
+                    .fg(theme::CHIP_FG)
+                    .bg(theme::ERROR)
+                    .add_modifier(Modifier::BOLD);
+            }
+            let now_label = crate::i18n::t(if send_now_compact {
+                "chat.composer.send_now.compact"
+            } else {
+                "chat.composer.send_now"
+            });
+            frame.render_widget(Paragraph::new(now_label).style(now_style), now_button);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect: now_button,
+                action: crate::keymap::Action::AiSendImmediately,
+                modal: false,
+            });
+        }
     }
 }
 
@@ -5507,21 +6018,20 @@ mod tests {
     }
 
     #[test]
-    fn error_processes_stay_open_while_running_turns_fold_until_expanded() {
+    fn interrupted_and_error_processes_fold_by_default_until_expanded() {
         let (mut app, _project, _store) = activity_test_app();
         *app.agents[0].messages_mut() = vec![
             message(AiRole::User, "Question", None),
             message(AiRole::Assistant, "PROGRESS_DETAIL", Some("agent_progress")),
             message(AiRole::Assistant, "incomplete", Some("agent_progress")),
         ];
-        app.agents[0].status = AiStatus::Error;
-        let error_rows = row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
-        assert!(
-            error_rows.contains("PROGRESS_DETAIL"),
-            "Error: {error_rows}"
-        );
 
-        for state in [AiStatus::Waiting, AiStatus::AwaitingApproval] {
+        for state in [
+            AiStatus::Idle,
+            AiStatus::Error,
+            AiStatus::Waiting,
+            AiStatus::AwaitingApproval,
+        ] {
             app.agents[0].chat.turns.clear();
             app.agents[0].chat.revision += 1;
             app.agents[0].status = state;
@@ -5537,10 +6047,226 @@ mod tests {
             let expanded =
                 row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
             assert!(
-                expanded.contains("PROGRESS_DETAIL"),
+                expanded.contains("PROGRESS_DETAIL") && expanded.contains("incomplete"),
                 "{state:?} expanded should show process: {expanded}"
             );
         }
+    }
+
+    #[test]
+    fn crash_restored_cancelled_and_refusal_turns_fold_process_and_support_slash_fold() {
+        let (mut app, project, _store) = activity_test_app();
+
+        let mut thought = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought.reasoning_content = Some("HIDDEN_THOUGHT".into());
+        let mut tool = message(AiRole::Assistant, "Read Cargo.toml", Some("acp_activity"));
+        tool.reasoning_content = Some("completed".into());
+        tool.activity = Some(teshi_agent::backend::ToolActivityInfo {
+            kind: Some("read".into()),
+            input: Some(serde_json::json!({"path": "Cargo.toml"})),
+            locations: vec![],
+        });
+        let progress = message(
+            AiRole::Assistant,
+            "INTERMEDIATE_PROGRESS",
+            Some("agent_progress"),
+        );
+
+        // 1. Crash & checkpoint restore (Idle, no final answer).
+        let mut saved = crate::session::Session::from_messages(
+            vec![
+                message(AiRole::User, "First question", None),
+                thought.clone(),
+                tool.clone(),
+                progress.clone(),
+            ],
+            None,
+        );
+        saved.backend_kind = Some(teshi_agent::backend::AgentBackendKind::Acp);
+        app.agents[0] = crate::app::AgentThread::from_saved_session(0, saved, None, project.path());
+        app.agents[0].chat.revision += 1;
+
+        let restored = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            restored.contains("▸ 1 tool call: 1 read"),
+            "restored interrupted turn must fold with summary: {restored}"
+        );
+        assert!(
+            !restored.contains("HIDDEN_THOUGHT") && !restored.contains("INTERMEDIATE_PROGRESS"),
+            "restored interrupted turn must hide details by default: {restored}"
+        );
+
+        // /fold expands and collapses the restored turn.
+        app.agents[0].input.set_text("/fold".into());
+        app.handle_action(crate::keymap::Action::AiSendMessage)
+            .unwrap();
+        let expanded = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            expanded.contains("▾ 1 tool call: 1 read")
+                && expanded.contains("HIDDEN_THOUGHT")
+                && expanded.contains("INTERMEDIATE_PROGRESS"),
+            "expanded restored turn should reveal process: {expanded}"
+        );
+        app.agents[0].input.set_text("/fold".into());
+        app.handle_action(crate::keymap::Action::AiSendMessage)
+            .unwrap();
+        let refolded = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            refolded.contains("▸ 1 tool call: 1 read")
+                && !refolded.contains("INTERMEDIATE_PROGRESS"),
+            "re-folded restored turn should hide process again: {refolded}"
+        );
+
+        // 2. Cancelled & refusal turns also keep process folded while preserving Continue.
+        for reason in ["cancelled", "refusal"] {
+            app.agents[0].chat.turns.clear();
+            app.agents[0].chat.revision += 1;
+            app.agents[0].status = AiStatus::Idle;
+            app.agents[0].last_finish_reason = Some(reason.into());
+            let folded = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+            assert!(
+                folded.contains("▸ 1 tool call: 1 read")
+                    && !folded.contains("INTERMEDIATE_PROGRESS"),
+                "{reason} turn must stay folded by default: {folded}"
+            );
+            if reason == "cancelled" {
+                assert!(folded.contains("Continue"), "{folded}");
+            }
+        }
+
+        // 3. Subsequent normal turn leaves the earlier interrupted turn folded independently.
+        app.agents[0].last_finish_reason = None;
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Follow-up", None),
+            message(AiRole::Assistant, "Simple answer", None),
+        ]);
+        let multi = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            multi.contains("▸ 1 tool call: 1 read")
+                && multi.contains("Simple answer")
+                && !multi.contains("INTERMEDIATE_PROGRESS"),
+            "earlier interrupted turn must stay folded and simple answer must not fold: {multi}"
+        );
+        // One-step turn without process has no fold header.
+        assert_eq!(multi.matches("▸ ").count(), 1, "{multi}");
+
+        // /fold on a one-step reply without process reports no foldable process.
+        app.agents[0].input.set_text("/fold".into());
+        app.handle_action(crate::keymap::Action::AiSendMessage)
+            .unwrap();
+        assert_eq!(
+            app.status,
+            crate::i18n::t("status.no_foldable_chat_process")
+        );
+    }
+
+    #[test]
+    fn native_tool_loop_error_partial_tails_details_toggle_and_zh_locale_fold_cleanly() {
+        let (mut app, _project, _store) = activity_test_app();
+
+        // 1. Native tool_calls + Tool result interrupted mid-turn + leftover partial tails.
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Read README", None),
+            AiChatMessage {
+                role: AiRole::Assistant,
+                content: "Checking file".into(),
+                tool_calls: Some(vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"README.md"}"#.into(),
+                    execution_duration_ms: None,
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+                source: Some("agent_progress".into()),
+                activity: None,
+                timestamp_ms: None,
+            },
+            AiChatMessage {
+                role: AiRole::Tool,
+                content: "TOOL_RESULT_BODY".into(),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                reasoning_content: None,
+                source: None,
+                activity: None,
+                timestamp_ms: None,
+            },
+        ]);
+        app.agents[0].status = AiStatus::Error;
+        *app.agents[0].partial_response_mut() = "LEFTOVER_PARTIAL_REPLY".into();
+        app.agents[0].mirrored_partial_reasoning = "LEFTOVER_PARTIAL_REASONING".into();
+
+        let folded = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            folded.contains("▸ 1 tool call: 1 read"),
+            "native interrupted turn must fold with tool summary: {folded}"
+        );
+        assert!(
+            !folded.contains("Checking file")
+                && !folded.contains("TOOL_RESULT_BODY")
+                && !folded.contains("LEFTOVER_PARTIAL_REPLY")
+                && !folded.contains("LEFTOVER_PARTIAL_REASONING"),
+            "folded error turn must hide native tool details and leftover partial tails: {folded}"
+        );
+
+        // Expanding via /fold reveals both tool output and any leftover partial tails.
+        app.agents[0].input.set_text("/fold".into());
+        app.handle_action(crate::keymap::Action::AiSendMessage)
+            .unwrap();
+        let expanded = row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            expanded.contains("▾ 1 tool call: 1 read")
+                && expanded.contains("TOOL_RESULT_BODY")
+                && expanded.contains("LEFTOVER_PARTIAL_REPLY"),
+            "expanded error turn must reveal tool output and partial reply: {expanded}"
+        );
+
+        // 2. Global /details flag expands interrupted turns by default while AiToggleTurn can still close them.
+        app.agents[0].chat.turns.clear();
+        app.agents[0].activity_details_expanded = true;
+        app.agents[0].chat.revision += 1;
+        let details_open =
+            row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            details_open.contains("▾ 1 tool call: 1 read")
+                && details_open.contains("TOOL_RESULT_BODY"),
+            "activity_details_expanded should default interrupted turns open: {details_open}"
+        );
+        app.handle_action(crate::keymap::Action::AiToggleTurn(0))
+            .unwrap();
+        let details_closed =
+            row_texts(&build_chat_lines(&app, 80, 40, ChatPlacement::Tab)).join("\n");
+        assert!(
+            details_closed.contains("▸ 1 tool call: 1 read")
+                && !details_closed.contains("TOOL_RESULT_BODY"),
+            "AiToggleTurn should still collapse an interrupted turn when details are expanded: {details_closed}"
+        );
+
+        // 3. ZhCn locale localizes "Activity" on non-live interrupted turns without tool calls.
+        struct ResetLocale;
+        impl Drop for ResetLocale {
+            fn drop(&mut self) {
+                crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::En);
+            }
+        }
+        let _reset_locale = ResetLocale;
+        crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
+        app.agents[0].activity_details_expanded = false;
+        app.agents[0].chat.turns.clear();
+        app.agents[0].chat.revision += 1;
+        *app.agents[0].partial_response_mut() = String::new();
+        app.agents[0].mirrored_partial_reasoning.clear();
+        *app.agents[0].messages_mut() = vec![
+            message(AiRole::User, "问题", None),
+            message(AiRole::Assistant, "中间过程", Some("agent_progress")),
+        ];
+        app.agents[0].status = AiStatus::Idle;
+        let zh_folded = row_texts(&build_chat_lines(&app, 80, 30, ChatPlacement::Tab)).join("\n");
+        assert!(
+            zh_folded.contains("▸ 活动") && !zh_folded.contains("中间过程"),
+            "ZhCn non-live interrupted turn should localize Activity header: {zh_folded}"
+        );
     }
 
     #[test]
@@ -8112,7 +8838,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_button_width_fits_the_widest_label_and_hides_when_narrow() {
+    fn composer_button_width_fits_the_widest_label_and_steps_down_when_narrow() {
         let widest = [
             crate::i18n::t("chat.composer.send"),
             crate::i18n::t("chat.composer.queue"),
@@ -8122,8 +8848,18 @@ mod tests {
         .map(|label| label.width() as u16)
         .max()
         .unwrap_or(0);
+        let widest_compact = [
+            crate::i18n::t("chat.composer.send.compact"),
+            crate::i18n::t("chat.composer.queue.compact"),
+            crate::i18n::t("chat.composer.stop.compact"),
+        ]
+        .into_iter()
+        .map(|label| label.width() as u16)
+        .max()
+        .unwrap_or(0);
         assert!(widest > 0);
-        assert_eq!(composer_button_width(25), 0);
+        assert_eq!(composer_button_width(13), 0);
+        assert_eq!(composer_button_width(25), widest_compact);
         assert_eq!(composer_button_width(widest + 17), widest);
     }
 
@@ -9192,6 +9928,272 @@ mod tests {
                 }
             )),
             "sticky bar should also appear in MindMap embedded placement"
+        );
+    }
+
+    fn terminal_screen_text(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn test_queue_dock_renders_multiple_items_overflow_and_per_row_actions() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("FIRST_SUPPLEMENT".into());
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("SECOND_SUPPLEMENT".into());
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("THIRD_SUPPLEMENT".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let screen = terminal_screen_text(&terminal);
+        assert!(
+            screen.contains("Queued 3:")
+                && screen.contains("FIRST_SUPPLEMENT")
+                && screen.contains("SECOND_SUPPLEMENT")
+                && screen.contains("THIRD_SUPPLEMENT"),
+            "all 3 queued messages must be visible:\n{screen}"
+        );
+        for idx in 0..3 {
+            assert!(
+                app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: crate::keymap::Action::AiSendQueuedAt(i),
+                        ..
+                    } if *i == idx
+                )),
+                "queued row {idx} must expose clickable Send Now button"
+            );
+            assert!(
+                app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: crate::keymap::Action::AiEditQueuedAt(i),
+                        ..
+                    } if *i == idx
+                )),
+                "queued row {idx} must expose clickable Edit button"
+            );
+        }
+
+        // Click Edit on the 2nd queued item; it moves into the composer while 1st & 3rd stay queued.
+        let edit_second = app
+            .clickable_regions
+            .iter()
+            .find_map(|r| match r {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiEditQueuedAt(1),
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("second queued row Edit hitbox");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            edit_second.x + 1,
+            edit_second.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.agent().input.text(), "SECOND_SUPPLEMENT");
+        assert_eq!(
+            app.agent()
+                .chat
+                .queue
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["FIRST_SUPPLEMENT", "THIRD_SUPPLEMENT"]
+        );
+
+        // With 5 queued messages, top 3 rows show items and the 4th row reports "+2 more queued".
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("FOURTH_SUPPLEMENT".into());
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("FIFTH_SUPPLEMENT".into());
+        app.agents[0]
+            .chat
+            .queue
+            .push_back("SIXTH_SUPPLEMENT".into());
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let overflow_screen = terminal_screen_text(&terminal);
+        assert!(
+            overflow_screen.contains("Queued 5:")
+                && overflow_screen.contains("FIRST_SUPPLEMENT")
+                && overflow_screen.contains("THIRD_SUPPLEMENT")
+                && overflow_screen.contains("FOURTH_SUPPLEMENT")
+                && overflow_screen.contains("+2 more queued"),
+            "5 queued items must show first 3 plus overflow summary:\n{overflow_screen}"
+        );
+    }
+
+    #[test]
+    fn test_busy_composer_shows_followup_placeholder_and_clickable_now_button() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("partial streaming output");
+
+        // 1. Busy + empty composer shows dynamic follow-up placeholder.
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let empty_screen = terminal_screen_text(&terminal);
+        assert!(
+            empty_screen.contains("Enter queue") && empty_screen.contains("Alt+Enter send now"),
+            "busy empty composer must show follow-up hint placeholder:\n{empty_screen}"
+        );
+
+        // 2. Busy + non-empty composer exposes both Queue and Now buttons side by side.
+        app.agent_mut()
+            .input
+            .set_text("interrupt with this fix".into());
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let queue_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|r| match r {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiSendMessage,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("busy composer with text must expose Queue button");
+        let now_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|r| match r {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiSendImmediately,
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("busy composer with text must expose Now button");
+        assert!(
+            now_rect.right() < queue_rect.x && now_rect.y == queue_rect.y,
+            "Now button {now_rect:?} must sit left of Queue button {queue_rect:?} without overlap"
+        );
+
+        // 3. Clicking Now immediately interrupts and dispatches the message cleanly.
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            now_rect.x + 1,
+            now_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.agent()
+                .messages()
+                .iter()
+                .any(|m| m.role == AiRole::Assistant
+                    && m.content.contains("partial streaming output")),
+            "clicking Now must retain partial assistant output"
+        );
+        assert!(
+            app.agent()
+                .messages()
+                .iter()
+                .any(|m| m.role == AiRole::User && m.content == "interrupt with this fix"),
+            "clicking Now must dispatch the composer message immediately"
+        );
+    }
+
+    #[test]
+    fn test_paused_multi_queue_keeps_resume_hint_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agents[0].status = AiStatus::Error;
+        app.agents[0].chat.queue.push_back("KEEP_FIRST".into());
+        app.agents[0].chat.queue.push_back("KEEP_SECOND".into());
+
+        let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let screen = terminal_screen_text(&terminal);
+        assert!(
+            screen.contains("Queued 2:")
+                && screen.contains("KEEP_FIRST")
+                && screen.contains("KEEP_SECOND")
+                && screen.contains("Enter to resume queue"),
+            "paused multi-item queue must display all items and resume hint:\n{screen}"
+        );
+
+        // On narrow panes (e.g. 60 cols with sidebar open), the first queued item
+        // must remain readable instead of disappearing behind the resume hint.
+        let mut narrow = Terminal::new(TestBackend::new(60, 24)).unwrap();
+        narrow
+            .draw(|frame| {
+                app.clickable_regions.clear();
+                render_chat_panel(frame, &mut app, frame.area(), true, ChatPlacement::Tab);
+            })
+            .unwrap();
+        let narrow_screen = terminal_screen_text(&narrow);
+        assert!(
+            narrow_screen.contains("KEEP_FIRST") && narrow_screen.contains("KEEP_SECOND"),
+            "narrow paused queue must keep item text visible:\n{narrow_screen}"
         );
     }
 }

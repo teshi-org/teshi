@@ -629,6 +629,9 @@ pub fn run() -> Result<()> {
                     } else {
                         key_event
                     };
+                    if app.handle_action_overflow_key(key_event)? {
+                        continue;
+                    }
                     if app.handle_settings_panel_key(key_event) {
                         continue;
                     }
@@ -766,9 +769,14 @@ pub fn run() -> Result<()> {
                                         .move_cursor(authoring_tab::CursorMotion::End);
                                 }
                             }
-                            (KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down, _) => {
+                            (KeyCode::Tab | KeyCode::Down, _) => {
                                 if !app.dir_picker.is_form() {
                                     app.workspace_panel.focus_next_field();
+                                }
+                            }
+                            (KeyCode::BackTab | KeyCode::Up, _) => {
+                                if !app.dir_picker.is_form() {
+                                    app.workspace_panel.focus_prev_field();
                                 }
                             }
                             (KeyCode::Char(ch), modifiers)

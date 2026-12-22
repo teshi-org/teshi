@@ -30,8 +30,10 @@ pub enum WorkspacePanelView {
     Detail,
     /// Create a new workspace with name and primary directory.
     Create,
-    /// Attach an existing directory to the inspected workspace.
+    /// Add a directory to the inspected workspace.
     AddMember,
+    /// Create a linked git worktree and enter it.
+    CreateWorktree,
     /// Rename the workspace shown in detail, or the browse selection.
     Rename,
     /// Path + optional label for a new reference directory.
@@ -92,6 +94,20 @@ pub struct WorkspacePanelState {
     pub create_focus: usize,
     /// Member directory path draft for `AddMember`.
     pub member_path: LineInput,
+    /// Source repository directory for `CreateWorktree`.
+    pub worktree_repo_dir: PathBuf,
+    /// New branch name draft for `CreateWorktree`.
+    pub worktree_branch: LineInput,
+    /// Optional base branch/revision draft for `CreateWorktree`.
+    pub worktree_base: LineInput,
+    /// Target worktree directory draft for `CreateWorktree`.
+    pub worktree_path: LineInput,
+    /// Focused worktree field: 0 = branch, 1 = base, 2 = path.
+    pub worktree_focus: usize,
+    /// Whether the user edited `worktree_path` manually.
+    pub worktree_path_customized: bool,
+    /// Whether canceling `CreateWorktree` should return to the workspace overlay.
+    pub worktree_return_to_panel: bool,
     /// Rename draft.
     pub rename: LineInput,
     /// Reference-directory path draft.
@@ -126,6 +142,13 @@ impl Default for WorkspacePanelState {
             create_dir: LineInput::new(""),
             create_focus: 0,
             member_path: LineInput::new(""),
+            worktree_repo_dir: PathBuf::new(),
+            worktree_branch: LineInput::new(""),
+            worktree_base: LineInput::new(""),
+            worktree_path: LineInput::new(""),
+            worktree_focus: 0,
+            worktree_path_customized: false,
+            worktree_return_to_panel: false,
             rename: LineInput::new(""),
             add_path: LineInput::new(""),
             add_label: LineInput::new(""),
@@ -154,6 +177,7 @@ impl WorkspacePanelState {
             self.view,
             WorkspacePanelView::Create
                 | WorkspacePanelView::AddMember
+                | WorkspacePanelView::CreateWorktree
                 | WorkspacePanelView::Rename
                 | WorkspacePanelView::AddRef
         )
@@ -232,6 +256,8 @@ impl WorkspacePanelState {
         self.archive_member_name = None;
         self.remove_ref_path = None;
         self.archive_member_is_worktree = false;
+        self.worktree_path_customized = false;
+        self.worktree_return_to_panel = false;
     }
 
     /// Open detail for the browse selection.
@@ -280,6 +306,48 @@ impl WorkspacePanelState {
         self.form_error = None;
         self.clear_action_targets();
         self.view = WorkspacePanelView::AddMember;
+    }
+
+    /// Start creating a linked git worktree from `repo_dir`.
+    pub fn begin_create_worktree(
+        &mut self,
+        repo_dir: PathBuf,
+        default_base: Option<&str>,
+        initial_branch: Option<&str>,
+        initial_path: Option<&Path>,
+        return_to_panel: bool,
+    ) {
+        self.form_error = None;
+        self.clear_action_targets();
+        self.worktree_repo_dir = repo_dir;
+        self.worktree_branch = LineInput::new(initial_branch.unwrap_or(""));
+        self.worktree_base = LineInput::new(default_base.unwrap_or(""));
+        self.worktree_focus = 0;
+        self.worktree_return_to_panel = return_to_panel;
+        if let Some(path) = initial_path {
+            self.worktree_path = LineInput::new(path.display().to_string());
+            self.worktree_path_customized = true;
+        } else {
+            self.worktree_path_customized = false;
+            self.sync_worktree_default_path();
+        }
+        self.view = WorkspacePanelView::CreateWorktree;
+    }
+
+    /// Update the previewed worktree path when the branch changes and the path is not customized.
+    fn sync_worktree_default_path(&mut self) {
+        if self.worktree_path_customized {
+            return;
+        }
+        let branch = self.worktree_branch.text().trim();
+        let next = if branch.is_empty() {
+            String::new()
+        } else {
+            default_worktree_path(&self.worktree_repo_dir, branch)
+                .map(|path| path.display().to_string())
+                .unwrap_or_default()
+        };
+        self.worktree_path = LineInput::new(next);
     }
 
     /// Start renaming the workspace that browse or detail is focused on.
@@ -359,6 +427,21 @@ impl WorkspacePanelState {
         match self.view {
             WorkspacePanelView::Create => self.create_focus = 1 - self.create_focus,
             WorkspacePanelView::AddRef => self.add_focus = 1 - self.add_focus,
+            WorkspacePanelView::CreateWorktree => {
+                self.worktree_focus = (self.worktree_focus + 1) % 3;
+            }
+            _ => {}
+        }
+    }
+
+    /// Cycle backward through fields inside multi-field forms.
+    pub fn focus_prev_field(&mut self) {
+        match self.view {
+            WorkspacePanelView::Create => self.create_focus = 1 - self.create_focus,
+            WorkspacePanelView::AddRef => self.add_focus = 1 - self.add_focus,
+            WorkspacePanelView::CreateWorktree => {
+                self.worktree_focus = (self.worktree_focus + 2) % 3;
+            }
             _ => {}
         }
     }
@@ -368,6 +451,7 @@ impl WorkspacePanelState {
         match self.view {
             WorkspacePanelView::Create => self.create_focus = index.min(1),
             WorkspacePanelView::AddRef => self.add_focus = index.min(1),
+            WorkspacePanelView::CreateWorktree => self.worktree_focus = index.min(2),
             _ => {}
         }
     }
@@ -379,6 +463,17 @@ impl WorkspacePanelState {
             WorkspacePanelView::Create if self.create_focus == 0 => self.create_name.insert(ch),
             WorkspacePanelView::Create => self.create_dir.insert(ch),
             WorkspacePanelView::AddMember => self.member_path.insert(ch),
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 0 => {
+                self.worktree_branch.insert(ch);
+                self.sync_worktree_default_path();
+            }
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 1 => {
+                self.worktree_base.insert(ch);
+            }
+            WorkspacePanelView::CreateWorktree => {
+                self.worktree_path_customized = true;
+                self.worktree_path.insert(ch);
+            }
             WorkspacePanelView::Rename => self.rename.insert(ch),
             WorkspacePanelView::AddRef if self.add_focus == 0 => self.add_path.insert(ch),
             WorkspacePanelView::AddRef => self.add_label.insert(ch),
@@ -393,6 +488,17 @@ impl WorkspacePanelState {
             WorkspacePanelView::Create if self.create_focus == 0 => self.create_name.backspace(),
             WorkspacePanelView::Create => self.create_dir.backspace(),
             WorkspacePanelView::AddMember => self.member_path.backspace(),
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 0 => {
+                self.worktree_branch.backspace();
+                self.sync_worktree_default_path();
+            }
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 1 => {
+                self.worktree_base.backspace();
+            }
+            WorkspacePanelView::CreateWorktree => {
+                self.worktree_path_customized = true;
+                self.worktree_path.backspace();
+            }
             WorkspacePanelView::Rename => self.rename.backspace(),
             WorkspacePanelView::AddRef if self.add_focus == 0 => self.add_path.backspace(),
             WorkspacePanelView::AddRef => self.add_label.backspace(),
@@ -498,6 +604,13 @@ impl WorkspacePanelState {
             }
             WorkspacePanelView::Create => self.create_dir.move_cursor(motion),
             WorkspacePanelView::AddMember => self.member_path.move_cursor(motion),
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 0 => {
+                self.worktree_branch.move_cursor(motion);
+            }
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 1 => {
+                self.worktree_base.move_cursor(motion);
+            }
+            WorkspacePanelView::CreateWorktree => self.worktree_path.move_cursor(motion),
             WorkspacePanelView::Rename => self.rename.move_cursor(motion),
             WorkspacePanelView::AddRef if self.add_focus == 0 => {
                 self.add_path.move_cursor(motion);
@@ -510,24 +623,54 @@ impl WorkspacePanelState {
     /// Delete the character at the caret in the active form field.
     pub fn delete_char(&mut self) {
         self.form_error = None;
+        let is_wt_branch =
+            self.view == WorkspacePanelView::CreateWorktree && self.worktree_focus == 0;
+        let is_wt_path =
+            self.view == WorkspacePanelView::CreateWorktree && self.worktree_focus == 2;
+        if is_wt_path {
+            self.worktree_path_customized = true;
+        }
         if let Some(input) = self.active_input_mut() {
             input.delete();
+        }
+        if is_wt_branch {
+            self.sync_worktree_default_path();
         }
     }
 
     /// Clear all text in the active form field (`Ctrl+U`).
     pub fn clear_active_field(&mut self) {
         self.form_error = None;
+        let is_wt_branch =
+            self.view == WorkspacePanelView::CreateWorktree && self.worktree_focus == 0;
+        let is_wt_path =
+            self.view == WorkspacePanelView::CreateWorktree && self.worktree_focus == 2;
+        if is_wt_path {
+            self.worktree_path_customized = true;
+        }
         if let Some(input) = self.active_input_mut() {
             *input = LineInput::new("");
+        }
+        if is_wt_branch {
+            self.sync_worktree_default_path();
         }
     }
 
     /// Delete the word before the caret in the active form field (`Ctrl+W`).
     pub fn delete_word_back(&mut self) {
         self.form_error = None;
+        let is_wt_branch =
+            self.view == WorkspacePanelView::CreateWorktree && self.worktree_focus == 0;
+        let is_wt_path =
+            self.view == WorkspacePanelView::CreateWorktree && self.worktree_focus == 2;
+        if is_wt_path {
+            self.worktree_path_customized = true;
+        }
         if let Some(input) = self.active_input_mut() {
             input.delete_word_back();
+        }
+        if is_wt_branch {
+            self.sync_worktree_default_path();
         }
     }
 
@@ -536,6 +679,13 @@ impl WorkspacePanelState {
             WorkspacePanelView::Create if self.create_focus == 0 => Some(&mut self.create_name),
             WorkspacePanelView::Create => Some(&mut self.create_dir),
             WorkspacePanelView::AddMember => Some(&mut self.member_path),
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 0 => {
+                Some(&mut self.worktree_branch)
+            }
+            WorkspacePanelView::CreateWorktree if self.worktree_focus == 1 => {
+                Some(&mut self.worktree_base)
+            }
+            WorkspacePanelView::CreateWorktree => Some(&mut self.worktree_path),
             WorkspacePanelView::Rename => Some(&mut self.rename),
             WorkspacePanelView::AddRef if self.add_focus == 0 => Some(&mut self.add_path),
             WorkspacePanelView::AddRef => Some(&mut self.add_label),
@@ -995,6 +1145,43 @@ pub fn group_sidebar_agents(
         groups.push(group);
     }
     groups
+}
+
+/// Default location for a worktree made by `/worktree` or the Create Worktree modal.
+///
+/// Siblings the repository into `<repo>-worktrees/<branch>` so the checkout does
+/// not land inside the repository it was cut from, where `git status` in either
+/// directory would see the other one.
+#[must_use]
+pub(crate) fn default_worktree_path(dir: &Path, branch: &str) -> Option<PathBuf> {
+    let repo = teshi_engine::workspace::worktree::repo_root(dir)?;
+    let name = repo.file_name()?.to_string_lossy().into_owned();
+    let parent = repo.parent()?;
+    Some(
+        parent
+            .join(format!("{name}-worktrees"))
+            .join(branch_dir_name(branch)),
+    )
+}
+
+/// Turns a branch name into one path component (`dev/x` becomes `dev-x`).
+fn branch_dir_name(branch: &str) -> String {
+    let mapped: String = branch
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = mapped.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        "worktree".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Title shown for a browse row.
@@ -1508,5 +1695,59 @@ mod tests {
         panel.replace_registry(&registry, &alpha_dir);
         assert_eq!(panel.view, WorkspacePanelView::AddRef);
         assert_eq!(panel.selection, 1);
+    }
+
+    #[test]
+    fn create_worktree_form_tracks_default_path_and_cycles_three_fields() {
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !git_ok {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("demo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(&repo)
+            .arg("init")
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+
+        let mut panel = WorkspacePanelState::default();
+        panel.begin_create_worktree(repo.clone(), Some("main"), None, None, false);
+        assert_eq!(panel.view, WorkspacePanelView::CreateWorktree);
+        assert!(panel.is_form());
+        assert_eq!(panel.worktree_focus, 0);
+        assert_eq!(panel.worktree_base.text(), "main");
+        assert_eq!(panel.worktree_path.text(), "");
+
+        for ch in "feat/login".chars() {
+            panel.insert_char(ch);
+        }
+        let expected_default = default_worktree_path(&repo, "feat/login")
+            .unwrap()
+            .display()
+            .to_string();
+        assert_eq!(panel.worktree_path.text(), expected_default);
+
+        panel.focus_next_field();
+        assert_eq!(panel.worktree_focus, 1);
+        panel.focus_next_field();
+        assert_eq!(panel.worktree_focus, 2);
+        panel.focus_next_field();
+        assert_eq!(panel.worktree_focus, 0);
+        panel.focus_prev_field();
+        assert_eq!(panel.worktree_focus, 2);
+
+        // Editing path locks it against branch-driven updates.
+        panel.insert_char('2');
+        assert!(panel.worktree_path_customized);
+        let custom_path = panel.worktree_path.text().to_string();
+        panel.focus_field(0);
+        panel.insert_char('s');
+        assert_eq!(panel.worktree_path.text(), custom_path);
     }
 }

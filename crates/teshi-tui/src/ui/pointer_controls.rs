@@ -1447,17 +1447,18 @@ pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: R
         super::render_chip_action_bar(
             frame,
             &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
             action_area,
             &[
                 super::ActionItem::new(
                     crate::i18n::t("chat.new.key"),
-                    crate::i18n::t("chat.new"),
+                    crate::i18n::t("chat.new.compact"),
                     Action::AgentNew,
                     theme::ActionTone::Success,
                 ),
                 super::ActionItem::new(
                     crate::i18n::t("chat.close.key"),
-                    crate::i18n::t("chat.close"),
+                    crate::i18n::t("chat.close.compact"),
                     Action::AgentClose,
                     theme::ActionTone::Danger,
                 ),

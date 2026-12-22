@@ -181,6 +181,16 @@ impl OutputRate {
     }
 }
 
+/// Where transcript rendering resumes after a non-live turn's process folds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnFoldResume {
+    /// Jump to the finalized assistant answer at `index` (hiding embedded reasoning).
+    Answer(usize),
+    /// No finalized answer exists (interrupted, failed, or crash-restored turn):
+    /// jump past the end of the turn (`turn.end`).
+    End(usize),
+}
+
 /// One user turn and the final answer that stays visible when its process folds.
 pub(crate) struct Turn {
     pub start: usize,
@@ -198,6 +208,29 @@ impl Turn {
                     .as_ref()
                     .is_some_and(|reasoning| !reasoning.is_empty())
         })
+    }
+
+    /// Return where rendering resumes when this non-live turn's process folds.
+    pub(crate) fn fold_resume(&self, messages: &[AiChatMessage]) -> Option<TurnFoldResume> {
+        if let Some(answer) = self.foldable_answer(messages) {
+            Some(TurnFoldResume::Answer(answer))
+        } else if self.answer.is_none()
+            && self.end > self.start + 1
+            && messages[self.start + 1..self.end].iter().any(|msg| {
+                !msg.content.trim().is_empty()
+                    || msg
+                        .reasoning_content
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+                    || msg.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
+                    || msg.activity.is_some()
+                    || msg.source.as_deref() == Some("acp_activity")
+            })
+        {
+            Some(TurnFoldResume::End(self.end))
+        } else {
+            None
+        }
     }
 }
 
@@ -526,5 +559,93 @@ mod tests {
         assert_eq!(format_token_count(1_000), "1.0k");
         assert_eq!(format_token_count(1_250), "1.2k");
         assert_eq!(format_token_count(999_950), "1.0m");
+    }
+
+    #[test]
+    fn turn_fold_resume_covers_completed_incomplete_and_single_reply_turns() {
+        let msg = |role: AiRole, content: &str, source: Option<&str>| AiChatMessage {
+            role,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: source.map(str::to_owned),
+            activity: None,
+            timestamp_ms: None,
+        };
+
+        // 1. Simple one-step reply has no process to fold.
+        let simple = vec![
+            msg(AiRole::User, "Hi", None),
+            msg(AiRole::Assistant, "Hello", None),
+        ];
+        assert_eq!(turns(&simple)[0].fold_resume(&simple), None);
+
+        // 2. Completed turn with intermediate activity folds to its final answer.
+        let completed = vec![
+            msg(AiRole::User, "Hi", None),
+            msg(AiRole::Assistant, "Read", Some("acp_activity")),
+            msg(AiRole::Assistant, "Done", None),
+        ];
+        assert_eq!(
+            turns(&completed)[0].fold_resume(&completed),
+            Some(TurnFoldResume::Answer(2))
+        );
+
+        // 3. Incomplete/interrupted turn with process messages folds to turn.end.
+        let interrupted = vec![
+            msg(AiRole::User, "Hi", None),
+            msg(AiRole::Assistant, "Read", Some("acp_activity")),
+            msg(AiRole::Assistant, "Partial", Some("agent_progress")),
+        ];
+        assert_eq!(
+            turns(&interrupted)[0].fold_resume(&interrupted),
+            Some(TurnFoldResume::End(3))
+        );
+
+        // 4. Bare user turn with no process messages yet is not foldable.
+        let bare = vec![msg(AiRole::User, "Hi", None)];
+        assert_eq!(turns(&bare)[0].fold_resume(&bare), None);
+
+        // 5. Final answer with embedded reasoning folds to Answer(1).
+        let mut embedded_reasoning = msg(AiRole::Assistant, "Hello", None);
+        embedded_reasoning.reasoning_content = Some("step-by-step".into());
+        let with_reasoning = vec![msg(AiRole::User, "Hi", None), embedded_reasoning];
+        assert_eq!(
+            turns(&with_reasoning)[0].fold_resume(&with_reasoning),
+            Some(TurnFoldResume::Answer(1))
+        );
+
+        // 6. Native tool-call crash (ending at tool_calls, Tool result, or empty reply) folds to End.
+        let mut tool_carrier = msg(AiRole::Assistant, "", None);
+        tool_carrier.tool_calls = Some(vec![ToolCall {
+            id: "call_1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"README.md"}"#.into(),
+            execution_duration_ms: None,
+        }]);
+        let mid_tool_call = vec![msg(AiRole::User, "Hi", None), tool_carrier.clone()];
+        assert_eq!(
+            turns(&mid_tool_call)[0].fold_resume(&mid_tool_call),
+            Some(TurnFoldResume::End(2))
+        );
+
+        let mut tool_result = msg(AiRole::Tool, "README body", None);
+        tool_result.tool_call_id = Some("call_1".into());
+        let after_tool_result = vec![msg(AiRole::User, "Hi", None), tool_carrier, tool_result];
+        assert_eq!(
+            turns(&after_tool_result)[0].fold_resume(&after_tool_result),
+            Some(TurnFoldResume::End(3))
+        );
+
+        let empty_reply = vec![
+            msg(AiRole::User, "Hi", None),
+            msg(AiRole::Assistant, "", None),
+        ];
+        assert_eq!(
+            turns(&empty_reply)[0].fold_resume(&empty_reply),
+            None,
+            "an empty failed reply has nothing to fold and must not show an empty Activity toggle"
+        );
     }
 }

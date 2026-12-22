@@ -81,8 +81,9 @@ def run_cancel_mode():
             if prompts > 1:
                 assert "[Restored conversation history]" not in prompt, (
                     "cancel reconnected instead of reusing the session")
+                reply = f"echo:{prompt}" if mode == "cancel_slow_ack" else "second-turn-ok"
                 send_update(session_id, {"sessionUpdate": "agent_message_chunk",
-                                         "content": {"type": "text", "text": "second-turn-ok"}})
+                                         "content": {"type": "text", "text": reply}})
                 send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
                 continue
             send_update(session_id, {"sessionUpdate": "agent_message_chunk",
@@ -112,10 +113,12 @@ def run_cancel_mode():
             assert cancelled, "agent never received session/cancel"
             assert mode != "cancel_then_permission" or permission_answered, (
                 "pending permission was not answered as cancelled")
+            if mode == "cancel_slow_ack":
+                time.sleep(0.25)
             send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "cancelled"}})
 
 
-if mode in ("cancel_keeps_session", "cancel_then_permission"):
+if mode in ("cancel_keeps_session", "cancel_then_permission", "cancel_slow_ack"):
     run_cancel_mode()
     sys.exit(0)
 

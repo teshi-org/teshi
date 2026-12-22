@@ -134,10 +134,17 @@ pub(super) fn render_help_guide(frame: &mut Frame<'_>, app: &mut App, area: Rect
         EffectiveUiLocale::ZhCn => "简体中文",
         EffectiveUiLocale::En => "English",
     };
-    let lang_subtitle = match ui_locale {
+    let full_lang_subtitle = match ui_locale {
         EffectiveUiLocale::ZhCn => format!(" 语言: {doc_lang_name} (按空格切换) "),
         EffectiveUiLocale::En => format!(" Language: {doc_lang_name} (Space to switch) "),
     };
+    let compact_lang_subtitle = format!(" {doc_lang_name} ");
+    let lang_subtitle = if (full_lang_subtitle.width() as u16) + 2 < panel.width {
+        full_lang_subtitle
+    } else {
+        compact_lang_subtitle
+    };
+    let close_label = crate::i18n::t("settings.close_btn");
 
     let block = theme::dialog_block(
         Line::styled(
@@ -149,11 +156,35 @@ pub(super) fn render_help_guide(frame: &mut Frame<'_>, app: &mut App, area: Rect
         false,
     )
     .border_style(Style::default().fg(theme::BORDER))
+    .title_top(
+        Line::styled(
+            close_label,
+            Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        )
+        .right_aligned(),
+    )
     .title_bottom(
         Line::styled(lang_subtitle.clone(), Style::default().fg(theme::PRIMARY)).right_aligned(),
     );
     let inner = block.inner(panel);
     frame.render_widget(block, panel);
+
+    // Register clickable top-right Close button so touch users can always dismiss Help.
+    let close_w = close_label.width() as u16;
+    if panel.width > close_w + 2 {
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: Rect::new(
+                panel.right().saturating_sub(close_w + 1),
+                panel.y,
+                close_w,
+                1,
+            ),
+            action: Action::HelpPanelClose,
+            modal: true,
+        });
+    }
 
     // Register clickable bottom-right Language subtitle (matches iCode's Space toggle).
     let lang_w = lang_subtitle.width() as u16;
@@ -171,6 +202,30 @@ pub(super) fn render_help_guide(frame: &mut Frame<'_>, app: &mut App, area: Rect
     }
 
     if inner.width < 12 || inner.height < 3 {
+        return;
+    }
+
+    // On narrow phone widths (< 52 cols), stack topics above the doc body so
+    // Markdown remains readable instead of being squeezed into 20 columns.
+    if inner.width < 52 && inner.height >= 8 {
+        let tree_h = (inner.height / 3).clamp(4, 7);
+        let [tree_area, divider_area, doc_outer] = Layout::vertical([
+            Constraint::Length(tree_h),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .areas(inner);
+        app.help_guide.tree_rect = Some(tree_area);
+        app.help_guide.doc_rect = Some(doc_outer);
+        render_topic_tree(frame, app, tree_area, ui_locale);
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "─".repeat(divider_area.width as usize),
+                Style::default().fg(theme::BORDER).bg(theme::DIALOG_BG),
+            )),
+            divider_area,
+        );
+        render_topic_doc(frame, app, doc_outer);
         return;
     }
 

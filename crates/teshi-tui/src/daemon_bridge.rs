@@ -1168,6 +1168,26 @@ impl App {
         messages: Vec<ChatMessage>,
         tools: Vec<ToolDefinition>,
     ) -> bool {
+        self.daemon_send_prompt_with_interrupt(
+            agent_idx,
+            display_text,
+            system_prompt,
+            messages,
+            tools,
+            false,
+        )
+    }
+
+    /// Send a prompt to the daemon for `agent_idx`, optionally interrupting any active turn.
+    pub(crate) fn daemon_send_prompt_with_interrupt(
+        &mut self,
+        agent_idx: usize,
+        display_text: String,
+        system_prompt: Option<String>,
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolDefinition>,
+        interrupt: bool,
+    ) -> bool {
         let Some(session_id) = self
             .agents
             .get(agent_idx)
@@ -1192,6 +1212,7 @@ impl App {
                 project_root,
                 approval_mode,
                 inject_prompt_sections,
+                interrupt,
             });
             self.daemon_pending_prompt_reqs.insert(req_id, session_id);
             true
@@ -1526,6 +1547,31 @@ impl App {
             session_id,
             expected_text,
         })
+    }
+
+    /// Ask the daemon to cancel any active turn and immediately send the front queued prompt.
+    pub(crate) fn daemon_send_queued_prompt_now(
+        &mut self,
+        agent_idx: usize,
+        expected_text: Option<String>,
+    ) -> bool {
+        let Some(session_id) = self
+            .agents
+            .get(agent_idx)
+            .and_then(|a| a.daemon_session_id.clone())
+        else {
+            return false;
+        };
+        if let Some(client) = &self.daemon_client {
+            let req_id = client.send_command(DaemonCommand::SendQueuedPromptNow {
+                session_id: session_id.clone(),
+                expected_text,
+            });
+            self.daemon_pending_prompt_reqs.insert(req_id, session_id);
+            true
+        } else {
+            false
+        }
     }
 
     /// Forward an agent profile selection to the daemon.
@@ -2539,6 +2585,170 @@ mod tests {
                     expanded_thought.contains("SECOND_THOUGHT_LINE")
                         && expanded_thought.contains("THIRD_THOUGHT_LINE"),
                     "expanded thought must display full streamed reasoning instead of only the first chunk:\n{expanded_thought}"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn test_send_immediately_daemon_mode_interrupts_and_fast_tracks_queue() {
+        crate::app::tests::with_acp_store_dir(|acp_dir| {
+            crate::session::with_temp_session_dir(|sessions| {
+                let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+                let agent = crate::acp_agents::InstalledAgent {
+                    id: "fixture-cancel-slow-ack".into(),
+                    name: "Fixture Cancel Slow Ack".into(),
+                    program: if cfg!(windows) { "python" } else { "python3" }.into(),
+                    args: vec![script.display().to_string(), "cancel_slow_ack".into()],
+                    env: std::collections::HashMap::new(),
+                    env_from: std::collections::HashMap::new(),
+                    ..Default::default()
+                };
+                teshi_acp::profile::upsert(acp_dir, agent).unwrap();
+
+                let project = tempfile::tempdir().unwrap();
+                let store = tempfile::tempdir().unwrap();
+                teshi_engine::initialize_requirement_store(store.path()).unwrap();
+                let daemon = LocalDaemonFixture::start(sessions);
+
+                let mut app = test_app_in_dir(project.path(), store.path());
+                let client = DaemonClient::connect(
+                    daemon.manifest.clone(),
+                    Some(project.path().to_path_buf()),
+                )
+                .unwrap();
+                app.attach_daemon_client(client, false);
+                assert!(app.is_daemon_mode());
+
+                app.daemon_switch_backend(
+                    0,
+                    AgentBackendKind::Acp,
+                    Some("fixture-cancel-slow-ack".into()),
+                );
+                let ready_deadline = Instant::now() + Duration::from_secs(10);
+                while !app
+                    .agent()
+                    .effective_acp_controls()
+                    .is_some_and(|c| c.ready)
+                    && Instant::now() < ready_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert!(
+                    app.agent()
+                        .effective_acp_controls()
+                        .is_some_and(|c| c.ready),
+                    "daemon ACP session must connect before sending"
+                );
+
+                // Start long-running turn 1.
+                app.active_tab = crate::app::MainTab::Ai;
+                app.agent_mut()
+                    .input
+                    .set_text("initial long run".to_string());
+                app.handle_action(crate::keymap::Action::AiSendMessage)
+                    .unwrap();
+                let stream_deadline = Instant::now() + Duration::from_secs(10);
+                while !app.agent().partial_response().contains("working")
+                    && Instant::now() < stream_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert!(app.agent().partial_response().contains("working"));
+
+                // Queue one follow-up with normal Enter.
+                app.agent_mut()
+                    .input
+                    .set_text("later queued item".to_string());
+                app.handle_action(crate::keymap::Action::AiSendMessage)
+                    .unwrap();
+                assert_eq!(app.agent().chat.queue.len(), 1);
+
+                // Trigger SendImmediately with a new prompt: must interrupt turn 1 and jump ahead of queue.
+                app.agent_mut()
+                    .input
+                    .set_text("immediate override".to_string());
+                app.handle_action(crate::keymap::Action::AiSendImmediately)
+                    .unwrap();
+                assert!(!app.agent().chat.queue_ready);
+
+                let done_deadline = Instant::now() + Duration::from_secs(15);
+                while !(app.agent().status == AiStatus::Idle && app.agent().chat.queue.is_empty())
+                    && Instant::now() < done_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(app.agent().status, AiStatus::Idle);
+                let contents: Vec<&str> = app
+                    .agent()
+                    .messages()
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect();
+                let override_idx = contents
+                    .iter()
+                    .position(|c| c.contains("immediate override"))
+                    .unwrap_or_else(|| panic!("missing immediate override message: {contents:?}"));
+                let queued_idx = contents
+                    .iter()
+                    .position(|c| c.contains("later queued item"))
+                    .unwrap_or_else(|| panic!("missing queued item message: {contents:?}"));
+                assert!(
+                    override_idx < queued_idx,
+                    "immediate override must precede queued follow-up: {contents:?}"
+                );
+
+                // Empty composer + SendImmediately must fast-track the front queued prompt.
+                app.agent_mut()
+                    .input
+                    .set_text("second long run".to_string());
+                app.handle_action(crate::keymap::Action::AiSendMessage)
+                    .unwrap();
+                let wait_two = Instant::now() + Duration::from_secs(10);
+                while app.agent().status != AiStatus::Idle && Instant::now() < wait_two {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                // Queue a follow-up while idle-paused? Queue directly on daemon and fast-track.
+                app.daemon_queue_prompt(0, "fast tracked item".to_string(), false);
+                let q_deadline = Instant::now() + Duration::from_secs(5);
+                while app.agent().chat.queue.front().map(String::as_str)
+                    != Some("fast tracked item")
+                    && Instant::now() < q_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                assert_eq!(
+                    app.agent().chat.queue.front().map(String::as_str),
+                    Some("fast tracked item")
+                );
+                app.agent_mut().input.set_text(String::new());
+                app.handle_action(crate::keymap::Action::AiSendImmediately)
+                    .unwrap();
+                let ft_deadline = Instant::now() + Duration::from_secs(10);
+                while !(app.agent().status == AiStatus::Idle
+                    && app.agent().chat.queue.is_empty()
+                    && app
+                        .agent()
+                        .messages()
+                        .iter()
+                        .any(|m| m.content.contains("fast tracked item")))
+                    && Instant::now() < ft_deadline
+                {
+                    app.poll_llm_events();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(
+                    app.agent()
+                        .messages()
+                        .iter()
+                        .any(|m| m.content.contains("fast tracked item")),
+                    "empty composer SendImmediately must fast-track the front queued prompt"
                 );
             });
         });

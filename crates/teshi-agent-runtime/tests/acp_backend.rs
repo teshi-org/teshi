@@ -913,6 +913,132 @@ fn cancel_ends_the_turn_without_replacing_the_acp_session() {
 }
 
 #[test]
+fn test_second_immediate_prompt_supersedes_deferred_prompt_while_cancelling() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("agent.pid");
+    let mut backend = backend_with(
+        "cancel_slow_ack",
+        vec![marker.display().to_string()],
+        HashMap::new(),
+        None,
+    );
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "first question")],
+            None,
+        )
+        .unwrap();
+    wait_for_first_chunk(&mut backend);
+    let session = backend.acp_controls().unwrap().session_id.unwrap();
+
+    // First immediate interrupt parks prompt A while the agent delays cancel ack.
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![
+                ChatMessage::text("user", "first question"),
+                ChatMessage::text("user", "superseded prompt"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    // Second immediate interrupt before cancel_ack must supersede prompt A instead of failing.
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![
+                ChatMessage::text("user", "first question"),
+                ChatMessage::text("user", "final immediate prompt"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let events = events_until_terminal(&mut backend);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("final immediate prompt")
+        )),
+        "expected final immediate prompt to execute after cancel ack, got: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("superseded prompt")
+        )),
+        "superseded deferred prompt must not execute: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentBackendEvent::Failed(_))),
+        "repeated immediate send must not fail with prompt_already_running: {events:?}"
+    );
+    assert_eq!(
+        backend.acp_controls().unwrap().session_id.unwrap(),
+        session,
+        "repeated immediate send must reuse the same ACP session"
+    );
+}
+
+#[test]
+fn test_cancel_clears_deferred_prompt_while_draining() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("agent.pid");
+    let mut backend = backend_with(
+        "cancel_slow_ack",
+        vec![marker.display().to_string()],
+        HashMap::new(),
+        None,
+    );
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "first question")],
+            None,
+        )
+        .unwrap();
+    wait_for_first_chunk(&mut backend);
+
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![
+                ChatMessage::text("user", "first question"),
+                ChatMessage::text("user", "must be cancelled"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    // Explicit stop while draining discards the parked follow-up prompt.
+    backend.cancel();
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let mut stray = Vec::new();
+    while let Ok(Some(event)) = backend.try_next_event() {
+        stray.push(event);
+    }
+    assert!(
+        !stray.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("must be cancelled")
+        )),
+        "cancelled deferred prompt must not run: {stray:?}"
+    );
+}
+
+#[test]
 fn cancel_answers_a_pending_permission_and_keeps_the_session() {
     let mut backend = backend_with_permission_host("cancel_then_permission");
     backend.start().unwrap();

@@ -647,6 +647,11 @@ pub enum DaemonCommand {
         approval_mode: ApprovalMode,
         /// Whether to inject Teshi prompt sections and authoring MCP bridge.
         inject_prompt_sections: bool,
+        /// When `true` and a turn is already running, cancel the active turn
+        /// (keeping the ACP session alive and preserving partial output) and
+        /// dispatch this prompt immediately instead of queueing it.
+        #[serde(default)]
+        interrupt: bool,
     },
     /// Append a follow-up prompt to the session's queue without interrupting an active turn.
     QueuePrompt {
@@ -663,6 +668,14 @@ pub enum DaemonCommand {
         /// Target session ID.
         session_id: String,
         /// Optional expected prompt text to match from the back of the queue.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_text: Option<String>,
+    },
+    /// Cancel any active turn and immediately dispatch the front (or matching) queued prompt.
+    SendQueuedPromptNow {
+        /// Target session ID.
+        session_id: String,
+        /// Optional expected prompt text to match from the front of the queue.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_text: Option<String>,
     },

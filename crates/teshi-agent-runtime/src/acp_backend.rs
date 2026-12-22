@@ -2560,6 +2560,19 @@ async fn run_session_body(
                                     // process, keep polling the turn, and drop the events the
                                     // stopped turn still produces.
                                     WorkerCommand::Cancel(cancel) => {
+                                        // An explicit stop while draining must also discard any
+                                        // parked follow-up prompt so it does not launch later.
+                                        if let Some(prev) = deferred_prompt.take() {
+                                            prev.operation.record(
+                                                "acp_runtime",
+                                                "cancelled",
+                                                "ok",
+                                                serde_json::json!({
+                                                    "chosen_branch": "deferred_prompt_cleared",
+                                                    "related_operation_id": cancel.operation_id,
+                                                }),
+                                            );
+                                        }
                                         if !cancelled {
                                             cancel_operation = Some(cancel);
                                             cancel_deadline = tokio::time::Instant::now() + CANCEL_ACK_BUDGET;
@@ -2568,6 +2581,13 @@ async fn run_session_body(
                                                 "rpc_method":"session/cancel",
                                                 "error_code":result.err().as_ref().map(teshi_acp::AcpError::diagnostic_code),
                                             }));
+                                        } else {
+                                            cancel.record(
+                                                "acp_runtime",
+                                                "cancel_delivery",
+                                                "ok",
+                                                serde_json::json!({"chosen_branch": "cancel_already_in_flight"}),
+                                            );
                                         }
                                     }
                                     WorkerCommand::Shutdown => {
@@ -2578,11 +2598,29 @@ async fn run_session_body(
                                         break;
                                     }
                                     WorkerCommand::Prompt(next) => {
-                                        if cancelled && deferred_prompt.is_none() {
-                                            next.operation.record("acp_runtime", "waiting_for_cancel_ack", "queued", serde_json::json!({
-                                                "related_operation_id":operation.operation_id,
-                                            }));
-                                            deferred_prompt = Some(next);
+                                        if cancelled {
+                                            // A newer immediate send while draining supersedes the
+                                            // previously parked follow-up instead of failing.
+                                            if let Some(prev) = deferred_prompt.replace(next) {
+                                                prev.operation.record(
+                                                    "acp_runtime",
+                                                    "superseded",
+                                                    "cancelled",
+                                                    serde_json::json!({
+                                                        "related_operation_id": operation.operation_id,
+                                                    }),
+                                                );
+                                            }
+                                            if let Some(pending) = deferred_prompt.as_ref() {
+                                                pending.operation.record(
+                                                    "acp_runtime",
+                                                    "waiting_for_cancel_ack",
+                                                    "queued",
+                                                    serde_json::json!({
+                                                        "related_operation_id": operation.operation_id,
+                                                    }),
+                                                );
+                                            }
                                         } else {
                                             next.operation.record("acp_runtime", "dispatch_blocked", "failed", serde_json::json!({"error_code":"prompt_already_running"}));
                                             let _ = output.send(AgentBackendEvent::Failed("ACP prompt already running".into()));

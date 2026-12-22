@@ -51,13 +51,20 @@ const AGENT_PROFILE_SPEC: overlay::OverlaySpec = overlay::OverlaySpec::viewer(
     AGENT_PROFILE_PANEL_MAX_HEIGHT,
 );
 
+/// Width threshold below which top tabs drop `[1]`..`[5]` key hints so all
+/// five tabs and the Workspaces chip stay visible on phone screens.
+const MOBILE_TABS_MAX_WIDTH: u16 = 68;
+
 /// Stage-2 preview: one solid style for the tree-selected line (avoids span-patch gaps that read as bright blocks).
 fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
+    let mobile = width < MOBILE_TABS_MAX_WIDTH;
     let compact = width < 85;
     [
         (
             MainTab::Requirements,
-            crate::i18n::t(if compact {
+            crate::i18n::t(if mobile {
+                "tab.requirements.mobile"
+            } else if compact {
                 "tab.requirements.compact"
             } else {
                 "tab.requirements"
@@ -65,7 +72,9 @@ fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
         ),
         (
             MainTab::TestPoints,
-            crate::i18n::t(if compact {
+            crate::i18n::t(if mobile {
+                "tab.test_points.mobile"
+            } else if compact {
                 "tab.test_points.compact"
             } else {
                 "tab.test_points"
@@ -73,11 +82,19 @@ fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
         ),
         (
             MainTab::Ai,
-            crate::i18n::t(if compact { "tab.ai.compact" } else { "tab.ai" }),
+            crate::i18n::t(if mobile {
+                "tab.ai.mobile"
+            } else if compact {
+                "tab.ai.compact"
+            } else {
+                "tab.ai"
+            }),
         ),
         (
             MainTab::Explore,
-            crate::i18n::t(if compact {
+            crate::i18n::t(if mobile {
+                "tab.explore.mobile"
+            } else if compact {
                 "tab.explore.compact"
             } else {
                 "tab.explore"
@@ -85,7 +102,9 @@ fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
         ),
         (
             MainTab::MindMap,
-            crate::i18n::t(if compact {
+            crate::i18n::t(if mobile {
+                "tab.mindmap.mobile"
+            } else if compact {
                 "tab.mindmap.compact"
             } else {
                 "tab.mindmap"
@@ -96,6 +115,10 @@ fn main_tabs(width: u16) -> [(MainTab, &'static str); 5] {
 const TAB_PADDING_LEFT: &str = " ";
 const TAB_PADDING_RIGHT: &str = " ";
 const TAB_DIVIDER: &str = " ";
+
+fn tab_divider_for_width(width: u16) -> &'static str {
+    if width < 48 { "" } else { TAB_DIVIDER }
+}
 
 fn register_tab_regions(app: &mut App, area: Rect) {
     if area.is_empty() {
@@ -111,7 +134,7 @@ fn register_tab_regions(app: &mut App, area: Rect) {
     let right = area.right();
     let padding_left_width = TAB_PADDING_LEFT.width() as u16;
     let padding_right_width = TAB_PADDING_RIGHT.width() as u16;
-    let divider_width = TAB_DIVIDER.width() as u16;
+    let divider_width = tab_divider_for_width(area.width).width() as u16;
 
     for (index, &(tab, title)) in tabs.iter().enumerate() {
         x = x.saturating_add(padding_left_width.min(right.saturating_sub(x)));
@@ -297,6 +320,8 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         None => crate::i18n::t("topbar.workspace").to_string(),
     };
     let workspace_compact = crate::i18n::t("topbar.workspace").to_string();
+    let workspace_mobile = crate::i18n::t("topbar.workspace.mobile").to_string();
+    let workspace_icon = " ⊞ ".to_string();
 
     const META_GAP: u16 = 1;
     let version_width = if app.version.is_empty() {
@@ -306,12 +331,28 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     };
     let full_ws_width = workspace_full.width() as u16;
     let compact_ws_width = workspace_compact.width() as u16;
+    let mobile_ws_width = workspace_mobile.width() as u16;
+    let icon_ws_width = workspace_icon.width() as u16;
 
-    // Pick workspace chip label (full -> compact -> hidden).
+    // Pick workspace chip label (full -> truncated named -> compact -> mobile -> icon)
+    // so mobile screens always keep a clickable Workspaces entry.
     let workspace_label = if full_ws_width <= room {
         Some((workspace_full, full_ws_width))
+    } else if let Some(name) = workspace_name.as_deref()
+        && room >= 7
+    {
+        let prefix = " ⊞ ";
+        let budget = room.saturating_sub(prefix.width() as u16 + 1);
+        let short = ellipsize_to_cols(name, budget);
+        let label = format!("{prefix}{short} ");
+        let w = label.width() as u16;
+        Some((label, w))
     } else if compact_ws_width <= room {
         Some((workspace_compact, compact_ws_width))
+    } else if mobile_ws_width <= room {
+        Some((workspace_mobile, mobile_ws_width))
+    } else if icon_ws_width <= room {
+        Some((workspace_icon, icon_ws_width))
     } else {
         None
     };
@@ -393,6 +434,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.ai_sidebar_settled_rect = None;
     app.agent_title_rename_rect = None;
     app.ai_sidebar_hit_cache.items.clear();
+    app.action_overflow_groups.clear();
 
     let [tabs_row, content_row, footer_row] = Layout::default()
         .direction(Direction::Vertical)
@@ -426,7 +468,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
             .add_modifier(Modifier::BOLD),
     )
     .padding(TAB_PADDING_LEFT, TAB_PADDING_RIGHT)
-    .divider(TAB_DIVIDER);
+    .divider(tab_divider_for_width(tabs_row.width));
     frame.render_widget(top_tabs, tabs_row);
 
     register_tab_regions(app, tabs_row);
@@ -437,15 +479,18 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         footer_row,
     );
     // Quit stays pinned to the bottom-right of every tab so it is always
-    // discoverable and clickable. The label advertises Ctrl+Q (matching the
-    // host-safe `:q` docs) so the chord is visible without leaving the strip.
-    // Tab footers render into the remaining width and cannot cover the control.
-    let exit_label = format!(" {} ", crate::i18n::t("footer.exit"));
-    let exit_label_width = exit_label.width() as u16;
+    // discoverable and clickable, stepping down to a compact label on phone
+    // screens instead of disappearing completely.
     let full_footer = footer_row;
-    // Very narrow terminals keep their tab footer intact and drop Exit so
-    // contextual controls stay reachable; Ctrl+Q / :q remain available.
-    let exit_width = if full_footer.width >= 60 {
+    let exit_label = if full_footer.width >= 60 {
+        format!(" {} ", crate::i18n::t("footer.exit"))
+    } else if full_footer.width >= 26 {
+        format!(" {} ", crate::i18n::t("footer.exit.compact"))
+    } else {
+        " ✕ ".to_string()
+    };
+    let exit_label_width = exit_label.width() as u16;
+    let exit_width = if full_footer.width >= 16 {
         exit_label_width.min(full_footer.width)
     } else {
         0
@@ -461,11 +506,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     // Agent change approval status is shown only in the AI chat panel's status
     // bar (above the input area) — never in the bottom command line.
-    // Tab workflows live in pane strips; the global strip is Settings only.
-    // Give the global strip the full remaining width when it fits; narrow
-    // terminals drop it rather than back-filling contextual controls.
-    const APP_ACTIONS_WIDTH: u16 = 20;
-    let app_footer = (footer.width >= APP_ACTIONS_WIDTH).then_some(footer);
+    // Tab workflows live in pane strips; the global strip keeps Settings and
+    // Help clickable even on narrow phone screens via compact/icon fallbacks.
+    const APP_ACTIONS_MIN_WIDTH: u16 = 6;
+    let app_footer = (footer.width >= APP_ACTIONS_MIN_WIDTH).then_some(footer);
 
     if app.command_line.is_some() {
         render_command_line(frame, app, footer);
@@ -515,6 +559,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         || app.approval_panel_active
         || app.settings_panel_active
         || app.help_guide.active
+        || app.action_overflow_menu.is_some()
         || app.agent_profile_panel_active
         || app.change_summary_visible
         || app.screenshot.visible
@@ -593,6 +638,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
     if app.help_guide.active {
         help::render_help_guide(frame, app, frame.area());
+    }
+
+    if app.action_overflow_menu.is_some() {
+        app.clickable_regions.clear();
+        render_action_overflow_menu(frame, app, frame.area());
     }
 
     if app.agent_profile_panel_active {
@@ -744,33 +794,50 @@ fn active_pane_breadcrumb(app: &App) -> &'static str {
 }
 
 /// Draw the global status strip: semantic mode badge, active pane breadcrumb,
-/// and the clickable Settings `[F10]` control.
+/// and clickable Settings / Help controls (stepping down to compact/icon labels
+/// on narrow screens so controls never disappear).
 fn render_app_actions(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
     }
     let (mode_label, mode_color) = active_mode_badge(app);
     let crumb = active_pane_breadcrumb(app);
-    let settings_label = crate::i18n::t("footer.settings");
+    let full_settings = crate::i18n::t("footer.settings");
+    let full_help = crate::i18n::t("footer.help");
+    let compact_settings = crate::i18n::t("footer.settings.compact");
+    let compact_help = crate::i18n::t("footer.help.compact");
     let mode_w = mode_label.width() as u16;
     let crumb_text = format!(" {crumb} ");
     let crumb_w = crumb_text.width() as u16;
     let sep_w = 2u16;
+
+    // Pick Settings + Help labels so both buttons remain clickable on narrow screens.
+    let full_pair_w = (full_settings.width() + full_help.width()) as u16;
+    let compact_pair_w = (compact_settings.width() + compact_help.width()) as u16;
+    let (settings_label, help_label) = if area.width >= mode_w + 1 + full_pair_w {
+        (full_settings, full_help)
+    } else if area.width >= compact_pair_w {
+        (compact_settings, compact_help)
+    } else {
+        (" ⚙", " ?")
+    };
     let settings_w = settings_label.width() as u16;
+    let help_w = help_label.width() as u16;
+    let buttons_w = settings_w + help_w;
 
     let mut x = area.x;
     let right = area.right();
 
-    // Paint the mode chip first when Settings still fits beside it.
-    if x + mode_w + 1 + settings_w <= right {
+    // Paint the mode chip first when both Settings and Help still fit beside it.
+    if x + mode_w + 1 + buttons_w <= right {
         frame.render_widget(
             Paragraph::new(Line::from(theme::chip(mode_label, mode_color))),
             Rect::new(x, area.y, mode_w, 1),
         );
         x += mode_w;
     }
-    // Paint the active pane breadcrumb when width allows.
-    if x + crumb_w + sep_w + settings_w <= right {
+    // Paint the active pane breadcrumb when width allows alongside both buttons.
+    if x + crumb_w + sep_w + buttons_w <= right {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
@@ -788,14 +855,12 @@ fn render_app_actions(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             Rect::new(x, area.y, crumb_w + sep_w, 1),
         );
         x += crumb_w + sep_w;
-    } else if x > area.x && x + 1 + settings_w <= right {
+    } else if x > area.x && x + 1 + buttons_w <= right {
         x += 1;
     }
 
     let remaining = Rect::new(x, area.y, right.saturating_sub(x), 1);
-    let help_label = crate::i18n::t("footer.help");
-    let help_w = help_label.width() as u16;
-    if remaining.width >= settings_w + 1 + help_w {
+    if remaining.width >= buttons_w {
         let actions = [
             (settings_label, Action::SettingsPanelOpen),
             (help_label, Action::HelpPanelOpen),
@@ -808,7 +873,7 @@ fn render_app_actions(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             &actions,
             false,
         );
-    } else {
+    } else if remaining.width >= settings_w {
         let actions = [(settings_label, Action::SettingsPanelOpen)];
         render_action_bar(
             frame,
@@ -880,6 +945,7 @@ fn render_tree_pointer_feedback(frame: &mut Frame<'_>, app: &mut App) {
         || app.approval_panel_active
         || app.settings_panel_active
         || app.help_guide.active
+        || app.action_overflow_menu.is_some()
         || app.quit_pending_confirm
         || !matches!(
             app.authoring_ui.overlay,
@@ -1284,10 +1350,11 @@ fn render_main_panel(frame: &mut Frame<'_>, app: &mut App, mut area: Rect) {
             let sidebar = Rect::new(area.x, area.y, width, area.height);
             ui.pane_areas[0] = sidebar;
             ui.pointer = app.mouse_position;
-            render_requirements_tree(
+            render_requirements_tree_with_overflow(
                 frame,
                 ui,
                 &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
                 &mut app.req_tree_row_spans,
                 sidebar,
                 ui.shared_tree_focused,
@@ -1328,16 +1395,103 @@ pub(super) fn ai_sidebar_width(panel_width: u16) -> Option<u16> {
     (panel_width.saturating_sub(width) >= AI_CHAT_MIN_WIDTH).then_some(width)
 }
 
+/// Renders a 1-row clickable pane switcher strip at the top of a tab when
+/// narrow single-pane mode hides sibling panes.
+fn render_mobile_pane_switcher(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    items: &[(&str, usize)],
+    active_index: usize,
+) -> Rect {
+    if area.width >= 70 || area.height < 6 || items.is_empty() {
+        return area;
+    }
+    let bar = Rect::new(area.x, area.y, area.width, 1);
+    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    frame.render_widget(
+        Paragraph::new("").style(Style::default().bg(theme::FOOTER_BG)),
+        bar,
+    );
+    let accent = theme::tab_accent(app.active_tab);
+    let mut x = bar.x.saturating_add(1);
+    let right = bar.right();
+    for &(label, pane_id) in items {
+        let active = pane_id == active_index;
+        let text = format!(" {label} ");
+        let width = text.width() as u16;
+        if x.saturating_add(width) > right {
+            break;
+        }
+        let rect = Rect::new(x, bar.y, width, 1);
+        let hovered = app
+            .mouse_position
+            .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)));
+        let style = if active {
+            Style::default()
+                .fg(accent)
+                .bg(theme::TAB_ACTIVE_BG)
+                .add_modifier(Modifier::BOLD)
+        } else if hovered {
+            Style::default().fg(theme::PRIMARY).bg(theme::HOVER_BG)
+        } else {
+            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
+        };
+        frame.render_widget(Paragraph::new(text).style(style), rect);
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect,
+            action: Action::SelectMobilePane(pane_id),
+            modal: false,
+        });
+        x = x.saturating_add(width + 1);
+    }
+    body
+}
+
 /// Renders the AI chat panel with a sidebar for agent management.
 fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    if area.width < 25 || area.height < 3 {
+    app.last_ai_panel_width = area.width;
+    if area.width < 18 || area.height < 3 {
+        return;
+    }
+
+    let wide_sidebar = ai_sidebar_width(area.width);
+    if wide_sidebar.is_some() {
+        app.ai_narrow_sidebar_open = false;
+    } else if app.ai_narrow_sidebar_open {
+        // Mobile / narrow drawer mode: show full-width Chats list with a Back chip.
+        app.ai_sidebar_visible = true;
+        app.ai_sidebar_focused = true;
+        chat::render_agent_sidebar(frame, app, area);
+        let back_label = crate::i18n::t("chat.chats_back");
+        let back_w = back_label.width() as u16;
+        let back_x = area.right().saturating_sub(back_w + 1);
+        if back_w > 0 && back_x > area.x + 1 {
+            let rect = Rect::new(back_x, area.y, back_w, 1);
+            let mut style = Style::default()
+                .fg(theme::PRIMARY)
+                .bg(theme::CHAT_CHIP_BG)
+                .add_modifier(Modifier::BOLD);
+            if app
+                .mouse_position
+                .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+            {
+                style = style.bg(theme::HOVER_BG);
+            }
+            frame.render_widget(Paragraph::new(Line::styled(back_label, style)), rect);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect,
+                action: Action::AiToggleSidebar,
+                modal: false,
+            });
+        }
         return;
     }
 
     let sidebar_width = if app.ai_sidebar_collapsed {
         None
     } else {
-        ai_sidebar_width(area.width)
+        wide_sidebar
     };
     let Some(sidebar_width) = sidebar_width else {
         // Layout: chat only, keeping the full reading width.
@@ -1368,7 +1522,37 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 /// scenario preview (top) and AI chat (bottom). Ctrl+G hides the tree when the
 /// right panel is on screen so the preview and chat can use the full row.
 fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let show_ai = app.mindmap_ai_panel_visible && area.width >= 30;
+    let show_ai = app.mindmap_ai_panel_visible && area.width >= 20;
+    // On narrow phone screens (< 70 cols), show one full-width pane at a time
+    // with a clickable switcher bar instead of squeezing 55/45 side by side.
+    if area.width < 70 && show_ai {
+        let active = if app.mindmap_focus == MindMapFocus::AiPanel {
+            1
+        } else {
+            0
+        };
+        let body = render_mobile_pane_switcher(
+            frame,
+            app,
+            area,
+            &[
+                (crate::i18n::t("mobile.pane.mindmap.tree"), 0),
+                (crate::i18n::t("mobile.pane.mindmap.ai"), 1),
+            ],
+            active,
+        );
+        if active == 1 {
+            let right_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .split(body);
+            render_mindmap_scenario_preview(frame, app, right_chunks[0], true);
+            render_mindmap_agent_chat(frame, app, right_chunks[1]);
+        } else {
+            render_tree_panel(frame, app, body, true);
+        }
+        return;
+    }
     // Never hide both surfaces: a collapsed tree with no AI panel stays the tree.
     let show_tree = !app.mindmap_tree_collapsed || !show_ai;
     if show_tree && show_ai {
@@ -1516,11 +1700,28 @@ fn render_explore_details_toggle_chip(
 
 fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if app.explore_edit_mode {
-        if app.explore_details_collapsed || area.width < 70 {
-            render_editor_panel(frame, app, area, false);
-            if area.width >= 70 {
-                render_explore_details_toggle_chip(frame, app, area, false, false);
+        if area.width < 70 {
+            let show_details =
+                app.explore_focus == ColumnFocus::Details && !app.explore_details_collapsed;
+            let body = render_mobile_pane_switcher(
+                frame,
+                app,
+                area,
+                &[
+                    (crate::i18n::t("mobile.pane.explore.source"), 0),
+                    (crate::i18n::t("mobile.pane.explore.details"), 1),
+                ],
+                usize::from(show_details),
+            );
+            if show_details {
+                app.ensure_detail_shots();
+                render_run_details(frame, app, body, true);
+            } else {
+                render_editor_panel(frame, app, body, false);
             }
+        } else if app.explore_details_collapsed {
+            render_editor_panel(frame, app, area, false);
+            render_explore_details_toggle_chip(frame, app, area, false, false);
         } else {
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
@@ -1535,6 +1736,18 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if app.explore_features_collapsed && app.explore_focus == ColumnFocus::Feature {
         app.explore_focus = ColumnFocus::Scenario;
     }
+    let area = render_mobile_pane_switcher(
+        frame,
+        app,
+        area,
+        &[
+            (crate::i18n::t("mobile.pane.explore.features"), 0),
+            (crate::i18n::t("mobile.pane.explore.scenarios"), 1),
+            (crate::i18n::t("mobile.pane.explore.steps"), 2),
+            (crate::i18n::t("mobile.pane.explore.details"), 3),
+        ],
+        app.explore_focus.index(),
+    );
     let cols = explore_panes_with_details(
         area,
         app.explore_focus.index(),
@@ -2427,7 +2640,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let block = explore_block(crate::i18n::t("pane.feature_content"), false);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let (list_area, action_area) = split_pane_action_row(inner);
+        let (list_area, action_area) = split_pane_action_rows(inner, &explore_actions);
         frame.render_widget(
             Paragraph::new(
                 app.lazy_features
@@ -2442,6 +2655,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             render_chip_action_bar(
                 frame,
                 &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
                 action_area,
                 &explore_actions,
                 false,
@@ -2460,7 +2674,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let (list_area, action_area) = split_pane_action_row(inner);
+    let (list_area, action_area) = split_pane_action_rows(inner, &explore_actions);
 
     if let Some(deleted_idx) = app.explore_selected_deleted_feature {
         let deleted_scenarios: Vec<String> = app
@@ -2523,6 +2737,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             render_chip_action_bar(
                 frame,
                 &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
                 action_area,
                 &explore_actions,
                 false,
@@ -2558,6 +2773,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             render_chip_action_bar(
                 frame,
                 &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
                 action_area,
                 &explore_actions,
                 false,
@@ -2693,6 +2909,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         render_chip_action_bar(
             frame,
             &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
             action_area,
             &explore_actions,
             false,
@@ -3812,7 +4029,33 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         app.tree_panel_rect = Some(block_inner);
         return;
     }
-    let (content_inner, action_area) = split_pane_action_row(block_inner);
+    let mindmap_actions = [
+        ActionItem::new(
+            crate::i18n::t("mindmap.btn.toggle.key"),
+            crate::i18n::t("mindmap.btn.toggle"),
+            Action::TreeToggle,
+            theme::ActionTone::Neutral,
+        ),
+        ActionItem::new(
+            crate::i18n::t("mindmap.btn.ai_panel.key"),
+            crate::i18n::t("mindmap.btn.ai_panel"),
+            Action::ToggleMindMapAiPanel,
+            theme::ActionTone::Info,
+        ),
+        ActionItem::new(
+            crate::i18n::t("mindmap.btn.ask_ai.key"),
+            crate::i18n::t("mindmap.btn.ask_ai"),
+            Action::MindMapSendToAi,
+            theme::ActionTone::Primary,
+        ),
+        ActionItem::new(
+            crate::i18n::t("mindmap.btn.locations.key"),
+            crate::i18n::t("mindmap.btn.locations"),
+            Action::ToggleScenarioDropdown,
+            theme::ActionTone::Warning,
+        ),
+    ];
+    let (content_inner, action_area) = split_pane_action_rows(block_inner, &mindmap_actions);
     let total_rows = app.tree_state.flatten(items).len();
     let has_vbar = total_rows > content_inner.height as usize && content_inner.width >= 3;
     let tree_inner = if has_vbar {
@@ -3844,35 +4087,10 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         );
     }
     if let Some(action_area) = action_area {
-        let mindmap_actions = [
-            ActionItem::new(
-                crate::i18n::t("mindmap.btn.toggle.key"),
-                crate::i18n::t("mindmap.btn.toggle"),
-                Action::TreeToggle,
-                theme::ActionTone::Neutral,
-            ),
-            ActionItem::new(
-                crate::i18n::t("mindmap.btn.ai_panel.key"),
-                crate::i18n::t("mindmap.btn.ai_panel"),
-                Action::ToggleMindMapAiPanel,
-                theme::ActionTone::Info,
-            ),
-            ActionItem::new(
-                crate::i18n::t("mindmap.btn.ask_ai.key"),
-                crate::i18n::t("mindmap.btn.ask_ai"),
-                Action::MindMapSendToAi,
-                theme::ActionTone::Primary,
-            ),
-            ActionItem::new(
-                crate::i18n::t("mindmap.btn.locations.key"),
-                crate::i18n::t("mindmap.btn.locations"),
-                Action::ToggleScenarioDropdown,
-                theme::ActionTone::Warning,
-            ),
-        ];
         render_chip_action_bar(
             frame,
             &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
             action_area,
             &mindmap_actions,
             false,
@@ -4488,8 +4706,62 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     frame.render_widget(editor_block, area);
     clear_to_surface(frame, editor_inner);
 
+    let editor_controls = if !preview {
+        if app.step_input_active {
+            vec![
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.commit.key"),
+                    crate::i18n::t("editor.btn.commit"),
+                    Action::Enter,
+                    theme::ActionTone::Success,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.normal.key"),
+                    crate::i18n::t("editor.btn.normal"),
+                    Action::ClearInputState,
+                    theme::ActionTone::Warning,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.save.key"),
+                    crate::i18n::t("editor.btn.save"),
+                    Action::Save,
+                    theme::ActionTone::Info,
+                ),
+            ]
+        } else {
+            vec![
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.back.key"),
+                    crate::i18n::t("editor.btn.back"),
+                    Action::ClearInputState,
+                    theme::ActionTone::Warning,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.save.key"),
+                    crate::i18n::t("editor.btn.save"),
+                    Action::Save,
+                    theme::ActionTone::Success,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.run.key"),
+                    crate::i18n::t("editor.btn.run"),
+                    Action::RunBackground,
+                    theme::ActionTone::Primary,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.fold.key"),
+                    crate::i18n::t("editor.btn.fold"),
+                    Action::ToggleScenarioFold,
+                    theme::ActionTone::Neutral,
+                ),
+            ]
+        }
+    } else {
+        Vec::new()
+    };
+
     let (editor_body, editor_action_area) = if !preview {
-        split_pane_action_row(editor_inner)
+        split_pane_action_rows(editor_inner, &editor_controls)
     } else {
         (editor_inner, None)
     };
@@ -4792,60 +5064,12 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         }
         render_buffer_diagnostics(frame, app, diagnostics_area);
         if let Some(action_area) = editor_action_area {
-            let controls = if app.step_input_active {
-                vec![
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.commit.key"),
-                        crate::i18n::t("editor.btn.commit"),
-                        Action::Enter,
-                        theme::ActionTone::Success,
-                    ),
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.normal.key"),
-                        crate::i18n::t("editor.btn.normal"),
-                        Action::ClearInputState,
-                        theme::ActionTone::Warning,
-                    ),
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.save.key"),
-                        crate::i18n::t("editor.btn.save"),
-                        Action::Save,
-                        theme::ActionTone::Info,
-                    ),
-                ]
-            } else {
-                vec![
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.back.key"),
-                        crate::i18n::t("editor.btn.back"),
-                        Action::ClearInputState,
-                        theme::ActionTone::Warning,
-                    ),
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.save.key"),
-                        crate::i18n::t("editor.btn.save"),
-                        Action::Save,
-                        theme::ActionTone::Success,
-                    ),
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.run.key"),
-                        crate::i18n::t("editor.btn.run"),
-                        Action::RunBackground,
-                        theme::ActionTone::Primary,
-                    ),
-                    ActionItem::new(
-                        crate::i18n::t("editor.btn.fold.key"),
-                        crate::i18n::t("editor.btn.fold"),
-                        Action::ToggleScenarioFold,
-                        theme::ActionTone::Neutral,
-                    ),
-                ]
-            };
             render_chip_action_bar(
                 frame,
                 &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
                 action_area,
-                &controls,
+                &editor_controls,
                 false,
             );
         }
@@ -6084,7 +6308,14 @@ fn render_detail_actions(
             theme::ActionTone::Neutral,
         ),
     );
-    render_chip_action_bar(frame, &mut app.clickable_regions, area, &controls, false);
+    render_chip_action_bar(
+        frame,
+        &mut app.clickable_regions,
+        Some(&mut app.action_overflow_groups),
+        area,
+        &controls,
+        false,
+    );
 }
 
 /// Join left and right spans on one row, right-aligning `right`.
@@ -6454,10 +6685,13 @@ fn render_model_list(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 Style::default()
             };
 
+            let name_col_w = (inner.width / 3).clamp(10, 20) as usize;
+            let short_name = ellipsize_to_cols(&profile.name, name_col_w as u16);
+            let name_pad = " ".repeat(name_col_w.saturating_sub(short_name.width()));
             lines.push(Line::from(vec![
                 Span::styled(prefix, style),
-                Span::styled(format!("{:<20}", profile.name), style),
-                Span::raw("  "),
+                Span::styled(format!("{short_name}{name_pad}"), style),
+                Span::raw(" "),
                 Span::styled(
                     format!("{} | {}", profile.provider, profile.model_id),
                     Style::default().fg(theme::PRIMARY),
@@ -7249,25 +7483,39 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         });
     }
 
-    // Card padding: one row top/bottom, two columns left/right.
+    // Card padding tightens on narrow/short phone viewports so all three
+    // settings remain visible and clickable even with a virtual keyboard open.
+    let pad_x: u16 = if inner.width < 52 { 1 } else { 2 };
+    let pad_y: u16 = if inner.height < 20 { 0 } else { 1 };
     let content = Rect::new(
-        inner.x.saturating_add(2),
-        inner.y.saturating_add(1),
-        inner.width.saturating_sub(4),
-        inner.height.saturating_sub(2),
+        inner.x.saturating_add(pad_x),
+        inner.y.saturating_add(pad_y),
+        inner.width.saturating_sub(pad_x * 2),
+        inner.height.saturating_sub(pad_y * 2),
     );
-    if content.width < 12 || content.height < 10 {
+    if content.width < 12 || content.height < 4 {
         return;
     }
 
-    let section_height = if content.height >= 21 { 6 } else { 5 };
+    let show_subtitle = content.height >= 14;
+    let header_rows = if show_subtitle { 3 } else { 2 };
+    let rows_for_sections = content.height.saturating_sub(header_rows);
+    let section_height = if content.height >= 21 {
+        6
+    } else if rows_for_sections >= 15 {
+        5
+    } else if rows_for_sections >= 9 {
+        3
+    } else {
+        (rows_for_sections / 3).max(1)
+    };
     let sections = Layout::vertical([
-        Constraint::Length(1),              // tab header
-        Constraint::Length(1),              // rule
-        Constraint::Length(1),              // subtitle
-        Constraint::Length(section_height), // AI Chat section
-        Constraint::Length(section_height), // Language section
-        Constraint::Min(5),                 // requirement linkage section
+        Constraint::Length(1),                        // tab header
+        Constraint::Length(1),                        // rule
+        Constraint::Length(u16::from(show_subtitle)), // optional subtitle
+        Constraint::Length(section_height),           // AI Chat section
+        Constraint::Length(section_height),           // Language section
+        Constraint::Min(section_height.min(3)),       // requirement linkage section
     ])
     .split(content);
 
@@ -7288,13 +7536,15 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         )),
         sections[1],
     );
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            crate::i18n::t("settings.subtitle"),
-            theme::muted(),
-        )),
-        sections[2],
-    );
+    if show_subtitle {
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                crate::i18n::t("settings.subtitle"),
+                theme::muted(),
+            )),
+            sections[2],
+        );
+    }
 
     render_settings_row(
         frame,
@@ -7366,22 +7616,29 @@ fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: Se
         hint,
         kind,
     } = row;
-    let section = theme::panel_block(title, false).title_style(
-        Style::default()
-            .fg(theme::SECONDARY)
-            .add_modifier(Modifier::BOLD),
-    );
-    let section_inner = section.inner(area);
-    frame.render_widget(section, area);
-    if section_inner.width < 8 || section_inner.height < 3 {
-        return;
-    }
-    let body = Rect::new(
-        section_inner.x.saturating_add(2),
-        section_inner.y.saturating_add(1),
-        section_inner.width.saturating_sub(4),
-        section_inner.height.saturating_sub(2),
-    );
+    let body = if area.height >= 3 {
+        let section = theme::panel_block(title, false).title_style(
+            Style::default()
+                .fg(theme::SECONDARY)
+                .add_modifier(Modifier::BOLD),
+        );
+        let section_inner = section.inner(area);
+        frame.render_widget(section, area);
+        if section_inner.width < 8 || section_inner.height == 0 {
+            return;
+        }
+        let pad_x: u16 = if section_inner.width < 40 { 1 } else { 2 };
+        let pad_y: u16 = if section_inner.height >= 3 { 1 } else { 0 };
+        Rect::new(
+            section_inner.x.saturating_add(pad_x),
+            section_inner.y.saturating_add(pad_y),
+            section_inner.width.saturating_sub(pad_x * 2),
+            section_inner.height.saturating_sub(pad_y * 2),
+        )
+    } else {
+        // Ultra-short viewport fallback: render a borderless selectable row.
+        area
+    };
     if body.width < 8 || body.height == 0 {
         return;
     }
@@ -7744,16 +8001,25 @@ fn render_agent_profile_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) 
         true,
     );
 
-    let [sidebar_area, main_area] = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(AGENT_PROFILE_SIDEBAR_WIDTH),
-            Constraint::Min(10),
-        ])
-        .areas(inner);
+    if inner.width < 56 {
+        let [sidebar_area, main_area] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .areas(inner);
+        render_agent_profile_sidebar(frame, app, sidebar_area);
+        render_agent_profile_main(frame, app, main_area);
+    } else {
+        let [sidebar_area, main_area] = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(AGENT_PROFILE_SIDEBAR_WIDTH),
+                Constraint::Min(10),
+            ])
+            .areas(inner);
 
-    render_agent_profile_sidebar(frame, app, sidebar_area);
-    render_agent_profile_main(frame, app, main_area);
+        render_agent_profile_sidebar(frame, app, sidebar_area);
+        render_agent_profile_main(frame, app, main_area);
+    }
 }
 
 /// Left sidebar: profile list with two-line entries (name + description).
@@ -8128,15 +8394,23 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     {
         app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
     }
-    let layout = compact_panes(
+    let active_req_pane = match app.authoring_ui.focus {
+        crate::authoring_tab::RequirementsFocus::Tree => 0,
+        crate::authoring_tab::RequirementsFocus::Editor => 1,
+        crate::authoring_tab::RequirementsFocus::LinkedTestPoints => 2,
+    };
+    let area = render_mobile_pane_switcher(
+        frame,
+        app,
         area,
-        match app.authoring_ui.focus {
-            crate::authoring_tab::RequirementsFocus::Tree => 0,
-            crate::authoring_tab::RequirementsFocus::Editor => 1,
-            crate::authoring_tab::RequirementsFocus::LinkedTestPoints => 2,
-        },
-        app.authoring_ui.tree_collapsed,
+        &[
+            (crate::i18n::t("mobile.pane.req.tree"), 0),
+            (crate::i18n::t("mobile.pane.req.doc"), 1),
+            (crate::i18n::t("mobile.pane.req.linked"), 2),
+        ],
+        active_req_pane,
     );
+    let layout = compact_panes(area, active_req_pane, app.authoring_ui.tree_collapsed);
 
     let linked_focused =
         app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
@@ -8147,17 +8421,42 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let ui = &mut app.authoring_ui;
         let images = &mut app.inline_images;
         let regions = &mut app.clickable_regions;
+        let overflow_groups = &mut app.action_overflow_groups;
         let row_spans = &mut app.req_tree_row_spans;
         let tree_focused = ui.focus == crate::authoring_tab::RequirementsFocus::Tree;
         if layout[0].width > 0 && layout[0].height > 0 {
-            render_requirements_tree(frame, ui, regions, row_spans, layout[0], tree_focused);
+            render_requirements_tree_with_overflow(
+                frame,
+                ui,
+                regions,
+                Some(overflow_groups),
+                row_spans,
+                layout[0],
+                tree_focused,
+            );
         }
 
         if layout.len() == 2 {
-            render_requirements_editor(frame, ui, regions, Some(images), layout[1], true);
+            render_requirements_editor_with_overflow(
+                frame,
+                ui,
+                regions,
+                Some(overflow_groups),
+                Some(images),
+                layout[1],
+                true,
+            );
         } else {
             let editor_focused = ui.focus == crate::authoring_tab::RequirementsFocus::Editor;
-            render_requirements_editor(frame, ui, regions, Some(images), layout[1], editor_focused);
+            render_requirements_editor_with_overflow(
+                frame,
+                ui,
+                regions,
+                Some(overflow_groups),
+                Some(images),
+                layout[1],
+                editor_focused,
+            );
         }
     }
     if layout.len() > 2 && layout[2].width > 0 && layout[2].height > 0 {
@@ -8189,10 +8488,23 @@ fn requirement_tree_title(ui: &crate::authoring_tab::AuthoringUiState) -> Line<'
     }
 }
 
+#[cfg(test)]
 fn render_requirements_tree(
     frame: &mut Frame<'_>,
     ui: &mut crate::authoring_tab::AuthoringUiState,
     regions: &mut Vec<ClickableRegion>,
+    row_spans: &mut Vec<(u16, u16)>,
+    area: Rect,
+    focused: bool,
+) {
+    render_requirements_tree_with_overflow(frame, ui, regions, None, row_spans, area, focused);
+}
+
+fn render_requirements_tree_with_overflow(
+    frame: &mut Frame<'_>,
+    ui: &mut crate::authoring_tab::AuthoringUiState,
+    regions: &mut Vec<ClickableRegion>,
+    overflow_groups: Option<&mut Vec<Vec<crate::app::OverflowActionEntry>>>,
     row_spans: &mut Vec<(u16, u16)>,
     area: Rect,
     focused: bool,
@@ -8233,7 +8545,6 @@ fn render_requirements_tree(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let (content_inner, action_area) = split_pane_action_row(inner);
     let tree_actions = [
         ActionItem::new(
             crate::i18n::t("req.scope.key"),
@@ -8266,6 +8577,7 @@ fn render_requirements_tree(
             theme::ActionTone::Primary,
         ),
     ];
+    let (content_inner, action_area) = split_pane_action_rows(inner, &tree_actions);
 
     if let Some(error) = &ui.project_identity_error {
         frame.render_widget(
@@ -8278,7 +8590,14 @@ fn render_requirements_tree(
             content_inner,
         );
         if let Some(action_area) = action_area {
-            render_chip_action_bar(frame, regions, action_area, &tree_actions, false);
+            render_chip_action_bar(
+                frame,
+                regions,
+                overflow_groups,
+                action_area,
+                &tree_actions,
+                false,
+            );
         }
         return;
     }
@@ -8289,7 +8608,14 @@ fn render_requirements_tree(
             content_inner,
         );
         if let Some(action_area) = action_area {
-            render_chip_action_bar(frame, regions, action_area, &tree_actions, false);
+            render_chip_action_bar(
+                frame,
+                regions,
+                overflow_groups,
+                action_area,
+                &tree_actions,
+                false,
+            );
         }
         return;
     }
@@ -8318,15 +8644,22 @@ fn render_requirements_tree(
             content_inner,
         );
         if let Some(action_area) = action_area {
-            render_chip_action_bar(frame, regions, action_area, &tree_actions, false);
+            render_chip_action_bar(
+                frame,
+                regions,
+                overflow_groups,
+                action_area,
+                &tree_actions,
+                false,
+            );
         }
         return;
     }
     // Shrink the border-derived viewport by the action strip so scroll math
     // matches the painted content rows.
     let mut viewport = requirement_tree_viewport(area);
-    if action_area.is_some() {
-        viewport.height = viewport.height.saturating_sub(1);
+    if let Some(action_area) = action_area {
+        viewport.height = viewport.height.saturating_sub(action_area.height);
     }
     let wrap = RequirementTreeWrap {
         labels: &ui.tree_labels,
@@ -8417,7 +8750,14 @@ fn render_requirements_tree(
         );
     }
     if let Some(action_area) = action_area {
-        render_chip_action_bar(frame, regions, action_area, &tree_actions, false);
+        render_chip_action_bar(
+            frame,
+            regions,
+            overflow_groups,
+            action_area,
+            &tree_actions,
+            false,
+        );
     }
 }
 
@@ -8577,10 +8917,23 @@ fn last_fitting_start(heights: &[usize], rows: usize) -> usize {
     0
 }
 
+#[cfg(test)]
 fn render_requirements_editor(
     frame: &mut Frame<'_>,
     ui: &mut crate::authoring_tab::AuthoringUiState,
     regions: &mut Vec<ClickableRegion>,
+    images: Option<&mut crate::image_view::InlineImages>,
+    area: Rect,
+    focused: bool,
+) {
+    render_requirements_editor_with_overflow(frame, ui, regions, None, images, area, focused);
+}
+
+fn render_requirements_editor_with_overflow(
+    frame: &mut Frame<'_>,
+    ui: &mut crate::authoring_tab::AuthoringUiState,
+    regions: &mut Vec<ClickableRegion>,
+    overflow_groups: Option<&mut Vec<Vec<crate::app::OverflowActionEntry>>>,
     images: Option<&mut crate::image_view::InlineImages>,
     area: Rect,
     focused: bool,
@@ -8689,7 +9042,6 @@ fn render_requirements_editor(
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let (content_inner, action_area) = split_pane_action_row(inner);
     let mut editor_actions: Vec<ActionItem<'_>> = Vec::new();
     match ui.editor_mode {
         crate::authoring_tab::RequirementsEditorMode::Preview => {
@@ -8732,6 +9084,7 @@ fn render_requirements_editor(
         Action::ReqNewDocument,
         theme::ActionTone::Success,
     ));
+    let (content_inner, action_area) = split_pane_action_rows(inner, &editor_actions);
     clear_to_surface(frame, content_inner);
 
     if missing {
@@ -8741,20 +9094,34 @@ fn render_requirements_editor(
             content_inner,
         );
         if let Some(action_area) = action_area {
-            render_chip_action_bar(frame, regions, action_area, &editor_actions, false);
+            render_chip_action_bar(
+                frame,
+                regions,
+                overflow_groups,
+                action_area,
+                &editor_actions,
+                false,
+            );
         }
         return;
     }
 
     ui.horizontal_scroll[1] = 0;
     let mut viewport = requirement_viewport(area);
-    if action_area.is_some() {
-        viewport.height = viewport.height.saturating_sub(1);
+    if let Some(action_area) = action_area {
+        viewport.height = viewport.height.saturating_sub(action_area.height);
     }
     if ui.is_previewing() {
         render_requirement_preview(frame, ui, area, viewport, images);
         if let Some(action_area) = action_area {
-            render_chip_action_bar(frame, regions, action_area, &editor_actions, false);
+            render_chip_action_bar(
+                frame,
+                regions,
+                overflow_groups,
+                action_area,
+                &editor_actions,
+                false,
+            );
         }
         return;
     }
@@ -8919,7 +9286,14 @@ fn render_requirements_editor(
         viewport.height,
     );
     if let Some(action_area) = action_area {
-        render_chip_action_bar(frame, regions, action_area, &editor_actions, false);
+        render_chip_action_bar(
+            frame,
+            regions,
+            overflow_groups,
+            action_area,
+            &editor_actions,
+            false,
+        );
     }
 }
 
@@ -9135,7 +9509,6 @@ fn render_requirements_linked_mindmap(
         return;
     }
 
-    let (content_inner, action_area) = split_pane_action_row(inner);
     let actions: Vec<ActionItem<'_>> = if app.linked_test_points_ui.inline_edit.is_some() {
         vec![
             ActionItem::new(
@@ -9198,6 +9571,7 @@ fn render_requirements_linked_mindmap(
             theme::ActionTone::Primary,
         )]
     };
+    let (content_inner, action_area) = split_pane_action_rows(inner, &actions);
 
     let has_leaf = app
         .linked_test_points_ui
@@ -9277,6 +9651,7 @@ fn render_requirements_linked_mindmap(
         render_chip_action_bar(
             frame,
             &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
             action_area,
             &actions,
             false,
@@ -10188,15 +10563,21 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 (
                     vec![
                         confirm_button(crate::i18n::t("workspace.panel.new")),
+                        neutral_button(crate::i18n::t("workspace.panel.create_worktree_btn")),
                         cancel_button(crate::i18n::t("dialog.close.esc")),
                     ],
-                    vec![Action::WorkspaceCreateBegin, Action::OverlayCancel],
+                    vec![
+                        Action::WorkspaceCreateBegin,
+                        Action::WorkspaceCreateWorktreeBegin,
+                        Action::OverlayCancel,
+                    ],
                 )
             } else {
                 (
                     vec![
                         confirm_button(crate::i18n::t("workspace.panel.open_short")),
                         neutral_button(crate::i18n::t("workspace.panel.new")),
+                        neutral_button(crate::i18n::t("workspace.panel.create_worktree_btn")),
                         neutral_button(crate::i18n::t("workspace.panel.inspect")),
                         neutral_button(crate::i18n::t("workspace.panel.rename_btn")),
                         danger_button(crate::i18n::t("workspace.panel.delete_btn")),
@@ -10205,6 +10586,7 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     vec![
                         Action::OverlayConfirm,
                         Action::WorkspaceCreateBegin,
+                        Action::WorkspaceCreateWorktreeBegin,
                         Action::WorkspaceInspect,
                         Action::WorkspaceRenameBegin,
                         Action::WorkspaceDeleteBegin,
@@ -10308,6 +10690,10 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         "workspace.panel.add_member_btn",
                     )));
                     actions.push(Action::WorkspaceAttachMemberBegin);
+                    buttons.push(neutral_button(crate::i18n::t(
+                        "workspace.panel.create_worktree_btn",
+                    )));
+                    actions.push(Action::WorkspaceCreateWorktreeBegin);
                     buttons.push(neutral_button(crate::i18n::t(
                         "workspace.panel.add_ref_btn",
                     )));
@@ -10430,6 +10816,57 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             }
             .render_targets(frame, area);
             app.modal_card_rect = Some(targets.panel);
+            register_dialog_buttons(
+                app,
+                targets.buttons,
+                &[Action::OverlayConfirm, Action::OverlayCancel],
+            );
+        }
+        WorkspacePanelView::CreateWorktree => {
+            let branch = app.workspace_panel.worktree_branch.clone();
+            let base = app.workspace_panel.worktree_base.clone();
+            let path = app.workspace_panel.worktree_path.clone();
+            let focus = app.workspace_panel.worktree_focus;
+            let notes = workspace_form_notes(
+                app.workspace_panel.form_error.as_deref(),
+                crate::i18n::t("workspace.panel.create_worktree.notes"),
+            );
+            let targets = FormDialog {
+                title: crate::i18n::t("workspace.panel.create_worktree"),
+                fields: vec![
+                    form_field(
+                        crate::i18n::t("workspace.panel.create_worktree.branch"),
+                        &branch,
+                        focus == 0,
+                    ),
+                    form_field(
+                        crate::i18n::t("workspace.panel.create_worktree.base"),
+                        &base,
+                        focus == 1,
+                    ),
+                    form_field(
+                        crate::i18n::t("workspace.panel.create_worktree.path"),
+                        &path,
+                        focus == 2,
+                    ),
+                ],
+                notes,
+                buttons: vec![
+                    confirm_button(crate::i18n::t("workspace.panel.create_worktree.confirm")),
+                    cancel_button(crate::i18n::t("dialog.cancel.esc")),
+                ],
+            }
+            .render_targets(frame, area);
+            app.modal_card_rect = Some(targets.panel);
+            for (index, rect) in targets.fields.into_iter().enumerate() {
+                if !rect.is_empty() {
+                    app.clickable_regions.push(ClickableRegion::ActionButton {
+                        rect,
+                        action: Action::WorkspaceFocusField(index),
+                        modal: true,
+                    });
+                }
+            }
             register_dialog_buttons(
                 app,
                 targets.buttons,
@@ -10637,20 +11074,27 @@ fn render_dir_picker(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 (
                     vec![
                         confirm_button(crate::i18n::t("dir.picker.input_btn")),
+                        neutral_button(crate::i18n::t("dir.picker.worktree_btn")),
                         cancel_button(crate::i18n::t("dialog.close.esc")),
                     ],
-                    vec![Action::DirPickerInputBegin, Action::OverlayCancel],
+                    vec![
+                        Action::DirPickerInputBegin,
+                        Action::WorkspaceCreateWorktreeBegin,
+                        Action::OverlayCancel,
+                    ],
                 )
             } else {
                 (
                     vec![
                         confirm_button(crate::i18n::t("dir.picker.open_btn")),
                         neutral_button(crate::i18n::t("dir.picker.input_btn")),
+                        neutral_button(crate::i18n::t("dir.picker.worktree_btn")),
                         cancel_button(crate::i18n::t("dialog.close.esc")),
                     ],
                     vec![
                         Action::OverlayConfirm,
                         Action::DirPickerInputBegin,
+                        Action::WorkspaceCreateWorktreeBegin,
                         Action::OverlayCancel,
                     ],
                 )
@@ -10720,7 +11164,10 @@ fn detail_row_label(
             missing: is_missing,
         } => {
             let member = &workspace.members[*index];
-            let badge = member.name.clone();
+            let badge = match member.branch.as_deref().filter(|branch| !branch.is_empty()) {
+                Some(branch) => format!("{} ({branch})", member.name),
+                None => member.name.clone(),
+            };
             let current_mark = if teshi_engine::workspace::path_matches(current, &member.path) {
                 " ●"
             } else {
@@ -10931,13 +11378,43 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
     let canvas_focused = app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::Tree;
     if area.width < 70 {
+        let mut switcher = vec![
+            (crate::i18n::t("mobile.pane.tp.canvas"), 0usize),
+            (crate::i18n::t("mobile.pane.tp.inspector"), 1usize),
+        ];
+        if app.authoring_ui.shared_tree_enabled {
+            switcher.push((crate::i18n::t("mobile.pane.tp.req"), 2usize));
+        }
+        let active_pane = if app.authoring_ui.shared_tree_focused {
+            2
+        } else if canvas_focused {
+            0
+        } else {
+            1
+        };
+        let body = render_mobile_pane_switcher(frame, app, area, &switcher, active_pane);
+        if active_pane == 2 {
+            let ui = &mut app.authoring_ui;
+            ui.pane_areas[0] = body;
+            ui.pointer = app.mouse_position;
+            render_requirements_tree_with_overflow(
+                frame,
+                ui,
+                &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
+                &mut app.req_tree_row_spans,
+                body,
+                true,
+            );
+            return;
+        }
         let pane = if canvas_focused { 0 } else { 1 };
         app.clickable_regions
-            .push(ClickableRegion::TestPointsPane { pane, rect: area });
+            .push(ClickableRegion::TestPointsPane { pane, rect: body });
         if canvas_focused {
-            render_test_points_canvas(frame, app, area, true);
+            render_test_points_canvas(frame, app, body, true);
         } else {
-            render_test_points_inspector(frame, app, area, true);
+            render_test_points_inspector(frame, app, body, true);
         }
         return;
     }
@@ -10972,6 +11449,113 @@ pub(super) fn split_pane_action_row(inner: Rect) -> (Rect, Option<Rect>) {
     };
     let actions = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
     (content, Some(actions))
+}
+
+/// Counts how many rows `controls` need in `width` columns when wrapped across
+/// compact chip rows (returns `1` whenever full labels fit on one row).
+fn chip_action_row_count(width: u16, controls: &[ActionItem<'_>]) -> u16 {
+    if width == 0 || controls.is_empty() {
+        return 0;
+    }
+    let full_total: u16 = controls
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.label.trim().width() as u16).saturating_add(2) + u16::from(i > 0))
+        .sum();
+    if full_total <= width {
+        return 1;
+    }
+    let mut rows = 1u16;
+    let mut x = 0u16;
+    for item in controls {
+        let chip_w = (item.compact.trim().width() as u16).saturating_add(2);
+        if x > 0 && x.saturating_add(chip_w) > width {
+            rows = rows.saturating_add(1);
+            x = chip_w.saturating_add(1);
+        } else {
+            x = x.saturating_add(chip_w).saturating_add(1);
+        }
+    }
+    rows
+}
+
+/// Splits a pane interior into a content region and a multi-row action strip
+/// when narrow widths would otherwise hide compact chip buttons.
+///
+/// On desktop widths where controls fit on one row, this returns the exact same
+/// 1-row geometry as [`split_pane_action_row`].
+pub(super) fn split_pane_action_rows(
+    inner: Rect,
+    controls: &[ActionItem<'_>],
+) -> (Rect, Option<Rect>) {
+    if inner.width == 0 || inner.height == 0 {
+        return (inner, None);
+    }
+    if inner.height == 1 {
+        return (Rect { height: 0, ..inner }, Some(inner));
+    }
+    let needed = chip_action_row_count(inner.width, controls).max(1);
+    let max_rows = if inner.width >= 24 && inner.height >= 16 {
+        3
+    } else if inner.width >= 24 && inner.height >= 10 {
+        2
+    } else {
+        1
+    };
+    let rows = needed
+        .min(max_rows)
+        .min(inner.height.saturating_sub(1).max(1));
+    let content = Rect {
+        height: inner.height.saturating_sub(rows),
+        ..inner
+    };
+    let actions = Rect::new(
+        inner.x,
+        inner.bottom().saturating_sub(rows),
+        inner.width,
+        rows,
+    );
+    (content, Some(actions))
+}
+
+/// Renders the narrow-screen modal action sheet opened from a `⋯` overflow chip.
+fn render_action_overflow_menu(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let Some(menu) = app.action_overflow_menu.as_ref() else {
+        return;
+    };
+    let rows: Vec<Line<'static>> = menu
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| picker_row(format!(" {}", entry.label), idx == menu.selection))
+        .collect();
+    let targets = ListDialog {
+        title: crate::i18n::t("overflow.title"),
+        rows,
+        selected: menu.selection,
+        notes: Vec::new(),
+        buttons: vec![
+            confirm_button(crate::i18n::t("overflow.run")),
+            cancel_button(crate::i18n::t("dialog.close.esc")),
+        ],
+    }
+    .render(frame, area);
+    app.modal_card_rect = Some(targets.panel);
+    for (index, rect) in targets.rows {
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect,
+            action: Action::OverflowMenuSelect(index),
+            modal: true,
+        });
+    }
+    register_dialog_buttons(
+        app,
+        targets.buttons,
+        &[
+            Action::OverflowMenuSelect(menu.selection),
+            Action::OverflowMenuClose,
+        ],
+    );
 }
 
 /// A clickable pill button rendered inside a pane action strip.
@@ -11020,11 +11604,14 @@ fn action_chip_line(text: &str, tone: theme::ActionTone) -> Line<'static> {
     Line::from(spans).style(label_style)
 }
 
-/// Renders a row of distinct, color-tinted clickable pill buttons inside a pane
-/// action strip, automatically falling back to compact labels when narrow.
+/// Renders one or more rows of color-tinted clickable pill buttons inside a
+/// pane action strip, automatically falling back to compact labels, wrapping
+/// across `area.height` rows, and placing a clickable `⋯` overflow chip
+/// whenever any controls still cannot fit.
 pub(super) fn render_chip_action_bar(
     frame: &mut Frame<'_>,
     regions: &mut Vec<ClickableRegion>,
+    overflow_groups: Option<&mut Vec<Vec<crate::app::OverflowActionEntry>>>,
     area: Rect,
     controls: &[ActionItem<'_>],
     modal: bool,
@@ -11045,26 +11632,105 @@ pub(super) fn render_chip_action_bar(
         .map(|(i, item)| (item.label.trim().width() as u16).saturating_add(2) + u16::from(i > 0))
         .sum();
     let use_compact = full_total > area.width;
+    let padded_items: Vec<(String, u16)> = controls
+        .iter()
+        .map(|item| {
+            let raw = if use_compact {
+                item.compact.trim()
+            } else {
+                item.label.trim()
+            };
+            let padded = format!(" {raw} ");
+            let width = padded.width() as u16;
+            (padded, width)
+        })
+        .collect();
+
+    let last_row = area.height.saturating_sub(1);
+    let mut row = 0u16;
     let mut x = area.x;
-    for item in controls {
-        let raw = if use_compact {
-            item.compact.trim()
-        } else {
-            item.label.trim()
-        };
-        let padded = format!(" {raw} ");
-        let width = padded.width() as u16;
+    let mut overflow_start: Option<usize> = None;
+
+    for (idx, item) in controls.iter().enumerate() {
+        let (padded, width) = &padded_items[idx];
+        let width = *width;
+        if row < last_row && x > area.x && x.saturating_add(width) > area.right() {
+            row += 1;
+            x = area.x;
+        }
+        if row == last_row {
+            // Check whether every remaining control fits on the last row.
+            let remaining_width: u16 = padded_items[idx..]
+                .iter()
+                .enumerate()
+                .map(|(i, (_, w))| *w + u16::from(i > 0))
+                .sum();
+            let avail = area.right().saturating_sub(x);
+            if remaining_width > avail {
+                if overflow_groups.is_some() {
+                    let more_text = format!(" {} ", crate::i18n::t("overflow.more"));
+                    let more_w = more_text.width() as u16;
+                    let limit = area.right().saturating_sub(more_w.saturating_add(1));
+                    if x.saturating_add(width) > limit {
+                        overflow_start = Some(idx);
+                        break;
+                    }
+                } else if x.saturating_add(width) > area.right() {
+                    break;
+                }
+            }
+        }
         if x.saturating_add(width) > area.right() {
+            if overflow_groups.is_some() {
+                overflow_start = Some(idx);
+            }
             break;
         }
-        let rect = Rect::new(x, area.y, width, 1);
-        frame.render_widget(Paragraph::new(action_chip_line(&padded, item.tone)), rect);
+        let rect = Rect::new(x, area.y + row, width, 1);
+        frame.render_widget(Paragraph::new(action_chip_line(padded, item.tone)), rect);
         regions.push(ClickableRegion::ActionButton {
             rect,
             action: item.action.clone(),
             modal,
         });
         x = x.saturating_add(width + 1);
+    }
+
+    if let (Some(start), Some(groups)) = (overflow_start, overflow_groups) {
+        let entries: Vec<crate::app::OverflowActionEntry> = controls[start..]
+            .iter()
+            .map(|item| crate::app::OverflowActionEntry {
+                label: item.label.trim().to_string(),
+                action: item.action.clone(),
+            })
+            .collect();
+        if !entries.is_empty() {
+            let hidden_count = entries.len();
+            let group_idx = groups.len();
+            groups.push(entries);
+            let more_with_count = format!(" {} +{hidden_count} ", crate::i18n::t("overflow.more"));
+            let more_plain = format!(" {} ", crate::i18n::t("overflow.more"));
+            let avail = area.right().saturating_sub(x);
+            let chip_label = if (more_with_count.width() as u16) <= avail {
+                more_with_count
+            } else {
+                more_plain
+            };
+            let chip_w = (chip_label.width() as u16).min(area.width);
+            if chip_w > 0 {
+                let chip_x = area.right().saturating_sub(chip_w).max(x);
+                let rect = Rect::new(chip_x, area.y + last_row, area.right() - chip_x, 1);
+                frame.render_widget(
+                    Paragraph::new(action_chip_line(&chip_label, theme::ActionTone::Primary)),
+                    rect,
+                );
+                regions.push(ClickableRegion::ActionButton {
+                    rect,
+                    action: Action::OverflowMenuOpen(group_idx),
+                    modal,
+                });
+            }
+        }
     }
 }
 
@@ -11124,6 +11790,34 @@ pub(super) fn render_vertical_scrollbar(
     );
 }
 
+/// Strips bracketed key hints like `[Enter]` or `[Esc]` from an action bar
+/// label so narrow phone screens keep every button visible instead of dropping
+/// trailing controls such as Close.
+fn strip_action_key_hint(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut rest = label;
+    while let Some(start) = rest.find('[') {
+        let Some(end) = rest[start..].find(']').map(|e| start + e + 1) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    let trimmed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        label.to_string()
+    } else if label.starts_with(' ') && label.ends_with(' ') {
+        format!(" {trimmed} ")
+    } else if label.starts_with(' ') {
+        format!(" {trimmed}")
+    } else if label.ends_with(' ') {
+        format!("{trimmed} ")
+    } else {
+        trimmed
+    }
+}
+
 fn render_action_bar(
     frame: &mut Frame<'_>,
     regions: &mut Vec<ClickableRegion>,
@@ -11132,28 +11826,91 @@ fn render_action_bar(
     controls: &[(&str, Action)],
     modal: bool,
 ) {
+    if area.is_empty() {
+        return;
+    }
+    let prefix_w = prefix.width() as u16;
+    let full_total: u16 = prefix_w.saturating_add(
+        controls
+            .iter()
+            .map(|(label, _)| label.width() as u16)
+            .sum::<u16>(),
+    );
+    let labels: Vec<String> = if full_total <= area.width {
+        controls.iter().map(|(l, _)| (*l).to_string()).collect()
+    } else {
+        controls
+            .iter()
+            .enumerate()
+            .map(|(idx, (l, _))| {
+                let mut compact = strip_action_key_hint(l);
+                if idx + 1 < controls.len() && !compact.ends_with(' ') {
+                    compact.push(' ');
+                }
+                compact
+            })
+            .collect()
+    };
+
+    let compact_total: u16 =
+        prefix_w.saturating_add(labels.iter().map(|label| label.width() as u16).sum::<u16>());
+    let pin_last = modal && controls.len() >= 2 && compact_total > area.width;
+    let last_idx = controls.len().saturating_sub(1);
+    let last_w = if pin_last {
+        labels[last_idx].width() as u16
+    } else {
+        0
+    };
+    let leading_limit = if pin_last && area.width > last_w {
+        area.width.saturating_sub(last_w)
+    } else {
+        area.width
+    };
+
     let mut spans = vec![Span::raw(prefix.to_string())];
-    let mut used = prefix.width() as u16;
-    for (label, action) in controls {
+    let mut used = prefix_w;
+    let leading_end = if pin_last { last_idx } else { controls.len() };
+    for idx in 0..leading_end {
+        let label = &labels[idx];
         let width = label.width() as u16;
-        // A clipped label is not an actionable control. The compact variants
-        // fit the supported narrow width without invisible hit targets.
-        if used + width > area.width {
+        if used.saturating_add(width) > leading_limit {
             break;
         }
         regions.push(ClickableRegion::ActionButton {
             rect: Rect::new(area.x + used, area.y, width, 1),
-            action: action.clone(),
+            action: controls[idx].1.clone(),
             modal,
         });
         spans.push(Span::styled(
-            label.to_string(),
+            label.clone(),
             Style::default()
                 .fg(theme::PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ));
-        used += width;
+        used = used.saturating_add(width);
     }
+
+    if pin_last && last_w <= area.width {
+        let pad = area.width.saturating_sub(used.saturating_add(last_w));
+        if pad > 0 {
+            spans.push(Span::raw(" ".repeat(usize::from(pad))));
+            used = used.saturating_add(pad);
+        }
+        if used.saturating_add(last_w) <= area.width {
+            regions.push(ClickableRegion::ActionButton {
+                rect: Rect::new(area.x + used, area.y, last_w, 1),
+                action: controls[last_idx].1.clone(),
+                modal,
+            });
+            spans.push(Span::styled(
+                labels[last_idx].clone(),
+                Style::default()
+                    .fg(theme::PRIMARY)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+
     frame.render_widget(Paragraph::new(theme::footer_line(spans)), area);
 }
 
@@ -11201,7 +11958,6 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         return;
     }
 
-    let (content_inner, action_area) = split_pane_action_row(inner);
     let tp_actions: Vec<ActionItem<'_>> = if app.test_points_ui.editing {
         vec![
             ActionItem::new(
@@ -11275,6 +12031,7 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
             ),
         ]
     };
+    let (content_inner, action_area) = split_pane_action_rows(inner, &tp_actions);
 
     let has_leaf = app
         .test_points_ui
@@ -11379,6 +12136,7 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         render_chip_action_bar(
             frame,
             &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
             action_area,
             &tp_actions,
             false,
@@ -12531,18 +13289,43 @@ mod truncate_tests {
     }
 
     #[test]
-    fn narrow_footer_keeps_tab_actions_without_the_exit_control() {
+    fn narrow_footer_keeps_compact_settings_help_and_exit_controls() {
         let mut app = App::from_args().expect("app init");
         app.status_message = None;
-        let mut terminal = Terminal::new(TestBackend::new(50, 24)).unwrap();
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
-        assert!(!app.clickable_regions.iter().any(|region| matches!(
-            region,
-            ClickableRegion::ActionButton {
-                action: Action::Quit,
-                ..
-            }
-        )));
+        for width in [50, 40] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::Quit,
+                        ..
+                    }
+                )),
+                "width {width}: Exit must remain clickable on mobile screens"
+            );
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::SettingsPanelOpen,
+                        ..
+                    }
+                )),
+                "width {width}: Settings must remain clickable on mobile screens"
+            );
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::HelpPanelOpen,
+                        ..
+                    }
+                )),
+                "width {width}: Help must remain clickable on mobile screens"
+            );
+        }
     }
 
     #[test]
@@ -15905,5 +16688,318 @@ mod test_points_sidebar_tests {
             avg < std::time::Duration::from_millis(250),
             "large tree frame regressed past 250ms: {avg:?}"
         );
+    }
+
+    fn has_action_button(app: &App, expected: &Action) -> bool {
+        app.clickable_regions.iter().any(|region| {
+            matches!(
+                region,
+                ClickableRegion::ActionButton { action, .. } if action == expected
+            )
+        })
+    }
+
+    #[test]
+    fn mobile_topbar_and_footer_keep_all_controls_clickable_in_en_and_zh() {
+        let previous = crate::i18n::effective_locale();
+        for locale in [
+            teshi_engine::EffectiveUiLocale::En,
+            teshi_engine::EffectiveUiLocale::ZhCn,
+        ] {
+            crate::i18n::set_effective_locale(locale);
+            for (width, height) in [(40, 28), (48, 24)] {
+                let mut app = App::from_args().expect("app init");
+                app.status_message = None;
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| render(frame, &mut app)).unwrap();
+                let tab_count = app
+                    .clickable_regions
+                    .iter()
+                    .filter(|r| matches!(r, ClickableRegion::Tab { .. }))
+                    .count();
+                assert_eq!(
+                    tab_count, 5,
+                    "locale {locale:?} {width}x{height}: all 5 tabs must be clickable"
+                );
+                assert!(
+                    has_action_button(&app, &Action::WorkspacePanelOpen),
+                    "locale {locale:?} {width}x{height}: Workspaces chip must be clickable"
+                );
+                assert!(
+                    has_action_button(&app, &Action::SettingsPanelOpen),
+                    "locale {locale:?} {width}x{height}: Settings button must be clickable"
+                );
+                assert!(
+                    has_action_button(&app, &Action::HelpPanelOpen),
+                    "locale {locale:?} {width}x{height}: Help button must be clickable"
+                );
+                assert!(
+                    has_action_button(&app, &Action::Quit),
+                    "locale {locale:?} {width}x{height}: Exit button must be clickable"
+                );
+            }
+        }
+        crate::i18n::set_effective_locale(previous);
+    }
+
+    #[test]
+    fn mobile_ai_narrow_chats_drawer_opens_switches_and_closes() {
+        let mut app = App::from_args().expect("app init");
+        app.active_tab = MainTab::Ai;
+        app.agents.push(crate::app::AgentThread::new_with_backend(
+            1,
+            "Second Mobile Chat",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(42, 28)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        assert!(
+            !app.ai_sidebar_visible,
+            "narrow chat starts with drawer closed"
+        );
+        assert!(
+            has_action_button(&app, &Action::AiToggleSidebar),
+            "Chats chip must be clickable at 42 cols"
+        );
+
+        // Open the full-width Chats drawer.
+        app.handle_action(Action::AiToggleSidebar).unwrap();
+        assert!(app.ai_narrow_sidebar_open);
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(app.ai_sidebar_visible);
+        assert!(
+            has_action_button(&app, &Action::AiToggleSidebar),
+            "Back button must be clickable inside narrow Chats drawer"
+        );
+        assert!(
+            has_action_button(&app, &Action::AgentSelect(1)),
+            "Second conversation must be clickable inside narrow Chats drawer"
+        );
+
+        // Selecting a chat switches to it and closes the narrow drawer back to chat.
+        app.handle_action(Action::AgentSelect(1)).unwrap();
+        assert_eq!(app.selected_agent, 1);
+        assert!(!app.ai_narrow_sidebar_open);
+
+        // Re-opening and pressing Esc (RequestQuit) closes the drawer instead of asking to quit.
+        app.handle_action(Action::AiToggleSidebar).unwrap();
+        assert!(app.ai_narrow_sidebar_open);
+        app.handle_action(Action::RequestQuit).unwrap();
+        assert!(!app.ai_narrow_sidebar_open);
+        assert!(!app.quit_pending_confirm);
+    }
+
+    #[test]
+    fn mobile_ai_composer_and_toolbar_keep_all_buttons_clickable() {
+        let previous = crate::i18n::effective_locale();
+        for locale in [
+            teshi_engine::EffectiveUiLocale::En,
+            teshi_engine::EffectiveUiLocale::ZhCn,
+        ] {
+            crate::i18n::set_effective_locale(locale);
+            let mut app = App::from_args().expect("app init");
+            app.active_tab = MainTab::Ai;
+            app.active_model_label = Some("gpt-5-turbo-preview".to_string());
+            let mut terminal = Terminal::new(TestBackend::new(40, 28)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+            assert!(
+                has_action_button(&app, &Action::AiOpenAgentSelector),
+                "locale {locale:?}: Agent button must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::ModelPanelOpen),
+                "locale {locale:?}: Model button must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::DirPickerOpen),
+                "locale {locale:?}: Directory badge must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::AiSendChar('#')),
+                "locale {locale:?}: # ACP chip must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::AiSendChar('/')),
+                "locale {locale:?}: / Command chip must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::AiFocusInput),
+                "locale {locale:?}: Send button must remain clickable at 40 cols"
+            );
+
+            // Busy with draft + queued follow-up keeps Send Now, Queue, and Queue Dock buttons.
+            app.agent_mut().status = crate::app::AiStatus::Waiting;
+            app.agent_mut().input.set_text("follow up".to_string());
+            app.agent_mut()
+                .chat
+                .queue
+                .push_back("queued item".to_string());
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            assert!(
+                has_action_button(&app, &Action::AiSendMessage),
+                "locale {locale:?}: Queue button must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::AiSendImmediately),
+                "locale {locale:?}: Send Now button must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::AiSendQueuedAt(0)),
+                "locale {locale:?}: Queue row Send Now must remain clickable at 40 cols"
+            );
+            assert!(
+                has_action_button(&app, &Action::AiEditQueuedAt(0)),
+                "locale {locale:?}: Queue row Edit must remain clickable at 40 cols"
+            );
+        }
+        crate::i18n::set_effective_locale(previous);
+    }
+
+    #[test]
+    fn mobile_single_pane_switchers_navigate_requirements_explore_testpoints_and_mindmap() {
+        let mut app = App::from_args().expect("app init");
+        let mut terminal = Terminal::new(TestBackend::new(44, 28)).unwrap();
+
+        // Requirements: Tree / Doc / Linked switcher chips
+        app.active_tab = MainTab::Requirements;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(has_action_button(&app, &Action::SelectMobilePane(0)));
+        assert!(has_action_button(&app, &Action::SelectMobilePane(1)));
+        assert!(has_action_button(&app, &Action::SelectMobilePane(2)));
+        app.handle_action(Action::SelectMobilePane(2)).unwrap();
+        assert_eq!(
+            app.authoring_ui.focus,
+            crate::authoring_tab::RequirementsFocus::LinkedTestPoints
+        );
+
+        // Explore: Files / Cases / Steps / Details switcher chips
+        app.active_tab = MainTab::Explore;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        for idx in 0..4 {
+            assert!(has_action_button(&app, &Action::SelectMobilePane(idx)));
+        }
+        app.handle_action(Action::SelectMobilePane(3)).unwrap();
+        assert_eq!(app.explore_focus, crate::app::ColumnFocus::Details);
+
+        // Test Points: Map / Detail switcher chips
+        app.active_tab = MainTab::TestPoints;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(has_action_button(&app, &Action::SelectMobilePane(0)));
+        assert!(has_action_button(&app, &Action::SelectMobilePane(1)));
+        app.handle_action(Action::SelectMobilePane(1)).unwrap();
+        assert_eq!(
+            app.test_points_ui.focus,
+            crate::test_points_tab::TestPointsFocus::Details
+        );
+
+        // MindMap with AI panel visible: Tree / AI switcher chips
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_ai_panel_visible = true;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(has_action_button(&app, &Action::SelectMobilePane(0)));
+        assert!(has_action_button(&app, &Action::SelectMobilePane(1)));
+        app.handle_action(Action::SelectMobilePane(1)).unwrap();
+        assert_eq!(app.mindmap_focus, crate::app::MindMapFocus::AiPanel);
+    }
+
+    #[test]
+    fn mobile_chip_action_bar_wraps_all_test_points_buttons_and_overflows_on_short_pane() {
+        let mut app = App::from_args().expect("app init");
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+
+        // Portrait phone (42x28): all 9 Test Points buttons wrap across 2 rows with zero hidden.
+        let mut phone = Terminal::new(TestBackend::new(42, 28)).unwrap();
+        phone.draw(|frame| render(frame, &mut app)).unwrap();
+        for expected in [
+            Action::TpAddChild,
+            Action::TpAddSibling,
+            Action::TpInlineEdit,
+            Action::TpDeleteNode,
+            Action::TpGenerateFeature,
+            Action::TpRunTestPoint,
+            Action::TpSyncFromFeatures,
+            Action::TpReviewFilter,
+            Action::TpToggleFullscreen,
+        ] {
+            assert!(
+                has_action_button(&app, &expected),
+                "expected {expected:?} to remain clickable via multi-row wrapping at 42x28"
+            );
+        }
+
+        // Ultra-short phone (42x11, e.g. virtual keyboard open): action bar stays 1 row and
+        // exposes a clickable `⋯` overflow chip that opens the More Actions sheet.
+        let mut short = Terminal::new(TestBackend::new(42, 11)).unwrap();
+        short.draw(|frame| render(frame, &mut app)).unwrap();
+        let overflow_idx = app
+            .clickable_regions
+            .iter()
+            .find_map(|r| match r {
+                ClickableRegion::ActionButton {
+                    action: Action::OverflowMenuOpen(idx),
+                    ..
+                } => Some(*idx),
+                _ => None,
+            })
+            .expect("short narrow pane must expose clickable overflow chip");
+        app.handle_action(Action::OverflowMenuOpen(overflow_idx))
+            .unwrap();
+        assert!(app.action_overflow_menu.is_some());
+        short.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(
+            has_action_button(&app, &Action::OverflowMenuSelect(0)),
+            "overflow sheet rows must be clickable"
+        );
+        assert!(
+            has_action_button(&app, &Action::OverflowMenuClose),
+            "overflow sheet Close button must be clickable"
+        );
+        app.handle_action(Action::OverflowMenuClose).unwrap();
+        assert!(app.action_overflow_menu.is_none());
+    }
+
+    #[test]
+    fn mobile_modals_keep_close_and_actions_clickable_on_short_narrow_phone() {
+        // 1. Settings panel at 40x15 (phone with virtual keyboard open)
+        let mut app = App::from_args().expect("app init");
+        app.settings_panel_active = true;
+        let mut short = Terminal::new(TestBackend::new(40, 15)).unwrap();
+        short.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(has_action_button(&app, &Action::SettingsPanelClose));
+        for row in 0..3 {
+            assert!(
+                has_action_button(&app, &Action::SettingsPanelActivate(row)),
+                "Settings row {row} must remain clickable at 40x15"
+            );
+        }
+        app.settings_panel_active = false;
+
+        // 2. Help Guide at 40x24: stacked layout + clickable Close + Language
+        app.help_guide.open_for_tab(MainTab::Ai);
+        let mut phone = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        phone.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(has_action_button(&app, &Action::HelpPanelClose));
+        assert!(has_action_button(&app, &Action::HelpCycleLanguage));
+        app.help_guide.close();
+
+        // 3. Model List at 38x20: stripped key hints keep all 5 buttons including Close
+        app.model_panel_active = true;
+        let mut tiny = Terminal::new(TestBackend::new(38, 20)).unwrap();
+        tiny.draw(|frame| render(frame, &mut app)).unwrap();
+        for expected in [
+            Action::ModelPanelAdd,
+            Action::ModelPanelEdit,
+            Action::ModelPanelDelete,
+            Action::ModelPanelActivate,
+            Action::ModelPanelClose,
+        ] {
+            assert!(
+                has_action_button(&app, &expected),
+                "Model List button {expected:?} must remain clickable at 38x20"
+            );
+        }
     }
 }
