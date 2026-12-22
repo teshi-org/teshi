@@ -182,6 +182,7 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
             |screen| {
                 screen.contains("Welcome to AI Chat!")
                     || screen.contains("I will inspect the project")
+                    || screen.contains("▸ Activity")
             },
         )
         .unwrap();
@@ -189,6 +190,10 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
         terminal.key("Enter").unwrap();
         terminal.write("/resume").unwrap();
         terminal.key("Enter").unwrap();
+    } else if chat_screen.contains("▸ Activity")
+        && !chat_screen.contains("I will inspect the project")
+    {
+        terminal.click_text("▸ Activity", 5000).unwrap();
     }
     terminal
         .expect_text("I will inspect the project", true, 15000)

@@ -320,19 +320,20 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
         capture(&terminal, &format!("tab-{tab}-normal"));
         terminal.resize(55, 16).unwrap();
         let compact_label = match tab {
-            "1" => "Req [1]",
-            "2" => "Points [2]",
-            "3" => "AI [3]",
-            "4" => "Explore [4]",
-            _ => "Map [5]",
+            "1" => "Req",
+            "2" => "Pts",
+            "3" => "AI",
+            "4" => "Exp",
+            _ => "Map",
         };
-        terminal.expect_text("Req [1]", true, 10000).unwrap();
+        terminal.expect_text("Req", true, 10000).unwrap();
         terminal.click_text(compact_label, 10000).unwrap();
         capture(&terminal, &format!("tab-{tab}-narrow"));
         let focused_body = match tab {
             "1" => "Req 01",
             "2" => "Test Points MindMap (",
             "4" => "sample",
+            "5" => "MindMap [",
             _ => body,
         };
         terminal.expect_text(focused_body, true, 10000).unwrap();
