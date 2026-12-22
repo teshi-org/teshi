@@ -173,8 +173,7 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
     let terminal = Terminal::launch(recovery_launch).unwrap();
     terminal.expect_text("Explore", true, 15000).unwrap();
     terminal.key("3").unwrap();
-    // Sidebar workspace restore reopens the unfinished conversation; fall back
-    // to /resume only when the blank welcome state is still showing.
+    // Restored conversations can be listed in the sidebar before a chat is open.
     let chat_screen = terminal
         .expect_screen(
             "chat tab welcome or recovered conversation",
@@ -183,9 +182,23 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
                 screen.contains("Welcome to AI Chat!")
                     || screen.contains("I will inspect the project")
                     || screen.contains("▸ Activity")
+                    || screen.contains("Inspect this project")
             },
         )
         .unwrap();
+    let chat_screen = if chat_screen.contains("Inspect this project")
+        && !chat_screen.contains("I will inspect the project")
+        && !chat_screen.contains("▸ Activity")
+    {
+        terminal.click_text("Inspect this project", 5000).unwrap();
+        terminal
+            .expect_screen("recovered conversation", 15000, |screen| {
+                screen.contains("I will inspect the project") || screen.contains("▸ Activity")
+            })
+            .unwrap()
+    } else {
+        chat_screen
+    };
     if chat_screen.contains("Welcome to AI Chat!") {
         terminal.key("Enter").unwrap();
         terminal.write("/resume").unwrap();
