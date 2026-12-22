@@ -482,10 +482,16 @@ impl ChatCase {
     }
 
     fn launch(&self, cols: u16, rows: u16) -> Terminal {
-        self.launch_agent(cols, rows, false)
+        self.launch_agent(cols, rows, false, None)
     }
 
-    fn launch_agent(&self, cols: u16, rows: u16, controlled: bool) -> Terminal {
+    fn launch_agent(
+        &self,
+        cols: u16,
+        rows: u16,
+        controlled: bool,
+        restored_card: Option<&str>,
+    ) -> Terminal {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join(if controlled {
                 "tests/fixtures/agent_acceptance_fixture.py"
@@ -562,13 +568,16 @@ impl ChatCase {
         .unwrap();
         terminal.expect_text("Explore", true, 15000).unwrap();
         terminal.key("3").unwrap();
-        // Blank workspaces show the welcome empty state; a restored sidebar
-        // workspace already reopens the prior conversation.
-        terminal
+        let chat_screen = terminal
             .expect_screen("chat tab welcome or restored workspace", 15000, |screen| {
-                screen.contains("Welcome to AI Chat!") || screen.contains("╭ Chats")
+                screen.contains("Welcome to AI Chat!")
+                    || screen.contains("╭ Chats")
+                    || restored_card.is_some_and(|title| screen.contains(title))
             })
             .unwrap();
+        if let Some(title) = restored_card.filter(|title| chat_screen.contains(title)) {
+            terminal.click_text(title, 5000).unwrap();
+        }
         terminal.key("Enter").unwrap();
         terminal
     }
@@ -1133,9 +1142,8 @@ fn chat_selection_survives_scrolling_out_of_view_and_new_session_clears_it() {
     close_chat(&terminal);
     drop(terminal);
 
-    let terminal = case.launch(120, 32);
-    // Workspace restore already reopens the session; /resume must be a no-op
-    // that keeps chat_context (no ACP tear-down / session-panel wait).
+    let terminal = case.launch_agent(120, 32, false, Some("Agent 1"));
+    // Reopen the restored session, then verify /resume keeps its chat context.
     command(&terminal, "/resume");
     terminal.expect_text("SCROLL_LINE_79", true, 5000).unwrap();
     terminal.right_click_text("SCROLL_LINE_79", 5000).unwrap();
@@ -1153,7 +1161,7 @@ fn chat_selection_invalidates_changed_stream_and_copy_excludes_live_partial() {
     let _serial = CLIPBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut clipboard = ClipboardRestore::new(Clipboard::new().unwrap());
     let case = ChatCase::new("stream-selection", &[]);
-    let terminal = case.launch_agent(120, 40, true);
+    let terminal = case.launch_agent(120, 40, true, None);
     terminal.write("stream selection acceptance").unwrap();
     terminal.key("Enter").unwrap();
     let trace = case.root.path().join("controlled-trace");
