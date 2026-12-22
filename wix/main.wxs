@@ -127,6 +127,9 @@
                         <Component Id='UpdateHelper' Guid='*'>
                             <File Id='UpdateHelperExe' Source='$(var.StagingRoot)\bin\teshi-update-helper.exe' KeyPath='yes'/>
                         </Component>
+                        <Component Id='ImBridge' Guid='*'>
+                            <File Id='ImBridgeExe' Source='$(var.StagingRoot)\bin\teshi-im-bridge.exe' KeyPath='yes'/>
+                        </Component>
                         <Component Id='NativeDesktop' Guid='*'>
                             <File Id='NativeDesktopExe' Source='$(var.StagingRoot)\bin\teshi-desktop.exe' KeyPath='yes'/>
                         </Component>
@@ -236,6 +239,7 @@
             
             <ComponentRef Id='binary0'/>
             <ComponentRef Id='UpdateHelper'/>
+            <ComponentRef Id='ImBridge'/>
             <ComponentRef Id='NativeDesktop'/>
             <ComponentRef Id='BundleManifest'/>
             <ComponentRef Id='UpdateParticipant'/>

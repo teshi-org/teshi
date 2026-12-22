@@ -22,6 +22,8 @@ def require(text: str, needle: str, label: str) -> None:
 def main() -> int:
     require(CI, "python scripts/test-browser-agent-package.py", "CI staged Rust broker and Embedded import smoke")
     require(NIGHTLY, "run_scope: windows-installer", "nightly installer scope")
+    require(RELEASE, "--bin teshi-im-bridge", "release IM bridge binary build")
+    require(RELEASE, "teshi-im-bridge.exe", "release IM bridge Windows packaging")
     desktop_block_start = RELEASE.index("      - name: Build native desktop")
     desktop_block = RELEASE[desktop_block_start : RELEASE.find("\n      - name:", desktop_block_start + 1)]
     require(

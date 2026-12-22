@@ -36,12 +36,12 @@ if (-not $SkipWebBuild) {
 
 if (-not $SkipBuild) {
     Write-Host "==> Native binaries (release)"
-    cargo build --release --locked --bin teshi --bin teshi-update-helper --bin teshi-desktop
+    cargo build --release --locked --bin teshi --bin teshi-update-helper --bin teshi-im-bridge --bin teshi-desktop
     if ($LASTEXITCODE -ne 0) { throw "Native release build failed: $LASTEXITCODE" }
 }
 
 $builtExe = Join-Path $BinaryDir "teshi.exe"
-foreach ($p in @($builtExe, (Join-Path $BinaryDir "teshi-update-helper.exe"), (Join-Path $BinaryDir "teshi-desktop.exe"), (Join-Path $WebDist "index.html"), (Join-Path $WebDist "pkg/teshi_web_bg.wasm"), "resources/browser_service.py", "resources/browser_agent_broker.py", "resources/winapp_service.py", "resources/update_participant.py", "resources/api_service.py", "resources/teshi_api.py", "agent-packages/teshi-browser-testing/.codex-plugin/plugin.json")) {
+foreach ($p in @($builtExe, (Join-Path $BinaryDir "teshi-update-helper.exe"), (Join-Path $BinaryDir "teshi-im-bridge.exe"), (Join-Path $BinaryDir "teshi-desktop.exe"), (Join-Path $WebDist "index.html"), (Join-Path $WebDist "pkg/teshi_web_bg.wasm"), "resources/browser_service.py", "resources/browser_agent_broker.py", "resources/winapp_service.py", "resources/update_participant.py", "resources/api_service.py", "resources/teshi_api.py", "agent-packages/teshi-browser-testing/.codex-plugin/plugin.json")) {
     if (-not (Test-Path $p)) { throw "Missing $p" }
 }
 
@@ -62,6 +62,7 @@ New-Item -ItemType Directory -Force -Path $binDir, $webDir, $bridgeDir, $agentBr
 
 Copy-Item $builtExe (Join-Path $binDir "teshi.exe") -Force
 Copy-Item (Join-Path $BinaryDir "teshi-update-helper.exe") (Join-Path $binDir "teshi-update-helper.exe") -Force
+Copy-Item (Join-Path $BinaryDir "teshi-im-bridge.exe") (Join-Path $binDir "teshi-im-bridge.exe") -Force
 Copy-Item (Join-Path $BinaryDir "teshi-desktop.exe") (Join-Path $binDir "teshi-desktop.exe") -Force
 python scripts/package_runtime.py --destination $shareDir --entry-point browser_service.py --entry-point api_service.py --entry-point winapp_service.py
 if ($LASTEXITCODE -ne 0) { throw "Runtime resource staging failed" }
@@ -79,7 +80,7 @@ $identityText = & $builtExe --update-identity
 if ($LASTEXITCODE -ne 0) { throw "Cannot read CLI build identity" }
 $identity = $identityText | ConvertFrom-Json
 if ($identity.semver -ne $version) { throw "CLI/workspace version mismatch" }
-foreach ($binary in @("teshi-update-helper.exe", "teshi-desktop.exe")) {
+foreach ($binary in @("teshi-update-helper.exe", "teshi-im-bridge.exe", "teshi-desktop.exe")) {
     $otherText = & (Join-Path $BinaryDir $binary) --update-identity
     if ($LASTEXITCODE -ne 0) { throw "Cannot read build identity: $binary" }
     $other = $otherText | ConvertFrom-Json

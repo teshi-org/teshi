@@ -123,7 +123,10 @@ def inspect(root: Path, target: str, kind: str, cli_only: bool = False,
     if not standalone:
         suffix = ".exe" if windows else ""
         prefix = root / "bin" if kind in {"msi", "exe"} else root
-        binaries = [prefix / (name + suffix) for name in ("teshi", "teshi-update-helper")]
+        binaries = [
+            prefix / (name + suffix)
+            for name in ("teshi", "teshi-update-helper", "teshi-im-bridge")
+        ]
         if windows and not cli_only:
             binaries.append(prefix / "teshi-desktop.exe")
         for binary in binaries:
