@@ -58,6 +58,8 @@ pub(crate) const ACCENT: Color = Color::Rgb(0xFF, 0x87, 0xD7);
 pub(crate) const SUCCESS: Color = Color::Rgb(0x5F, 0xFF, 0x87);
 /// Warning state: inline code, pending work, modified diff lines.
 pub(crate) const WARNING: Color = Color::Rgb(0xFF, 0xAF, 0x5F);
+/// Unsent draft marker in a chat sidebar card.
+pub(crate) const DRAFT_YELLOW: Color = Color::Rgb(0xF1, 0xFA, 0x8C);
 /// Error state: failed tools, deleted diff lines, error messages.
 pub(crate) const ERROR: Color = Color::Rgb(0xFF, 0x5F, 0x5F);
 /// Informational cyan accent for navigation, search, MindMap, and edit cues.

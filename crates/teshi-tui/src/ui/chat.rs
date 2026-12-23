@@ -6844,6 +6844,8 @@ mod tests {
         app.active_tab = crate::app::MainTab::Ai;
         let draft_lines = ["first private line", "second private line"];
         app.agents[0].input.set_text(draft_lines.join("\n"));
+        app.agents[0].last_activity_at =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(22 * 3600 + 60);
         app.agents.push(crate::app::AgentThread::new_with_backend(
             1,
             "Other conversation",
@@ -6877,13 +6879,22 @@ mod tests {
         };
         let draft_label = crate::i18n::t("chat.sidebar.draft");
         let assert_draft = |rows: &[String; 2]| {
-            assert!(rows[1].contains(draft_label), "{rows:?}");
+            assert!(rows[0].contains(draft_label), "{rows:?}");
+            assert!(!rows[1].contains(draft_label), "{rows:?}");
             for line in draft_lines {
                 assert!(rows.iter().all(|row| !row.contains(line)), "{rows:?}");
             }
         };
 
-        assert_draft(&draw_card(&mut terminal, &mut app).1);
+        let (rect, rows) = draw_card(&mut terminal, &mut app);
+        assert_draft(&rows);
+        assert!(rows[0].trim_end().ends_with(draft_label), "{rows:?}");
+        assert!(!rows[0].contains("22h"), "{rows:?}");
+        let draft_x = rect.right() - 1 - draft_label.width() as u16;
+        assert_eq!(
+            terminal.backend().buffer()[(draft_x, rect.y)].fg,
+            theme::DRAFT_YELLOW
+        );
         for (status, completion, badge) in [
             (AiStatus::Waiting, false, "chat.sidebar.working"),
             (
@@ -6898,6 +6909,7 @@ mod tests {
             let (_, rows) = draw_card(&mut terminal, &mut app);
             assert!(rows[0].contains(crate::i18n::t(badge)), "{rows:?}");
             assert_draft(&rows);
+            assert!(rows[0].trim_end().ends_with(draft_label), "{rows:?}");
         }
 
         let (rect, _) = draw_card(&mut terminal, &mut app);
@@ -6907,11 +6919,14 @@ mod tests {
         assert_draft(&rows);
 
         app.agents[0].input.set_text(String::new());
+        app.agents[0].set_unseen_completion(false);
+        app.mouse_position = None;
         let (_, rows) = draw_card(&mut terminal, &mut app);
         assert!(
             rows.iter().all(|row| !row.contains(draft_label)),
             "{rows:?}"
         );
+        assert!(rows[0].trim_end().ends_with("22h"), "{rows:?}");
     }
 
     #[test]
