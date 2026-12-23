@@ -18,13 +18,13 @@ use teshi_core::llm::{ChatMessage, ToolDefinition};
 
 use crate::app::{AcpPermissionPrompt, AgentThread, AiStatus, App};
 
-/// Convert a daemon [`SessionStatus`] into the TUI's [`AiStatus`].
-pub(crate) fn daemon_status_to_ai_status(status: SessionStatus) -> AiStatus {
+// The daemon treats connecting as busy so it can queue prompts until ACP is ready.
+// In the TUI, only a submitted prompt counts as conversation activity.
+fn daemon_status_to_ai_status(status: SessionStatus, has_queued_prompt: bool) -> AiStatus {
     match status {
-        SessionStatus::Idle => AiStatus::Idle,
-        SessionStatus::Connecting | SessionStatus::Running | SessionStatus::WaitingForHostTool => {
-            AiStatus::Waiting
-        }
+        SessionStatus::Connecting if has_queued_prompt => AiStatus::Waiting,
+        SessionStatus::Idle | SessionStatus::Connecting => AiStatus::Idle,
+        SessionStatus::Running | SessionStatus::WaitingForHostTool => AiStatus::Waiting,
         SessionStatus::WaitingForPermission | SessionStatus::WaitingForFileApproval => {
             AiStatus::AwaitingApproval
         }
@@ -50,10 +50,11 @@ impl AgentThread {
     pub(crate) fn is_controls_animating(&self) -> bool {
         if self.daemon_session_id.is_some() {
             self.backend_kind() == AgentBackendKind::Acp
-                && (self
-                    .mirrored_acp_controls
-                    .as_ref()
-                    .is_some_and(|c| c.pending)
+                && (self.mirrored_connecting
+                    || self
+                        .mirrored_acp_controls
+                        .as_ref()
+                        .is_some_and(|c| c.pending)
                     || (self.acp_controls_ui.discovery_started
                         && self.acp_controls_ui.discovery_error.is_none()
                         && self.mirrored_acp_controls.is_none()))
@@ -96,6 +97,18 @@ impl AgentThread {
             )
     }
 
+    fn apply_daemon_status(&mut self, status: SessionStatus) {
+        let connecting = status == SessionStatus::Connecting;
+        if connecting && !self.mirrored_connecting {
+            self.acp_controls_ui.begin_connection();
+        }
+        self.mirrored_connecting = connecting;
+        self.status = daemon_status_to_ai_status(status, !self.chat.queue.is_empty());
+        if self.is_working() {
+            self.set_unseen_completion(false);
+        }
+    }
+
     /// Hydrate this `AgentThread` from a daemon [`SessionSnapshot`], preserving
     /// window-local UI state (composer draft, scroll, folding).
     pub(crate) fn apply_daemon_snapshot(&mut self, snap: &SessionSnapshot) {
@@ -106,10 +119,8 @@ impl AgentThread {
                 .is_some_and(|controls| controls.ready);
         self.daemon_session_id = Some(snap.id.clone());
         self.title = snap.title.clone();
-        self.status = daemon_status_to_ai_status(snap.status);
-        if snap.status.is_active() {
-            self.set_unseen_completion(false);
-        }
+        self.chat.queue = snap.queue.iter().cloned().collect();
+        self.apply_daemon_status(snap.status);
         self.last_error = if self.status == AiStatus::Error {
             snap.last_error.as_deref().map(|error| {
                 crate::i18n::fill(
@@ -132,7 +143,7 @@ impl AgentThread {
         self.mirrored_partial_reasoning = snap.partial_reasoning.clone();
         self.tool_status = snap.tool_status.clone();
         self.task_elapsed = Duration::from_millis(snap.task_elapsed_ms);
-        self.task_started = if snap.status.is_active() {
+        self.task_started = if self.is_working() && !self.mirrored_connecting {
             Some(
                 Instant::now()
                     .checked_sub(Duration::from_millis(snap.task_elapsed_ms))
@@ -167,7 +178,6 @@ impl AgentThread {
         self.custom_title = snap.custom_title.clone();
         self.settled = snap.settled;
         self.last_activity_at = unix_ms_to_system_time(snap.last_activity_ms);
-        self.chat.queue = snap.queue.iter().cloned().collect();
         self.mirrored_acp_controls = snap.acp_controls.clone();
         self.acp_commands = snap.acp_commands.clone();
         let prev_selected = self
@@ -205,6 +215,7 @@ impl AgentThread {
         self.last_error = None;
         self.selection_warning = None;
         self.mirrored_connected = false;
+        self.mirrored_connecting = false;
         self.mirrored_acp_controls = None;
         self.mirrored_partial_reasoning.clear();
         self.backend.messages_mut().clear();
@@ -311,7 +322,12 @@ impl App {
                 let needs_initial_session = sessions.is_empty()
                     && self.daemon_pending_select_ids.is_empty()
                     && self.agents.iter().all(|a| a.daemon_session_id.is_none());
+                let has_existing_chats =
+                    sessions.len() > 1 || sessions.iter().any(|s| !s.messages.is_empty());
                 self.reconcile_daemon_snapshot(sidebar, sessions);
+                if has_existing_chats && self.active_tab != crate::app::MainTab::Ai {
+                    self.ai_chat_empty = true;
+                }
                 if needs_initial_session {
                     self.create_initial_daemon_session();
                 }
@@ -521,6 +537,7 @@ impl App {
                     }
                     if is_newly_requested {
                         self.selected_agent = idx;
+                        self.ai_chat_empty = false;
                     }
                     return;
                 }
@@ -545,6 +562,7 @@ impl App {
                         let last = self.agents.len() - 1;
                         if is_newly_requested {
                             self.selected_agent = last;
+                            self.ai_chat_empty = false;
                         }
                         last
                     };
@@ -704,27 +722,25 @@ impl App {
                 ..
             } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
-                    self.agents[idx].status = daemon_status_to_ai_status(status);
-                    if self.agents[idx].status == AiStatus::Error {
-                        self.agents[idx].last_error = last_error.as_deref().map(|error| {
+                    let agent = &mut self.agents[idx];
+                    agent.apply_daemon_status(status);
+                    if agent.status == AiStatus::Error {
+                        agent.last_error = last_error.as_deref().map(|error| {
                             crate::i18n::fill(
                                 crate::i18n::t("status.ai_error"),
                                 &[("error", &crate::i18n::arg(error))],
                             )
                         });
                     } else {
-                        self.agents[idx].clear_ai_error();
+                        agent.clear_ai_error();
                     }
-                    self.agents[idx].tool_status = tool_status;
-                    self.agents[idx].task_elapsed = Duration::from_millis(task_elapsed_ms);
-                    if status.is_active() {
-                        self.agents[idx].set_unseen_completion(false);
-                        self.agents[idx]
-                            .task_started
-                            .get_or_insert_with(Instant::now);
+                    agent.tool_status = tool_status;
+                    agent.task_elapsed = Duration::from_millis(task_elapsed_ms);
+                    if agent.is_working() && !agent.mirrored_connecting {
+                        agent.task_started.get_or_insert_with(Instant::now);
                     } else {
-                        self.agents[idx].task_started = None;
-                        self.agents[idx].mirrored_partial_reasoning.clear();
+                        agent.task_started = None;
+                        agent.mirrored_partial_reasoning.clear();
                     }
                 }
             }
@@ -761,8 +777,12 @@ impl App {
             DaemonEvent::PlanUpdated { .. } => {}
             DaemonEvent::QueueUpdated { session_id, queue } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
-                    self.agents[idx].chat.queue = queue.into_iter().collect();
-                    self.agents[idx].chat.revision = self.agents[idx].chat.revision.wrapping_add(1);
+                    let agent = &mut self.agents[idx];
+                    agent.chat.queue = queue.into_iter().collect();
+                    if agent.mirrored_connecting {
+                        agent.apply_daemon_status(SessionStatus::Connecting);
+                    }
+                    agent.chat.revision = agent.chat.revision.wrapping_add(1);
                 }
             }
             DaemonEvent::TurnCompleted {
@@ -1747,6 +1767,276 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn test_acp_connection_shows_loading_until_a_prompt_is_submitted() {
+        use crate::{app::ClickableRegion, keymap::Action};
+        use teshi_agent_daemon::{ServerMessage, manager::SessionManager};
+
+        crate::session::with_temp_session_dir(|_| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let mut app = test_app_in_dir(project.path(), store.path());
+            app.active_tab = crate::app::MainTab::Ai;
+            app.ai_chat_empty = false;
+            app.ai_sidebar_collapsed = false;
+
+            let session_id = "loading-acp";
+            let mut manager = SessionManager::new(0);
+            manager
+                .handle_command(
+                    "test-client",
+                    DaemonCommand::CreateSession {
+                        session_id: Some(session_id.into()),
+                        project_root: Some(project.path().to_path_buf()),
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: false,
+                        backend_kind: AgentBackendKind::Acp,
+                        backend_selected: true,
+                        acp_agent_id: None,
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            let ServerMessage::FullSnapshot { mut sessions, .. } = manager.full_snapshot() else {
+                panic!("expected session snapshot");
+            };
+            let mut session = sessions.pop().unwrap();
+            session.status = SessionStatus::Connecting;
+            app.agent_mut().apply_daemon_snapshot(&session);
+
+            let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+            let mut check_render = |app: &mut App, working: bool| {
+                terminal
+                    .draw(|frame| crate::ui::render(frame, app))
+                    .unwrap();
+                let rendered = buffer_text(&terminal);
+                assert_eq!(
+                    rendered.contains(crate::i18n::t("chat.sidebar.working")),
+                    working,
+                    "{rendered}"
+                );
+                assert_eq!(
+                    app.clickable_regions.iter().any(|region| matches!(
+                        region,
+                        ClickableRegion::ActionButton {
+                            action: Action::AiCancel,
+                            ..
+                        }
+                    )),
+                    working,
+                    "{rendered}"
+                );
+                rendered
+            };
+            let loading = check_render(&mut app, false);
+            assert!(loading.contains("Loading"), "{loading}");
+            assert!(app.agent().task_started.is_none());
+            assert!(!app.agent().is_actively_running());
+
+            for (seq, (queue, working)) in [(vec!["Hello".into()], true), (vec![], false)]
+                .into_iter()
+                .enumerate()
+            {
+                app.apply_daemon_event(SequencedEvent {
+                    seq: seq as u64 + 1,
+                    event: DaemonEvent::QueueUpdated {
+                        session_id: session_id.into(),
+                        queue,
+                    },
+                });
+                check_render(&mut app, working);
+            }
+
+            app.apply_daemon_event(SequencedEvent {
+                seq: 3,
+                event: DaemonEvent::SessionStatusChanged {
+                    session_id: session_id.into(),
+                    status: SessionStatus::Running,
+                    last_error: None,
+                    tool_status: None,
+                    task_started_ms: Some(1),
+                    task_elapsed_ms: 0,
+                },
+            });
+            check_render(&mut app, true);
+            assert!(app.agent().task_started.is_some());
+        });
+    }
+
+    #[test]
+    fn test_sidebar_backend_colors_follow_daemon_session_events() {
+        use crate::{app::ClickableRegion, keymap::Action, theme};
+        use teshi_agent_daemon::{ServerMessage, manager::SessionManager};
+
+        crate::session::with_temp_session_dir(|_| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let mut app = test_app_in_dir(project.path(), store.path());
+            app.persist_sidebar_state = false;
+            app.active_tab = crate::app::MainTab::Ai;
+            app.ai_sidebar_collapsed = false;
+            app.ai_sidebar_settled_expanded = true;
+            app.active_model_label = None;
+            app.agents = vec![AgentThread::new_with_backend(
+                0,
+                "Native",
+                AgentBackendKind::Native,
+            )];
+            app.agents[0].daemon_session_id = Some("native".into());
+            app.agents[0].mirrored_connected = true;
+            app.next_agent_id = 1;
+
+            let session_id = "acp-sidebar";
+            let mut manager = SessionManager::new(0);
+            manager
+                .handle_command(
+                    "test-client",
+                    DaemonCommand::CreateSession {
+                        session_id: Some(session_id.into()),
+                        project_root: Some(project.path().to_path_buf()),
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: false,
+                        backend_kind: AgentBackendKind::Acp,
+                        backend_selected: true,
+                        acp_agent_id: Some("TestAgent".into()),
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            let ServerMessage::FullSnapshot { mut sessions, .. } = manager.full_snapshot() else {
+                panic!("expected session snapshot");
+            };
+            let fresh = sessions.pop().unwrap();
+            let controls = teshi_agent_runtime::AcpControls {
+                ready: true,
+                session_id: Some("remote-session".into()),
+                ..Default::default()
+            };
+            let archived = SessionSnapshot {
+                settled: true,
+                is_connected: true,
+                acp_session_id: controls.session_id.clone(),
+                acp_controls: Some(controls.clone()),
+                ..fresh.clone()
+            };
+            let retired = SessionSnapshot {
+                is_connected: false,
+                acp_controls: None,
+                ..archived.clone()
+            };
+
+            let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            for (seq, (phase, event, blue)) in [
+                (
+                    "new",
+                    DaemonEvent::SessionCreated {
+                        session: Box::new(fresh),
+                    },
+                    false,
+                ),
+                (
+                    "connected",
+                    DaemonEvent::AcpControlsUpdated {
+                        session_id: session_id.into(),
+                        controls: controls.clone(),
+                    },
+                    true,
+                ),
+                (
+                    "reply completed",
+                    DaemonEvent::TurnCompleted {
+                        session_id: session_id.into(),
+                        model: "test".into(),
+                        input_tokens: None,
+                        output_tokens: None,
+                        finish_reason: None,
+                        detail: None,
+                        completed_answer_index: None,
+                        last_activity_ms: 1,
+                    },
+                    true,
+                ),
+                (
+                    "archived",
+                    DaemonEvent::SessionUpdated {
+                        session: Box::new(archived),
+                    },
+                    true,
+                ),
+                (
+                    "retired",
+                    DaemonEvent::SessionUpdated {
+                        session: Box::new(retired),
+                    },
+                    false,
+                ),
+                (
+                    "reconnected",
+                    DaemonEvent::AcpControlsUpdated {
+                        session_id: session_id.into(),
+                        controls,
+                    },
+                    true,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                    seq: seq as u64 + 1,
+                    event,
+                }));
+
+                for selected in [0, 1] {
+                    app.selected_agent = selected;
+                    terminal
+                        .draw(|frame| crate::ui::render(frame, &mut app))
+                        .unwrap();
+                    let buf = terminal.backend().buffer();
+                    for (idx, label) in [(0, "Native"), (1, "TestAgent")] {
+                        let rect = app
+                            .clickable_regions
+                            .iter()
+                            .find_map(|region| match region {
+                                ClickableRegion::ActionButton {
+                                    rect,
+                                    action: Action::AgentSelect(index),
+                                    ..
+                                } if *index == idx => Some(*rect),
+                                _ => None,
+                            })
+                            .expect("sidebar card");
+                        let y = rect.y + 1;
+                        let label_end = rect.right() - 1;
+                        let label_start = label_end - label.len() as u16;
+                        let rendered: String = (label_start..label_end)
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect();
+                        assert_eq!(rendered, label, "{phase}, selected={selected}");
+                        let gray = if selected == idx {
+                            theme::FOOTER_DESC
+                        } else {
+                            theme::MUTED
+                        };
+                        assert_eq!(buf[(rect.x + 1, y)].fg, gray, "{phase}, {label} location");
+                        let expected = if idx == 1 && blue { theme::INFO } else { gray };
+                        for x in label_start..label_end {
+                            assert_eq!(
+                                buf[(x, y)].fg,
+                                expected,
+                                "{phase}, {label}, selected={selected}"
+                            );
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]

@@ -18,6 +18,7 @@ def main() -> int:
     required = [
         root / "bin" / "teshi.exe",
         root / "bin" / "teshi-update-helper.exe",
+        root / "bin" / "teshi-im-bridge.exe",
         root / "share" / "browser_service.py",
         root / "share" / "api_service.py",
     ]

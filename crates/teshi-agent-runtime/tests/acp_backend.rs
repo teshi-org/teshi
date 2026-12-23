@@ -1039,6 +1039,175 @@ fn test_cancel_clears_deferred_prompt_while_draining() {
 }
 
 #[test]
+fn test_cancel_before_prompt_dispatch_and_followup_does_not_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("agent.pid");
+    let mut backend = backend_with(
+        "cancel_never_receives_first_prompt",
+        vec![marker.display().to_string()],
+        HashMap::new(),
+        None,
+    );
+    backend.start().unwrap();
+    // Submit turn 1, cancel 0ms later while still connecting / before dispatch,
+    // then immediately submit the replacement turn.
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "cancelled before dispatch")],
+            None,
+        )
+        .unwrap();
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![
+                ChatMessage::text("user", "cancelled before dispatch"),
+                ChatMessage::text("user", "immediate follow-up"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let events = events_until_terminal(&mut backend);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("first:") && content.contains("immediate follow-up")
+        )),
+        "replacement turn must execute cleanly without sending cancelled turn 1: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("cancelled before dispatch")
+        )),
+        "cancelled turn 1 must not execute: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentBackendEvent::Failed(_))),
+        "pre-dispatch cancel must not fail or timeout: {events:?}"
+    );
+}
+
+#[test]
+fn test_early_cancel_ignored_once_recovers_via_idempotent_cancel_nudge() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("agent.pid");
+    let mut backend = backend_with(
+        "cancel_drops_first_early_signal",
+        vec![marker.display().to_string()],
+        HashMap::new(),
+        None,
+    );
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "initial prompt")],
+            None,
+        )
+        .unwrap();
+    wait_for_first_chunk(&mut backend);
+
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![
+                ChatMessage::text("user", "initial prompt"),
+                ChatMessage::text("assistant", "working"),
+                ChatMessage::text("user", "after nudge"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let started = Instant::now();
+    let events = events_until_terminal(&mut backend);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "nudge must recover well before CANCEL_ACK_BUDGET (10s), took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("echo:") && content.contains("after nudge")
+        )),
+        "follow-up turn must complete after early cancel nudge: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentBackendEvent::Failed(_))),
+        "early cancel nudge recovery must not fail: {events:?}"
+    );
+}
+
+#[test]
+fn test_unsolicited_error_during_cancel_drain_does_not_kill_deferred_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("agent.pid");
+    let mut backend = backend_with(
+        "cancel_emits_error_notification",
+        vec![marker.display().to_string()],
+        HashMap::new(),
+        None,
+    );
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "first question")],
+            None,
+        )
+        .unwrap();
+    wait_for_first_chunk(&mut backend);
+
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![
+                ChatMessage::text("user", "first question"),
+                ChatMessage::text("assistant", "working"),
+                ChatMessage::text("user", "follow-up after abort notice"),
+            ],
+            None,
+        )
+        .unwrap();
+
+    let events = events_until_terminal(&mut backend);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("echo:") && content.contains("follow-up after abort notice")
+        )),
+        "deferred prompt must still run when cancelled turn emits unsolicited error: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            AgentBackendEvent::MessageChunk { content } if content.contains("late aborted fragment")
+        )),
+        "late chunk from cancelled turn must stay muted: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentBackendEvent::Failed(_))),
+        "unsolicited error during cancel drain must not fail the session: {events:?}"
+    );
+}
+
+#[test]
 fn cancel_answers_a_pending_permission_and_keeps_the_session() {
     let mut backend = backend_with_permission_host("cancel_then_permission");
     backend.start().unwrap();

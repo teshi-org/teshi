@@ -1252,6 +1252,7 @@ impl App {
             || self.agent_profile_panel_active
             || self.approval_panel_active
             || self.settings_panel_active
+            || self.authoring_ui.requirement_picker_open
             || self.help_guide.active
             || self.composer_editor.is_some()
             || self.history_search.is_some()
@@ -1352,6 +1353,7 @@ impl App {
     ) -> bool {
         if self.approval_panel_active
             || self.settings_panel_active
+            || self.authoring_ui.requirement_picker_open
             || self.help_guide.active
             || self.agent_profile_panel_active
             || self.model_panel_active
@@ -1477,7 +1479,9 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .acp_controls_ui
         .animation_started
         .map_or(std::time::Duration::ZERO, |start| start.elapsed());
-    let status = if state.pending {
+    let status = if app.agent().mirrored_connecting {
+        format!("{} Loading", loading_frame(elapsed))
+    } else if state.pending {
         format!("{} Applying", loading_frame(elapsed))
     } else if state.auth_required {
         "Auth required".into()

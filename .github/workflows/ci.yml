@@ -99,9 +99,10 @@ jobs:
           if-no-files-found: error
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
-          components: clippy
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -131,6 +132,27 @@ jobs:
 
       - name: Check daemon session parity gates
         run: python scripts/check-daemon-session-gates.py
+
+      - name: Check ACP architecture & packaging gates
+        run: python scripts/check-acp-gates.py
+
+      - name: Check private terms & personal paths
+        run: python scripts/check-private-terms.py
+
+      - name: Check TUI runner string gates
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ -n "${GITHUB_BASE_REF:-}" ] && git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF" 2>/dev/null; then
+            python scripts/check-tui-runner-strings.py --base FETCH_HEAD
+          elif [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
+            python scripts/check-tui-runner-strings.py --base FETCH_HEAD
+          else
+            python scripts/check-tui-runner-strings.py
+          fi
+
+      - name: Check CI and preflight parity gates
+        run: python scripts/check-ci-preflight-parity.py
 
       - name: Check hosted UI WebSocket operation coverage
         run: python scripts/test-hosted-ui-transport.py
@@ -199,7 +221,9 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - name: Restore and save Cargo artifacts once per platform
         uses: Swatinem/rust-cache@v2
         with:
@@ -355,7 +379,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@v2

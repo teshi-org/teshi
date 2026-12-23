@@ -52,9 +52,12 @@ class UpdateManifestTests(unittest.TestCase):
                 (root / name).write_bytes(b"executable")
             with self.assertRaises(ValueError):
                 manifest.bundle(root, {}, manifest.TARGETS[0], "portable")
+            (root / "teshi-im-bridge.exe").write_bytes(b"im-bridge")
+            with self.assertRaises(ValueError):
+                manifest.bundle(root, {}, manifest.TARGETS[0], "portable")
             (root / "teshi-desktop.exe").write_bytes(b"desktop")
             result = manifest.bundle(root, {}, manifest.TARGETS[0], "portable")
-            self.assertEqual(len(result["files"]), 3)
+            self.assertEqual(len(result["files"]), 4)
             self.assertNotIn(manifest.MANIFEST, [f["path"] for f in result["files"]])
             self.assertEqual(json.loads((root / manifest.MANIFEST).read_text()), result)
 
@@ -62,12 +65,16 @@ class UpdateManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "bin").mkdir()
-            for name in ("teshi.exe", "teshi-update-helper.exe"):
+            for name in ("teshi.exe", "teshi-update-helper.exe", "teshi-im-bridge.exe"):
                 (root / "bin" / name).write_bytes(b"executable")
             result = manifest.bundle(root, {}, manifest.TARGETS[0], "exe", require_desktop=False)
             self.assertEqual(
                 [file["path"] for file in result["files"]],
-                ["bin/teshi-update-helper.exe", "bin/teshi.exe"],
+                [
+                    "bin/teshi-im-bridge.exe",
+                    "bin/teshi-update-helper.exe",
+                    "bin/teshi.exe",
+                ],
             )
 
     def test_publication_requires_every_target_and_checksums_manifest(self):

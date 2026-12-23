@@ -118,9 +118,30 @@ async fn agent(
         };
         if !matches!(
             req.op.as_str(),
-            "status" | "events" | "send" | "approve" | "stop"
-        ) || !req.images.is_empty()
-            || (req.op == "approve" && req.allow == Some(true) && !policy.files && !policy.commands)
+            "status"
+                | "events"
+                | "send"
+                | "send_queued_now"
+                | "approve"
+                | "stop"
+                | "queue"
+                | "pop_queue"
+                | "clear_queue"
+                | "history"
+                | "set_settled"
+                | "rename_session"
+                | "close_session"
+        ) || (!req.images.is_empty() && !policy.images)
+            || (req.op == "history" && !policy.history)
+            || (matches!(
+                req.op.as_str(),
+                "set_settled" | "rename_session" | "close_session"
+            ) && !policy.session_manage)
+            || (req.op == "approve"
+                && req.option_id.is_none()
+                && req.allow == Some(true)
+                && !policy.files
+                && !policy.commands)
         {
             return error(
                 StatusCode::FORBIDDEN,
@@ -145,6 +166,10 @@ async fn agent(
                     files: req.allow.unwrap_or(false),
                     commands: req.allow_commands,
                     summaries: req.include_summaries,
+                    history: req.allow_history,
+                    open_projects: req.allow_open_projects,
+                    images: req.allow_images,
+                    session_manage: req.allow_session_manage,
                 },
             ));
             return reply(json!({"port":port,"token":token}));
@@ -177,7 +202,7 @@ async fn agent(
         }));
         return reply(json!({"operation_id":op.operation_id}));
     }
-    let operation = (req.op == "send").then(|| {
+    let operation = matches!(req.op.as_str(), "send" | "send_queued_now").then(|| {
         let entry = if full || policy.is_some() {
             Entry::Cli
         } else {
@@ -192,13 +217,16 @@ async fn agent(
     });
     let mut manager = s.manager.lock().await;
     if let Some(op) = operation {
+        let stage = if req.op == "send_queued_now" {
+            "send_queued_now_received"
+        } else if req.mode == "steer" {
+            "steer_received"
+        } else {
+            "received"
+        };
         op.record(
             "agent_daemon",
-            if req.mode == "steer" {
-                "steer_received"
-            } else {
-                "received"
-            },
+            stage,
             "ok",
             json!({
                 "attachment_count": req.images.len(),

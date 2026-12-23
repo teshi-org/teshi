@@ -289,7 +289,6 @@ mod tests {
 
     #[test]
     fn load_and_record_round_trip_on_disk() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct Restore(Option<std::ffi::OsString>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -299,7 +298,7 @@ mod tests {
                 }
             }
         }
-        let _guard = ENV_LOCK
+        let _guard = crate::authoring_tab::tests::APP_DATA_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();

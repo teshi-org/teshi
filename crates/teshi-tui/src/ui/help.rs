@@ -465,7 +465,7 @@ Teshi 终端界面融合了 **GUI 直观点击** 与 **Vim 高效键位**。底�
 | `F10` 或 `Ctrl+Shift+P` | 打开应用设置（语言、AI 提示词开关） |
 | `Alt+W` | 打开工作区管理面板（任意标签页 / 输入中均可；活跃对话框仍优先） |
 | `Ctrl+S` / `s` | 保存当前正在编辑的缓冲区 |
-| `Ctrl+G` | 折叠 / 展开当前标签页的左侧栏 |
+| `Ctrl+G` | 在需求/AI 页折叠左侧栏；在测试点/探索/思维导图页打开需求联动选择弹窗 |
 | `Ctrl+Q` 或 `:q` | 退出界面（后台守护进程与运行中的 Agent 保持运行；使用 `teshi daemon stop` 停止后台） |
 
 ## 交互模式
@@ -495,7 +495,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `F10` or `Ctrl+Shift+P` | Open App Settings |
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (active modals keep ownership) |
 | `Ctrl+S` / `s` | Save the active editable buffer |
-| `Ctrl+G` | Show / hide the left pane of the active tab |
+| `Ctrl+G` | Toggle the left pane in Requirements/AI, or open the requirement-link picker in Test Points/Explore/MindMap |
 | `Ctrl+Q` or `:q` | Exit UI (background daemon and running agents keep running; use `teshi daemon stop` to stop) |
 
 ## Modes
@@ -519,7 +519,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `/` | 搜索功能名称与路径（支持点 `✓` 确认 / `✗` 清除） |
 | `r` | 运行当前选中场景（也可点击 `▸ 运行 [r]`） |
 | `d` | 收起 / 展开运行详情面板（按项目记忆；编辑态点击右上角芯片切换） |
-| `Ctrl+G` | 折叠 / 展开左侧功能树 |
+| `Ctrl+G` | 打开 / 关闭需求联动选择弹窗 |
 | `e` | 进入当前 Feature 源码编辑器（也可双击场景行） |
 | `Enter` | 切换目录 / 运行详情主操作（全屏看图、展开接口） |
 | `Space` | 展开/收起 HTTP 请求体与响应体 |
@@ -553,7 +553,7 @@ Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios*
 | `/` | Search features by title or path (click `✓` to commit, `✗` to clear) |
 | `r` | Run selected scenario (or click `Run [r]`) |
 | `d` | Collapse/expand Run Details (persisted per project; use header chip in editor) |
-| `Ctrl+G` | Show / hide the Features column |
+| `Ctrl+G` | Open or close the requirement-link picker modal |
 | `e` | Open Feature source editor (or double-click a scenario) |
 | `Enter` | Toggle directory / Run Details primary action (fullscreen shot, open artifact) |
 | `Space` | Expand/collapse HTTP exchange body |
@@ -589,7 +589,7 @@ Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios*
 | `[` / `]` | 切换当前节点的上一个 / 下一个关联场景位置 |
 | `o` | 打开场景位置下拉列表（也可双击右侧预览区） |
 | `p` | 显示 / 隐藏右侧预览与 AI 面板 |
-| `Ctrl+G` | 折叠 / 展开左侧步骤树（右侧面板可见时） |
+| `Ctrl+G` | 打开 / 关闭需求联动选择弹窗 |
 | `a` | 将当前选中节点上下文发送到 AI 对话 |
 | `Enter` | 将焦点切换到右侧 AI 面板 |
 "#
@@ -610,7 +610,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `[` / `]` | Previous / next associated scenario location |
 | `o` | Open scenario location dropdown (or double-click Preview) |
 | `p` | Show / hide right preview & AI panel |
-| `Ctrl+G` | Show / hide the tree when the right panel is visible |
+| `Ctrl+G` | Open or close the requirement-link picker modal |
 | `a` | Send selected node context to AI |
 | `Enter` | Focus the visible AI panel |
 "#
@@ -780,7 +780,7 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
         (2, EffectiveUiLocale::ZhCn) => {
             r#"# 测试点思维导图 (Test Points)
 
-左侧 **共享需求树**（按 `Ctrl+G` / `b` 显隐）用于选择需求，中间 **2D 思维导图画布** 呈现测试点层级、业务覆盖与实时运行状态（`○ 未覆盖` / `◐ 已关联` / `⠋ 运行中` / `✔ 通过` / `✖ 失败`）；右侧 **联动详情栏** 实时展示关联的 Gherkin 场景、需求来源、运行结果与精简备注。
+顶部栏的 **需求联动徽章**（点击或按 `Ctrl+G` / `b` 弹出需求选择弹窗，点击 `×` 取消联动）用于联动定位需求；左侧 **2D 思维导图画布** 呈现测试点层级、业务覆盖与实时运行状态（`○ 未覆盖` / `◐ 已关联` / `⠋ 运行中` / `✔ 通过` / `✖ 失败`）；右侧 **联动详情栏** 实时展示关联的 Gherkin 场景、需求来源、运行结果与精简备注。
 
 ## 常用快捷键
 
@@ -788,8 +788,7 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
 |---|---|
 | `h/j/k/l` 或 `←↓↑→` | 画布内按空间位置在父/子/兄弟节点间导航；在右侧详情区移动字段/条目 |
 | `Tab` / `Shift+Tab` / `Ctrl+W h/l` | 在 2D 导图画布、右侧字段与需求来源链接区之间切换焦点 |
-| `/` | 在共享需求树按标题或 ID 搜索需求（`Enter` 保留条件，`Esc` 清除） |
-| `b` / `Ctrl+G` | 显示 / 隐藏共享需求树 |
+| `b` / `Ctrl+G` | 打开 / 关闭需求联动选择弹窗（弹窗内支持 `/` 搜索、`Enter` 联动、`o` 跳转到需求、`x` 取消联动） |
 | `Space` | 折叠 / 展开当前分支子树 |
 | `a` | 新增子测试点并原地编辑（输入含 `/` 时自动拆分为多级分支） |
 | `n` / `O` | 新增同级测试点并原地编辑 |
@@ -809,7 +808,7 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
         (2, EffectiveUiLocale::En) => {
             r#"# Test Points MindMap
 
-The shared **Requirements tree** (`Ctrl+G` / `b` to toggle) selects the current requirement, center **2D MindMap canvas** displays test-point hierarchy alongside live coverage & execution status (`○ Uncovered` / `◐ Linked` / `⠋ Running` / `✔ Passed` / `✖ Failed`), and right **Linked Inspector** syncs associated Gherkin scenarios, requirement sources, run results, and concise notes.
+The top-bar **Requirement link badge** (click or press `Ctrl+G` / `b` to open the picker modal, click `×` to unlink) links the active requirement; the **2D MindMap canvas** displays test-point hierarchy alongside live coverage & execution status (`○ Uncovered` / `◐ Linked` / `⠋ Running` / `✔ Passed` / `✖ Failed`), and the right **Linked Inspector** syncs associated Gherkin scenarios, requirement sources, run results, and concise notes.
 
 ## Shortcuts
 
@@ -817,8 +816,7 @@ The shared **Requirements tree** (`Ctrl+G` / `b` to toggle) selects the current 
 |---|---|
 | `h/j/k/l` or Arrows | Navigate spatially across canvas nodes (parent, child, siblings), or move Inspector items |
 | `Tab` / `Shift+Tab` / `Ctrl+W h/l` | Cycle focus between Canvas, Inspector Fields, and Requirement Links |
-| `/` | Search the shared Requirements tree when it is focused (`Enter` keeps query, `Esc` clears) |
-| `b` / `Ctrl+G` | Show or hide the shared Requirements tree |
+| `b` / `Ctrl+G` | Open or close the requirement-link picker modal (supports `/` search, `Enter` to link, `o` to open Requirements, `x` to unlink) |
 | `Space` | Collapse or expand the selected branch |
 | `a` | Add child test point and edit inline (using `/` auto-splits nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |

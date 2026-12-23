@@ -15,8 +15,8 @@
 
 1. Branch from an up-to-date `main` as `dev/<github-handle>/<topic>`, for example `dev/lilinfangrelax/chat-dock`.
 2. Push the branch and open a pull request against `main`.
-3. CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) must pass. `main` is protected: required checks must succeed, and the organization-admin exception is the only bypass for a direct push.
-4. Queue the pull request (`Merge when ready`) instead of merging it directly. The merge queue runs CI on the exact merged tree; the post-merge `main` push reuses that green run for the identical tree instead of repeating it.
+3. CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) must pass. Submit changes to `main` through a pull request. Organization administrators can bypass the ruleset through a PR for emergencies.
+4. Queue the pull request (`Merge when ready`). The required merge queue runs CI on the tree it will merge. The post-merge `main` push can reuse the green result for the identical tree.
 
 Feature branches are short-lived, and `dev/` is only a branch-name prefix — there is no shared `dev` branch to sync with `main`.
 
@@ -165,17 +165,32 @@ cargo fmt --all --check                                           # check format
 
 ### Preflight and hooks
 
-`scripts/preflight.sh` (POSIX) and `scripts/preflight.ps1` (Windows) run the same
-fast and Rust checks CI enforces: workspace and terminal-runner formatting, fast
-Python catalog/partition/workflow contract checks, both test suites (`--no-tests` /
-`-NoTests` skips the Rust test runs), and both clippy runs. Successful runs record
-a content-addressed pass stamp (working-tree Git SHA plus toolchain versions) inside
-Git's common directory via `scripts/preflight_stamp.py`, so running `git push` after
-a manual preflight on the same tree does not repeat the suite; pass `--force` /
-`-Force` or set `TESHI_PREFLIGHT_FORCE=1` to bypass the cache. Enable the optional
-hooks once with `git config core.hooksPath .githooks`; `pre-commit` keeps the
-formatting, compilation, version, and `dbg!` checks, and `pre-push` runs the
-preflight before the release-tag gate.
+`scripts/preflight.sh` (POSIX) and `scripts/preflight.ps1` (Windows) mirror the
+quality gates CI enforces: workspace and terminal-runner formatting, fast Python
+catalog/UI-string/ACP-parity/private-term/CI-parity/partition/workflow contract
+checks, browser broker and bridge extension tests, Gherkin validation, both Rust
+test suites, both clippy runs, `cargo doc`, `scripts/run-local-tui-gate.py`
+(which compiles once and runs the `directory` and `terminal-*` PTY acceptance
+shards in parallel whenever TUI/CLI/runtime/feature files changed), and
+`scripts/run-local-acp-gate.py` (which runs opt-in live local ACP suites when
+ACP/daemon/IM-bridge files changed). Configure a local ACP agent via
+`~/.config/teshi/live-acp.json` (or `TESHI_LIVE_ACP_PROGRAM`); on machines
+without a local ACP agent, set `TESHI_ALLOW_SKIP_LIVE_ACP=1` to bypass (bypassed
+runs do not record a `full` pre-push stamp). Optional user-local private terms
+can be listed in `~/.config/teshi/forbidden-terms.txt` for
+`scripts/check-private-terms.py`. Pass `--terminal` / `-Terminal`
+to force the parallel PTY gate on any tree, `--no-terminal` / `-NoTerminal` to
+skip PTY tests during local iteration (does not satisfy a `full` pre-push
+stamp), or `--no-tests` / `-NoTests` for lint-only runs. Successful runs record
+a content-addressed pass stamp (working-tree Git SHA plus toolchain versions)
+inside Git's common directory via `scripts/preflight_stamp.py`, so running
+`git push` after a manual preflight on the same tree does not repeat the suite;
+pass `--force` / `-Force` or set `TESHI_PREFLIGHT_FORCE=1` to bypass the cache.
+Enable the optional hooks once with `git config core.hooksPath .githooks`;
+`pre-commit` enforces toolchain alignment, formatting, compilation, version
+sync, `dbg!`, and the fast UI-string/ACP/private-term/CI-parity lints, and
+`pre-push` enforces pinned toolchain alignment and runs full preflight before
+the release-tag gate.
 
 ### Test layout
 
@@ -321,7 +336,11 @@ Nightly builds publish the Windows per-user **setup.exe** from `main` as GitHub 
 | Trigger | Workflow |
 |---------|----------|
 | Daily 06:00 UTC | [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml). Catch-up only: skipped when `main` HEAD already has a nightly or stable tag, or CI has not verified it. |
-| Manual | `gh workflow run nightly.yml` |
+| Manual | `gh workflow run nightly.yml --ref main` |
+
+Use the Nightly workflow on `main` for all nightly builds so scheduled and manual
+runs pass the same source and version checks. Standalone Release dispatches reject
+nightly tags, and pushing a nightly tag does not trigger Release.
 
 CI has verified `main` HEAD when either the push CI run for that exact commit is green, or the merged pull request has a green CI run whose checkout had the same Git tree (`git rev-parse HEAD^{tree}`). Pull request CI runs on the merge with `main`, so a manual Nightly can be dispatched right after merging without waiting for the push run on `main`. A pull request tested against an older `main` has a different tree and still requires the push run. The gate lives in [`scripts/nightly_ci_gate.py`](../scripts/nightly_ci_gate.py).
 

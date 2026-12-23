@@ -127,6 +127,9 @@ struct PromptPayload {
     /// Saved local transcript to prepend only if this worker did not restore
     /// remote context via `session/resume` or `session/load`.
     history_preamble: Option<String>,
+    /// Monotonic turn generation assigned by [`AcpAgentBackend::submit_turn`]
+    /// so stale turn events from a cancelled turn are dropped on the frontend.
+    turn_generation: u64,
 }
 
 enum WorkerCommand {
@@ -183,22 +186,28 @@ pub struct AcpControls {
 
 #[derive(Clone)]
 struct WorkerOutput {
-    tx: mpsc::Sender<(u64, AgentBackendEvent)>,
+    tx: mpsc::Sender<(u64, Option<u64>, AgentBackendEvent)>,
     auth_generation: u64,
+    turn_generation: Option<u64>,
     has_session_title: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkerOutput {
-    fn new(tx: mpsc::Sender<(u64, AgentBackendEvent)>) -> Self {
+    fn new(tx: mpsc::Sender<(u64, Option<u64>, AgentBackendEvent)>) -> Self {
         Self {
             tx,
             auth_generation: 0,
+            turn_generation: None,
             has_session_title: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     fn set_auth_generation(&mut self, generation: u64) {
         self.auth_generation = generation;
+    }
+
+    fn set_turn_generation(&mut self, generation: Option<u64>) {
+        self.turn_generation = generation;
     }
 
     fn has_session_title(&self) -> bool {
@@ -211,7 +220,26 @@ impl WorkerOutput {
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn send(&self, mut event: AgentBackendEvent) -> Result<(), ()> {
+    /// Sends a session-level event that must never be filtered by turn generation
+    /// (e.g. startup failures, session titles, or fatal cancel-ack timeouts).
+    fn send_session_event(&self, event: AgentBackendEvent) -> Result<(), ()> {
+        self.send_with_turn_generation(None, event)
+    }
+
+    fn send(&self, event: AgentBackendEvent) -> Result<(), ()> {
+        let turn_gen = match &event {
+            AgentBackendEvent::SessionTitle { .. }
+            | AgentBackendEvent::PermissionRequest { .. } => None,
+            _ => self.turn_generation,
+        };
+        self.send_with_turn_generation(turn_gen, event)
+    }
+
+    fn send_with_turn_generation(
+        &self,
+        turn_generation: Option<u64>,
+        mut event: AgentBackendEvent,
+    ) -> Result<(), ()> {
         if let Some(op) = Operation::current()
             && matches!(op.entry, Entry::Standalone)
             && let AgentBackendEvent::Failed(message) = &mut event
@@ -228,7 +256,9 @@ impl WorkerOutput {
             self.has_session_title
                 .store(title.is_some(), std::sync::atomic::Ordering::Relaxed);
         }
-        self.tx.send((self.auth_generation, event)).map_err(|_| ())
+        self.tx
+            .send((self.auth_generation, turn_generation, event))
+            .map_err(|_| ())
     }
 }
 
@@ -352,8 +382,9 @@ pub struct AcpAgentBackend {
     pub partial_response: String,
     config: Option<AcpBackendConfig>,
     commands: Option<async_mpsc::UnboundedSender<WorkerCommand>>,
-    events: Option<mpsc::Receiver<(u64, AgentBackendEvent)>>,
+    events: Option<mpsc::Receiver<(u64, Option<u64>, AgentBackendEvent)>>,
     auth_generation: u64,
+    turn_generation: u64,
     worker: Option<thread::JoinHandle<()>>,
     state: AgentBackendStatus,
     startup_operation: Option<Operation>,
@@ -384,6 +415,7 @@ impl Default for AcpAgentBackend {
             commands: None,
             events: None,
             auth_generation: 0,
+            turn_generation: 0,
             worker: None,
             state: AgentBackendStatus::Unavailable,
             startup_operation: None,
@@ -399,6 +431,7 @@ impl AcpAgentBackend {
         self.stop();
         self.submitted_prompt = false;
         self.auth_generation = 0;
+        self.turn_generation = 0;
         self.controls = Arc::new(Mutex::new(AcpControls {
             policy: Some(config.permission_policy),
             ..Default::default()
@@ -592,6 +625,7 @@ impl AcpAgentBackend {
             let (commands_tx, commands_rx) = async_mpsc::unbounded_channel();
             let (events_tx, events_rx) = mpsc::channel();
             self.auth_generation = 0;
+            self.turn_generation = 0;
             let output = WorkerOutput::new(events_tx);
             let startup =
                 Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, false));
@@ -859,6 +893,7 @@ impl AcpAgentBackend {
         });
         let mut blocks = vec![PromptBlock::Text(prompt)];
         blocks.extend(images);
+        let next_turn_gen = self.turn_generation.saturating_add(1);
         self.commands
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("ACP worker is unavailable"))?
@@ -866,8 +901,10 @@ impl AcpAgentBackend {
                 operation,
                 blocks,
                 history_preamble,
+                turn_generation: next_turn_gen,
             }))
             .map_err(|_| anyhow::anyhow!("ACP worker exited"))?;
+        self.turn_generation = next_turn_gen;
         operation.record("acp_runtime", "worker_queued", "ok", serde_json::json!({
             "related_operation_id": self.startup_operation.filter(|startup| startup.operation_id != operation.operation_id).map(|startup| startup.operation_id),
         }));
@@ -898,6 +935,9 @@ impl AcpAgentBackend {
         if let Some(host) = &self.permission_host {
             host.discard_requests();
         }
+        // Advance turn generation so any already-queued chunks or completion
+        // from the cancelled turn cannot leak into the idle state or next turn.
+        self.turn_generation = self.turn_generation.saturating_add(1);
         self.state = AgentBackendStatus::Cancelled;
         self.partial_response.clear();
     }
@@ -965,16 +1005,20 @@ impl AcpAgentBackend {
             return Ok(None);
         };
         let current_auth_gen = self.auth_generation;
+        let current_turn_gen = self.turn_generation;
         let received = loop {
             match events.try_recv() {
-                Ok((auth_gen, event)) => {
+                Ok((auth_gen, turn_gen, event)) => {
                     if matches!(&event, AgentBackendEvent::Failed(_)) && auth_gen < current_auth_gen
                     {
                         continue;
                     }
+                    if turn_gen.is_some_and(|g| g < current_turn_gen) {
+                        continue;
+                    }
                     break Ok(event);
                 }
-                other => break other.map(|(_, event)| event),
+                other => break other.map(|(_, _, event)| event),
             }
         };
         match received {
@@ -1447,10 +1491,11 @@ async fn open_or_restore_session<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let mut servers = servers;
     if let Some(id) = restore_session_id.filter(|id| !id.is_empty()) {
         if initialized.supports_resume_session() {
             let mut replay = RestoreReplayAccumulator::default();
-            match await_while_draining_updates(
+            let first_attempt = await_while_draining_updates(
                 client.resume_session_with_mcp_dirs(
                     id,
                     cwd.clone(),
@@ -1460,8 +1505,37 @@ where
                 updates_rx,
                 &mut replay,
             )
-            .await
-            {
+            .await;
+            let resume_result = match first_attempt {
+                Err(error) if !servers.is_empty() && mcp_servers_unsupported_error(&error) => {
+                    drain_restore_replay(client, None, updates_rx, &mut replay).await;
+                    record_restore_fallback(
+                        "session/resume+mcp",
+                        "session/resume",
+                        error.diagnostic_code(),
+                    );
+                    tracing::warn!(
+                        session_id = id,
+                        error = %error,
+                        "ACP agent rejected client-supplied MCP servers; retrying session/resume without MCP servers"
+                    );
+                    servers.clear();
+                    replay = RestoreReplayAccumulator::default();
+                    await_while_draining_updates(
+                        client.resume_session_with_mcp_dirs(
+                            id,
+                            cwd.clone(),
+                            Vec::new(),
+                            additional_directories.clone(),
+                        ),
+                        updates_rx,
+                        &mut replay,
+                    )
+                    .await
+                }
+                other => other,
+            };
+            match resume_result {
                 Ok(mut session) => {
                     drain_restore_replay(client, None, updates_rx, &mut replay).await;
                     replay.apply_to_session(&mut session, output);
@@ -1496,7 +1570,7 @@ where
             // request is in flight so bounded channels cannot backpressure and
             // deadlock the JSON-RPC reader waiting for the response.
             let mut replay = RestoreReplayAccumulator::default();
-            match await_while_draining_updates(
+            let first_attempt = await_while_draining_updates(
                 client.load_session_with_mcp_dirs(
                     id,
                     cwd.clone(),
@@ -1506,8 +1580,37 @@ where
                 updates_rx,
                 &mut replay,
             )
-            .await
-            {
+            .await;
+            let load_result = match first_attempt {
+                Err(error) if !servers.is_empty() && mcp_servers_unsupported_error(&error) => {
+                    drain_restore_replay(client, None, updates_rx, &mut replay).await;
+                    record_restore_fallback(
+                        "session/load+mcp",
+                        "session/load",
+                        error.diagnostic_code(),
+                    );
+                    tracing::warn!(
+                        session_id = id,
+                        error = %error,
+                        "ACP agent rejected client-supplied MCP servers; retrying session/load without MCP servers"
+                    );
+                    servers.clear();
+                    replay = RestoreReplayAccumulator::default();
+                    await_while_draining_updates(
+                        client.load_session_with_mcp_dirs(
+                            id,
+                            cwd.clone(),
+                            Vec::new(),
+                            additional_directories.clone(),
+                        ),
+                        updates_rx,
+                        &mut replay,
+                    )
+                    .await
+                }
+                other => other,
+            };
+            match load_result {
                 Ok(mut session) => {
                     drain_restore_replay(client, None, updates_rx, &mut replay).await;
                     replay.apply_to_session(&mut session, output);
@@ -1535,10 +1638,40 @@ where
             );
         }
     }
-    let session = client
-        .new_session_with_mcp_dirs(cwd, servers, additional_directories)
-        .await?;
+    let session = match client
+        .new_session_with_mcp_dirs(cwd.clone(), servers.clone(), additional_directories.clone())
+        .await
+    {
+        Ok(session) => session,
+        Err(error) if !servers.is_empty() && mcp_servers_unsupported_error(&error) => {
+            record_restore_fallback("session/new+mcp", "session/new", error.diagnostic_code());
+            tracing::warn!(
+                error = %error,
+                "ACP agent rejected client-supplied MCP servers; retrying session/new without MCP servers"
+            );
+            client
+                .new_session_with_mcp_dirs(cwd, Vec::new(), additional_directories)
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
     Ok((session, false))
+}
+
+/// Classifies errors indicating the ACP agent rejected client-supplied MCP
+/// servers so session setup can retry once with an empty `mcpServers` list.
+fn mcp_servers_unsupported_error(error: &teshi_acp::AcpError) -> bool {
+    match error {
+        teshi_acp::AcpError::CapabilityUnsupported(cap) => cap.to_ascii_lowercase().contains("mcp"),
+        teshi_acp::AcpError::ProtocolViolation(msg) | teshi_acp::AcpError::SessionFailed(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("mcp")
+                && (lower.contains("not supported")
+                    || lower.contains("unsupported")
+                    || lower.contains("not allowed"))
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1558,6 +1691,7 @@ async fn open_or_restore_session_pooled<W>(
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let mut servers = servers;
     if let Some(id) = restore_session_id.filter(|id| !id.is_empty()) {
         if initialized.supports_resume_session() || initialized.supports_load_session() {
             client
@@ -1570,7 +1704,7 @@ where
                 .await;
             if initialized.supports_resume_session() {
                 let mut replay = RestoreReplayAccumulator::default();
-                match await_while_draining_updates(
+                let first_attempt = await_while_draining_updates(
                     client.resume_session_with_mcp_dirs(
                         id,
                         cwd.clone(),
@@ -1580,8 +1714,37 @@ where
                     updates_rx,
                     &mut replay,
                 )
-                .await
-                {
+                .await;
+                let resume_result = match first_attempt {
+                    Err(error) if !servers.is_empty() && mcp_servers_unsupported_error(&error) => {
+                        drain_restore_replay(client, Some(id), updates_rx, &mut replay).await;
+                        record_restore_fallback(
+                            "session/resume+mcp",
+                            "session/resume",
+                            error.diagnostic_code(),
+                        );
+                        tracing::warn!(
+                            session_id = id,
+                            error = %error,
+                            "ACP agent rejected client-supplied MCP servers; retrying pooled session/resume without MCP servers"
+                        );
+                        servers.clear();
+                        replay = RestoreReplayAccumulator::default();
+                        await_while_draining_updates(
+                            client.resume_session_with_mcp_dirs(
+                                id,
+                                cwd.clone(),
+                                Vec::new(),
+                                additional_directories.clone(),
+                            ),
+                            updates_rx,
+                            &mut replay,
+                        )
+                        .await
+                    }
+                    other => other,
+                };
+                match resume_result {
                     Ok(mut session) => {
                         drain_restore_replay(client, Some(id), updates_rx, &mut replay).await;
                         if session.id != id {
@@ -1623,7 +1786,7 @@ where
             }
             if initialized.supports_load_session() {
                 let mut replay = RestoreReplayAccumulator::default();
-                match await_while_draining_updates(
+                let first_attempt = await_while_draining_updates(
                     client.load_session_with_mcp_dirs(
                         id,
                         cwd.clone(),
@@ -1633,8 +1796,37 @@ where
                     updates_rx,
                     &mut replay,
                 )
-                .await
-                {
+                .await;
+                let load_result = match first_attempt {
+                    Err(error) if !servers.is_empty() && mcp_servers_unsupported_error(&error) => {
+                        drain_restore_replay(client, Some(id), updates_rx, &mut replay).await;
+                        record_restore_fallback(
+                            "session/load+mcp",
+                            "session/load",
+                            error.diagnostic_code(),
+                        );
+                        tracing::warn!(
+                            session_id = id,
+                            error = %error,
+                            "ACP agent rejected client-supplied MCP servers; retrying pooled session/load without MCP servers"
+                        );
+                        servers.clear();
+                        replay = RestoreReplayAccumulator::default();
+                        await_while_draining_updates(
+                            client.load_session_with_mcp_dirs(
+                                id,
+                                cwd.clone(),
+                                Vec::new(),
+                                additional_directories.clone(),
+                            ),
+                            updates_rx,
+                            &mut replay,
+                        )
+                        .await
+                    }
+                    other => other,
+                };
+                match load_result {
                     Ok(mut session) => {
                         drain_restore_replay(client, Some(id), updates_rx, &mut replay).await;
                         if session.id != id {
@@ -1679,16 +1871,37 @@ where
             );
         }
     }
-    let session = client
+    let session = match client
         .new_session_with_mcp_routed_dirs(
-            cwd,
-            servers,
+            cwd.clone(),
+            servers.clone(),
             updates_tx.clone(),
             permission_policy,
-            permission_host,
-            additional_directories,
+            permission_host.clone(),
+            additional_directories.clone(),
         )
-        .await?;
+        .await
+    {
+        Ok(session) => session,
+        Err(error) if !servers.is_empty() && mcp_servers_unsupported_error(&error) => {
+            record_restore_fallback("session/new+mcp", "session/new", error.diagnostic_code());
+            tracing::warn!(
+                error = %error,
+                "ACP agent rejected client-supplied MCP servers; retrying pooled session/new without MCP servers"
+            );
+            client
+                .new_session_with_mcp_routed_dirs(
+                    cwd,
+                    Vec::new(),
+                    updates_tx.clone(),
+                    permission_policy,
+                    permission_host,
+                    additional_directories,
+                )
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
     Ok((session, false))
 }
 
@@ -1787,6 +2000,164 @@ async fn drain_restore_replay<W>(
     }
 }
 
+/// Drain and discard muted updates left over from a cancelled turn before
+/// unmuting for the next prompt, while still applying session control updates.
+async fn drain_muted_updates<W>(
+    client: &AcpClient<W>,
+    session_id: &str,
+    updates_rx: &mut async_mpsc::Receiver<AcpEvent>,
+    controls: &Mutex<AcpControls>,
+) where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let flush = client.flush_session_events(Some(session_id));
+    tokio::pin!(flush);
+    loop {
+        tokio::select! {
+            biased;
+            update = updates_rx.recv() => match update {
+                Some(event) => apply_control_update(&event, session_id, controls),
+                None => break,
+            },
+            () = &mut flush => {
+                while let Ok(event) = updates_rx.try_recv() {
+                    apply_control_update(&event, session_id, controls);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Park `next` as the deferred prompt after a cancel, recording diagnostics for
+/// both any superseded prompt and the newly queued follow-up.
+fn park_deferred_prompt(
+    deferred_prompt: &mut Option<PromptPayload>,
+    next: PromptPayload,
+    active_operation: Operation,
+) {
+    if let Some(prev) = deferred_prompt.replace(next) {
+        prev.operation.record(
+            "acp_runtime",
+            "superseded",
+            "cancelled",
+            serde_json::json!({
+                "related_operation_id": active_operation.operation_id,
+            }),
+        );
+    }
+    if let Some(pending) = deferred_prompt.as_ref() {
+        pending.operation.record(
+            "acp_runtime",
+            "waiting_for_cancel_ack",
+            "queued",
+            serde_json::json!({
+                "related_operation_id": active_operation.operation_id,
+            }),
+        );
+    }
+}
+
+struct PreDispatchDrain {
+    cancelled_before_dispatch: bool,
+    shutdown: bool,
+    invalidate_lease: bool,
+    deferred_prompt: Option<PromptPayload>,
+}
+
+/// Consume synchronously queued worker commands before dispatching `session/prompt`
+/// so an already-buffered cancel skips sending the doomed turn to the agent.
+async fn drain_pre_dispatch_commands<W>(
+    commands: &mut CommandQueue,
+    client: &AcpClient<W>,
+    session_id: &str,
+    controls: &Mutex<AcpControls>,
+    output: &WorkerOutput,
+    operation: Operation,
+) -> PreDispatchDrain
+where
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut drain = PreDispatchDrain {
+        cancelled_before_dispatch: false,
+        shutdown: false,
+        invalidate_lease: false,
+        deferred_prompt: None,
+    };
+    while let Some(command) = commands.try_recv() {
+        match command {
+            WorkerCommand::Policy(policy) => {
+                client
+                    .set_session_permission_policy(session_id, policy)
+                    .await;
+                if let Ok(mut state) = controls.lock() {
+                    state.policy = Some(policy);
+                }
+            }
+            WorkerCommand::Authenticate { .. } => {
+                if let Ok(mut state) = controls.lock() {
+                    state.pending = false;
+                }
+            }
+            WorkerCommand::Configure { .. } => {
+                if let Ok(mut state) = controls.lock() {
+                    state.pending = false;
+                    state.error = Some("Wait for the current turn to finish".into());
+                }
+            }
+            WorkerCommand::Cancel(cancel) => {
+                if let Some(prev) = drain.deferred_prompt.take() {
+                    prev.operation.record(
+                        "acp_runtime",
+                        "cancelled",
+                        "ok",
+                        serde_json::json!({
+                            "chosen_branch": "deferred_prompt_cleared",
+                            "related_operation_id": cancel.operation_id,
+                        }),
+                    );
+                }
+                cancel.record(
+                    "acp_runtime",
+                    "cancel_delivery",
+                    "ok",
+                    serde_json::json!({"chosen_branch": "cancelled_before_dispatch"}),
+                );
+                if !drain.cancelled_before_dispatch {
+                    drain.cancelled_before_dispatch = true;
+                    operation.record(
+                        "acp_runtime",
+                        "cancelled",
+                        "ok",
+                        serde_json::json!({"chosen_branch": "cancelled_before_dispatch"}),
+                    );
+                }
+            }
+            WorkerCommand::Shutdown => {
+                drain.shutdown = true;
+                drain.invalidate_lease = true;
+                break;
+            }
+            WorkerCommand::Prompt(next) => {
+                if drain.cancelled_before_dispatch {
+                    park_deferred_prompt(&mut drain.deferred_prompt, next, operation);
+                } else {
+                    next.operation.record(
+                        "acp_runtime",
+                        "dispatch_blocked",
+                        "failed",
+                        serde_json::json!({"error_code": "prompt_already_running"}),
+                    );
+                    let _ = output.send(AgentBackendEvent::Failed(
+                        "ACP prompt already running".into(),
+                    ));
+                }
+            }
+        }
+    }
+    drain
+}
+
 /// Wraps the worker command receiver so startup steps can watch for `Shutdown`
 /// without dropping earlier commands (`Policy`, `Prompt`, etc.).
 struct CommandQueue {
@@ -1829,6 +2200,13 @@ impl CommandQueue {
             return Some(cmd);
         }
         self.rx.recv().await
+    }
+
+    fn try_recv(&mut self) -> Option<WorkerCommand> {
+        if let Some(cmd) = self.buffered.pop_front() {
+            return Some(cmd);
+        }
+        self.rx.try_recv().ok()
     }
 
     async fn wait_for_shutdown(&mut self) {
@@ -2436,6 +2814,7 @@ async fn run_session_body(
             }
             WorkerCommand::Prompt(payload) => {
                 let mut operation = payload.operation;
+                output.set_turn_generation(Some(payload.turn_generation));
                 let mut first_output = false;
                 let mut started = Instant::now();
                 let mut prompt = materialize_prompt(
@@ -2449,15 +2828,75 @@ async fn run_session_body(
                 let mut retries = 0_usize;
                 let mut progressed = false;
                 loop {
+                    let pre_drain = drain_pre_dispatch_commands(
+                        &mut commands,
+                        &client,
+                        &session.id,
+                        &controls,
+                        &output,
+                        operation,
+                    )
+                    .await;
+                    if pre_drain.shutdown {
+                        shutdown = true;
+                        if pre_drain.invalidate_lease {
+                            invalidate_lease = true;
+                        }
+                        if let Some(next) = pre_drain.deferred_prompt {
+                            next.operation.record(
+                                "acp_runtime",
+                                "dispatch_blocked",
+                                "failed",
+                                serde_json::json!({"error_code":"previous_turn_did_not_settle"}),
+                            );
+                        }
+                        break;
+                    }
+                    if pre_drain.cancelled_before_dispatch {
+                        match pre_drain.deferred_prompt {
+                            Some(next) => {
+                                operation = next.operation;
+                                output.set_turn_generation(Some(next.turn_generation));
+                                first_output = false;
+                                started = Instant::now();
+                                prompt = materialize_prompt(
+                                    next,
+                                    remote_context_restored,
+                                    &mut worker_submitted_prompt,
+                                );
+                                retries = 0;
+                                progressed = false;
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
+
                     // Scoped so the turn future's borrow of `prompt` ends before
                     // a deferred prompt or a retry replaces it.
-                    let (stop, deferred_prompt, retry_reason) = operation.scope(async {
+                    let (stop, deferred_prompt, retry_reason, turn_cancelled) = operation.scope(async {
+                        const EARLY_CANCEL_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+                        const EARLY_CANCEL_NUDGE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
                         let mut turn = Box::pin(client.prompt_blocks(&session, &prompt));
+                        // Poll once before `select!` so `PromptSlotGuard` acquires
+                        // `prompt_running` and spawns `session/prompt` dispatch
+                        // before any `WorkerCommand::Cancel` branch can run.
+                        let mut pending_result = std::future::poll_fn(|cx| {
+                            match std::future::Future::poll(turn.as_mut(), cx) {
+                                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                                std::task::Poll::Pending => std::task::Poll::Ready(None),
+                            }
+                        })
+                        .await;
                         let mut cancel_operation: Option<Operation> = None;
+                        let mut turn_cancelled = false;
                         // Re-armed on every cancel so an agent that ignores
                         // `session/cancel` degrades to a real teardown instead of
                         // parking the worker forever.
                         let mut cancel_deadline = tokio::time::Instant::now() + CANCEL_ACK_BUDGET;
+                        let mut nudge_deadline = tokio::time::Instant::now();
+                        let mut cancel_nudge_pending = false;
                         let mut deferred_prompt: Option<PromptPayload> = None;
                         let mut protocol_failed = false;
                         let mut turn_failed = false;
@@ -2465,181 +2904,192 @@ async fn run_session_body(
                         let mut retry_reason = None;
                         loop {
                             let cancelled = cancel_operation.is_some();
-                            tokio::select! {
-                                result = &mut turn => {
-                                    while let Ok(update) = updates_rx.try_recv() {
+                            let turn_result = if let Some(result) = pending_result.take() {
+                                Some(result)
+                            } else {
+                                tokio::select! {
+                                    result = &mut turn => Some(result),
+                                    Some(update) = updates_rx.recv() => {
                                         apply_control_update(&update, &session.id, &controls);
                                         protocol_failed |= attempt.route(update, &output, cancelled);
                                         record_first_progress(operation, started, &mut first_output, attempt.progressed);
+                                        None
                                     }
-                                    if let Some(cancel) = cancel_operation {
-                                        let error_code = result.as_ref().err().map(teshi_acp::AcpError::diagnostic_code);
-                                        let stop_reason = result.as_ref().ok().and_then(|r| diagnostic_stop_reason(r.stop_reason.as_deref()));
-                                        let outcome = match (error_code, stop_reason) {
-                                            (Some(_), _) => "failed",
-                                            (_, Some("cancelled")) => "ok",
-                                            _ => "settled_without_cancel_confirmation",
-                                        };
-                                        cancel.record("acp_runtime", "cancel_ack", outcome, serde_json::json!({"error_code":error_code,"stop_reason":stop_reason}));
-                                        operation.record("acp_runtime", "cancelled", outcome, serde_json::json!({"error_code":error_code}));
-                                    }
-                                    if !cancelled && !protocol_failed {
-                                        let transient = match &result {
-                                            Ok(_) => attempt.notice.take().map(|notice| notice.trim().to_string()),
-                                            Err(error) if acp_retry::is_transient_prompt_error(error) => Some(error.to_string()),
-                                            Err(_) => None,
-                                        };
-                                        match (transient, result) {
-                                            (Some(reason), _) => retry_reason = Some(reason),
-                                            (None, Ok(completion)) => {
-                                                operation.record("acp_runtime", "completed", if first_output {"ok"} else {"no_output"}, serde_json::json!({
-                                                    "duration_ms":started.elapsed().as_millis(),
-                                                    "stop_reason": diagnostic_stop_reason(completion.stop_reason.as_deref()),
-                                                }));
-                                                if !output.has_session_title()
-                                                    && initialized.supports_list_sessions()
-                                                    && let Some(title) =
-                                                        fallback_session_title_from_list(
-                                                            &client,
-                                                            &session,
-                                                        )
-                                                        .await
-                                                {
-                                                    let _ = output.send(
-                                                        AgentBackendEvent::SessionTitle {
-                                                            title: Some(title),
-                                                        },
+                                    Some(command) = commands.recv() => {
+                                        match command {
+                                            WorkerCommand::Policy(policy) => {
+                                                client.set_session_permission_policy(&session.id, policy).await;
+                                                if let Ok(mut state) = controls.lock() { state.policy = Some(policy); }
+                                            }
+                                            WorkerCommand::Authenticate { .. } => {
+                                                if let Ok(mut state) = controls.lock() { state.pending = false; }
+                                            }
+                                            WorkerCommand::Configure { .. } => {
+                                                if let Ok(mut state) = controls.lock() { state.pending = false; state.error = Some("Wait for the current turn to finish".into()); }
+                                            }
+                                            // Cancelling ends this turn, not the session: keep the
+                                            // process, keep polling the turn, and drop the events the
+                                            // stopped turn still produces.
+                                            WorkerCommand::Cancel(cancel) => {
+                                                // An explicit stop while draining must also discard any
+                                                // parked follow-up prompt so it does not launch later.
+                                                if let Some(prev) = deferred_prompt.take() {
+                                                    prev.operation.record(
+                                                        "acp_runtime",
+                                                        "cancelled",
+                                                        "ok",
+                                                        serde_json::json!({
+                                                            "chosen_branch": "deferred_prompt_cleared",
+                                                            "related_operation_id": cancel.operation_id,
+                                                        }),
                                                     );
                                                 }
-                                                let _ = output.send(AgentBackendEvent::Completed {
-                                                    model: model.clone(),
-                                                    input_tokens: None,
-                                                    output_tokens: None,
-                                                    finish_reason: completion.stop_reason,
-                                                    detail: completion.detail,
-                                                });
-                                            }
-                                            (None, Err(error)) => {
-                                                operation.record("acp_runtime", "prompt_failed", "failed", serde_json::json!({
-                                                    "error_code":error.diagnostic_code(), "duration_ms":started.elapsed().as_millis(),
-                                                }));
-                                                turn_failed = true;
-                                                shutdown = true;
-                                                if matches!(
-                                                    error,
-                                                    teshi_acp::AcpError::ProcessExited
-                                                        | teshi_acp::AcpError::Timeout(_)
-                                                        | teshi_acp::AcpError::ProtocolViolation(_)
-                                                ) || !client.is_alive()
-                                                {
-                                                    invalidate_lease = true;
+                                                if !cancelled {
+                                                    cancel_operation = Some(cancel);
+                                                    turn_cancelled = true;
+                                                    cancel_deadline = tokio::time::Instant::now() + CANCEL_ACK_BUDGET;
+                                                    if started.elapsed() < EARLY_CANCEL_WINDOW {
+                                                        cancel_nudge_pending = true;
+                                                        nudge_deadline = tokio::time::Instant::now() + EARLY_CANCEL_NUDGE_DELAY;
+                                                    }
+                                                    let result = client.cancel(&session).await;
+                                                    cancel.record("acp_runtime", "cancel_delivery", if result.is_ok() { "ok" } else { "failed" }, serde_json::json!({
+                                                        "rpc_method":"session/cancel",
+                                                        "error_code":result.err().as_ref().map(teshi_acp::AcpError::diagnostic_code),
+                                                    }));
+                                                } else {
+                                                    cancel.record(
+                                                        "acp_runtime",
+                                                        "cancel_delivery",
+                                                        "ok",
+                                                        serde_json::json!({"chosen_branch": "cancel_already_in_flight"}),
+                                                    );
                                                 }
-                                                let _ = output.send(AgentBackendEvent::Failed(format!("ACP prompt failed: {error}")));
+                                            }
+                                            WorkerCommand::Shutdown => {
+                                                shutdown = true;
+                                                invalidate_lease = true;
+                                                drop(turn);
+                                                let _ = client.cancel(&session).await;
+                                                break;
+                                            }
+                                            WorkerCommand::Prompt(next) => {
+                                                if cancelled {
+                                                    // A newer immediate send while draining supersedes the
+                                                    // previously parked follow-up instead of failing.
+                                                    park_deferred_prompt(&mut deferred_prompt, next, operation);
+                                                } else {
+                                                    next.operation.record("acp_runtime", "dispatch_blocked", "failed", serde_json::json!({"error_code":"prompt_already_running"}));
+                                                    let _ = output.send_session_event(AgentBackendEvent::Failed("ACP prompt already running".into()));
+                                                }
                                             }
                                         }
+                                        None
                                     }
-                                    break;
+                                    _ = tokio::time::sleep_until(nudge_deadline), if cancelled && cancel_nudge_pending => {
+                                        // Some ACP agents drop an ultra-early `session/cancel`
+                                        // received while admitting the prompt; send one
+                                        // idempotent follow-up notification without extending the
+                                        // overall cancel ack budget.
+                                        cancel_nudge_pending = false;
+                                        let _ = client.cancel(&session).await;
+                                        None
+                                    }
+                                    _ = tokio::time::sleep_until(cancel_deadline), if cancelled => {
+                                        if let Some(cancel) = cancel_operation {
+                                            cancel.record("acp_runtime", "cancel_ack", "failed", serde_json::json!({"error_code":"timeout"}));
+                                        }
+                                        turn_failed = true;
+                                        shutdown = true;
+                                        invalidate_lease = true;
+                                        let _ = output.send_session_event(AgentBackendEvent::Failed(
+                                            "ACP agent did not acknowledge the cancellation; reconnect required".into(),
+                                        ));
+                                        drop(turn);
+                                        break;
+                                    }
                                 }
-                                Some(update) = updates_rx.recv() => {
+                            };
+                            if let Some(result) = turn_result {
+                                while let Ok(update) = updates_rx.try_recv() {
                                     apply_control_update(&update, &session.id, &controls);
                                     protocol_failed |= attempt.route(update, &output, cancelled);
                                     record_first_progress(operation, started, &mut first_output, attempt.progressed);
                                 }
-                                Some(command) = commands.recv() => match command {
-                                    WorkerCommand::Policy(policy) => {
-                                        client.set_session_permission_policy(&session.id, policy).await;
-                                        if let Ok(mut state) = controls.lock() { state.policy = Some(policy); }
-                                    }
-                                    WorkerCommand::Authenticate { .. } => {
-                                        if let Ok(mut state) = controls.lock() { state.pending = false; }
-                                    }
-                                    WorkerCommand::Configure { .. } => {
-                                        if let Ok(mut state) = controls.lock() { state.pending = false; state.error = Some("Wait for the current turn to finish".into()); }
-                                    }
-                                    // Cancelling ends this turn, not the session: keep the
-                                    // process, keep polling the turn, and drop the events the
-                                    // stopped turn still produces.
-                                    WorkerCommand::Cancel(cancel) => {
-                                        // An explicit stop while draining must also discard any
-                                        // parked follow-up prompt so it does not launch later.
-                                        if let Some(prev) = deferred_prompt.take() {
-                                            prev.operation.record(
-                                                "acp_runtime",
-                                                "cancelled",
-                                                "ok",
-                                                serde_json::json!({
-                                                    "chosen_branch": "deferred_prompt_cleared",
-                                                    "related_operation_id": cancel.operation_id,
-                                                }),
-                                            );
-                                        }
-                                        if !cancelled {
-                                            cancel_operation = Some(cancel);
-                                            cancel_deadline = tokio::time::Instant::now() + CANCEL_ACK_BUDGET;
-                                            let result = client.cancel(&session).await;
-                                            cancel.record("acp_runtime", "cancel_delivery", if result.is_ok() { "ok" } else { "failed" }, serde_json::json!({
-                                                "rpc_method":"session/cancel",
-                                                "error_code":result.err().as_ref().map(teshi_acp::AcpError::diagnostic_code),
-                                            }));
-                                        } else {
-                                            cancel.record(
-                                                "acp_runtime",
-                                                "cancel_delivery",
-                                                "ok",
-                                                serde_json::json!({"chosen_branch": "cancel_already_in_flight"}),
-                                            );
-                                        }
-                                    }
-                                    WorkerCommand::Shutdown => {
+                                if let Some(cancel) = cancel_operation.take() {
+                                    let error_code = result.as_ref().err().map(teshi_acp::AcpError::diagnostic_code);
+                                    let stop_reason = result.as_ref().ok().and_then(|r| diagnostic_stop_reason(r.stop_reason.as_deref()));
+                                    let outcome = match (error_code, stop_reason) {
+                                        (Some(_), _) => "failed",
+                                        (_, Some("cancelled")) => "ok",
+                                        _ => "settled_without_cancel_confirmation",
+                                    };
+                                    cancel.record("acp_runtime", "cancel_ack", outcome, serde_json::json!({"error_code":error_code,"stop_reason":stop_reason}));
+                                    operation.record("acp_runtime", "cancelled", outcome, serde_json::json!({"error_code":error_code}));
+                                    if matches!(&result, Err(teshi_acp::AcpError::ProcessExited)) || !client.is_alive() {
+                                        turn_failed = true;
                                         shutdown = true;
                                         invalidate_lease = true;
-                                        drop(turn);
-                                        let _ = client.cancel(&session).await;
-                                        break;
+                                        let _ = output.send_session_event(AgentBackendEvent::Failed(
+                                            "ACP process exited while cancelling turn".into(),
+                                        ));
                                     }
-                                    WorkerCommand::Prompt(next) => {
-                                        if cancelled {
-                                            // A newer immediate send while draining supersedes the
-                                            // previously parked follow-up instead of failing.
-                                            if let Some(prev) = deferred_prompt.replace(next) {
-                                                prev.operation.record(
-                                                    "acp_runtime",
-                                                    "superseded",
-                                                    "cancelled",
-                                                    serde_json::json!({
-                                                        "related_operation_id": operation.operation_id,
-                                                    }),
+                                } else if !protocol_failed {
+                                    let transient = match &result {
+                                        Ok(_) => attempt.notice.take().map(|notice| notice.trim().to_string()),
+                                        Err(error) if acp_retry::is_transient_prompt_error(error) => Some(error.to_string()),
+                                        Err(_) => None,
+                                    };
+                                    match (transient, result) {
+                                        (Some(reason), _) => retry_reason = Some(reason),
+                                        (None, Ok(completion)) => {
+                                            operation.record("acp_runtime", "completed", if first_output {"ok"} else {"no_output"}, serde_json::json!({
+                                                "duration_ms":started.elapsed().as_millis(),
+                                                "stop_reason": diagnostic_stop_reason(completion.stop_reason.as_deref()),
+                                            }));
+                                            if !output.has_session_title()
+                                                && initialized.supports_list_sessions()
+                                                && let Some(title) =
+                                                    fallback_session_title_from_list(
+                                                        &client,
+                                                        &session,
+                                                    )
+                                                    .await
+                                            {
+                                                let _ = output.send(
+                                                    AgentBackendEvent::SessionTitle {
+                                                        title: Some(title),
+                                                    },
                                                 );
                                             }
-                                            if let Some(pending) = deferred_prompt.as_ref() {
-                                                pending.operation.record(
-                                                    "acp_runtime",
-                                                    "waiting_for_cancel_ack",
-                                                    "queued",
-                                                    serde_json::json!({
-                                                        "related_operation_id": operation.operation_id,
-                                                    }),
-                                                );
+                                            let _ = output.send(AgentBackendEvent::Completed {
+                                                model: model.clone(),
+                                                input_tokens: None,
+                                                output_tokens: None,
+                                                finish_reason: completion.stop_reason,
+                                                detail: completion.detail,
+                                            });
+                                        }
+                                        (None, Err(error)) => {
+                                            operation.record("acp_runtime", "prompt_failed", "failed", serde_json::json!({
+                                                "error_code":error.diagnostic_code(), "duration_ms":started.elapsed().as_millis(),
+                                            }));
+                                            turn_failed = true;
+                                            shutdown = true;
+                                            if matches!(
+                                                error,
+                                                teshi_acp::AcpError::ProcessExited
+                                                    | teshi_acp::AcpError::Timeout(_)
+                                                    | teshi_acp::AcpError::ProtocolViolation(_)
+                                            ) || !client.is_alive()
+                                            {
+                                                invalidate_lease = true;
                                             }
-                                        } else {
-                                            next.operation.record("acp_runtime", "dispatch_blocked", "failed", serde_json::json!({"error_code":"prompt_already_running"}));
-                                            let _ = output.send(AgentBackendEvent::Failed("ACP prompt already running".into()));
+                                            let _ = output.send(AgentBackendEvent::Failed(format!("ACP prompt failed: {error}")));
                                         }
                                     }
-                                },
-                                _ = tokio::time::sleep_until(cancel_deadline), if cancelled => {
-                                    if let Some(cancel) = cancel_operation {
-                                        cancel.record("acp_runtime", "cancel_ack", "failed", serde_json::json!({"error_code":"timeout"}));
-                                    }
-                                    turn_failed = true;
-                                    shutdown = true;
-                                    invalidate_lease = true;
-                                    let _ = output.send(AgentBackendEvent::Failed(
-                                        "ACP agent did not acknowledge the cancellation; reconnect required".into(),
-                                    ));
-                                    drop(turn);
-                                    break;
                                 }
+                                break;
                             }
                         }
                         if protocol_failed {
@@ -2651,6 +3101,7 @@ async fn run_session_body(
                             shutdown || protocol_failed || turn_failed,
                             deferred_prompt,
                             retry_reason,
+                            turn_cancelled,
                         )
                     }).await;
                     if stop {
@@ -2663,6 +3114,9 @@ async fn run_session_body(
                             );
                         }
                         break;
+                    }
+                    if turn_cancelled && deferred_prompt.is_some() {
+                        drain_muted_updates(&client, &session.id, &mut updates_rx, &controls).await;
                     }
                     if let Some(reason) = retry_reason {
                         let Some(delay) = turn_retry.delay(retries) else {
@@ -2713,7 +3167,7 @@ async fn run_session_body(
                             RetryWait::ProcessExited => {
                                 shutdown = true;
                                 invalidate_lease = true;
-                                let _ = output.send(AgentBackendEvent::Failed(
+                                let _ = output.send_session_event(AgentBackendEvent::Failed(
                                     "ACP process exited while waiting to retry".into(),
                                 ));
                                 break;
@@ -2727,6 +3181,7 @@ async fn run_session_body(
                     match deferred_prompt {
                         Some(next) => {
                             operation = next.operation;
+                            output.set_turn_generation(Some(next.turn_generation));
                             first_output = false;
                             started = Instant::now();
                             prompt = materialize_prompt(
@@ -2740,6 +3195,7 @@ async fn run_session_body(
                         None => break,
                     }
                 }
+                output.set_turn_generation(None);
                 if shutdown {
                     break;
                 }
@@ -3158,21 +3614,25 @@ impl TurnAttempt {
     /// Forwards `update` like [`forward_update`], except that a
     /// transient-failure notice waits for the turn's outcome.
     fn route(&mut self, update: AcpEvent, output: &WorkerOutput, muted: bool) -> bool {
-        if !muted {
-            match &update {
-                AcpEvent::AgentMessageChunk(content)
-                    if acp_retry::transient_notice(content).is_some() =>
-                {
-                    self.notice = Some(content.clone());
-                    return false;
-                }
-                AcpEvent::AgentMessageChunk(content) if !content.trim().is_empty() => {
-                    self.record_progress(output);
-                }
-                AcpEvent::AgentImageChunk(_) => self.record_progress(output),
-                AcpEvent::ToolCall(_) | AcpEvent::ToolCallUpdate(_) => self.record_progress(output),
-                _ => {}
+        if muted {
+            if let AcpEvent::Error(error) = &update {
+                tracing::debug!(error = %error, "ignoring unsolicited ACP error while draining cancelled turn");
             }
+            return false;
+        }
+        match &update {
+            AcpEvent::AgentMessageChunk(content)
+                if acp_retry::transient_notice(content).is_some() =>
+            {
+                self.notice = Some(content.clone());
+                return false;
+            }
+            AcpEvent::AgentMessageChunk(content) if !content.trim().is_empty() => {
+                self.record_progress(output);
+            }
+            AcpEvent::AgentImageChunk(_) => self.record_progress(output),
+            AcpEvent::ToolCall(_) | AcpEvent::ToolCallUpdate(_) => self.record_progress(output),
+            _ => {}
         }
         forward_update(update, output, muted)
     }
@@ -3274,6 +3734,36 @@ fn exhausted_retry_message(retries: usize, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_servers_unsupported_classifier_only_matches_mcp_capability_rejections() {
+        assert!(mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::ProtocolViolation(
+                "Client-supplied stdio MCP servers are not supported.".into()
+            )
+        ));
+        assert!(mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::SessionFailed("MCP transport unsupported".into())
+        ));
+        assert!(mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::CapabilityUnsupported("mcp")
+        ));
+        assert!(!mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::CapabilityUnsupported("session/load")
+        ));
+        assert!(!mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::CapabilityUnsupported("image prompts")
+        ));
+        assert!(!mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::AuthenticationRequired
+        ));
+        assert!(!mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::ProcessExited
+        ));
+        assert!(!mcp_servers_unsupported_error(
+            &teshi_acp::AcpError::ProtocolViolation("invalid cwd".into())
+        ));
+    }
 
     #[test]
     fn tool_bridge_guidance_follows_the_injection_switch() {
@@ -3637,5 +4127,68 @@ mod tests {
                 && !markup.contains(&dir.path().display().to_string()),
             "expected a portable image reference: {markup}"
         );
+    }
+
+    #[test]
+    fn stale_turn_events_from_cancelled_generation_are_filtered_out() {
+        let mut backend = AcpAgentBackend::default();
+        let (raw_tx, rx) = mpsc::channel();
+        let mut output = WorkerOutput::new(raw_tx);
+        backend.events = Some(rx);
+        backend.state = AgentBackendStatus::Running;
+        backend.turn_generation = 1;
+
+        // Turn 1 emits a chunk and completion just before the frontend cancels and starts turn 2.
+        output.set_turn_generation(Some(1));
+        output
+            .send(AgentBackendEvent::MessageChunk {
+                content: "stale chunk".into(),
+            })
+            .unwrap();
+        output
+            .send(AgentBackendEvent::Completed {
+                model: String::new(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("end_turn".into()),
+                detail: None,
+            })
+            .unwrap();
+
+        // Cancel advances to generation 2, next submit advances to generation 3.
+        backend.cancel();
+        assert_eq!(backend.turn_generation, 2);
+        backend.turn_generation = 3;
+        backend.state = AgentBackendStatus::Running;
+
+        // Stale turn-1 chunk and Completed must be dropped.
+        assert!(
+            matches!(backend.try_next_event(), Err(mpsc::TryRecvError::Empty)),
+            "stale turn-1 events must not leak into turn 2"
+        );
+        assert!(backend.partial_response.is_empty());
+        assert_eq!(backend.status(), AgentBackendStatus::Running);
+
+        // Current turn-3 chunk surfaces normally, and session-level events always surface.
+        output.set_turn_generation(Some(3));
+        output
+            .send(AgentBackendEvent::MessageChunk {
+                content: "fresh chunk".into(),
+            })
+            .unwrap();
+        output
+            .send_session_event(AgentBackendEvent::Failed("cancel timeout".into()))
+            .unwrap();
+
+        let first = backend.try_next_event().unwrap();
+        assert!(matches!(
+            first,
+            Some(AgentBackendEvent::MessageChunk { ref content }) if content == "fresh chunk"
+        ));
+        let second = backend.try_next_event().unwrap();
+        assert!(matches!(
+            second,
+            Some(AgentBackendEvent::Failed(ref msg)) if msg == "cancel timeout"
+        ));
     }
 }

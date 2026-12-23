@@ -272,6 +272,8 @@ pub(crate) enum ClickTarget {
     AiSidebarAgent(usize),
     /// Double-click target for renaming the active conversation from the chat panel title bar.
     ChatPanelTitle(usize),
+    /// Double-click target for confirming a requirement in the link picker modal.
+    ReqPickerRow(String),
 }
 
 /// Anchor for an active inline conversation title rename.
@@ -414,6 +416,8 @@ pub struct AgentThread {
     pub(crate) mirrored_acp_controls: Option<teshi_agent_runtime::AcpControls>,
     /// Mirrored backend connection flag when running in daemon mode.
     pub(crate) mirrored_connected: bool,
+    /// Whether the daemon is initializing the ACP connection.
+    pub(crate) mirrored_connecting: bool,
     /// Mirrored live partial reasoning text when running in daemon mode.
     pub(crate) mirrored_partial_reasoning: String,
 }
@@ -735,6 +739,7 @@ impl AgentThread {
             daemon_session_id: None,
             mirrored_acp_controls: None,
             mirrored_connected: false,
+            mirrored_connecting: false,
             mirrored_partial_reasoning: String::new(),
         }
     }
@@ -2179,7 +2184,7 @@ pub(crate) enum AiSidebarCursor {
     },
     /// A conversation card (`App::agents` index).
     Agent(usize),
-    /// The `+N more` / `Show less` toggle row for a group exceeding 5 items.
+    /// The `+N more` / `Show less` toggle row for a group exceeding the per-group card limit.
     GroupMore {
         section: AiSidebarSection,
         key: String,
@@ -2230,7 +2235,6 @@ struct AiFocusSnapshot {
     ai_composer_button_focused: bool,
     ai_sidebar_focused: bool,
     mindmap_focus: MindMapFocus,
-    shared_tree_focused: bool,
     command_line_active: bool,
     history_search_active: bool,
     composer_editor_active: bool,
@@ -2570,6 +2574,8 @@ pub struct App {
     pub ai_sidebar_focused: bool,
     /// Whether the last frame actually drew the sidebar (width permitting).
     pub ai_sidebar_visible: bool,
+    /// Whether the right-side AI chat panel is in its initial blank/unselected state.
+    pub ai_chat_empty: bool,
     /// Active narrow-screen overflow action sheet, if opened from a `⋯` button.
     pub action_overflow_menu: Option<ActionOverflowMenu>,
     /// Per-frame overflow action groups registered while rendering action bars.
@@ -2663,6 +2669,13 @@ pub struct App {
     /// reloads it and installs the string catalogs. Test-only constructors keep
     /// `system` so they never read the developer's settings file.
     pub ui_locale: teshi_engine::UiLocalePreference,
+    /// Maximum conversation cards shown per workspace group in the AI sidebar
+    /// before `+N more` collapses the rest.
+    ///
+    /// Mirrors [`teshi_engine::AppSettings::ai_sidebar_group_limit`] and is
+    /// loaded by the interactive loop so unit tests stay isolated from user
+    /// settings.
+    pub ai_sidebar_group_limit: usize,
     // ── Model profile state ─────────────────────────────────
     pub model_profiles: Vec<crate::profiles::ModelProfile>,
     pub model_active_id: Option<String>,
@@ -3142,18 +3155,27 @@ pub enum ClickableRegion {
         index: usize,
     },
     /// The actual rendered chat input rectangle.
-    ChatInput {
-        rect: ratatui::layout::Rect,
-    },
+    ChatInput { rect: ratatui::layout::Rect },
     /// The rendered conversation title inside the AI chat panel header (double-click to rename).
-    ChatPanelTitle {
+    ChatPanelTitle { rect: ratatui::layout::Rect },
+    /// Background and frame of a visible chat panel.
+    ChatPane { rect: ratatui::layout::Rect },
+    /// Background and frame of the AI conversation list.
+    AiSidebarPane { rect: ratatui::layout::Rect },
+    /// Background and frame of an Explore list pane.
+    ExplorePane {
         rect: ratatui::layout::Rect,
+        column: ColumnFocus,
     },
     Tab {
         tab: MainTab,
         rect: ratatui::layout::Rect,
     },
-    Tree,
+    /// The MindMap tree, including its frame.
+    Tree {
+        rect: ratatui::layout::Rect,
+        rows: ratatui::layout::Rect,
+    },
     /// Approval mode badge in the chat panel title bar (click to open picker).
     ApprovalBadge {
         row_y: u16,
@@ -3192,9 +3214,7 @@ pub enum ClickableRegion {
         col_right: u16,
     },
     /// The Run Details panel; a click focuses the pane without changing rows.
-    ExploreDetailPane {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreDetailPane { rect: ratatui::layout::Rect },
     /// One inner content tab in Run Details.
     ExploreDetailTab {
         tab: RunDetailTab,
@@ -3216,33 +3236,19 @@ pub enum ClickableRegion {
         rect: ratatui::layout::Rect,
     },
     /// The `X` in the Features title; clears every selected tag.
-    ExploreTagClear {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreTagClear { rect: ratatui::layout::Rect },
     /// Clickable search prompt in the Explore Features title bar.
-    ExploreSearchTrigger {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreSearchTrigger { rect: ratatui::layout::Rect },
     /// Clickable `✓` in the Explore Features title bar to confirm/commit search.
-    ExploreSearchConfirm {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreSearchConfirm { rect: ratatui::layout::Rect },
     /// Clickable `✗` in the Explore Features title bar to clear the search query.
-    ExploreSearchClear {
-        rect: ratatui::layout::Rect,
-    },
+    ExploreSearchClear { rect: ratatui::layout::Rect },
     /// Clickable search prompt in the Requirements tree title bar.
-    ReqSearchTrigger {
-        rect: ratatui::layout::Rect,
-    },
+    ReqSearchTrigger { rect: ratatui::layout::Rect },
     /// Clickable `✓` in the Requirements tree title bar to confirm/commit search.
-    ReqSearchConfirm {
-        rect: ratatui::layout::Rect,
-    },
+    ReqSearchConfirm { rect: ratatui::layout::Rect },
     /// Clickable `✗` in the Requirements tree title bar to clear the search query.
-    ReqSearchClear {
-        rect: ratatui::layout::Rect,
-    },
+    ReqSearchClear { rect: ratatui::layout::Rect },
     /// A `^`/`v` scroll affordance inside the tag strip.
     ExploreTagScroll {
         down: bool,
@@ -3257,9 +3263,8 @@ pub enum ClickableRegion {
     /// Editor panel area — reserved for click-to-focus.
     #[allow(dead_code)]
     EditorPanel,
-    /// Preview panel area — reserved for click-to-focus.
-    #[allow(dead_code)]
-    PreviewPanel,
+    /// The MindMap scenario preview, including its frame.
+    PreviewPanel { rect: ratatui::layout::Rect },
     /// A rendered Test Points pane. The pane index is 0=canvas, 1=inspector,
     /// 2=FE requirement sidebar; narrow layouts omit the sidebar pane.
     TestPointsPane {
@@ -3277,30 +3282,20 @@ pub enum ClickableRegion {
         rect: ratatui::layout::Rect,
     },
     /// The picker action that opens a typed project path.
-    ProjectOpenPath {
-        rect: ratatui::layout::Rect,
-    },
+    ProjectOpenPath { rect: ratatui::layout::Rect },
     /// A row in the lightweight directory picker overlay.
     DirPickerRow {
         index: usize,
         rect: ratatui::layout::Rect,
     },
     /// Quit confirmation "Yes" button, including its half-block edges.
-    QuitConfirmYes {
-        rect: ratatui::layout::Rect,
-    },
+    QuitConfirmYes { rect: ratatui::layout::Rect },
     /// Quit confirmation "No" button, including its half-block edges.
-    QuitConfirmNo {
-        rect: ratatui::layout::Rect,
-    },
+    QuitConfirmNo { rect: ratatui::layout::Rect },
     /// Interrupt confirmation "Interrupt" button, including its half-block edges.
-    AiInterruptConfirm {
-        rect: ratatui::layout::Rect,
-    },
+    AiInterruptConfirm { rect: ratatui::layout::Rect },
     /// Interrupt confirmation "Continue" button, including its half-block edges.
-    AiInterruptContinue {
-        rect: ratatui::layout::Rect,
-    },
+    AiInterruptContinue { rect: ratatui::layout::Rect },
 }
 
 impl App {
@@ -5329,49 +5324,58 @@ impl App {
 
     /// Builds the editor state from parsed CLI arguments.
     pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
-        if let Some(reference) = cli.workspace.as_deref() {
-            return Self::from_workspace_cli(cli, reference.trim());
-        }
-        let config_root = cli
-            .paths
-            .first()
-            .map(Path::new)
-            .map(|path| {
-                if path.is_file() {
-                    path.parent().unwrap_or(Path::new("."))
+        let mut app = if let Some(reference) = cli.workspace.as_deref() {
+            Self::from_workspace_cli(cli, reference.trim())?
+        } else {
+            let config_root = cli
+                .paths
+                .first()
+                .map(Path::new)
+                .map(|path| {
+                    if path.is_file() {
+                        path.parent().unwrap_or(Path::new("."))
+                    } else {
+                        path
+                    }
+                })
+                .unwrap_or(Path::new("."));
+            let config = crate::config::load_config_for_project(config_root)?;
+            let requirements_root =
+                teshi_engine::requirements_data_dir(cli.requirements_root.as_deref())?;
+            if cli.paths.is_empty() {
+                Self::from_project_directory(
+                    Path::new("."),
+                    config,
+                    cli.recursive,
+                    true,
+                    requirements_root,
+                )?
+            } else {
+                let paths: Vec<PathBuf> = cli.paths.iter().map(PathBuf::from).collect();
+                let feature_file = paths
+                    .iter()
+                    .find(|p| p.extension().is_some_and(|ext| ext == "feature"));
+                if let Some(p) = feature_file {
+                    Self::from_file(p, config, requirements_root)?
                 } else {
-                    path
+                    match paths.iter().find(|p| p.is_dir()) {
+                        Some(p) => Self::from_project_directory(
+                            p,
+                            config,
+                            cli.recursive,
+                            false,
+                            requirements_root,
+                        )?,
+                        None => Self::empty_with_requirements(config, requirements_root),
+                    }
                 }
-            })
-            .unwrap_or(Path::new("."));
-        let config = crate::config::load_config_for_project(config_root)?;
-        let requirements_root =
-            teshi_engine::requirements_data_dir(cli.requirements_root.as_deref())?;
-        if cli.paths.is_empty() {
-            return Self::from_project_directory(
-                Path::new("."),
-                config,
-                cli.recursive,
-                true,
-                requirements_root,
-            );
-        }
-
-        let paths: Vec<PathBuf> = cli.paths.iter().map(PathBuf::from).collect();
-
-        let feature_file = paths
-            .iter()
-            .find(|p| p.extension().is_some_and(|ext| ext == "feature"));
-        if let Some(p) = feature_file {
-            return Self::from_file(p, config, requirements_root);
-        }
-
-        match paths.iter().find(|p| p.is_dir()) {
-            Some(p) => {
-                Self::from_project_directory(p, config, cli.recursive, false, requirements_root)
             }
-            None => Ok(Self::empty_with_requirements(config, requirements_root)),
-        }
+        };
+        // Only leave the right chat pane blank on initial launch when there are
+        // multiple conversations or restored history to choose from in the sidebar.
+        app.ai_chat_empty =
+            app.agents.len() > 1 || app.agents.iter().any(|a| !a.messages().is_empty());
+        Ok(app)
     }
 
     fn from_workspace_cli(cli: &crate::cli::Cli, reference: &str) -> Result<Self> {
@@ -5708,6 +5712,7 @@ impl App {
             last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            ai_chat_empty: false,
             action_overflow_menu: None,
             action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
@@ -5748,6 +5753,7 @@ impl App {
             inject_prompt_sections: true,
             requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
+            ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
             model_panel_active: false,
@@ -5946,6 +5952,7 @@ impl App {
             last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            ai_chat_empty: false,
             action_overflow_menu: None,
             action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
@@ -6071,6 +6078,7 @@ impl App {
             inject_prompt_sections: true,
             requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
+            ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
             model_panel_active: false,
@@ -6257,6 +6265,7 @@ impl App {
             last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            ai_chat_empty: false,
             action_overflow_menu: None,
             action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
@@ -6382,6 +6391,7 @@ impl App {
             inject_prompt_sections: true,
             requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
+            ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
             model_panel_active: false,
@@ -7360,6 +7370,12 @@ impl App {
         self.slash_suggestion_active = false;
         self.slash_suggestion_selection = 0;
         self.reset_mention_popup();
+        if self.ai_chat_empty {
+            self.ai_sidebar_focused = true;
+            self.ai_input_focused = false;
+            self.ai_composer_button_focused = false;
+            return;
+        }
         if self.ai_sidebar_focused {
             self.ai_sidebar_focused = false;
             self.ai_input_focused = false;
@@ -7394,7 +7410,6 @@ impl App {
             ai_composer_button_focused: self.ai_composer_button_focused,
             ai_sidebar_focused: self.ai_sidebar_focused,
             mindmap_focus: self.mindmap_focus,
-            shared_tree_focused: self.authoring_ui.shared_tree_focused,
             command_line_active: self.command_line.is_some(),
             history_search_active: self.history_search.is_some(),
             composer_editor_active: self.composer_editor.is_some(),
@@ -7404,6 +7419,7 @@ impl App {
                 || self.agent_profile_panel_active
                 || self.approval_panel_active
                 || self.settings_panel_active
+                || self.authoring_ui.requirement_picker_open
                 || self.help_guide.active
                 || self.action_overflow_menu.is_some()
                 || self.workspace_panel.is_active()
@@ -7441,12 +7457,39 @@ impl App {
         }
     }
 
+    fn blur_ai_input(&mut self) {
+        self.ai_input_focused = false;
+        self.ai_composer_button_focused = false;
+        self.slash_suggestion_active = false;
+        self.slash_suggestion_selection = 0;
+        self.reset_mention_popup();
+    }
+
+    fn focus_chat_transcript(&mut self) {
+        self.blur_ai_input();
+        self.ai_sidebar_focused = false;
+        self.ai_sidebar_searching = false;
+        self.ai_sidebar_cursor = None;
+        if self.active_tab == MainTab::MindMap {
+            self.mindmap_focus = MindMapFocus::AiPanel;
+        }
+    }
+
+    fn focus_ai_sidebar(&mut self) {
+        self.blur_ai_input();
+        if !self.ai_sidebar_focused {
+            self.ai_sidebar_cursor = self.default_ai_sidebar_cursor();
+        }
+        self.ai_sidebar_focused = true;
+    }
+
     fn focus_ai_input(&mut self) {
         self.agent_mut().set_unseen_completion(false);
         self.focus_ai_input_preserving_unseen();
     }
 
     fn focus_ai_input_preserving_unseen(&mut self) {
+        self.ai_chat_empty = false;
         self.ai_input_focused = true;
         self.ai_composer_button_focused = false;
         self.ai_sidebar_focused = false;
@@ -7860,8 +7903,9 @@ impl App {
 
     /// Reveals the workspace group that contains `idx` after a selection or a
     /// new chat, so the card is not created inside a collapsed header or hidden
-    /// behind the per-group 5-card cap.
+    /// behind the per-group visible card cap.
     fn expand_sidebar_group_for_agent(&mut self, idx: usize) {
+        let cap = self.ai_sidebar_group_limit();
         let sections = self.agent_sidebar_sections();
         let section_indices = if sections.working.contains(&idx) {
             &sections.working
@@ -7880,7 +7924,7 @@ impl App {
                 .indices
                 .iter()
                 .position(|&agent_idx| agent_idx == idx)
-                .is_some_and(|pos| pos >= crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS)
+                .is_some_and(|pos| pos >= cap)
             {
                 self.ai_sidebar_expanded_groups.insert(group.key);
             }
@@ -8071,14 +8115,23 @@ impl App {
         groups
     }
 
+    /// Effective per-group visible conversation card limit in the AI sidebar.
+    pub(crate) fn ai_sidebar_group_limit(&self) -> usize {
+        teshi_engine::normalize_ai_sidebar_group_limit(self.ai_sidebar_group_limit)
+    }
+
+    /// Sets the AI sidebar per-group conversation card limit in memory only.
+    pub fn set_ai_sidebar_group_limit(&mut self, limit: usize) {
+        self.ai_sidebar_group_limit = teshi_engine::normalize_ai_sidebar_group_limit(limit);
+    }
+
     /// Maximum conversation cards shown in `key`'s group before `+N more`.
     pub(crate) fn sidebar_group_visible_limit(&self, key: &str, total: usize) -> usize {
-        if total <= crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS
-            || self.ai_sidebar_expanded_groups.contains(key)
-        {
+        let cap = self.ai_sidebar_group_limit();
+        if total <= cap || self.ai_sidebar_expanded_groups.contains(key) {
             total
         } else {
-            crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS
+            cap
         }
     }
 
@@ -8159,7 +8212,7 @@ impl App {
                 for &agent_idx in &group.indices[..limit] {
                     items.push(AiSidebarCursor::Agent(agent_idx));
                 }
-                if group.indices.len() > crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS {
+                if group.indices.len() > self.ai_sidebar_group_limit() {
                     items.push(AiSidebarCursor::GroupMore {
                         section,
                         key: group.key.clone(),
@@ -8195,7 +8248,7 @@ impl App {
                 for &agent_idx in &group.indices[..limit] {
                     items.push(AiSidebarCursor::Agent(agent_idx));
                 }
-                if group.indices.len() > crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS {
+                if group.indices.len() > self.ai_sidebar_group_limit() {
                     items.push(AiSidebarCursor::GroupMore {
                         section,
                         key: group.key.clone(),
@@ -8233,7 +8286,19 @@ impl App {
         None
     }
 
+    pub(crate) fn first_ai_sidebar_workspace_cursor(&self) -> Option<AiSidebarCursor> {
+        self.ai_sidebar_group_header_items()
+            .into_iter()
+            .next()
+            .or_else(|| self.default_ai_sidebar_cursor())
+    }
+
     fn default_ai_sidebar_cursor(&self) -> Option<AiSidebarCursor> {
+        if self.ai_chat_empty
+            && let Some(header) = self.ai_sidebar_group_header_items().into_iter().next()
+        {
+            return Some(header);
+        }
         let items = self.ai_sidebar_nav_items();
         let agent_item = AiSidebarCursor::Agent(self.selected_agent);
         if items.contains(&agent_item) {
@@ -8272,6 +8337,7 @@ impl App {
         if idx >= self.agents.len() {
             return;
         }
+        self.ai_chat_empty = false;
         self.selected_agent = idx;
         // Selecting a conversation never clears its ✓ completion mark (doc-5);
         // only a new turn or closing the conversation does.
@@ -8386,18 +8452,14 @@ impl App {
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
                 if !self.ai_sidebar_expanded_groups.contains(&key) {
+                    let cap = self.ai_sidebar_group_limit();
                     self.ai_sidebar_expanded_groups.insert(key.clone());
                     let sections = self.agent_sidebar_sections();
                     let revealed = self
                         .sidebar_groups_for_section(&sections, section)
                         .into_iter()
                         .find(|group| group.key == key)
-                        .and_then(|group| {
-                            group
-                                .indices
-                                .get(crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS)
-                                .copied()
-                        });
+                        .and_then(|group| group.indices.get(cap).copied());
                     if let Some(agent_idx) = revealed {
                         self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(agent_idx));
                         return;
@@ -8552,7 +8614,7 @@ impl App {
             return;
         };
         self.active_tab = MainTab::Ai;
-        self.authoring_ui.shared_tree_focused = false;
+        self.close_requirement_picker();
         self.clear_ai_sidebar_hover();
         self.clear_chat_selection();
         self.reset_mention_popup();
@@ -8703,6 +8765,7 @@ impl App {
             || self.session_panel_active
             || self.approval_panel_active
             || self.settings_panel_active
+            || self.authoring_ui.requirement_picker_open
             || self.help_guide.active
             || self.action_overflow_menu.is_some()
             || self.agent_profile_panel_active
@@ -9018,6 +9081,7 @@ impl App {
             || self.session_panel_active
             || self.approval_panel_active
             || self.settings_panel_active
+            || self.authoring_ui.requirement_picker_open
             || self.help_guide.active
             || self.action_overflow_menu.is_some()
             || self.agent_profile_panel_active
@@ -15589,26 +15653,147 @@ impl App {
     }
 
     fn toggle_active_left_pane(&mut self) {
-        if self.active_tab == MainTab::Ai {
-            self.toggle_ai_sidebar();
+        match self.active_tab {
+            MainTab::Ai => self.toggle_ai_sidebar(),
+            MainTab::Requirements => self.toggle_requirements_tree(),
+            MainTab::TestPoints | MainTab::Explore | MainTab::MindMap => {
+                self.toggle_requirement_picker();
+            }
+        }
+    }
+
+    pub(crate) fn is_requirement_linked(&self) -> bool {
+        (self.requirement_linkage || self.authoring_ui.requirement_link_manual)
+            && self.authoring_ui.requirement_link_active
+            && self.authoring_ui.current_document_meta().is_some()
+    }
+
+    pub(crate) fn linked_requirement_title(&self) -> Option<&str> {
+        if !self.is_requirement_linked() {
+            return None;
+        }
+        let doc = self.authoring_ui.current_document_meta()?;
+        let title = doc.title.trim();
+        Some(if title.is_empty() {
+            doc.id.as_str()
+        } else {
+            title
+        })
+    }
+
+    pub(crate) fn open_requirement_picker(&mut self) {
+        if !matches!(
+            self.active_tab,
+            MainTab::TestPoints | MainTab::Explore | MainTab::MindMap
+        ) {
             return;
         }
-        if self.active_tab != MainTab::Requirements
-            && !self.authoring_ui.shared_tree_enabled
-            && !self.authoring_ui.tree_collapsed
-        {
-            self.authoring_ui.shared_tree_enabled = true;
-            self.set_left_pane_status(false);
-        } else {
-            self.authoring_ui.shared_tree_enabled = true;
-            self.toggle_requirements_tree();
+        if self.authoring_ui.requirement_picker_open {
+            return;
         }
-        self.authoring_ui.shared_tree_focused =
-            self.active_tab != MainTab::Requirements && !self.authoring_ui.tree_collapsed;
-        if self.authoring_ui.tree_collapsed && self.authoring_ui.search_active {
+        if self.active_tab == MainTab::TestPoints {
+            if let Err(error) = self.commit_test_point_field_edit() {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.could_not_save_test_point"),
+                    &[("arg0", &crate::i18n::arg(&error))],
+                );
+                return;
+            }
+            self.test_points_ui.editing = false;
+        }
+        self.action_overflow_menu = None;
+        self.authoring_ui.requirement_picker_prev_doc =
+            self.authoring_ui.selected_document_id.clone();
+        self.authoring_ui.requirement_picker_open = true;
+        self.authoring_ui.search_active = false;
+        self.authoring_ui.scrollbar_grab = None;
+        self.quit_pending_confirm = false;
+    }
+
+    pub(crate) fn close_requirement_picker(&mut self) {
+        if !self.authoring_ui.requirement_picker_open {
+            return;
+        }
+        self.authoring_ui.requirement_picker_open = false;
+        if self.authoring_ui.search_active
+            || self.authoring_ui.has_pending_search()
+            || !self.authoring_ui.search_query.text().is_empty()
+        {
+            self.authoring_ui.clear_search();
+        }
+        self.authoring_ui.scrollbar_grab = None;
+        if let Some(prev) = self.authoring_ui.requirement_picker_prev_doc.take()
+            && self.authoring_ui.selected_document_id.as_deref() != Some(prev.as_str())
+        {
+            let node_id = format!("{}{prev}", crate::authoring_tab::TREE_DOC_PREFIX);
+            self.authoring_ui.select_tree_node(&node_id);
+        }
+        self.quit_pending_confirm = false;
+    }
+
+    pub(crate) fn toggle_requirement_picker(&mut self) {
+        if self.authoring_ui.requirement_picker_open {
+            self.close_requirement_picker();
+        } else {
+            self.open_requirement_picker();
+        }
+    }
+
+    pub(crate) fn confirm_requirement_picker(&mut self) {
+        if self.authoring_ui.search_active || self.authoring_ui.has_pending_search() {
             self.authoring_ui.confirm_search();
         }
+        let Some(id) = self.authoring_ui.tree_state.selected().last().cloned() else {
+            self.close_requirement_picker();
+            return;
+        };
+        if !id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX) {
+            self.authoring_ui.tree_state.toggle_selected();
+            return;
+        }
+        self.authoring_ui.select_tree_node(&id);
+        self.authoring_ui.requirement_picker_open = false;
+        self.authoring_ui.requirement_picker_prev_doc = None;
+        self.authoring_ui.search_active = false;
+        self.authoring_ui.scrollbar_grab = None;
+        self.authoring_ui.requirement_link_active = true;
+        self.authoring_ui.requirement_link_manual = true;
         self.follow_requirement_selection();
+        if let Some(title) = self.linked_requirement_title().map(str::to_string) {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.req_linked"),
+                &[("title", title.as_str())],
+            );
+        }
+        self.quit_pending_confirm = false;
+    }
+
+    pub(crate) fn jump_from_requirement_picker(&mut self) {
+        if self.authoring_ui.search_active || self.authoring_ui.has_pending_search() {
+            self.authoring_ui.confirm_search();
+        }
+        if let Some(id) = self.authoring_ui.tree_state.selected().last().cloned()
+            && id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX)
+        {
+            self.authoring_ui.select_tree_node(&id);
+        }
+        self.authoring_ui.requirement_picker_open = false;
+        self.authoring_ui.requirement_picker_prev_doc = None;
+        self.authoring_ui.search_active = false;
+        self.authoring_ui.scrollbar_grab = None;
+        self.select_tab(MainTab::Requirements);
+    }
+
+    pub(crate) fn clear_requirement_linkage(&mut self) {
+        self.authoring_ui.requirement_picker_open = false;
+        self.authoring_ui.requirement_picker_prev_doc = None;
+        self.authoring_ui.search_active = false;
+        self.authoring_ui.scrollbar_grab = None;
+        self.authoring_ui.requirement_link_active = false;
+        self.authoring_ui.requirement_link_manual = false;
+        self.follow_requirement_selection();
+        self.status = crate::i18n::t("status.req_unlinked").to_string();
+        self.quit_pending_confirm = false;
     }
 
     fn toggle_ai_sidebar(&mut self) {
@@ -15699,6 +15884,14 @@ impl App {
             ColumnFocus::Step => ColumnFocus::Scenario,
             ColumnFocus::Details => ColumnFocus::Step,
         };
+    }
+
+    fn focus_explore_pane(&mut self, column: ColumnFocus) {
+        self.explore_focus = column;
+        self.feature_tags.focused = false;
+        if column != ColumnFocus::Feature {
+            self.feature_browser.searching = false;
+        }
     }
 
     fn reset_detail_selection(&mut self) {
@@ -17412,6 +17605,7 @@ impl App {
                     );
                     if self.is_daemon_mode() {
                         self.active_tab = MainTab::Ai;
+                        self.ai_chat_empty = false;
                         self.agent_mut().settled = false;
                         self.status = crate::i18n::t("status.sending_mindmap_context_to_ai").to_string();
                         self.daemon_submit_programmatic_prompt(self.selected_agent, msg);
@@ -17429,6 +17623,7 @@ impl App {
                         timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
                     });
                     self.active_tab = MainTab::Ai;
+                    self.ai_chat_empty = false;
                     self.agent_mut().settled = false;
                     self.agent_mut().status = AiStatus::Waiting;
                     self.agent_mut().clear_ai_error();
@@ -17843,6 +18038,7 @@ impl App {
                 {
                     if self.is_daemon_mode() && !self.session_panel_legacy {
                         self.daemon_open_saved_session(session.id);
+                        self.ai_chat_empty = false;
                         self.session_panel_active = false;
                         self.quit_pending_confirm = false;
                         return Ok(());
@@ -18570,9 +18766,6 @@ impl App {
                 }
             }
             Action::ReqNewDocument => {
-                if self.authoring_ui.shared_tree_focused {
-                    self.select_tab(MainTab::Requirements);
-                }
                 if self.active_tab == MainTab::Requirements {
                     if self.authoring_ui.guard_unsaved(
                         crate::authoring_tab::RequirementsPendingAction::Action(
@@ -18746,14 +18939,29 @@ impl App {
                     Err(error) => error.to_string(),
                 };
             }
+            Action::ReqLinkPickerOpen => {
+                self.open_requirement_picker();
+            }
+            Action::ReqLinkPickerClose => {
+                self.close_requirement_picker();
+            }
+            Action::ReqLinkPickerConfirm => {
+                self.confirm_requirement_picker();
+            }
+            Action::ReqLinkPickerJump => {
+                self.jump_from_requirement_picker();
+            }
+            Action::ReqLinkClear => {
+                self.clear_requirement_linkage();
+            }
             Action::ReqFilterOverlay => {
-                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
+                if self.active_tab == MainTab::Requirements {
                     self.authoring_ui.open_filter_picker();
                     self.quit_pending_confirm = false;
                 }
             }
             Action::ReqIssueFilter => {
-                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
+                if self.active_tab == MainTab::Requirements {
                     let filter = self.authoring_ui.cycle_issue_filter();
                     self.status = crate::i18n::fill(
                         crate::i18n::t("status.issue_filter"),
@@ -18763,16 +18971,13 @@ impl App {
                 }
             }
             Action::ReqGroupToggle => {
-                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
+                if self.active_tab == MainTab::Requirements {
                     self.authoring_ui.toggle_group_mode();
                     self.status = crate::i18n::fill(crate::i18n::t("status.view"), &[("arg0", &crate::i18n::arg(&self.authoring_ui.view_label()))]);
                     self.quit_pending_confirm = false;
                 }
             }
             Action::ReqActionMenu => {
-                if self.authoring_ui.shared_tree_focused {
-                    self.select_tab(MainTab::Requirements);
-                }
                 if self.active_tab == MainTab::Requirements
                     && self.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Tree
                     && let Err(error) = self.authoring_ui.open_action_menu()
@@ -18781,7 +18986,7 @@ impl App {
                 }
             }
             Action::ReqCompletedToggle => {
-                if self.active_tab == MainTab::Requirements || self.authoring_ui.shared_tree_focused {
+                if self.active_tab == MainTab::Requirements {
                     self.status = match self.authoring_ui.toggle_completed() {
                         Ok(true) => crate::i18n::t("status.showing_implemented_and_verified_requirements").into(),
                         Ok(false) => crate::i18n::t("status.showing_pending_requirements_only").into(),
@@ -20043,11 +20248,7 @@ impl App {
                 self.respond_acp_permission(None);
             }
             Action::AiBlurInput => {
-                self.ai_input_focused = false;
-                self.ai_composer_button_focused = false;
-                self.slash_suggestion_active = false;
-                self.slash_suggestion_selection = 0;
-                self.reset_mention_popup();
+                self.blur_ai_input();
             }
             Action::AiFocusCycleNext => {
                 self.cycle_ai_focus(true);
@@ -20183,6 +20384,10 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AgentClose => {
+                if self.ai_chat_empty {
+                    self.quit_pending_confirm = false;
+                    return Ok(());
+                }
                 self.clear_chat_selection();
                 self.reset_mention_popup();
                 if self.agents.len() <= 1 {
@@ -20238,6 +20443,10 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AgentToggleSettle => {
+                if self.ai_chat_empty {
+                    self.quit_pending_confirm = false;
+                    return Ok(());
+                }
                 self.clear_ai_sidebar_hover();
                 let idx = self.selected_agent;
                 self.toggle_settle_agent_at(idx, true);
@@ -20247,6 +20456,7 @@ impl App {
                 self.clear_ai_sidebar_hover();
                 self.clear_chat_selection();
                 self.reset_mention_popup();
+                let was_empty = self.ai_chat_empty;
                 let order = self.agent_sidebar_visible_order();
                 if order.len() > 1 {
                     let pos = order
@@ -20254,6 +20464,7 @@ impl App {
                         .position(|&idx| idx == self.selected_agent)
                         .unwrap_or(order.len() - 1);
                     self.selected_agent = order[(pos + 1) % order.len()];
+                    self.ai_chat_empty = false;
                     if self.ai_sidebar_focused {
                         self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(self.selected_agent));
                     }
@@ -20263,8 +20474,12 @@ impl App {
                     if self.ai_input_focused {
                         self.focus_ai_input();
                     }
-                } else if order.len() == 1 && self.selected_agent != order[0] {
+                } else if order.len() == 1 && (self.selected_agent != order[0] || was_empty) {
                     self.selected_agent = order[0];
+                    self.ai_chat_empty = false;
+                    if self.ai_sidebar_focused {
+                        self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(self.selected_agent));
+                    }
                     self.ai_sidebar_follow_selection = true;
                     self.save_sidebar_workspace(false);
                 }
@@ -20274,6 +20489,7 @@ impl App {
                 self.clear_ai_sidebar_hover();
                 self.clear_chat_selection();
                 self.reset_mention_popup();
+                let was_empty = self.ai_chat_empty;
                 let order = self.agent_sidebar_visible_order();
                 if order.len() > 1 {
                     let pos = order
@@ -20281,6 +20497,7 @@ impl App {
                         .position(|&idx| idx == self.selected_agent)
                         .unwrap_or(0);
                     self.selected_agent = order[(pos + order.len() - 1) % order.len()];
+                    self.ai_chat_empty = false;
                     if self.ai_sidebar_focused {
                         self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(self.selected_agent));
                     }
@@ -20290,8 +20507,12 @@ impl App {
                     if self.ai_input_focused {
                         self.focus_ai_input();
                     }
-                } else if order.len() == 1 && self.selected_agent != order[0] {
+                } else if order.len() == 1 && (self.selected_agent != order[0] || was_empty) {
                     self.selected_agent = order[0];
+                    self.ai_chat_empty = false;
+                    if self.ai_sidebar_focused {
+                        self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(self.selected_agent));
+                    }
                     self.ai_sidebar_follow_selection = true;
                     self.save_sidebar_workspace(false);
                 }
@@ -20305,6 +20526,7 @@ impl App {
                 if index < self.agents.len() {
                     self.clear_chat_selection();
                     self.reset_mention_popup();
+                    self.ai_chat_empty = false;
                     self.selected_agent = index;
                     self.expand_sidebar_group_for_agent(index);
                     self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(index));
@@ -21003,16 +21225,6 @@ impl App {
 
     /// Move focus through the panes visible in the active tab.
     fn focus_visible_pane(&mut self, next: bool) {
-        if self.authoring_ui.shared_tree_focused {
-            if next {
-                if self.authoring_ui.search_active {
-                    self.authoring_ui.confirm_search();
-                }
-                self.authoring_ui.shared_tree_focused = false;
-            }
-            self.quit_pending_confirm = false;
-            return;
-        }
         match self.active_tab {
             MainTab::Requirements => {
                 if next {
@@ -21047,7 +21259,7 @@ impl App {
             }
             // The AI tab has [Chats | chat] when the sidebar is on screen.
             // Focus stops at the edges, like the other tabs.
-            MainTab::Ai if self.ai_sidebar_visible => {
+            MainTab::Ai if self.ai_sidebar_visible && !self.ai_chat_empty => {
                 self.ai_input_focused = false;
                 self.ai_sidebar_focused = !next;
                 self.ai_sidebar_cursor = if self.ai_sidebar_focused {
@@ -21523,10 +21735,13 @@ impl App {
         }
         self.quit_pending_confirm = false;
         self.explore_history.close_menu();
+        self.authoring_ui.requirement_picker_open = false;
+        self.authoring_ui.requirement_picker_prev_doc = None;
         if self.authoring_ui.discovered
+            && self.requirement_linkage
             && (self.active_tab == MainTab::Requirements || tab == MainTab::Requirements)
         {
-            self.authoring_ui.shared_tree_enabled = true;
+            self.authoring_ui.requirement_link_active = true;
         }
         if self.authoring_ui.search_active {
             self.authoring_ui.confirm_search();
@@ -21538,7 +21753,6 @@ impl App {
             self.authoring_ui.mindmap_source = None;
             self.rebuild_project_views(None);
         }
-        self.authoring_ui.shared_tree_focused = false;
         if self.active_tab == MainTab::MindMap {
             if self.lazy_features.is_some() {
                 self.rebuild_project_views(None);
@@ -21550,6 +21764,10 @@ impl App {
         }
         if self.active_tab == MainTab::Ai {
             self.ai_input_focused = false;
+            if self.ai_chat_empty {
+                self.ai_sidebar_focused = true;
+                self.ai_sidebar_cursor = self.first_ai_sidebar_workspace_cursor();
+            }
         }
         if self.active_tab == MainTab::Explore {
             // Captures may have been recorded by another process since the last
@@ -21584,10 +21802,7 @@ impl App {
 
     pub(crate) fn follow_requirement_selection(&mut self) {
         use crate::test_points_tab::TestPointsFocus;
-        let active_filter = self.requirement_linkage
-            && self.authoring_ui.shared_tree_enabled
-            && !self.authoring_ui.tree_collapsed
-            && self.authoring_ui.current_document_meta().is_some();
+        let active_filter = self.is_requirement_linked();
         let had_filter = self.authoring_ui.requirement_filter.is_some();
         self.authoring_ui.requirement_filter = None;
         self.authoring_ui.requirement_filter_revision = self
@@ -22031,20 +22246,20 @@ impl App {
         agent.scroll_anchor_top = (offset > 0).then_some(clamped_start);
     }
 
-    /// Pointer handling for vertical scrollbars across Explore, MindMap,
-    /// Feature Editor, and Test Points.
+    /// Handles vertical scrollbar presses and drags. A press focuses the pane.
     fn handle_vertical_scrollbar_mouse(
         &mut self,
         kind: MouseEventKind,
         pos: ratatui::layout::Position,
-    ) -> bool {
+    ) -> Result<bool> {
         if matches!(kind, MouseEventKind::Up(MouseButton::Left))
             && self.vertical_scrollbar_grab.take().is_some()
         {
-            return true;
+            return Ok(true);
         }
         if matches!(kind, MouseEventKind::Drag(MouseButton::Left))
             && let Some((target, grab)) = self.vertical_scrollbar_grab
+            && (!self.help_guide.active || target == VerticalScrollTarget::HelpGuideDoc)
             && let Some((_, bar)) = self
                 .vertical_scrollbars
                 .iter()
@@ -22054,22 +22269,40 @@ impl App {
             let pointer = bar.track_pos(pos);
             let value = scrollbar_drag_offset(&bar, pointer, grab);
             self.set_vertical_scroll_start(target, value, bar.max_start());
-            return true;
+            return Ok(true);
         }
         if !matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-            return false;
+            return Ok(false);
         }
         let Some((target, bar)) = self
             .vertical_scrollbars
             .iter()
             .rev()
-            .find(|(_, bar)| bar.rect.contains(pos))
+            .find(|(target, bar)| {
+                (!self.help_guide.active || *target == VerticalScrollTarget::HelpGuideDoc)
+                    && bar.rect.contains(pos)
+            })
             .copied()
         else {
-            return false;
+            return Ok(false);
         };
+        match target {
+            VerticalScrollTarget::ExploreColumn(column) => self.focus_explore_pane(column),
+            VerticalScrollTarget::ExploreDetails => self.focus_explore_pane(ColumnFocus::Details),
+            VerticalScrollTarget::MindMapTree => {
+                self.mindmap_focus = MindMapFocus::Main;
+                self.blur_ai_input();
+            }
+            VerticalScrollTarget::MindMapPreview => self.focus_chat_transcript(),
+            VerticalScrollTarget::TestPointsPane(pane) => self.focus_test_points_pane(pane)?,
+            VerticalScrollTarget::HelpGuideDoc => self.help_guide.focus_doc = true,
+            VerticalScrollTarget::AiSidebarActive
+            | VerticalScrollTarget::AiSidebarWorking
+            | VerticalScrollTarget::AiSidebarSettled => self.focus_ai_sidebar(),
+            VerticalScrollTarget::ExploreEditor => {}
+        }
         let start = self.vertical_scroll_start(target);
-        match scrollbar_mouse(kind, pos, &bar, start) {
+        Ok(match scrollbar_mouse(kind, pos, &bar, start) {
             Some(ScrollbarAction::Grab(offset)) => {
                 self.vertical_scrollbar_grab = Some((target, offset));
                 true
@@ -22091,7 +22324,7 @@ impl App {
                 true
             }
             Some(ScrollbarAction::DragTo(_)) | None => false,
-        }
+        })
     }
 
     fn vertical_scroll_start(&self, target: VerticalScrollTarget) -> usize {
@@ -23624,6 +23857,118 @@ impl App {
             }
             return Ok(());
         }
+        if self.authoring_ui.requirement_picker_open
+            && !self.quit_pending_confirm
+            && self.pending_delete.is_none()
+            && !self.ai_interrupt_confirm
+            && self.command_line.is_none()
+            && !self.auth_panel_active
+            && !self.model_panel_active
+            && !self.session_panel_active
+            && !self.approval_panel_active
+            && !self.settings_panel_active
+            && !self.help_guide.active
+            && !self.agent_profile_panel_active
+            && !self.has_external_change_prompt()
+            && !self.has_agent_change_prompt()
+            && !self.has_acp_permission_prompt()
+            && !self.workspace_panel.is_active()
+            && !self.dir_picker.is_active()
+            && matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+        {
+            let pos = ratatui::layout::Position::new(col, row);
+            if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
+                self.authoring_ui.scrollbar_grab = None;
+                return Ok(());
+            }
+            if matches!(kind, MouseEventKind::Drag(MouseButton::Left))
+                && let Some((pane, axis, grab)) = self.authoring_ui.scrollbar_grab
+                && let Some(bar) = self.authoring_ui.pane_bars[pane][axis]
+            {
+                let pointer = bar.track_pos(pos);
+                let value = scrollbar_drag_offset(&bar, pointer, grab);
+                self.authoring_ui.set_pane_scroll(pane, axis, value);
+                return Ok(());
+            }
+            match kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(region) = self.hit_test(&pos).cloned()
+                        && matches!(
+                            region,
+                            ClickableRegion::ActionButton { modal: true, .. }
+                                | ClickableRegion::ReqSearchTrigger { .. }
+                                | ClickableRegion::ReqSearchConfirm { .. }
+                                | ClickableRegion::ReqSearchClear { .. }
+                        )
+                    {
+                        self.handle_region_click(&region, &pos)?;
+                    } else if self.modal_card_rect.is_some_and(|card| !card.contains(pos)) {
+                        self.close_requirement_picker();
+                    } else if let Some(bar) = self.authoring_ui.pane_bars[0][1]
+                        && let Some(action) =
+                            scrollbar_mouse(kind, pos, &bar, self.authoring_ui.pane_scroll(0, 1))
+                    {
+                        let start = self.authoring_ui.pane_scroll(0, 1);
+                        match action {
+                            ScrollbarAction::Grab(offset) => {
+                                self.authoring_ui.scrollbar_grab = Some((0, 1, offset));
+                            }
+                            ScrollbarAction::PageBack => {
+                                self.authoring_ui.set_pane_scroll(
+                                    0,
+                                    1,
+                                    start.saturating_sub(bar.view()),
+                                );
+                            }
+                            ScrollbarAction::PageForward => {
+                                self.authoring_ui.set_pane_scroll(
+                                    0,
+                                    1,
+                                    start.saturating_add(bar.view()),
+                                );
+                            }
+                            ScrollbarAction::DragTo(_) => {}
+                        }
+                    } else if self.authoring_ui.pane_areas[0].contains(pos)
+                        && self.requirement_tree_has_row_at(pos.y)
+                    {
+                        self.authoring_ui.search_active = false;
+                        let previous = self.authoring_ui.tree_state.selected().to_vec();
+                        self.authoring_ui.tree_state.click_at(pos);
+                        if let Some(id) = self.authoring_ui.tree_state.selected().last().cloned() {
+                            if !id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX) {
+                                if previous != self.authoring_ui.tree_state.selected() {
+                                    self.authoring_ui.tree_state.toggle_selected();
+                                }
+                                self.authoring_ui.select_tree_node(&id);
+                            } else {
+                                let is_double =
+                                    self.register_click(ClickTarget::ReqPickerRow(id.clone()));
+                                self.authoring_ui.select_tree_node(&id);
+                                if is_double {
+                                    self.confirm_requirement_picker();
+                                }
+                            }
+                        }
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    let old = self.authoring_ui.pane_scroll(0, 1);
+                    self.authoring_ui
+                        .set_pane_scroll(0, 1, old.saturating_sub(3));
+                }
+                MouseEventKind::ScrollDown => {
+                    let old = self.authoring_ui.pane_scroll(0, 1);
+                    self.authoring_ui
+                        .set_pane_scroll(0, 1, old.saturating_add(3));
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
         if self.pending_delete.is_some()
             || self.model_panel_active
             || self.session_panel_active
@@ -23649,7 +23994,7 @@ impl App {
             if self.action_overflow_menu.is_some() {
                 self.action_overflow_menu = None;
             } else if self.help_guide.active {
-                if self.handle_vertical_scrollbar_mouse(kind, pos) {
+                if self.handle_vertical_scrollbar_mouse(kind, pos)? {
                     return Ok(());
                 }
                 if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
@@ -23763,7 +24108,7 @@ impl App {
         }
         // Update hover tracking
         let pos = ratatui::layout::Position::new(col, row);
-        if self.handle_vertical_scrollbar_mouse(kind, pos) {
+        if self.handle_vertical_scrollbar_mouse(kind, pos)? {
             return Ok(());
         }
 
@@ -23833,34 +24178,13 @@ impl App {
             return Ok(());
         }
 
-        let shared_tree_hit = self.active_tab != MainTab::Requirements
-            && self.active_tab != MainTab::Ai
-            && self.authoring_ui.pane_areas[0].contains(pos);
-        let shared_tree_grab = self.active_tab != MainTab::Requirements
-            && self.active_tab != MainTab::Ai
-            && self.authoring_ui.scrollbar_grab.is_some();
-        if matches!(kind, MouseEventKind::Down(MouseButton::Left))
-            && self.active_tab != MainTab::Requirements
-        {
-            if !shared_tree_hit
-                && self.authoring_ui.shared_tree_focused
-                && self.authoring_ui.search_active
-            {
-                self.authoring_ui.confirm_search();
-            }
-            self.authoring_ui.shared_tree_focused = shared_tree_hit;
-        }
-        if shared_tree_hit
-            && self.active_tab == MainTab::TestPoints
-            && matches!(kind, MouseEventKind::Down(MouseButton::Left))
-        {
-            self.commit_test_point_field_edit()?;
-            self.test_points_ui.editing = false;
-        }
-        if self.active_tab == MainTab::Requirements || shared_tree_hit || shared_tree_grab {
+        if self.active_tab == MainTab::Requirements {
+            use crate::authoring_tab::RequirementsFocus;
+
+            let left_click = matches!(kind, MouseEventKind::Down(MouseButton::Left));
             // Header metadata controls share a pane's border; dispatch them
             // before pane focus/scroll handling consumes the pointer event.
-            if matches!(kind, MouseEventKind::Down(MouseButton::Left))
+            if left_click
                 && let Some(
                     region @ (ClickableRegion::ActionButton { .. }
                     | ClickableRegion::ReqSearchTrigger { .. }
@@ -23870,7 +24194,36 @@ impl App {
             {
                 return self.handle_region_click(&region, &pos);
             }
-            if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+            let pane = self
+                .authoring_ui
+                .pane_areas
+                .iter()
+                .position(|area| area.contains(pos));
+            if left_click && let Some(pane) = pane {
+                let focus = [
+                    RequirementsFocus::Tree,
+                    RequirementsFocus::Editor,
+                    RequirementsFocus::LinkedTestPoints,
+                ][pane];
+                if pane != 2
+                    && (self.linked_mindmap_edit_mode
+                        || self.linked_test_points_ui.inline_edit.is_some())
+                {
+                    self.exit_requirements_linked_edit()?;
+                }
+                let ui = &mut self.authoring_ui;
+                if ui.focus != focus {
+                    ui.exit_insert_mode();
+                    ui.focus = focus;
+                }
+                if pane != 0 {
+                    ui.search_active = false;
+                }
+                if pane != 1 {
+                    ui.clear_preview_selection();
+                }
+            }
+            if left_click && pane == Some(1) {
                 let inner = self.authoring_ui.pane_areas[1].inner(ratatui::layout::Margin {
                     horizontal: 1,
                     vertical: 1,
@@ -23885,9 +24238,9 @@ impl App {
                     return Ok(());
                 }
             }
-            use crate::authoring_tab::RequirementsFocus;
+            let on_tree_row =
+                left_click && pane == Some(0) && self.requirement_tree_has_row_at(pos.y);
             let ui = &mut self.authoring_ui;
-            let pane = ui.pane_areas.iter().position(|area| area.contains(pos));
             if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
                 ui.selection_dragging = false;
                 ui.preview_selection_dragging = false;
@@ -23933,10 +24286,7 @@ impl App {
                 return Ok(());
             }
             if let Some(pane) = pane {
-                if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-                    if pane != 1 {
-                        ui.clear_preview_selection();
-                    }
+                if left_click {
                     for axis in [0, 1] {
                         let Some(bar) = ui.pane_bars[pane][axis] else {
                             continue;
@@ -24008,42 +24358,20 @@ impl App {
                     ui.set_pane_scroll(pane, axis, value);
                     return Ok(());
                 }
-                let mut exit_linked_edit = false;
-                if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
-                    let focus = [
-                        RequirementsFocus::Tree,
-                        RequirementsFocus::Editor,
-                        RequirementsFocus::LinkedTestPoints,
-                    ][pane];
-                    if ui.focus != focus {
-                        ui.exit_insert_mode();
-                    }
-                    ui.focus = focus;
-                    if pane == 0 {
-                        let previous = ui.tree_state.selected().to_vec();
-                        ui.tree_state.click_at(pos);
-                        if let Some(id) = ui.tree_state.selected().last().cloned() {
-                            // The widget only toggles an already selected row; folders must
-                            // toggle on the first click as well, without loading a document.
-                            if !id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX)
-                                && previous != ui.tree_state.selected()
-                            {
-                                ui.tree_state.toggle_selected();
-                            }
-                            ui.select_tree_node(&id);
-                            if ui.overlay_active() {
-                                ui.tree_state.select(previous);
-                            }
+                if on_tree_row && ui.tree_state.rendered_at(pos).is_some() {
+                    let previous = ui.tree_state.selected().to_vec();
+                    ui.tree_state.click_at(pos);
+                    if let Some(id) = ui.tree_state.selected().last().cloned() {
+                        // Folders toggle on the first click as well as on repeated clicks.
+                        if !id.starts_with(crate::authoring_tab::TREE_DOC_PREFIX)
+                            && previous != ui.tree_state.selected()
+                        {
+                            ui.tree_state.toggle_selected();
                         }
-                        if shared_tree_hit {
-                            if !self.authoring_ui.overlay_active() {
-                                self.follow_requirement_selection();
-                            }
-                            return Ok(());
+                        ui.select_tree_node(&id);
+                        if ui.overlay_active() {
+                            ui.tree_state.select(previous);
                         }
-                    }
-                    if pane != 2 {
-                        exit_linked_edit = true;
                     }
                 }
                 if pane == 1
@@ -24096,12 +24424,6 @@ impl App {
                         ui.desired_col = col;
                     }
                 }
-                if exit_linked_edit
-                    && (self.linked_mindmap_edit_mode
-                        || self.linked_test_points_ui.inline_edit.is_some())
-                {
-                    self.exit_requirements_linked_edit()?;
-                }
                 // Requirements returns before the generic click dispatcher, so
                 // linked-mindmap node hits must be applied here after pane focus.
                 if matches!(kind, MouseEventKind::Down(MouseButton::Left))
@@ -24124,6 +24446,7 @@ impl App {
             && !self.auth_panel_active
             && !self.approval_panel_active
             && !self.settings_panel_active
+            && !self.authoring_ui.requirement_picker_open
             && !self.agent_profile_panel_active
             && !self.quit_pending_confirm
             && !self.change_summary_visible
@@ -24140,6 +24463,9 @@ impl App {
                 .chat_history_rect
                 .is_some_and(|rect| rect.contains(pos));
         if chat_context && self.handle_chat_scrollbar_mouse(kind, pos)? {
+            if matches!(kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.focus_chat_transcript();
+            }
             return Ok(());
         }
         if chat_context && (in_chat_history || self.chat_selection_dragging) {
@@ -24160,10 +24486,7 @@ impl App {
                     {
                         return self.handle_action(action);
                     }
-                    self.ai_input_focused = false;
-                    if self.active_tab == MainTab::MindMap {
-                        self.mindmap_focus = MindMapFocus::AiPanel;
-                    }
+                    self.focus_chat_transcript();
                     let anchor = crate::ui::chat::chat_anchor_at(self, col, row);
                     self.chat_selection = anchor.map(|anchor| ChatSelection {
                         agent_id: self.selected_agent,
@@ -24288,7 +24611,11 @@ impl App {
                     return Ok(());
                 }
                 // 1. Try clickable UI regions (tabs, tree, explore columns, etc.)
-                if let Some(region) = self.hit_test(&pos).cloned() {
+                if let Some(region) = self
+                    .hit_test(&pos)
+                    .or_else(|| self.hit_test_pane_background(pos))
+                    .cloned()
+                {
                     return self.handle_region_click(&region, &pos);
                 }
 
@@ -24747,10 +25074,8 @@ impl App {
                         return Some(region);
                     }
                 }
-                ClickableRegion::Tree => {
-                    if let Some(rect) = self.tree_panel_rect
-                        && rect.contains(*pos)
-                    {
+                ClickableRegion::Tree { .. } => {
+                    if self.tree_panel_rect.is_some_and(|rect| rect.contains(*pos)) {
                         return Some(region);
                     }
                 }
@@ -24825,9 +25150,10 @@ impl App {
                         return Some(region);
                     }
                 }
-                ClickableRegion::PreviewPanel => {
-                    if let Some(rect) = self.preview_panel_rect
-                        && rect.contains(*pos)
+                ClickableRegion::PreviewPanel { .. } => {
+                    if self
+                        .preview_panel_rect
+                        .is_some_and(|rect| rect.contains(*pos))
                     {
                         return Some(region);
                     }
@@ -24837,6 +25163,9 @@ impl App {
                         return Some(region);
                     }
                 }
+                ClickableRegion::ChatPane { .. }
+                | ClickableRegion::AiSidebarPane { .. }
+                | ClickableRegion::ExplorePane { .. } => {}
                 ClickableRegion::ProjectRecent { rect, .. }
                 | ClickableRegion::ProjectOpenPath { rect }
                 | ClickableRegion::DirPickerRow { rect, .. } => {
@@ -24855,6 +25184,18 @@ impl App {
             }
         }
         None
+    }
+
+    /// Pane backgrounds are a fallback for left clicks after controls and rows.
+    fn hit_test_pane_background(&self, pos: ratatui::layout::Position) -> Option<&ClickableRegion> {
+        self.clickable_regions.iter().find(|region| match region {
+            ClickableRegion::ChatPane { rect }
+            | ClickableRegion::AiSidebarPane { rect }
+            | ClickableRegion::Tree { rect, .. }
+            | ClickableRegion::PreviewPanel { rect }
+            | ClickableRegion::ExplorePane { rect, .. } => rect.contains(pos),
+            _ => false,
+        })
     }
 
     /// Records a left-click on `target` and returns `true` when it completes a
@@ -24893,6 +25234,8 @@ impl App {
             self.close_help_guide();
         } else if self.settings_panel_active {
             self.handle_action(Action::SettingsPanelClose)?;
+        } else if self.authoring_ui.requirement_picker_open {
+            self.close_requirement_picker();
         } else if self.approval_panel_active {
             self.approval_panel_active = false;
         } else if self.session_panel_active {
@@ -25211,10 +25554,20 @@ impl App {
                 }
             }
             ClickableRegion::ChatPanelTitle { .. } => {
+                self.focus_chat_transcript();
                 let agent_id = self.agent().id;
                 if self.register_click(ClickTarget::ChatPanelTitle(agent_id)) {
                     self.begin_agent_title_rename(agent_id, AgentTitleRenameOrigin::ChatTitle);
                 }
+            }
+            ClickableRegion::ChatPane { .. } => {
+                self.last_click = None;
+                self.focus_chat_transcript();
+                self.clear_chat_selection();
+            }
+            ClickableRegion::AiSidebarPane { .. } => {
+                self.last_click = None;
+                self.focus_ai_sidebar();
             }
             ClickableRegion::ChatInput { .. } => {
                 self.focus_ai_input();
@@ -25236,11 +25589,12 @@ impl App {
             ClickableRegion::Tab { tab, .. } => {
                 self.select_tab(*tab);
             }
-            ClickableRegion::Tree => {
+            ClickableRegion::Tree { rows, .. } => {
                 self.mindmap_focus = MindMapFocus::Main;
-                self.ai_input_focused = false;
-                // tui-tree-widget uses absolute terminal coordinates internally
-                if self.tree_state.click_at(*pos)
+                self.blur_ai_input();
+                // The widget maps blank rows below the last item to that item.
+                if rows.contains(*pos)
+                    && self.tree_state.click_at(*pos)
                     && let Some(id) = crate::mindmap::selected_node_id(&self.tree_state)
                 {
                     self.mindmap_index.apply_highlight_categories(id);
@@ -25273,7 +25627,7 @@ impl App {
             ClickableRegion::ExploreScenario { scenario_idx, .. } => {
                 let is_double = self.register_click(ClickTarget::ExploreScenario(*scenario_idx));
                 self.explore_selected_scenario = *scenario_idx;
-                self.explore_focus = crate::app::ColumnFocus::Scenario;
+                self.focus_explore_pane(ColumnFocus::Scenario);
                 self.explore_selected_step = 0;
                 if is_double {
                     self.handle_action(Action::EnterEdit)?;
@@ -25281,16 +25635,20 @@ impl App {
             }
             ClickableRegion::ExploreStep { step_idx, .. } => {
                 self.explore_selected_step = *step_idx;
-                self.explore_focus = crate::app::ColumnFocus::Step;
+                self.focus_explore_pane(ColumnFocus::Step);
+            }
+            ClickableRegion::ExplorePane { column, .. } => {
+                self.last_click = None;
+                self.focus_explore_pane(*column);
             }
             ClickableRegion::ExploreDetailPane { .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                 }
             }
             ClickableRegion::ExploreDetailTab { tab, .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                     let changed = self.explore_details_tab != *tab;
                     self.explore_details_tab = *tab;
                     self.explore_details_tab_pinned = true;
@@ -25304,7 +25662,7 @@ impl App {
             ClickableRegion::ExploreDetailItem { index, .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
                     let is_double = self.register_click(ClickTarget::ExploreDetailItem(*index));
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                     self.explore_details_selection =
                         (*index).min(self.detail_item_count().saturating_sub(1));
                     self.explore_details_reveal = true;
@@ -25319,7 +25677,7 @@ impl App {
             }
             ClickableRegion::ExploreRunRow { index, .. } => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-                    self.explore_focus = crate::app::ColumnFocus::Details;
+                    self.focus_explore_pane(ColumnFocus::Details);
                     self.explore_history.set_menu_selection(*index);
                     self.select_menu_run();
                 }
@@ -25340,22 +25698,10 @@ impl App {
             ClickableRegion::ExploreSearchClear { .. } => self.clear_feature_search(),
             ClickableRegion::ReqSearchTrigger { .. } => self.authoring_ui.begin_search(),
             ClickableRegion::ReqSearchConfirm { .. } => {
-                let before = self.authoring_ui.selected_document_id.clone();
                 self.authoring_ui.confirm_search();
-                if self.active_tab != MainTab::Requirements
-                    && self.authoring_ui.selected_document_id != before
-                {
-                    self.follow_requirement_selection();
-                }
             }
             ClickableRegion::ReqSearchClear { .. } => {
-                let before = self.authoring_ui.selected_document_id.clone();
                 self.authoring_ui.clear_search();
-                if self.active_tab != MainTab::Requirements
-                    && self.authoring_ui.selected_document_id != before
-                {
-                    self.follow_requirement_selection();
-                }
             }
             ClickableRegion::ExploreTagScroll { down, .. } => {
                 let page = self.feature_tags.visible_rows.max(1);
@@ -25373,20 +25719,18 @@ impl App {
                     total: *content_width,
                 };
                 let start = self.explore_horizontal_scroll[column.index()];
+                self.focus_explore_pane(*column);
                 match scrollbar_mouse(MouseEventKind::Down(MouseButton::Left), *pos, &bar, start) {
                     Some(ScrollbarAction::Grab(offset)) => {
                         self.explore_horizontal_scroll_grab = Some((*column, offset));
-                        self.explore_focus = *column;
                     }
                     Some(ScrollbarAction::PageBack) => {
                         self.explore_horizontal_scroll[column.index()] =
                             start.saturating_sub(*viewport_width);
-                        self.explore_focus = *column;
                     }
                     Some(ScrollbarAction::PageForward) => {
                         let step = start.saturating_add(*viewport_width);
                         self.explore_horizontal_scroll[column.index()] = step.min(bar.max_start());
-                        self.explore_focus = *column;
                     }
                     _ => {}
                 }
@@ -25408,10 +25752,12 @@ impl App {
                 }
             }
             ClickableRegion::EditorPanel => {}
-            ClickableRegion::PreviewPanel => {
-                let is_double = self.register_click(ClickTarget::PreviewPanel);
-                self.mindmap_focus = MindMapFocus::AiPanel;
-                self.ai_input_focused = false;
+            ClickableRegion::PreviewPanel { .. } => {
+                let is_double = self
+                    .preview_panel_rect
+                    .is_some_and(|rect| rect.contains(*pos))
+                    && self.register_click(ClickTarget::PreviewPanel);
+                self.focus_chat_transcript();
                 if is_double {
                     self.handle_action(Action::ToggleScenarioDropdown)?;
                 }
@@ -25420,18 +25766,7 @@ impl App {
                 if self.active_tab != MainTab::TestPoints {
                     return Ok(());
                 }
-                self.commit_test_point_field_edit()?;
-                let focus = match pane {
-                    0 => crate::test_points_tab::TestPointsFocus::Tree,
-                    2 => crate::test_points_tab::TestPointsFocus::FeList,
-                    _ => crate::test_points_tab::TestPointsFocus::Details,
-                };
-                if self.test_points_ui.focus != focus {
-                    self.test_points_ui.commit_field_if_dirty();
-                    self.test_points_ui.editing = false;
-                    self.test_points_ui.focus = focus;
-                    self.reload_test_point_field_buffer();
-                }
+                self.focus_test_points_pane(*pane)?;
                 if *pane == 0 {
                     self.test_points_ui.canvas_drag = Some((
                         pos.x,
@@ -25468,6 +25803,31 @@ impl App {
             ClickableRegion::AiInterruptContinue { .. } => {
                 self.ai_interrupt_confirm = false;
             }
+        }
+        Ok(())
+    }
+
+    fn requirement_tree_has_row_at(&self, row: u16) -> bool {
+        // The tree widget otherwise maps blank rows below the last item to that item.
+        self.req_tree_row_spans
+            .iter()
+            .any(|&(top, height)| row >= top && row < top.saturating_add(height))
+    }
+
+    fn focus_test_points_pane(&mut self, pane: usize) -> Result<()> {
+        use crate::test_points_tab::TestPointsFocus;
+
+        self.commit_test_point_field_edit()?;
+        let focus = match pane {
+            0 => TestPointsFocus::Tree,
+            2 => TestPointsFocus::FeList,
+            _ => TestPointsFocus::Details,
+        };
+        if self.test_points_ui.focus != focus {
+            self.test_points_ui.commit_field_if_dirty();
+            self.test_points_ui.editing = false;
+            self.test_points_ui.focus = focus;
+            self.reload_test_point_field_buffer();
         }
         Ok(())
     }
@@ -25997,8 +26357,9 @@ impl App {
 
     /// Number of rows in the app Settings overlay.
     ///
-    /// 0 = inject prompt sections, 1 = UI language, 2 = requirement linkage.
-    pub(crate) const SETTINGS_ROWS: usize = 3;
+    /// 0 = inject prompt sections, 1 = AI sidebar group limit, 2 = UI language,
+    /// 3 = requirement linkage.
+    pub(crate) const SETTINGS_ROWS: usize = 4;
 
     /// Whether any prompt or overlay already owns keyboard input.
     ///
@@ -26021,6 +26382,7 @@ impl App {
             || self.step_keyword_picker.is_some()
             || self.scenario_dropdown_open
             || self.authoring_ui.overlay_active()
+            || self.authoring_ui.requirement_picker_open
             || self.has_external_change_prompt()
             || self.has_agent_change_prompt()
             || self.has_acp_permission_prompt()
@@ -26060,14 +26422,44 @@ impl App {
     pub(crate) fn activate_settings_selection(&mut self) {
         match self.settings_panel_selection {
             0 => self.toggle_inject_prompt_sections(),
-            1 => self.cycle_ui_locale(),
-            2 => self.toggle_requirement_linkage(),
+            1 => self.cycle_ai_sidebar_group_limit(),
+            2 => self.cycle_ui_locale(),
+            3 => self.toggle_requirement_linkage(),
             _ => {}
+        }
+    }
+
+    /// Cycle the AI sidebar per-group conversation limit (`3` -> `5` -> `3`) and persist it.
+    fn cycle_ai_sidebar_group_limit(&mut self) {
+        let next = teshi_engine::next_ai_sidebar_group_limit(self.ai_sidebar_group_limit());
+        self.set_ai_sidebar_group_limit(next);
+        let value = next.to_string();
+        let result = teshi_engine::load_settings().and_then(|mut settings| {
+            settings.ai_sidebar_group_limit = next;
+            teshi_engine::save_settings(&settings)
+        });
+        match result {
+            Ok(()) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("settings.status.ai_sidebar_group_limit"),
+                    &[("value", &value)],
+                );
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.settings_applied_but_not_saved"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+            }
         }
     }
 
     fn toggle_requirement_linkage(&mut self) {
         self.requirement_linkage = !self.requirement_linkage;
+        if !self.requirement_linkage {
+            self.authoring_ui.requirement_link_active = false;
+            self.authoring_ui.requirement_link_manual = false;
+        }
         self.follow_requirement_selection();
         if let Err(error) = teshi_engine::load_settings().and_then(|mut settings| {
             settings.requirement_linkage = self.requirement_linkage;
@@ -26268,10 +26660,11 @@ impl App {
         self.load_app_preferences();
     }
 
-    /// Loads inject-prompt and UI-locale preferences from user settings.
+    /// Loads inject-prompt, sidebar group limit, UI-locale, and linkage preferences from user settings.
     pub fn load_app_preferences(&mut self) {
         if let Ok(settings) = teshi_engine::load_settings() {
             self.set_inject_prompt_sections(settings.inject_prompt_sections);
+            self.set_ai_sidebar_group_limit(settings.ai_sidebar_group_limit);
             self.set_ui_locale(settings.ui_locale);
             self.requirement_linkage = settings.requirement_linkage;
         } else {
@@ -26330,7 +26723,6 @@ impl App {
         match self.active_tab {
             MainTab::Requirements => {
                 self.authoring_ui.exit_insert_mode();
-                self.authoring_ui.shared_tree_focused = false;
                 match index {
                     0 => {
                         self.authoring_ui.tree_collapsed = false;
@@ -26347,7 +26739,6 @@ impl App {
                 }
             }
             MainTab::Explore => {
-                self.authoring_ui.shared_tree_focused = false;
                 if self.explore_edit_mode {
                     match index {
                         0 => {
@@ -26381,40 +26772,28 @@ impl App {
                     }
                 }
             }
-            MainTab::TestPoints => {
-                self.authoring_ui.shared_tree_focused = false;
-                match index {
-                    0 => {
-                        self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
-                    }
-                    1 => {
-                        self.test_points_ui.fullscreen_canvas = false;
-                        self.test_points_ui.focus =
-                            crate::test_points_tab::TestPointsFocus::Details;
-                    }
-                    2 => {
-                        self.authoring_ui.shared_tree_enabled = true;
-                        self.authoring_ui.tree_collapsed = false;
-                        self.authoring_ui.shared_tree_focused = true;
-                    }
-                    _ => {}
+            MainTab::TestPoints => match index {
+                0 => {
+                    self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
                 }
-            }
-            MainTab::MindMap => {
-                self.authoring_ui.shared_tree_focused = false;
-                match index {
-                    0 => {
-                        self.mindmap_tree_collapsed = false;
-                        self.mindmap_focus = MindMapFocus::Main;
-                        self.ai_input_focused = false;
-                    }
-                    1 => {
-                        self.mindmap_ai_panel_visible = true;
-                        self.mindmap_focus = MindMapFocus::AiPanel;
-                    }
-                    _ => {}
+                1 => {
+                    self.test_points_ui.fullscreen_canvas = false;
+                    self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Details;
                 }
-            }
+                _ => {}
+            },
+            MainTab::MindMap => match index {
+                0 => {
+                    self.mindmap_tree_collapsed = false;
+                    self.mindmap_focus = MindMapFocus::Main;
+                    self.ai_input_focused = false;
+                }
+                1 => {
+                    self.mindmap_ai_panel_visible = true;
+                    self.mindmap_focus = MindMapFocus::AiPanel;
+                }
+                _ => {}
+            },
             MainTab::Ai => {}
         }
     }
@@ -27825,6 +28204,7 @@ impl App {
                     .position(|a| a.daemon_session_id.as_deref() == Some(s.id.as_str()))
                 {
                     self.selected_agent = open_idx;
+                    self.ai_chat_empty = false;
                     self.clear_chat_selection();
                     self.ai_input_focused = false;
                     self.session_panel_active = false;
@@ -27838,6 +28218,7 @@ impl App {
                 } else {
                     let count = s.messages.len();
                     self.daemon_open_saved_session(s.id);
+                    self.ai_chat_empty = false;
                     self.clear_chat_selection();
                     self.ai_input_focused = false;
                     self.session_panel_active = false;
@@ -27853,6 +28234,7 @@ impl App {
             // it via restore_session would shut down a live ACP backend, open the
             // session panel while waiting, and swallow transcript right-clicks.
             if self.agent().session_id() == Some(s.id.as_str()) {
+                self.ai_chat_empty = false;
                 self.clear_chat_selection();
                 self.ai_input_focused = false;
                 self.session_panel_active = false;
@@ -28224,6 +28606,7 @@ impl App {
             AgentThread::from_saved_session(id, session, selection_root, &self.project.root_dir);
         let settled = restored.settled;
         *self.agent_mut() = restored;
+        self.ai_chat_empty = false;
         if settled {
             self.ai_sidebar_settled_expanded = true;
         }
@@ -28667,12 +29050,52 @@ pub(crate) mod tests {
             let (mut app, _project, _store) = slash_test_app();
             assert!(app.requirement_linkage);
             app.open_settings_panel();
-            app.handle_action(Action::SettingsPanelActivate(2)).unwrap();
+            app.handle_action(Action::SettingsPanelActivate(3)).unwrap();
             assert!(!app.requirement_linkage);
             assert!(!teshi_engine::load_settings().unwrap().requirement_linkage);
             let (mut reopened, _project, _store) = slash_test_app();
             reopened.load_app_preferences();
             assert!(!reopened.requirement_linkage);
+        });
+    }
+
+    #[test]
+    fn settings_panel_cycles_ai_sidebar_group_limit_and_persists() {
+        with_app_data_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.open_settings_panel();
+            assert_eq!(app.ai_sidebar_group_limit(), 3);
+
+            assert!(
+                app.handle_settings_panel_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            );
+            assert_eq!(app.settings_panel_selection, 1);
+            assert!(
+                app.handle_settings_panel_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            );
+            assert_eq!(app.ai_sidebar_group_limit(), 5);
+            assert_eq!(
+                teshi_engine::load_settings()
+                    .unwrap()
+                    .ai_sidebar_group_limit,
+                5
+            );
+
+            let (mut reopened, _project, _store) = slash_test_app();
+            reopened.load_app_preferences();
+            assert_eq!(reopened.ai_sidebar_group_limit(), 5);
+
+            // Cycling again wraps back to the default of 3.
+            assert!(
+                app.handle_settings_panel_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            );
+            assert_eq!(app.ai_sidebar_group_limit(), 3);
+            assert_eq!(
+                teshi_engine::load_settings()
+                    .unwrap()
+                    .ai_sidebar_group_limit,
+                3
+            );
         });
     }
 
@@ -28686,7 +29109,10 @@ pub(crate) mod tests {
             assert!(
                 app.handle_settings_panel_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
             );
-            assert_eq!(app.settings_panel_selection, 1);
+            assert!(
+                app.handle_settings_panel_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
+            );
+            assert_eq!(app.settings_panel_selection, 2);
             assert!(
                 app.handle_settings_panel_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             );
@@ -29595,25 +30021,24 @@ pub(crate) mod tests {
     /// Runs `f` with `TESHI_WORKSPACES_DIR` pointing at a temporary registry,
     /// restoring the previous value even if `f` panics.
     fn with_workspaces_dir(f: impl FnOnce(&Path)) {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct Restore(Option<std::ffi::OsString>);
         impl Drop for Restore {
             fn drop(&mut self) {
                 let key = teshi_engine::workspace::WORKSPACES_DIR_ENV;
-                // SAFETY: serialized by ENV_LOCK, which outlives this guard.
+                // SAFETY: serialized by APP_DATA_ENV_LOCK, which outlives this guard.
                 match self.0.take() {
                     Some(value) => unsafe { std::env::set_var(key, value) },
                     None => unsafe { std::env::remove_var(key) },
                 }
             }
         }
-        let _guard = ENV_LOCK
+        let _guard = crate::authoring_tab::tests::APP_DATA_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let registry = tempdir().unwrap();
         let key = teshi_engine::workspace::WORKSPACES_DIR_ENV;
         let _restore = Restore(std::env::var_os(key));
-        // SAFETY: serialized by ENV_LOCK; restored by `_restore`.
+        // SAFETY: serialized by APP_DATA_ENV_LOCK; restored by `_restore`.
         unsafe { std::env::set_var(key, registry.path()) };
         f(registry.path());
     }
@@ -31487,7 +31912,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sidebar_group_caps_visible_cards_at_five_with_expand_more_and_keyboard_tree() {
+    fn sidebar_group_caps_visible_cards_at_default_three_and_supports_five() {
         crate::session::with_temp_session_dir(|_| {
             let (mut app, _project, _store) = slash_test_app();
             app.active_tab = MainTab::Ai;
@@ -31506,12 +31931,12 @@ pub(crate) mod tests {
             unassigned.last_activity_at = now - Duration::from_secs(5);
             app.agents.push(unassigned);
 
-            // First workspace group has 7 items, capped at 5 by default (+1 unassigned = 6 visible).
+            // First workspace group has 7 items, capped at 3 by default (+1 unassigned = 4 visible).
             let visible = app.agent_sidebar_visible_order();
-            assert_eq!(visible.len(), 6);
+            assert_eq!(visible.len(), 4);
             assert_eq!(visible[0], 6, "newest chat in active group first");
-            assert_eq!(visible[4], 2, "5th newest chat is last before +2 more");
-            assert_eq!(visible[5], 7, "unassigned workspace stays visible below");
+            assert_eq!(visible[2], 4, "3rd newest chat is last before +4 more");
+            assert_eq!(visible[3], 7, "unassigned workspace stays visible below");
 
             // Focus sidebar on newest chat (index 6).
             app.selected_agent = 6;
@@ -31562,9 +31987,9 @@ pub(crate) mod tests {
             assert!(!app.ai_sidebar_focused);
             assert!(app.ai_sidebar_cursor.is_none());
 
-            // Re-enter sidebar: session-level j/k walks cards (and +N more), skipping headers.
+            // Re-enter sidebar: session-level j/k walks 3 cards then lands on `+4 more`.
             app.handle_action(Action::FocusPrevColumn).unwrap();
-            for _ in 0..5 {
+            for _ in 0..3 {
                 app.handle_action(Action::AiSidebarNext).unwrap();
             }
             assert_eq!(
@@ -31575,17 +32000,17 @@ pub(crate) mod tests {
                 })
             );
 
-            // `l` on `+2 more` expands all 7 items and lands on the 6th card (index 1).
+            // `l` on `+4 more` expands all 7 items and lands on the 4th card (index 3).
             app.handle_action(Action::AiSidebarExpand).unwrap();
             assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
-            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
-            assert_eq!(app.selected_agent, 1);
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(3)));
+            assert_eq!(app.selected_agent, 3);
             assert_eq!(app.agent_sidebar_visible_order().len(), 8);
 
             // `Space` on a session card is a no-op; climb with `h` then Space to collapse.
             app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
-            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(3)));
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
@@ -31603,6 +32028,36 @@ pub(crate) mod tests {
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
             assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
             assert_eq!(app.selected_agent, 0);
+
+            // Raising the configured limit to 5 shows 5 cards before `+2 more`.
+            app.ai_sidebar_expanded_groups.remove(&header_key);
+            app.set_ai_sidebar_group_limit(5);
+            let visible_five = app.agent_sidebar_visible_order();
+            assert_eq!(visible_five.len(), 6);
+            assert_eq!(visible_five[0], 6, "newest chat in active group first");
+            assert_eq!(visible_five[4], 2, "5th newest chat is last before +2 more");
+            assert_eq!(
+                visible_five[5], 7,
+                "unassigned workspace stays visible below"
+            );
+
+            // Stepping from card 0 (index 6) five times reaches `+2 more`; `l` reveals the 6th card (index 1).
+            app.selected_agent = 6;
+            app.ai_sidebar_focused = false;
+            app.handle_action(Action::FocusPrevColumn).unwrap();
+            for _ in 0..5 {
+                app.handle_action(Action::AiSidebarNext).unwrap();
+            }
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupMore {
+                    section: AiSidebarSection::Active,
+                    key: header_key.clone(),
+                })
+            );
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
+            assert_eq!(app.selected_agent, 1);
         });
     }
 
@@ -32207,7 +32662,7 @@ pub(crate) mod tests {
         app.active_tab = MainTab::Explore;
         app.ai_input_focused = false;
         app.ai_sidebar_focused = true;
-        app.authoring_ui.shared_tree_focused = true;
+        app.authoring_ui.requirement_picker_open = true;
 
         // Alt+N lands on the first finished chat in input mode while keeping its mark.
         app.handle_action(Action::AgentNextCompleted).unwrap();
@@ -32217,7 +32672,7 @@ pub(crate) mod tests {
         assert_eq!(app.active_tab, MainTab::Ai);
         assert!(app.ai_input_focused, "Alt+N should enter input mode");
         assert!(!app.ai_sidebar_focused);
-        assert!(!app.authoring_ui.shared_tree_focused);
+        assert!(!app.authoring_ui.requirement_picker_open);
         assert!(app.agents[first].unseen_completion);
 
         // Actions that keep focus in the same place do not clear the mark.
@@ -39020,6 +39475,7 @@ pub(crate) mod tests {
     #[test]
     fn test_requirements_scrollbar_drag_and_wheel_preserve_document() {
         let (mut app, _project, _store) = requirements_test_app();
+        app.authoring_ui.begin_search();
         app.authoring_ui.buffer = crate::editor_buffer::EditorBuffer::from_string(
             (0..100)
                 .map(|_| "abcdefghijklmnopqrstuvwxyz".repeat(8))
@@ -39041,6 +39497,11 @@ pub(crate) mod tests {
             KeyModifiers::NONE,
         )
         .unwrap();
+        assert_eq!(
+            app.authoring_ui.focus,
+            crate::authoring_tab::RequirementsFocus::Editor
+        );
+        assert!(!app.authoring_ui.search_active);
         assert_eq!(
             app.authoring_ui.scroll_row,
             bar.view().min(app.authoring_ui.scroll_limits[1][1]),
@@ -40741,13 +41202,20 @@ pub(crate) mod tests {
             app.select_tab(MainTab::Explore);
             assert!(app.authoring_ui.tree_collapsed);
             app.handle_action(Action::ToggleLeftPane).unwrap();
-            assert!(!app.authoring_ui.tree_collapsed);
-            assert!(app.authoring_ui.shared_tree_focused);
+            assert!(app.authoring_ui.requirement_picker_open);
+            assert!(
+                app.authoring_ui.tree_collapsed,
+                "opening the picker on Explore does not mutate Requirements tree collapse"
+            );
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(!app.authoring_ui.requirement_picker_open);
 
             app.select_tab(MainTab::TestPoints);
-            assert!(!app.authoring_ui.tree_collapsed);
-            app.handle_action(Action::ToggleLeftPane).unwrap();
             assert!(app.authoring_ui.tree_collapsed);
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(app.authoring_ui.requirement_picker_open);
+            app.handle_action(Action::ToggleLeftPane).unwrap();
+            assert!(!app.authoring_ui.requirement_picker_open);
 
             app.select_tab(MainTab::MindMap);
             assert!(app.authoring_ui.tree_collapsed);
@@ -40789,7 +41257,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn shared_tree_focus_handoff_and_search_navigation() {
+    fn requirement_picker_modal_links_searches_cancels_and_unlinks() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let project = tempdir().unwrap();
         let store = tempdir().unwrap();
@@ -40808,78 +41276,91 @@ pub(crate) mod tests {
         app.authoring_ui
             .save_current_document(project.path())
             .unwrap();
+        let alpha_id = app.authoring_ui.selected_document_id.clone().unwrap();
         app.authoring_ui.create_document("beta.md", "Beta").unwrap();
         app.authoring_ui
             .save_current_document(project.path())
             .unwrap();
+        let beta_id = app.authoring_ui.selected_document_id.clone().unwrap();
 
         app.active_tab = MainTab::Explore;
         app.explore_focus = ColumnFocus::Scenario;
-        app.authoring_ui.shared_tree_enabled = false;
-        app.authoring_ui.tree_collapsed = false;
+        app.authoring_ui.requirement_link_active = false;
+        assert!(!app.is_requirement_linked());
+        assert!(app.authoring_ui.requirement_filter.is_none());
 
-        // Enabling the shared tree via Ctrl+G focuses it and applies linkage immediately.
+        // Ctrl+G opens the requirement-link picker modal without mutating filter yet.
         app.handle_action(Action::ToggleLeftPane).unwrap();
-        assert!(app.authoring_ui.shared_tree_enabled);
-        assert!(app.authoring_ui.shared_tree_focused);
-        assert!(app.authoring_ui.requirement_filter.is_some());
+        assert!(app.authoring_ui.requirement_picker_open);
+        assert!(app.authoring_ui.requirement_filter.is_none());
 
-        // FocusPrevColumn stays at the left edge without shifting Explore behind it.
-        app.handle_action(Action::FocusPrevColumn).unwrap();
-        assert!(app.authoring_ui.shared_tree_focused);
-        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
-
-        // FocusNextColumn leaves the shared tree without advancing Explore's column.
-        app.handle_action(Action::FocusNextColumn).unwrap();
-        assert!(!app.authoring_ui.shared_tree_focused);
-        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
-
-        // Inside shared-tree search, Up/Down navigate the tree and Esc clears query before unfocus.
-        app.authoring_ui.shared_tree_focused = true;
+        // Inside the picker modal, `/` searches, Up/Down navigate, Enter keeps query.
         assert!(
-            app.handle_requirement_search_key(KeyEvent::new(
+            app.handle_requirement_picker_key(KeyEvent::new(
                 KeyCode::Char('/'),
                 KeyModifiers::NONE,
             ))
         );
         assert!(app.authoring_ui.search_active);
         assert!(
-            app.handle_requirement_search_key(KeyEvent::new(
+            app.handle_requirement_picker_key(KeyEvent::new(
                 KeyCode::Char('a'),
                 KeyModifiers::NONE,
             ))
         );
         assert!(
-            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE,))
-        );
-        assert!(
-            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE,))
+            app.handle_requirement_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE,))
         );
         assert!(!app.authoring_ui.search_active);
         assert_eq!(app.authoring_ui.search_query.text(), "a");
 
-        // First Esc clears the retained query while keeping focus in the shared tree.
+        // Confirming with Enter links the selected requirement and closes the modal.
         assert!(
-            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
+            app.handle_requirement_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE,))
+        );
+        assert!(!app.authoring_ui.requirement_picker_open);
+        assert!(app.is_requirement_linked());
+        assert!(app.authoring_ui.requirement_filter.is_some());
+        let linked_after_confirm = app.authoring_ui.selected_document_id.clone().unwrap();
+        assert!(linked_after_confirm == alpha_id || linked_after_confirm == beta_id);
+
+        // Re-opening, changing highlight, and pressing Esc twice (clear search, then close)
+        // restores the previously linked document without changing linkage.
+        app.open_requirement_picker();
+        assert!(app.authoring_ui.requirement_picker_open);
+        assert!(
+            app.handle_requirement_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
         );
         assert!(app.authoring_ui.search_query.text().is_empty());
-        assert!(app.authoring_ui.shared_tree_focused);
-
-        // Second Esc leaves the shared tree once the query is empty.
+        assert!(app.authoring_ui.requirement_picker_open);
         assert!(
-            app.handle_requirement_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
+            app.handle_requirement_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE,))
         );
-        assert!(!app.authoring_ui.shared_tree_focused);
+        assert!(
+            app.handle_requirement_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE,))
+        );
+        assert!(!app.authoring_ui.requirement_picker_open);
+        assert_eq!(
+            app.authoring_ui.selected_document_id.as_deref(),
+            Some(linked_after_confirm.as_str())
+        );
+        assert!(app.is_requirement_linked());
 
-        // Collapsing the shared tree via Ctrl+G clears the requirement filter,
-        // and reopening it restores the filter.
-        assert!(app.authoring_ui.requirement_filter.is_some());
-        app.handle_action(Action::ToggleLeftPane).unwrap();
-        assert!(app.authoring_ui.tree_collapsed);
+        // Clearing linkage removes the filter and marks the view unlinked.
+        app.handle_action(Action::ReqLinkClear).unwrap();
+        assert!(!app.is_requirement_linked());
         assert!(app.authoring_ui.requirement_filter.is_none());
-        app.handle_action(Action::ToggleLeftPane).unwrap();
-        assert!(!app.authoring_ui.tree_collapsed);
-        assert!(app.authoring_ui.requirement_filter.is_some());
+
+        // Jumping from the picker switches to Requirements on the highlighted document.
+        app.open_requirement_picker();
+        assert!(
+            app.handle_requirement_picker_key(KeyEvent::new(
+                KeyCode::Char('o'),
+                KeyModifiers::NONE,
+            ))
+        );
+        assert!(!app.authoring_ui.requirement_picker_open);
+        assert_eq!(app.active_tab, MainTab::Requirements);
     }
 
     #[test]
@@ -41374,6 +41855,7 @@ pub(crate) mod tests {
             last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            ai_chat_empty: false,
             action_overflow_menu: None,
             action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
@@ -41414,6 +41896,7 @@ pub(crate) mod tests {
             inject_prompt_sections: true,
             requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
+            ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
             model_panel_active: false,
@@ -41683,6 +42166,7 @@ Feature: B
             last_ai_panel_width: 0,
             ai_sidebar_focused: false,
             ai_sidebar_visible: false,
+            ai_chat_empty: false,
             action_overflow_menu: None,
             action_overflow_groups: Vec::new(),
             ai_sidebar_scroll: 0,
@@ -41723,6 +42207,7 @@ Feature: B
             inject_prompt_sections: true,
             requirement_linkage: true,
             ui_locale: teshi_engine::UiLocalePreference::System,
+            ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
             model_active_id: crate::profiles::read_active_id(),
             model_panel_active: false,
@@ -43519,6 +44004,147 @@ Feature: B
     }
 
     #[test]
+    fn blank_ai_panes_take_focus_without_changing_the_conversation_or_draft() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_chat_empty = false;
+        app.ai_sidebar_collapsed = false;
+        app.agent_mut().input.set_text("draft".into());
+        app.begin_ai_sidebar_search();
+        app.ai_sidebar_query = "filter".into();
+        render_test_app(&mut app, 120);
+
+        let chat = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ChatPane { rect } => Some(*rect),
+                _ => None,
+            })
+            .expect("chat pane");
+        let sidebar = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::AiSidebarPane { rect } => Some(*rect),
+                _ => None,
+            })
+            .expect("conversation list");
+        let history = app.chat_history_rect.expect("chat transcript");
+        let blank = (history.x, history.bottom() - 1);
+        assert!(crate::ui::chat::chat_anchor_at(&app, blank.0, blank.1).is_none());
+        let agent = app.selected_agent;
+        let left = MouseEventKind::Down(MouseButton::Left);
+
+        app.handle_mouse_event(left, blank.0, blank.1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(!app.ai_sidebar_focused);
+        assert!(!app.ai_sidebar_searching);
+        assert!(!app.ai_input_focused);
+        assert!(app.chat_selection.is_none());
+
+        app.handle_mouse_event(left, sidebar.x, sidebar.bottom() - 1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(app.ai_sidebar_focused);
+
+        // Closing a modal by clicking the chat must leave the sidebar focused.
+        app.settings_panel_active = true;
+        render_test_app(&mut app, 120);
+        app.handle_mouse_event(
+            left,
+            chat.right() - 1,
+            chat.bottom() - 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.settings_panel_active);
+        assert!(app.ai_sidebar_focused);
+        render_test_app(&mut app, 120);
+
+        app.handle_mouse_event(left, chat.x, chat.bottom() - 1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(!app.ai_sidebar_focused);
+        assert!(!app.ai_input_focused);
+        assert_eq!(app.selected_agent, agent);
+        assert_eq!(app.agent().input.text(), "draft");
+        assert_eq!(app.ai_sidebar_query, "filter");
+    }
+
+    #[test]
+    fn blank_mindmap_tree_rows_focus_the_pane_without_selecting_a_node() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_tree_collapsed = false;
+        app.mindmap_ai_panel_visible = true;
+        app.mindmap_focus = MindMapFocus::AiPanel;
+        render_test_app(&mut app, 120);
+        let tree = app.tree_panel_rect.expect("tree viewport");
+        let preview = app.preview_panel_rect.expect("scenario preview");
+        let selected = app.tree_state.selected().to_vec();
+        let left = MouseEventKind::Down(MouseButton::Left);
+
+        let blank_row = tree.bottom() - 1;
+        assert!(app.tree_state.flatten(&app.mindmap_index.items).len() < tree.height as usize);
+        app.handle_mouse_event(left, tree.x + 1, blank_row, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mindmap_focus, MindMapFocus::Main);
+        assert_eq!(app.tree_state.selected(), selected.as_slice());
+
+        app.handle_mouse_event(left, preview.x - 1, preview.y - 1, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(app.mindmap_focus, MindMapFocus::AiPanel);
+        assert!(!app.ai_input_focused);
+    }
+
+    #[test]
+    fn blank_explore_panes_take_focus_without_changing_selection() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.explore_features_collapsed = false;
+        app.explore_details_collapsed = false;
+        render_test_app(&mut app, 120);
+
+        for column in [
+            ColumnFocus::Step,
+            ColumnFocus::Scenario,
+            ColumnFocus::Feature,
+        ] {
+            let pane = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ExplorePane {
+                        rect,
+                        column: candidate,
+                    } if *candidate == column => Some(*rect),
+                    _ => None,
+                })
+                .expect("Explore pane");
+            let selection = (
+                app.explore_selected_feature,
+                app.explore_selected_scenario,
+                app.explore_selected_step,
+            );
+            app.handle_mouse_event(
+                MouseEventKind::Down(MouseButton::Left),
+                pane.x,
+                pane.bottom() - 1,
+                KeyModifiers::NONE,
+            )
+            .unwrap();
+            assert_eq!(app.explore_focus, column);
+            assert_eq!(
+                (
+                    app.explore_selected_feature,
+                    app.explore_selected_scenario,
+                    app.explore_selected_step
+                ),
+                selection
+            );
+        }
+    }
+
+    #[test]
     fn ai_chat_wheel_has_no_dead_zone_after_scrolling_past_top_or_jumping_top() {
         let (mut app, _project, _store) = slash_test_app();
         app.active_tab = MainTab::Ai;
@@ -43543,6 +44169,7 @@ Feature: B
             .chat_max_scroll()
             .expect("chat max scroll should be recorded");
         assert!(max_start > 20, "expected overflowing chat history");
+        app.ai_sidebar_focused = true;
 
         // Scroll up repeatedly past the top boundary.
         for _ in 0..40 {
@@ -43559,6 +44186,31 @@ Feature: B
             max_start,
             "wheel scroll up must clamp to max_start instead of accumulating a dead zone"
         );
+        assert!(
+            app.ai_sidebar_focused,
+            "the wheel scrolls without changing focus"
+        );
+        let bar = app
+            .chat_scrollbar
+            .expect("overflowing transcript scrollbar");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            bar.rect.x,
+            bar.rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.ai_sidebar_focused,
+            "clicking the scrollbar focuses the transcript"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            bar.rect.x,
+            bar.rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
 
         // One single wheel down must move immediately.
         let step = content_wheel_step(usize::from(rect.height));

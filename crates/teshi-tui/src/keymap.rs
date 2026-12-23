@@ -261,6 +261,16 @@ pub enum Action {
     ReqVimVisualLine,
     ReqVimVisualYank,
     ReqVimVisualDelete,
+    /// Open the requirement-link picker modal from non-Requirements views.
+    ReqLinkPickerOpen,
+    /// Close the requirement-link picker modal without applying a new link.
+    ReqLinkPickerClose,
+    /// Confirm the highlighted requirement in the link picker modal.
+    ReqLinkPickerConfirm,
+    /// Jump to the Requirements tab on the highlighted document from the picker modal.
+    ReqLinkPickerJump,
+    /// Clear active requirement linkage across non-Requirements views.
+    ReqLinkClear,
     /// Confirm the active Requirements overlay.
     OverlayConfirm,
     /// Cancel the active Requirements overlay.

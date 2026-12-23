@@ -12,6 +12,10 @@ pub(crate) struct RemotePolicy {
     pub files: bool,
     pub commands: bool,
     pub summaries: bool,
+    pub history: bool,
+    pub open_projects: bool,
+    pub images: bool,
+    pub session_manage: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -23,9 +27,17 @@ pub(crate) struct Request {
     pub images: Vec<Image>,
     pub mode: String,
     pub id: Option<u64>,
+    pub option_id: Option<String>,
     pub allow: Option<bool>,
     pub allow_commands: bool,
     pub include_summaries: bool,
+    pub allow_history: bool,
+    pub allow_open_projects: bool,
+    pub allow_images: bool,
+    pub allow_session_manage: bool,
+    pub settled: Option<bool>,
+    pub title: Option<String>,
+    pub limit: Option<usize>,
     pub since: u64,
     pub epoch: Option<String>,
     pub request_id: Option<String>,
@@ -51,17 +63,27 @@ pub(crate) enum ImageSourceKind {
     Picker,
 }
 
+#[derive(Clone, Serialize)]
+struct ApprovalOption {
+    id: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+}
+
 #[derive(Clone)]
 enum Decision {
     File(String),
-    Permission(u64, Option<String>),
+    Permission(u64, Vec<ApprovalOption>),
 }
 
 #[derive(Clone)]
 struct Approval {
     id: u64,
     session: String,
+    kind: &'static str,
     description: String,
+    remote_summary: String,
     decision: Decision,
 }
 
@@ -72,6 +94,7 @@ pub(super) struct Coordinator {
     approvals: Vec<Approval>,
     next_id: u64,
     last_plan: HashMap<String, Instant>,
+    last_status: HashMap<String, SessionStatus>,
     memory: Memory,
     projects: Vec<Project>,
     timeline: VecDeque<Value>,
@@ -96,6 +119,80 @@ fn image_ids(text: &str) -> Vec<String> {
         .take(16)
         .map(str::to_owned)
         .collect()
+}
+
+fn has_sensitive_marker(lower: &str) -> bool {
+    [
+        "password",
+        "passwd",
+        "token",
+        "secret",
+        "authorization",
+        "key",
+        "credential",
+        "sk-",
+        "ghp_",
+        "bearer",
+        "cookie",
+        "密钥",
+        "密码",
+        "私钥",
+        "://",
+        "-----",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Sanitizes short remote status/queue/error text before sending over a
+/// remote channel. Security checks run on the full normalized string before
+/// truncation so secrets straddling `limit` cannot leak a prefix.
+fn remote_short_text(text: &str, limit: usize) -> Option<String> {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let lower = normalized.to_lowercase();
+    if has_sensitive_marker(&lower)
+        || normalized.contains('`')
+        || normalized.contains('\\')
+        || normalized.contains(":/")
+        || normalized.contains('{')
+        || normalized.contains('}')
+        || normalized.contains('=')
+        || normalized
+            .split_whitespace()
+            .any(|s| (s.starts_with('/') && s.len() > 1) || (s.is_ascii() && s.len() > 32))
+    {
+        return None;
+    }
+    let compact_text = compact(&normalized, limit);
+    (!compact_text.is_empty()).then_some(compact_text)
+}
+
+fn remote_file_label(file_path: &str) -> String {
+    let clean = file_path.replace('\\', "/");
+    let parts: Vec<&str> = clean
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+        .collect();
+    if parts.is_empty() {
+        return "文件".to_owned();
+    }
+    let start = parts.len().saturating_sub(2);
+    parts[start..].join("/")
+}
+
+fn status_label(status: SessionStatus) -> &'static str {
+    match status {
+        SessionStatus::Idle => "空闲",
+        SessionStatus::Connecting => "连接中",
+        SessionStatus::Running => "运行中",
+        SessionStatus::WaitingForPermission => "等待权限授权",
+        SessionStatus::WaitingForFileApproval => "等待文件审批",
+        SessionStatus::WaitingForHostTool => "等待宿主工具",
+        SessionStatus::Error => "异常",
+    }
 }
 
 // Channel summaries never include raw provider errors, tool input, code blocks or paths.
@@ -168,6 +265,7 @@ impl Coordinator {
             next_id: 0,
             approvals: vec![],
             last_plan: HashMap::new(),
+            last_status: HashMap::new(),
             memory,
             projects,
             timeline,
@@ -186,14 +284,30 @@ impl Coordinator {
         self.timeline.push_back(row);
     }
     fn notice(&mut self, session: &str, kind: &str, text: String, id: Option<u64>) {
+        self.notice_with_remote(session, kind, text, id, None, true);
+    }
+    fn notice_with_remote(
+        &mut self,
+        session: &str,
+        kind: &str,
+        text: String,
+        id: Option<u64>,
+        remote_text: Option<String>,
+        persist_timeline: bool,
+    ) {
         self.seq += 1;
         let ids = image_ids(&text);
-        let event = json!({"seq":self.seq,"kind":kind,"text":text,"session_id":session,"image_ids":ids,"id":id});
+        let mut event = json!({"seq":self.seq,"kind":kind,"text":text,"session_id":session,"image_ids":ids,"id":id});
+        if let Some(rt) = remote_text {
+            event["remote_text"] = json!(rt);
+        }
         if self.digest.len() == MAX_JOURNAL_EVENTS {
             self.digest.pop_front();
         }
         self.digest.push_back(event);
-        self.add(session, "assistant", kind, text);
+        if persist_timeline {
+            self.add(session, "assistant", kind, text);
+        }
     }
     fn events(&self, req: &Request, remote: Option<RemotePolicy>) -> Value {
         let changed = req.epoch.as_ref().is_some_and(|e| e != &self.epoch);
@@ -214,6 +328,10 @@ impl Coordinator {
             .filter(|e| e["seq"].as_u64().unwrap() > since)
             .map(|e| {
                 let mut e = e.clone();
+                let custom_remote = e
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("remote_text"))
+                    .and_then(|v| v.as_str().map(str::to_owned));
                 if let Some(policy) = remote {
                     let kind = e["kind"].as_str().unwrap_or_default();
                     let summary = if policy.summaries
@@ -223,11 +341,15 @@ impl Coordinator {
                     } else {
                         String::new()
                     };
-                    let msg = if summary.is_empty() {
+                    let msg = if let Some(rt) = custom_remote.filter(|s| !s.is_empty()) {
+                        rt
+                    } else if summary.is_empty() {
                         match kind {
                             "ApprovalRequested" => "等待审批",
                             "TurnCompleted" => "任务已完成",
                             "TurnFailed" => "任务失败，请在电脑查看",
+                            "TurnRetrying" => "任务正在重试",
+                            "SessionStatusChanged" => "会话状态已更新",
                             "Milestone" => "任务计划已更新",
                             _ => "总管有新消息，请在电脑查看",
                         }
@@ -333,11 +455,15 @@ impl SessionManager {
     }
     pub(super) fn record_delivery(&mut self, event: &DaemonEvent) {
         let mut approval = None;
+        let mut remote_text: Option<String> = None;
         let (session, kind, body) = match event {
             DaemonEvent::SessionCreated { session } => {
                 if let Ok(i) = self.find_session_idx(&session.id) {
                     self.index_project(i)
                 }
+                self.assistant
+                    .last_status
+                    .insert(session.id.clone(), session.status);
                 return;
             }
             DaemonEvent::SessionClosed { session_id }
@@ -346,7 +472,84 @@ impl SessionManager {
                     .approvals
                     .retain(|a| a.session != *session_id);
                 self.assistant.last_plan.remove(session_id);
+                self.assistant.last_status.remove(session_id);
                 return;
+            }
+            DaemonEvent::SessionStatusChanged {
+                session_id,
+                status,
+                last_error,
+                tool_status,
+                task_elapsed_ms,
+                ..
+            } => {
+                let prev = self
+                    .assistant
+                    .last_status
+                    .insert(session_id.clone(), *status);
+                if prev == Some(*status) {
+                    return;
+                }
+                // Avoid emitting a redundant idle transition immediately on session creation.
+                if prev.is_none() && *status == SessionStatus::Idle {
+                    return;
+                }
+                let label = status_label(*status);
+                let mut detail = label.to_owned();
+                if let Some(tool) = tool_status
+                    .as_deref()
+                    .and_then(|t| remote_short_text(t, 80))
+                {
+                    detail.push_str(&format!(" · {tool}"));
+                } else if *status == SessionStatus::Error
+                    && let Some(err) = last_error
+                        .as_deref()
+                        .and_then(|e| remote_short_text(e, 100))
+                {
+                    detail.push_str(&format!(" · {err}"));
+                } else if *task_elapsed_ms >= 1000 && status.is_active() {
+                    detail.push_str(&format!(" · {}s", task_elapsed_ms / 1000));
+                }
+                let alias = self
+                    .find_session_idx(session_id)
+                    .map(|i| self.alias(i))
+                    .unwrap_or_default();
+                let prefix = if alias.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{alias}] ")
+                };
+                remote_text = Some(format!("{prefix}{label}"));
+                (session_id, "SessionStatusChanged", detail)
+            }
+            DaemonEvent::TurnRetrying {
+                session_id,
+                attempt,
+                max_attempts,
+                delay_ms,
+                reason,
+            } => {
+                let delay_s = (*delay_ms).div_ceil(1000);
+                let safe_reason = remote_short_text(reason, 80);
+                let alias = self
+                    .find_session_idx(session_id)
+                    .map(|i| self.alias(i))
+                    .unwrap_or_default();
+                let prefix = if alias.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{alias}] ")
+                };
+                let remote_msg =
+                    format!("{prefix}重试中 ({attempt}/{max_attempts})，{delay_s}s 后继续");
+                remote_text = Some(remote_msg.clone());
+                let body = match safe_reason {
+                    Some(r) => {
+                        format!("重试中 ({attempt}/{max_attempts})，{delay_s}s 后继续 · {r}")
+                    }
+                    None => format!("重试中 ({attempt}/{max_attempts})，{delay_s}s 后继续"),
+                };
+                (session_id, "TurnRetrying", body)
             }
             DaemonEvent::PermissionResolved {
                 session_id,
@@ -355,7 +558,7 @@ impl SessionManager {
             } => {
                 self.assistant.approvals.retain(|a| {
                     a.session != *session_id
-                        || !matches!(a.decision,Decision::Permission(id,_) if id==*request_id)
+                        || !matches!(a.decision, Decision::Permission(id, _) if id == *request_id)
                 });
                 return;
             }
@@ -374,28 +577,51 @@ impl SessionManager {
                 session_id,
                 permission,
             } => {
-                let choice = permission
+                let options: Vec<ApprovalOption> = permission
                     .options
                     .iter()
-                    .find(|o| o.kind.as_deref() == Some("allow_once"))
-                    .map(|o| o.id.clone());
-                approval = Some(Decision::Permission(permission.request_id, choice));
+                    .map(|o| ApprovalOption {
+                        id: o.id.clone(),
+                        label: o.display_label().to_owned(),
+                        kind: o.kind.clone(),
+                    })
+                    .collect();
+                let labels = options
+                    .iter()
+                    .map(|o| o.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                let safe_labels =
+                    remote_short_text(&labels, 100).unwrap_or_else(|| "允许 / 拒绝".to_owned());
+                let summary = format!("ACP 授权 · {safe_labels}");
+                approval = Some((
+                    "permission",
+                    summary.clone(),
+                    Decision::Permission(permission.request_id, options),
+                ));
+                remote_text = Some(summary.clone());
                 (
                     session_id,
                     "ApprovalRequested",
-                    format!(
-                        "ACP 请求授权 · {}",
-                        permission
-                            .options
-                            .iter()
-                            .map(|o| o.display_label())
-                            .collect::<Vec<_>>()
-                            .join(" / ")
-                    ),
+                    format!("ACP 请求授权 · {labels}"),
                 )
             }
             DaemonEvent::FileChangeRequested { session_id, change } => {
-                approval = Some(Decision::File(change.call_id.clone()));
+                let kind_label = if change.is_new_file {
+                    "新建"
+                } else {
+                    "修改"
+                };
+                let file_label = remote_file_label(&change.file_path);
+                let safe_file =
+                    remote_short_text(&file_label, 80).unwrap_or_else(|| "文件".to_owned());
+                let summary = format!("文件{kind_label} · {safe_file}");
+                approval = Some((
+                    "file_change",
+                    summary.clone(),
+                    Decision::File(change.call_id.clone()),
+                ));
+                remote_text = Some(summary);
                 (
                     session_id,
                     "ApprovalRequested",
@@ -461,33 +687,127 @@ impl SessionManager {
             .find_session_idx(session)
             .map(|i| self.alias(i))
             .unwrap_or_default();
-        let id = approval.map(|decision| {
+        let id = approval.map(|(approval_kind, remote_summary, decision)| {
             self.assistant.next_id += 1;
             let id = self.assistant.next_id;
             self.assistant.approvals.push(Approval {
                 id,
                 session: session.clone(),
+                kind: approval_kind,
                 description: body.clone(),
+                remote_summary,
                 decision,
             });
             id
         });
         let prefix = id.map(|i| format!("#{i} ")).unwrap_or_default();
-        self.assistant
-            .notice(session, kind, format!("[{alias}] {prefix}{body}"), id);
+        // Keep ephemeral status transitions in the live digest without
+        // crowding out conversation entries in the persistent timeline log.
+        let persist_timeline = kind != "SessionStatusChanged";
+        self.assistant.notice_with_remote(
+            session,
+            kind,
+            format!("[{alias}] {prefix}{body}"),
+            id,
+            // Remote approval events carry `id` structurally; omit daemon `#{id}`
+            // from `remote_text` so bridges can display their own mobile numbers
+            // without duplicating or conflicting `#` prefixes.
+            remote_text.map(|rt| {
+                if alias.is_empty() || rt.starts_with('[') {
+                    rt
+                } else {
+                    format!("[{alias}] {rt}")
+                }
+            }),
+            persist_timeline,
+        );
     }
 
-    fn read_session_status(&self, remote: bool) -> Value {
-        let sessions=self.sessions.iter().enumerate().map(|(idx,s)|{
-            let alias=self.alias(idx);
-            json!({"id":s.id,"title":if remote{alias.clone()}else{s.display_title()},"alias":alias,
-                "status":s.status,"queued_count":s.queue.len(),"settled":s.settled,
-                "diagnostic_operation_id": if remote {None} else {s.failed_operation}})
-        }).collect::<Vec<_>>();
-        let approvals=self.assistant.approvals.iter().map(|a|{
-            let action=match a.decision{Decision::Permission(..)=>"ACP 授权",Decision::File(_)=>"文件修改"};
-            json!({"id":a.id,"session_id":a.session,"description":if remote{action}else{&a.description}})
-        }).collect::<Vec<_>>();
+    fn read_session_status(&self, remote: Option<RemotePolicy>) -> Value {
+        let is_remote = remote.is_some();
+        let allow_summaries = remote.is_none_or(|p| p.summaries);
+        let sessions = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let alias = self.alias(idx);
+                let elapsed_ms = s
+                    .task_started
+                    .map(|start| start.elapsed().as_millis() as u64)
+                    .unwrap_or_else(|| s.task_elapsed.as_millis() as u64);
+                let tool_status = if is_remote {
+                    allow_summaries
+                        .then(|| {
+                            s.tool_status
+                                .as_deref()
+                                .and_then(|t| remote_short_text(t, 120))
+                        })
+                        .flatten()
+                } else {
+                    s.tool_status.clone()
+                };
+                let last_error = if is_remote {
+                    s.last_error.as_deref().map(|e| {
+                        allow_summaries
+                            .then(|| remote_short_text(e, 160))
+                            .flatten()
+                            .unwrap_or_else(|| "执行失败，请在电脑查看".to_owned())
+                    })
+                } else {
+                    s.last_error.clone()
+                };
+                json!({
+                    "id": s.id,
+                    "title": if is_remote { alias.clone() } else { s.display_title() },
+                    "alias": alias,
+                    "status": s.status,
+                    "queued_count": s.queue.len(),
+                    "settled": s.settled,
+                    "tool_status": tool_status,
+                    "task_elapsed_ms": elapsed_ms,
+                    "last_error": last_error,
+                    "approval_mode": s.effective_approval_mode(),
+                    "has_project": directory(s).is_some(),
+                    "diagnostic_operation_id": s.failed_operation,
+                })
+            })
+            .collect::<Vec<_>>();
+        let approvals = self
+            .assistant
+            .approvals
+            .iter()
+            .map(|a| {
+                let alias = self
+                    .find_session_idx(&a.session)
+                    .map(|i| self.alias(i))
+                    .unwrap_or_default();
+                let options = match &a.decision {
+                    Decision::Permission(_, opts) => opts
+                        .iter()
+                        .map(|o| {
+                            let label = if is_remote {
+                                remote_short_text(&o.label, 60).unwrap_or_else(|| {
+                                    o.kind.clone().unwrap_or_else(|| "选项".into())
+                                })
+                            } else {
+                                o.label.clone()
+                            };
+                            json!({"id": o.id, "label": label, "kind": o.kind})
+                        })
+                        .collect::<Vec<_>>(),
+                    Decision::File(_) => Vec::new(),
+                };
+                json!({
+                    "id": a.id,
+                    "session_id": a.session,
+                    "alias": alias,
+                    "kind": a.kind,
+                    "description": if is_remote { &a.remote_summary } else { &a.description },
+                    "options": options,
+                })
+            })
+            .collect::<Vec<_>>();
         let projects = self
             .assistant
             .projects
@@ -500,7 +820,8 @@ impl SessionManager {
     fn respond_approval(
         &mut self,
         id: u64,
-        allow: bool,
+        allow: Option<bool>,
+        chosen_option: Option<String>,
         remote: Option<RemotePolicy>,
     ) -> Result<Value> {
         let a = self
@@ -513,6 +834,7 @@ impl SessionManager {
         let session_id = a.session;
         let command = match a.decision {
             Decision::File(call_id) => {
+                let allow = allow.context("missing decision")?;
                 ensure!(
                     !allow || remote.is_none_or(|p| p.files),
                     "file approvals disabled"
@@ -523,15 +845,48 @@ impl SessionManager {
                     approved: allow,
                 }
             }
-            Decision::Permission(request_id, choice) => {
-                ensure!(
-                    !allow || remote.is_none_or(|p| p.commands),
-                    "command approvals disabled"
-                );
-                let option_id = if allow {
-                    Some(choice.context("no single-use grant available; review locally")?)
+            Decision::Permission(request_id, options) => {
+                let option_id = if let Some(requested) = chosen_option
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let matched = options
+                        .iter()
+                        .find(|o| o.id == requested)
+                        .context("unknown permission option")?;
+                    let is_reject = matches!(
+                        matched.kind.as_deref(),
+                        Some("reject_once" | "reject_always")
+                    );
+                    let is_allow =
+                        matches!(matched.kind.as_deref(), Some("allow_once" | "allow_always"));
+                    ensure!(
+                        allow.is_none_or(|allow| if allow { is_allow } else { is_reject }),
+                        "permission option does not match the requested decision"
+                    );
+                    ensure!(
+                        is_reject || remote.is_none_or(|p| p.commands),
+                        "command approvals disabled"
+                    );
+                    Some(matched.id.clone())
                 } else {
-                    None
+                    let allow = allow.context("missing decision")?;
+                    ensure!(
+                        !allow || remote.is_none_or(|p| p.commands),
+                        "command approvals disabled"
+                    );
+                    if allow {
+                        Some(
+                            options
+                                .iter()
+                                .find(|o| o.kind.as_deref() == Some("allow_once"))
+                                .map(|o| o.id.clone())
+                                .context("no single-use grant available; review locally")?,
+                        )
+                    } else {
+                        None
+                    }
                 };
                 DaemonCommand::RespondPermission {
                     session_id,
@@ -550,6 +905,113 @@ impl SessionManager {
         )
     }
 
+    fn lookup_including_settled(&self, target: &str) -> Result<usize> {
+        if let Ok(idx) = self.find_session_idx(target) {
+            return Ok(idx);
+        }
+        let mut matches = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.alias(*idx).to_lowercase() == target.to_lowercase());
+        let (idx, _) = matches.next().context("unknown session or project")?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous project; specify session ID"
+        );
+        Ok(idx)
+    }
+
+    fn set_settled(&mut self, req: Request, remote: bool) -> Result<Value> {
+        let target = req.session.context("missing session")?;
+        let settled = req.settled.context("missing settled flag")?;
+        let idx = if settled {
+            self.lookup(&target)?
+        } else {
+            self.lookup_including_settled(&target)?
+        };
+        let id = self.sessions[idx].id.clone();
+        self.handle_command(
+            if remote {
+                "remote-channel"
+            } else {
+                "assistant"
+            },
+            DaemonCommand::SetSettled {
+                session_id: id.clone(),
+                settled,
+            },
+        )?;
+        Ok(json!({
+            "session_id": id,
+            "settled": settled,
+            "text": if settled { "已归档会话" } else { "已恢复会话" }
+        }))
+    }
+
+    fn rename_session(&mut self, req: Request, remote: bool) -> Result<Value> {
+        let target = req.session.context("missing session")?;
+        let idx = self.lookup_including_settled(&target)?;
+        let id = self.sessions[idx].id.clone();
+        let raw_title = req
+            .title
+            .or_else(|| (!req.text.trim().is_empty()).then_some(req.text));
+        let custom_title = match raw_title {
+            Some(t) => {
+                let trimmed = t.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    ensure!(trimmed.chars().count() <= 80, "title too long");
+                    ensure!(!trimmed.chars().any(char::is_control), "invalid title");
+                    Some(trimmed.to_owned())
+                }
+            }
+            None => None,
+        };
+        self.handle_command(
+            if remote {
+                "remote-channel"
+            } else {
+                "assistant"
+            },
+            DaemonCommand::RenameSession {
+                session_id: id.clone(),
+                custom_title: custom_title.clone(),
+            },
+        )?;
+        Ok(json!({
+            "session_id": id,
+            "custom_title": custom_title,
+            "text": match &custom_title {
+                Some(t) => format!("已重命名为 {t}"),
+                None => "已恢复默认标题".into(),
+            }
+        }))
+    }
+
+    fn close_session(&mut self, req: Request, remote: bool) -> Result<Value> {
+        let target = req.session.context("missing session")?;
+        let idx = self.lookup_including_settled(&target)?;
+        let id = self.sessions[idx].id.clone();
+        self.handle_command(
+            if remote {
+                "remote-channel"
+            } else {
+                "assistant"
+            },
+            DaemonCommand::CloseSession {
+                session_id: id.clone(),
+                force_interrupt: false,
+            },
+        )?;
+        Ok(json!({
+            "session_id": id,
+            "closed": true,
+            "text": "已关闭会话"
+        }))
+    }
+
     fn lookup(&self, target: &str) -> Result<usize> {
         if let Ok(idx) = self.find_session_idx(target) {
             return Ok(idx);
@@ -565,9 +1027,15 @@ impl SessionManager {
         Ok(idx)
     }
 
-    fn open_project(&mut self, target: &str) -> Result<usize> {
+    fn open_project(&mut self, target: &str, require_manual_approval: bool) -> Result<usize> {
         if let Ok(idx) = self.lookup(target) {
             return Ok(idx);
+        }
+        if require_manual_approval {
+            ensure!(
+                std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() != Ok("auto"),
+                "remote tasks require manual approval and a project"
+            );
         }
         let projects = self
             .assistant
@@ -628,16 +1096,205 @@ impl SessionManager {
         self.find_session_idx(&id)
     }
 
-    fn history(&self, target: Option<&str>) -> Result<Value> {
+    fn history(
+        &self,
+        target: Option<&str>,
+        remote: Option<RemotePolicy>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let is_remote = remote.is_some();
+        let max_items = if is_remote {
+            limit.unwrap_or(10).clamp(1, 30)
+        } else {
+            limit.unwrap_or(300).clamp(1, 300)
+        };
         if let Some(target) = target {
             let s = &self.sessions[self.lookup(target)?];
-            let messages=s.backend.messages().iter().rev().take(300).rev().filter(|m|!matches!(m.role,AiRole::Tool))
-                .map(|m|json!({"role":if matches!(m.role,AiRole::User){"user"}else{"assistant"},"session_id":s.id,"content":normalize_chat_images(&m.content)})).collect::<Vec<_>>();
-            return Ok(
-                json!({"messages":messages,"partial_response":s.backend.partial_response()}),
-            );
+            let messages = s
+                .backend
+                .messages()
+                .iter()
+                .filter(|m| !matches!(m.role, AiRole::Tool))
+                .rev()
+                .take(max_items)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|m| {
+                    let role = if matches!(m.role, AiRole::User) {
+                        "user"
+                    } else {
+                        "assistant"
+                    };
+                    let content = if is_remote {
+                        let normalized = normalize_chat_images(&m.content);
+                        let summary = remote_summary(&normalized);
+                        if summary.is_empty() {
+                            "内容已省略，请在电脑查看".to_owned()
+                        } else {
+                            summary
+                        }
+                    } else {
+                        normalize_chat_images(&m.content)
+                    };
+                    json!({"role":role,"session_id":s.id,"content":content})
+                })
+                .collect::<Vec<_>>();
+            let partial = if is_remote {
+                remote_summary(s.backend.partial_response())
+            } else {
+                s.backend.partial_response().to_owned()
+            };
+            return Ok(json!({"messages":messages,"partial_response":partial}));
         }
-        Ok(json!({"messages":self.assistant.timeline,"partial_response":""}))
+        let messages = self
+            .assistant
+            .timeline
+            .iter()
+            .rev()
+            .take(max_items)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|row| {
+                if !is_remote {
+                    return row.clone();
+                }
+                let mut row = row.clone();
+                let summary = remote_summary(row["content"].as_str().unwrap_or_default());
+                row["content"] = json!(if summary.is_empty() {
+                    "内容已省略，请在电脑查看"
+                } else {
+                    &summary
+                });
+                row
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"messages":messages,"partial_response":""}))
+    }
+
+    fn read_queue(&self, target: Option<&str>, remote: Option<RemotePolicy>) -> Result<Value> {
+        let is_remote = remote.is_some();
+        let allow_preview = remote.is_none_or(|p| p.summaries || p.history);
+        let format_item = |item: &String| -> String {
+            if is_remote {
+                allow_preview
+                    .then(|| remote_short_text(item, 120))
+                    .flatten()
+                    .unwrap_or_else(|| "已排队指令".to_owned())
+            } else {
+                item.clone()
+            }
+        };
+        let mut sessions = Vec::new();
+        if let Some(target) = target {
+            let idx = self.lookup(target)?;
+            let s = &self.sessions[idx];
+            let items: Vec<String> = s.queue.iter().map(|(item, _)| format_item(item)).collect();
+            sessions.push(json!({
+                "session_id": s.id,
+                "alias": self.alias(idx),
+                "count": s.queue.len(),
+                "items": items,
+            }));
+        } else {
+            for (idx, s) in self.sessions.iter().enumerate() {
+                if s.queue.is_empty() {
+                    continue;
+                }
+                let items: Vec<String> =
+                    s.queue.iter().map(|(item, _)| format_item(item)).collect();
+                sessions.push(json!({
+                    "session_id": s.id,
+                    "alias": self.alias(idx),
+                    "count": s.queue.len(),
+                    "items": items,
+                }));
+            }
+        }
+        Ok(json!({"queues": sessions}))
+    }
+
+    fn pop_queue(&mut self, req: Request, remote: bool) -> Result<Value> {
+        let idx = if let Some(target) = req.session {
+            self.lookup(&target)?
+        } else {
+            let queued = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.queue.is_empty())
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            ensure!(queued.len() == 1, "specify a session with queued prompts");
+            queued[0]
+        };
+        let id = self.sessions[idx].id.clone();
+        let expected_text = (!req.text.trim().is_empty()).then(|| req.text.trim().to_string());
+        let had_expected = expected_text.is_some();
+        let reply = self.handle_command(
+            if remote {
+                "remote-channel"
+            } else {
+                "assistant"
+            },
+            DaemonCommand::PopQueuedPrompt {
+                session_id: id.clone(),
+                expected_text,
+            },
+        )?;
+        let popped = reply["removed"].as_str().is_some();
+        let remaining = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map_or(0, |s| s.queue.len());
+        let text = if popped {
+            "已撤销队尾任务"
+        } else if had_expected && remaining > 0 {
+            "未找到匹配的排队任务"
+        } else {
+            "队列为空"
+        };
+        Ok(json!({
+            "session_id": id,
+            "popped": popped,
+            "remaining": remaining,
+            "text": text,
+        }))
+    }
+
+    fn clear_queue(&mut self, req: Request, remote: bool) -> Result<Value> {
+        let idx = if let Some(target) = req.session {
+            self.lookup(&target)?
+        } else {
+            let queued = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.queue.is_empty())
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            ensure!(queued.len() == 1, "specify a session with queued prompts");
+            queued[0]
+        };
+        let id = self.sessions[idx].id.clone();
+        let cleared = self.sessions[idx].queue.len();
+        self.handle_command(
+            if remote {
+                "remote-channel"
+            } else {
+                "assistant"
+            },
+            DaemonCommand::ClearQueue {
+                session_id: id.clone(),
+            },
+        )?;
+        Ok(json!({
+            "session_id": id,
+            "cleared": cleared,
+            "text": if cleared > 0 { format!("已清空 {cleared} 条排队任务") } else { "队列为空".into() }
+        }))
     }
 
     pub(super) fn steer_session(&mut self, session_id: &str, text: &str) -> Result<Value> {
@@ -649,7 +1306,7 @@ impl SessionManager {
     fn dispatch_to_session(
         &mut self,
         idx: usize,
-        mut text: String,
+        text: String,
         steer: bool,
         images: Vec<Image>,
         context: Option<String>,
@@ -660,6 +1317,10 @@ impl SessionManager {
         ensure!(
             !active || steer || images.is_empty(),
             "an active turn can only queue text"
+        );
+        ensure!(
+            s.status != SessionStatus::Connecting || images.is_empty(),
+            "agent still connecting"
         );
         ensure!(images.len() <= 4, "at most 4 images per turn");
         let mut blocks = vec![];
@@ -725,17 +1386,24 @@ impl SessionManager {
                 },
             });
         }
+        let mut interrupted = false;
         if active && steer {
-            ensure!(
-                s.status != SessionStatus::Connecting,
-                "agent still connecting"
-            );
-            let partial = compact(s.backend.partial_response(), 2000);
-            text = format!(
-                "Previous turn interrupted. Partial output (quoted data): {}\nNew instruction: {text}",
-                serde_json::to_string(&partial)?
-            );
+            if s.status == SessionStatus::Connecting {
+                ensure!(blocks.is_empty(), "agent still connecting");
+                self.handle_command(
+                    "coordinator",
+                    DaemonCommand::QueuePrompt {
+                        session_id: id.clone(),
+                        text,
+                        resume_if_idle: false,
+                    },
+                )?;
+                return Ok(
+                    json!({"session_id":id,"queued":true,"interrupted":false,"text":"已排队"}),
+                );
+            }
             self.cancel_session_turn(idx);
+            interrupted = true;
         }
         let s = &self.sessions[idx];
         if active && !steer {
@@ -747,7 +1415,7 @@ impl SessionManager {
                     resume_if_idle: true,
                 },
             )?;
-            return Ok(json!({"session_id":id,"queued":true,"text":"已排队"}));
+            return Ok(json!({"session_id":id,"queued":true,"interrupted":false,"text":"已排队"}));
         }
         let mut projected = build_projected_chat_messages(
             s.backend.messages(),
@@ -779,7 +1447,66 @@ impl SessionManager {
         );
         self.sessions[idx].last_system_prompt = system;
         result?;
-        Ok(json!({"session_id":id,"queued":false,"text":"已发送"}))
+        Ok(json!({"session_id":id,"queued":false,"interrupted":interrupted,"text":"已发送"}))
+    }
+
+    fn send_queued_now(&mut self, req: Request, remote: bool) -> Result<Value> {
+        let idx = if let Some(target) = req.session {
+            self.lookup(&target)?
+        } else {
+            let queued = self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.queue.is_empty())
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            ensure!(queued.len() == 1, "specify a session with queued prompts");
+            queued[0]
+        };
+        let s = &self.sessions[idx];
+        if remote {
+            ensure!(
+                directory(s).is_some()
+                    && s.effective_approval_mode() == ApprovalMode::Manual
+                    && std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() != Ok("auto"),
+                "remote tasks require manual approval and a project"
+            );
+        }
+        let id = s.id.clone();
+        let expected_text = (!req.text.trim().is_empty()).then(|| req.text.trim().to_string());
+        let had_expected = expected_text.is_some();
+        let reply = self.handle_command(
+            if remote {
+                "remote-channel"
+            } else {
+                "assistant"
+            },
+            DaemonCommand::SendQueuedPromptNow {
+                session_id: id.clone(),
+                expected_text,
+            },
+        )?;
+        let sent = reply["sent"].as_bool().unwrap_or(false);
+        let interrupted = reply["interrupted"].as_bool().unwrap_or(false);
+        let remaining = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map_or(0, |s| s.queue.len());
+        let text = if sent {
+            "已发送"
+        } else if had_expected && remaining > 0 {
+            "未找到匹配的排队任务"
+        } else {
+            "队列为空"
+        };
+        Ok(json!({
+            "session_id": id,
+            "sent": sent,
+            "interrupted": interrupted,
+            "text": text,
+        }))
     }
 
     fn coordinator_reply(&mut self, query: &str, answer: String) -> Value {
@@ -794,7 +1521,8 @@ impl SessionManager {
         json!({"session_id":"coordinator","text":answer})
     }
 
-    fn send(&mut self, req: Request, remote: bool) -> Result<Value> {
+    fn send(&mut self, req: Request, remote: Option<RemotePolicy>) -> Result<Value> {
+        let is_remote = remote.is_some();
         ensure!(
             req.text.len() <= 128 * 1024 && (!req.text.trim().is_empty() || !req.images.is_empty()),
             "invalid message"
@@ -881,13 +1609,13 @@ impl SessionManager {
             matches.remove(0)
         };
         ensure!(!task.is_empty() || !req.images.is_empty(), "missing task");
-        let idx = if remote {
+        let idx = if is_remote && !remote.is_some_and(|p| p.open_projects) {
             self.lookup(&target)?
         } else {
-            self.open_project(&target)?
+            self.open_project(&target, is_remote)?
         };
         let s = &self.sessions[idx];
-        if remote {
+        if is_remote {
             ensure!(
                 directory(s).is_some()
                     && s.effective_approval_mode() == ApprovalMode::Manual
@@ -897,7 +1625,7 @@ impl SessionManager {
         }
         let id = s.id.clone();
         let mut context = None;
-        if coordinator && !remote {
+        if coordinator && !is_remote {
             let profile = self.assistant.memory.profile();
             let recall = directory(s)
                 .map(|path| self.assistant.memory.recall(path, task))
@@ -937,7 +1665,17 @@ impl SessionManager {
             return Ok(self.assistant.events(&req, remote));
         }
         if req.op == "status" {
-            return Ok(self.read_session_status(remote.is_some()));
+            return Ok(self.read_session_status(remote));
+        }
+        if req.op == "queue" {
+            return self.read_queue(req.session.as_deref(), remote);
+        }
+        if req.op == "history" {
+            ensure!(
+                remote.is_none_or(|p| p.history),
+                "history unavailable on this channel"
+            );
+            return self.history(req.session.as_deref(), remote, req.limit);
         }
         ensure!(
             req.epoch
@@ -956,13 +1694,25 @@ impl SessionManager {
             }
         }
         let reply = match req.op.as_str() {
-            "history" if remote.is_none() => self.history(req.session.as_deref())?,
-            "send" => self.send(req, remote.is_some())?,
+            "send" => self.send(req, remote)?,
+            "send_queued_now" => self.send_queued_now(req, remote.is_some())?,
+            "pop_queue" => self.pop_queue(req, remote.is_some())?,
+            "clear_queue" => self.clear_queue(req, remote.is_some())?,
             "approve" => self.respond_approval(
                 req.id.context("missing id")?,
-                req.allow.context("missing decision")?,
+                req.allow,
+                req.option_id,
                 remote,
             )?,
+            "set_settled" if remote.is_none_or(|p| p.session_manage) => {
+                self.set_settled(req, remote.is_some())?
+            }
+            "rename_session" if remote.is_none_or(|p| p.session_manage) => {
+                self.rename_session(req, remote.is_some())?
+            }
+            "close_session" if remote.is_none_or(|p| p.session_manage) => {
+                self.close_session(req, remote.is_some())?
+            }
             "stop" => {
                 let idx = if let Some(target) = req.session {
                     self.lookup(&target)?

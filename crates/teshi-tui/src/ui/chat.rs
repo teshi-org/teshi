@@ -879,6 +879,10 @@ fn shrink_left(area: Rect, cols: u16) -> Rect {
 
 /// Renders the agent sidebar: one row per agent with a status dot.
 pub(super) fn render_agent_sidebar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    if area.width >= 5 && area.height >= 3 {
+        app.clickable_regions
+            .push(ClickableRegion::AiSidebarPane { rect: area });
+    }
     super::pointer_controls::render_agent_sidebar(frame, app, area);
 }
 
@@ -900,6 +904,16 @@ pub(super) fn render_chat_panel(
         return;
     }
 
+    if placement == ChatPlacement::Tab && app.ai_chat_empty {
+        let block = theme::panel_block(Line::raw(""), false);
+        frame.render_widget(block, area);
+        render_chats_chip(frame, app, area, placement);
+        app.mention_popup_clipped = false;
+        return;
+    }
+
+    app.clickable_regions
+        .push(ClickableRegion::ChatPane { rect: area });
     let title = chat_panel_title(app, area, placement);
     // A focused pane owns the bright outline. The live composer draws its own,
     // so the enclosing frame stays quiet while the user is typing and only
@@ -1370,7 +1384,9 @@ fn needs_chat_status(app: &App) -> bool {
         app.agent().status,
         AiStatus::AwaitingApproval | AiStatus::Error
     ) || app.agent().task_interrupted()
-        || (app.agent().status == AiStatus::Idle && !app.agent().effective_is_connected())
+        || (app.agent().status == AiStatus::Idle
+            && !app.agent().mirrored_connecting
+            && !app.agent().effective_is_connected())
 }
 
 /// Quiet agent/model/mode controls bar rendered cleanly beneath the composer.
@@ -6822,6 +6838,83 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_marks_draft_alongside_session_status_without_showing_its_contents() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        let draft_lines = ["first private line", "second private line"];
+        app.agents[0].input.set_text(draft_lines.join("\n"));
+        app.agents.push(crate::app::AgentThread::new_with_backend(
+            1,
+            "Other conversation",
+            teshi_agent::backend::AgentBackendKind::Native,
+        ));
+        app.selected_agent = 1;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let draw_card = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| crate::ui::render(frame, app))
+                .unwrap();
+            let rect = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AgentSelect(0),
+                        ..
+                    } => Some(*rect),
+                    _ => None,
+                })
+                .expect("draft conversation card");
+            let buffer = terminal.backend().buffer();
+            let rows = [rect.y, rect.y + 1].map(|y| {
+                (rect.x..rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            });
+            (rect, rows)
+        };
+        let draft_label = crate::i18n::t("chat.sidebar.draft");
+        let assert_draft = |rows: &[String; 2]| {
+            assert!(rows[1].contains(draft_label), "{rows:?}");
+            for line in draft_lines {
+                assert!(rows.iter().all(|row| !row.contains(line)), "{rows:?}");
+            }
+        };
+
+        assert_draft(&draw_card(&mut terminal, &mut app).1);
+        for (status, completion, badge) in [
+            (AiStatus::Waiting, false, "chat.sidebar.working"),
+            (
+                AiStatus::AwaitingApproval,
+                false,
+                "chat.sidebar.awaiting_approval",
+            ),
+            (AiStatus::Idle, true, "chat.sidebar.done"),
+        ] {
+            app.agents[0].status = status;
+            app.agents[0].set_unseen_completion(completion);
+            let (_, rows) = draw_card(&mut terminal, &mut app);
+            assert!(rows[0].contains(crate::i18n::t(badge)), "{rows:?}");
+            assert_draft(&rows);
+        }
+
+        let (rect, _) = draw_card(&mut terminal, &mut app);
+        app.mouse_position = Some((rect.x + 1, rect.y));
+        let (_, rows) = draw_card(&mut terminal, &mut app);
+        assert!(rows[0].contains('✓'), "{rows:?}");
+        assert_draft(&rows);
+
+        app.agents[0].input.set_text(String::new());
+        let (_, rows) = draw_card(&mut terminal, &mut app);
+        assert!(
+            rows.iter().all(|row| !row.contains(draft_label)),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
     fn the_chat_list_uses_two_line_cards_and_lifecycle_sections_without_completion_dots() {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
@@ -6981,6 +7074,9 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
         let (mut app, _project, _store) = activity_test_app();
         app.active_tab = crate::app::MainTab::Ai;
+        // Raise the per-group card cap to 5 so one workspace group renders >4 cards
+        // and exercises the Working shelf's 4-card viewport height cap and scrollbar.
+        app.set_ai_sidebar_group_limit(5);
         app.agents[0].status = AiStatus::Waiting;
         app.agents[0].task_started = Some(std::time::Instant::now());
         for i in 1..6 {
@@ -9481,6 +9577,18 @@ mod tests {
                 .join("\n")
         };
 
+        let text = sidebar_text(terminal.backend().buffer());
+        assert!(text.contains("Chat 7"), "{text}");
+        assert!(text.contains("Chat 5"), "{text}");
+        assert!(
+            !text.contains("Chat 4"),
+            "4th card is hidden behind +4 more by default:\n{text}"
+        );
+        assert!(text.contains("+4 more"), "expected +4 more toggle:\n{text}");
+
+        // Switching the configurable cap to 5 reveals 5 cards behind `+2 more`.
+        app.set_ai_sidebar_group_limit(5);
+        draw_frame(&mut terminal, &mut app);
         let text = sidebar_text(terminal.backend().buffer());
         assert!(text.contains("Chat 7"), "{text}");
         assert!(text.contains("Chat 3"), "{text}");

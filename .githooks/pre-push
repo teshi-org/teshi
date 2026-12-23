@@ -4,6 +4,16 @@ set -euo pipefail
 # Git exports repository bindings into hooks. Isolated Git tests must not
 # inherit them, or they operate on this worktree index and lock file.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
+# Avoid inheriting Cargo/rustup overrides from a parent shell or `cargo run` session.
+unset CARGO CARGO_TARGET_DIR CARGO_MANIFEST_DIR CARGO_MANIFEST_PATH RUSTC RUSTUP_TOOLCHAIN
+
+# Git Bash and WSL do not always inherit the Windows cargo location.
+[[ -d "$HOME/.cargo/bin" ]] && PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v cargo >/dev/null 2>&1 && [[ -n "${USERPROFILE:-}" ]]; then
+    cargo_bin="$USERPROFILE/.cargo/bin"
+    command -v cygpath >/dev/null 2>&1 && cargo_bin="$(cygpath -u "$USERPROFILE")/.cargo/bin"
+    [[ -d "$cargo_bin" ]] && PATH="$cargo_bin:$PATH"
+fi
 
 RED='\033[0;31m'
 YELLOW='\033[0;33m'
@@ -13,12 +23,16 @@ PASS=true
 
 # ---- 0. Toolchain alignment check -----------------------------------------
 echo ":: Toolchain check ..."
-RUSTUP_CHECK=$(rustup check 2>/dev/null || true)
-if echo "$RUSTUP_CHECK" | grep -q "Update available"; then
-    echo -e "${YELLOW}   !  Stable toolchain update available. Run 'rustup update stable' to match CI.${NC}"
-    echo -e "${YELLOW}      (Not a hard failure)${NC}"
+PINNED_RUST=$(grep -m1 '^channel = ' rust-toolchain.toml 2>/dev/null | tr -d '\r' | sed -E 's/^channel = "([^"]+)".*/\1/' || true)
+ACTIVE_RUST=$(rustc --version 2>/dev/null | awk '{print $2}' || true)
+if [ -n "$PINNED_RUST" ] && { [ -z "$ACTIVE_RUST" ] || [ "$PINNED_RUST" != "$ACTIVE_RUST" ]; }; then
+    echo -e "${RED}   x  Active rustc (${ACTIVE_RUST:-unavailable}) does not match pinned rust-toolchain.toml ($PINNED_RUST).${NC}"
+    echo -e "${RED}      Run 'rustup toolchain install ${PINNED_RUST} --component clippy --component rustfmt'.${NC}"
+    echo -e "${RED}-- pre-push checks failed -------------------------------------${NC}"
+    exit 1
+else
+    echo -e "${GREEN}   - OK (${ACTIVE_RUST:-unknown})${NC}"
 fi
-echo -e "${GREEN}   - OK${NC}"
 
 # ---- 1. Repository gates ----------------------------------------------------
 # Same commands as CI; teshi-web is wasm32-only and stays out of native runs.

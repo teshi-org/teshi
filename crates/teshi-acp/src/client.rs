@@ -291,6 +291,7 @@ struct SessionRoute {
     permission_policy: Arc<Mutex<PermissionPolicy>>,
     permission_host: Option<Arc<dyn PermissionHost>>,
     prompt_running: Arc<AtomicBool>,
+    prompt_sent: Arc<StdMutex<Option<watch::Receiver<Option<bool>>>>>,
     pending_permissions: Arc<StdMutex<HashMap<jsonrpc::JsonRpcId, oneshot::Sender<()>>>>,
 }
 
@@ -320,6 +321,7 @@ impl SessionRoute {
             permission_policy: Arc::new(Mutex::new(permission_policy)),
             permission_host,
             prompt_running: Arc::new(AtomicBool::new(false)),
+            prompt_sent: Arc::new(StdMutex::new(None)),
             pending_permissions: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
@@ -1516,6 +1518,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         PromptSlotGuard::try_acquire(&route.prompt_running, &self.active_prompts)?;
         let peer = self.peer.clone();
         let slot = Arc::clone(&route.prompt_running);
+        let prompt_sent_slot = Arc::clone(&route.prompt_sent);
         let active_prompts = Arc::clone(&self.active_prompts);
         let params = json!({
             "sessionId": session.id,
@@ -1523,6 +1526,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         });
         let (result_tx, result_rx) = oneshot::channel();
         let (sent_tx, sent_rx) = watch::channel(None);
+        *prompt_sent_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sent_rx.clone());
         let op = teshi_core::diagnostics::Operation::current().unwrap_or_else(|| {
             teshi_core::diagnostics::Operation::new(teshi_core::diagnostics::Entry::Daemon, true)
         });
@@ -1537,6 +1541,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
                     Err(error)
                 }
             };
+            *prompt_sent_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             slot.store(false, Ordering::SeqCst);
             active_prompts.fetch_sub(1, Ordering::SeqCst);
             let _ = result_tx.send(result);
@@ -1589,7 +1594,20 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
         if !route.prompt_running.load(Ordering::SeqCst) {
             return Ok(());
         }
+        let mut prompt_sent = route
+            .prompt_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         tokio::time::timeout(CANCEL_DELIVERY_TIMEOUT, async {
+            if let Some(sent) = prompt_sent.as_mut() {
+                while sent.borrow().is_none() && sent.changed().await.is_ok() {}
+                if *sent.borrow() == Some(false) {
+                    cancel_pending_permissions(&route.pending_permissions);
+                    route.send_nonblocking(AcpEvent::Cancelled);
+                    return Ok(());
+                }
+            }
             let notify_result = self
                 .peer
                 .notify("session/cancel", json!({ "sessionId": session.id }))

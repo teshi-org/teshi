@@ -129,7 +129,9 @@ for line in sys.stdin:
     );
     f.run(&["agent", "send", "--text", "@alpha wait-for-steer"]);
     wait(|| history("alpha")["partial_response"] == "in progress");
-    api(json!({"op":"send","text":"@alpha adjust","mode":"steer"}));
+    let steer_reply = api(json!({"op":"send","text":"@alpha adjust","mode":"steer"}));
+    assert_eq!(steer_reply["interrupted"], true);
+    assert_eq!(steer_reply["queued"], false);
     wait(|| {
         history("alpha")["messages"]
             .as_array()
@@ -137,7 +139,19 @@ for line in sys.stdin:
             .iter()
             .any(|m| m["role"] == "assistant" && m["content"].as_str().unwrap().contains("adjust"))
     });
-    assert!(history("alpha").to_string().contains("in progress"));
+    let alpha_messages = history("alpha")["messages"].as_array().unwrap().clone();
+    assert!(
+        alpha_messages
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == "in progress"),
+        "partial output must be preserved as assistant history: {alpha_messages:?}"
+    );
+    assert!(
+        alpha_messages
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "adjust"),
+        "steer prompt must be stored as clean user text without synthetic wrapper: {alpha_messages:?}"
+    );
     let batch = api(json!({"op":"events","since":0}));
     let event = batch["events"]
         .as_array()
@@ -204,6 +218,35 @@ for line in sys.stdin:
             .filter(|m| m["role"] == "user" && m["content"] == "repeat-once")
             .count()
             == 1
+    });
+    // Remote channel: queue a follow-up while a turn is running, then fast-track it with send_queued_now.
+    assert!(
+        mobile(json!({"op":"send","session":"alpha","text":"wait-for-steer","request_id":"run-for-now"}))
+            .status()
+            .is_success()
+    );
+    wait(|| history("alpha")["partial_response"] == "in progress");
+    let queued_resp = mobile(
+        json!({"op":"send","session":"alpha","mode":"queue","text":"fast-track-remote","request_id":"queue-for-now"}),
+    );
+    assert!(queued_resp.status().is_success());
+    let queued_body: Value = queued_resp.json().unwrap();
+    assert_eq!(queued_body["queued"], true);
+    let now_resp =
+        mobile(json!({"op":"send_queued_now","session":"alpha","request_id":"send-now"}));
+    assert!(now_resp.status().is_success());
+    let now_body: Value = now_resp.json().unwrap();
+    assert_eq!(now_body["sent"], true);
+    assert_eq!(now_body["interrupted"], true);
+    wait(|| {
+        history("alpha")["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| {
+                m["role"] == "assistant"
+                    && m["content"].as_str().unwrap().contains("fast-track-remote")
+            })
     });
     let dist = root.join("dist");
     fs::create_dir(&dist).unwrap();

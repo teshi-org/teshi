@@ -67,6 +67,11 @@ pub enum AgentCommand {
         #[arg(long)]
         session: Option<String>,
     },
+    /// Cancel any active turn and immediately send the front queued prompt
+    Now {
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Follow completion, failure, progress and approval notifications
     Events {
         #[arg(long, default_value = "digest", value_parser = ["digest"])]
@@ -96,6 +101,18 @@ pub enum AgentCommand {
         /// Include assistant output summaries in remote notifications
         #[arg(long)]
         include_summaries: bool,
+        /// Permit remote read-only access to sanitized conversation history
+        #[arg(long)]
+        allow_history: bool,
+        /// Permit remote commands to open registered project sessions automatically
+        #[arg(long)]
+        allow_open_project: bool,
+        /// Permit remote image attachments
+        #[arg(long)]
+        allow_images: bool,
+        /// Permit remote session lifecycle management (settle, rename, close)
+        #[arg(long)]
+        allow_session_manage: bool,
     },
 }
 
@@ -283,6 +300,7 @@ pub fn run(command: AgentCommand) -> Result<()> {
             json!({"op":"approve","id":id,"allow":allow,"epoch":epoch})
         }
         AgentCommand::Stop { session } => json!({"op":"stop","session":session}),
+        AgentCommand::Now { session } => json!({"op":"send_queued_now","session":session}),
         AgentCommand::Events {
             since_seq,
             epoch,
@@ -295,10 +313,22 @@ pub fn run(command: AgentCommand) -> Result<()> {
             allow_approvals,
             allow_commands,
             include_summaries,
+            allow_history,
+            allow_open_project,
+            allow_images,
+            allow_session_manage,
         } => {
             let mut file = private_output(&output)?;
-            let reply = Api::connect()?.post(&json!({"op":"channel","allow":allow_approvals,
-                "allow_commands":allow_commands,"include_summaries":include_summaries}))?;
+            let reply = Api::connect()?.post(&json!({
+                "op": "channel",
+                "allow": allow_approvals,
+                "allow_commands": allow_commands,
+                "include_summaries": include_summaries,
+                "allow_history": allow_history,
+                "allow_open_projects": allow_open_project,
+                "allow_images": allow_images,
+                "allow_session_manage": allow_session_manage,
+            }))?;
             let port = reply["port"].as_u64().context("missing channel port")?;
             let token = reply["token"].as_str().context("missing channel token")?;
             serde_json::to_writer(&mut file, &json!({"port":port,"token":token}))?;
@@ -542,6 +572,11 @@ mod tests {
         assert!(parse(&["status", "--json"]).is_ok());
         assert!(parse(&["history", "--session", "payments"]).is_ok());
         assert!(parse(&["stop"]).is_ok());
+        assert!(parse(&["now"]).is_ok());
+        assert!(matches!(
+            parse(&["now", "--session", "payments"]),
+            Ok(AgentCommand::Now { session: Some(s) }) if s == "payments"
+        ));
     }
 
     #[test]
@@ -552,6 +587,10 @@ mod tests {
                 allow_approvals: false,
                 allow_commands: false,
                 include_summaries: false,
+                allow_history: false,
+                allow_open_project: false,
+                allow_images: false,
+                allow_session_manage: false,
                 ..
             })
         ));

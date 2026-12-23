@@ -27,7 +27,7 @@ def stage(root, target, kind, cli_only=False):
     prefix = root / "bin" if kind in {"msi", "exe"} else root
     prefix.mkdir(parents=True, exist_ok=True)
     magic = b"MZ\x00\x00" if windows else (b"\x7fELF" if "linux" in target else b"\xcf\xfa\xed\xfe")
-    names = ["teshi", "teshi-update-helper"]
+    names = ["teshi", "teshi-update-helper", "teshi-im-bridge"]
     if windows and not cli_only:
         names.append("teshi-desktop")
     for name in names:

@@ -22,7 +22,7 @@ import tempfile
 import time
 from typing import Any, Iterator
 
-STAMP_SCHEMA_VERSION = 1
+STAMP_SCHEMA_VERSION = 2
 STAMP_FILENAME = "teshi-preflight-stamps.json"
 MAX_STAMP_ENTRIES = 32
 LOCK_TIMEOUT_SECONDS = 2.0
@@ -30,7 +30,8 @@ LOCK_POLL_SECONDS = 0.025
 STALE_LOCK_SECONDS = 30.0
 IO_RETRY_ATTEMPTS = 6
 IO_RETRY_DELAY_SECONDS = 0.02
-VALID_MODES = ("full", "no-tests")
+VALID_MODES = ("full", "no-terminal", "no-tests")
+MODE_RANK = {"no-tests": 0, "no-terminal": 1, "full": 2}
 GIT_ENV_VARS_TO_STRIP = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -338,14 +339,14 @@ def save_stamps(path: Path, entries: list[dict[str, Any]]) -> None:
 def mode_satisfies(recorded_mode: str, requested_mode: str) -> bool:
     """Return True when a previously verified mode covers the requested mode.
 
-    A full run satisfies both `full` and `no-tests`; a `no-tests` run only
-    satisfies `no-tests` and never skips the Rust test suites in a full run.
+    Strength order: `full` > `no-terminal` > `no-tests`.
+    A `full` run (including auto/forced local TUI PTY checks) satisfies all modes;
+    `no-terminal` satisfies `no-terminal` and `no-tests` but never skips the PTY
+    gate in a `full` run; `no-tests` satisfies only `no-tests`.
     """
-    if recorded_mode not in VALID_MODES or requested_mode not in VALID_MODES:
+    if recorded_mode not in MODE_RANK or requested_mode not in MODE_RANK:
         return False
-    if recorded_mode == "full":
-        return True
-    return recorded_mode == requested_mode
+    return MODE_RANK[recorded_mode] >= MODE_RANK[requested_mode]
 
 
 def _matches_env(entry: dict[str, Any], env_fp: dict[str, Any]) -> bool:
@@ -450,22 +451,26 @@ def record_stamp(
             return False, "timed out waiting for stamp lock; skipping stamp update", mode
 
         entries = load_stamps(path)
-        existing_full_entry = next(
+        existing_stronger_entry = next(
             (
                 entry
                 for entry in reversed(entries)
                 if entry.get("tree_sha") == current_tree
                 and _matches_env(entry, resolved_fp)
-                and entry.get("mode") == "full"
+                and isinstance(entry.get("mode"), str)
+                and MODE_RANK.get(str(entry.get("mode")), -1) > MODE_RANK[mode]
             ),
             None,
         )
-        effective_mode = "full" if existing_full_entry is not None else mode
+        effective_mode = (
+            str(existing_stronger_entry["mode"])
+            if existing_stronger_entry is not None
+            else mode
+        )
         verified_at = (
-            str(existing_full_entry.get("verified_at"))
-            if existing_full_entry is not None
-            and mode != "full"
-            and existing_full_entry.get("verified_at")
+            str(existing_stronger_entry.get("verified_at"))
+            if existing_stronger_entry is not None
+            and existing_stronger_entry.get("verified_at")
             else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         )
 

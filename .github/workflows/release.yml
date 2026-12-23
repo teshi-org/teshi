@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*-nightly*"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -85,8 +86,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          event="${{ github.event_name }}"
+          event="$GITHUB_EVENT_NAME"
           release_body=""
+          prerelease=false
           # Reusable workflows inherit the caller's github.event_name (e.g. push), not
           # workflow_call. Use an explicit caller flag instead of github.event_name.
           if [ "${INPUT_INVOKED_VIA_CALL}" = "true" ]; then
@@ -103,28 +105,28 @@ jobs:
             run_scope="${INPUT_RUN_SCOPE:-full}"
             release_body="${INPUT_RELEASE_BODY}"
           elif [ "${event}" = "workflow_dispatch" ]; then
-            tag="${{ github.event.inputs.release_tag }}"
+            tag="${INPUT_RELEASE_TAG}"
             source_ref="${tag}"
-            if echo "${tag}" | grep -q -- '-nightly'; then
-              prerelease=true
-            else
-              prerelease=false
-            fi
-            run_scope="${{ github.event.inputs.run_scope }}"
+            run_scope="${INPUT_RUN_SCOPE}"
           elif [ "${event}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             tag="${GITHUB_REF#refs/tags/}"
             # Releases API rejects refs/tags/* as target_commitish; GITHUB_SHA is
             # the peeled commit the tag points at and is valid for checkout too.
             source_ref="${GITHUB_SHA}"
-            if echo "${tag}" | grep -q -- '-nightly'; then
-              prerelease=true
-            else
-              prerelease=false
-            fi
             run_scope=full
           else
             echo "Unsupported release trigger: event=${event}, ref=${GITHUB_REF}" >&2
             exit 1
+          fi
+
+          # Only the Nightly workflow on main validates the source tree and version
+          # before calling Release. Keep every nightly build behind those checks.
+          if [[ "${tag}" == *-nightly* || "${prerelease}" == true ]]; then
+            if [[ "${GITHUB_WORKFLOW_REF}" != "${GITHUB_REPOSITORY}/.github/workflows/nightly.yml@refs/heads/main" ||
+                  "${INPUT_INVOKED_VIA_CALL}" != true ]]; then
+              echo "Start nightly releases with the Nightly workflow on main." >&2
+              exit 1
+            fi
           fi
 
           if [[ ! "${run_scope}" =~ ^(full|windows-only|windows-installer)$ ]]; then
@@ -183,8 +185,9 @@ jobs:
         run: python scripts/test-release-workflow-contract.py
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo build artifacts
@@ -225,7 +228,7 @@ jobs:
           python scripts/test_update_manifest.py
 
       - name: Build teshi CLI
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin teshi --bin teshi-update-helper
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin teshi --bin teshi-update-helper --bin teshi-im-bridge
 
       - name: Build native desktop
         if: matrix.target == 'x86_64-pc-windows-msvc' && needs.resolve.outputs.run_scope != 'windows-installer'
@@ -235,7 +238,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          binaries="teshi teshi-update-helper"
+          binaries="teshi teshi-update-helper teshi-im-bridge"
           [[ "${{ matrix.target }}" == *windows* && "${{ needs.resolve.outputs.run_scope }}" != "windows-installer" ]] && binaries="$binaries teshi-desktop"
           for binary in $binaries; do
             executable="target/${{ matrix.target }}/release/$binary"
@@ -319,7 +322,8 @@ jobs:
 
           # Verify required files
           $builtExe    = "target/${{ matrix.target }}/release/teshi.exe"
-          @($builtExe, "apps/teshi-web/dist", "apps/teshi-web/dist/pkg/teshi_web_bg.wasm", "resources/browser_service.py",
+          $imBridgeExe = "target/${{ matrix.target }}/release/teshi-im-bridge.exe"
+          @($builtExe, $imBridgeExe, "apps/teshi-web/dist", "apps/teshi-web/dist/pkg/teshi_web_bg.wasm", "resources/browser_service.py",
             "resources/browser_agent_broker.py", "resources/winapp_service.py",
             "resources/api_service.py", "resources/teshi_api.py",
             "resources/browser_page_text.py",
@@ -329,6 +333,7 @@ jobs:
 
           Copy-Item $builtExe   (Join-Path $binDir "teshi.exe")          -Force
           Copy-Item "target/${{ matrix.target }}/release/teshi-update-helper.exe" (Join-Path $binDir "teshi-update-helper.exe")
+          Copy-Item $imBridgeExe (Join-Path $binDir "teshi-im-bridge.exe") -Force
           Copy-Item "target/${{ matrix.target }}/release/teshi-desktop.exe" (Join-Path $binDir "teshi-desktop.exe")
           Copy-Item "resources/browser_service.py" (Join-Path $shareDir "browser_service.py") -Force
           Copy-Item "resources/browser_page_text.py" (Join-Path $shareDir "browser_page_text.py") -Force
@@ -415,7 +420,8 @@ jobs:
           if ($includeWeb) { New-Item -ItemType Directory -Force -Path $webDir | Out-Null }
 
           $builtExe    = "target/${{ matrix.target }}/release/teshi.exe"
-          $required = @($builtExe, "resources/browser_service.py",
+          $imBridgeExe = "target/${{ matrix.target }}/release/teshi-im-bridge.exe"
+          $required = @($builtExe, $imBridgeExe, "resources/browser_service.py",
             "resources/browser_agent_broker.py", "resources/winapp_service.py",
             "resources/api_service.py", "resources/teshi_api.py",
             "resources/browser_page_text.py",
@@ -427,6 +433,7 @@ jobs:
 
           Copy-Item $builtExe   (Join-Path $binDir "teshi.exe")          -Force
           Copy-Item "target/${{ matrix.target }}/release/teshi-update-helper.exe" (Join-Path $binDir "teshi-update-helper.exe")
+          Copy-Item $imBridgeExe (Join-Path $binDir "teshi-im-bridge.exe") -Force
           if ($includeDesktop) { Copy-Item "target/${{ matrix.target }}/release/teshi-desktop.exe" (Join-Path $binDir "teshi-desktop.exe") }
           Copy-Item "resources/browser_service.py" (Join-Path $shareDir "browser_service.py") -Force
           Copy-Item "resources/browser_page_text.py" (Join-Path $shareDir "browser_page_text.py") -Force
@@ -469,6 +476,8 @@ jobs:
             target/${{ matrix.target }}/release/teshi.exe
             target/${{ matrix.target }}/release/teshi-update-helper
             target/${{ matrix.target }}/release/teshi-update-helper.exe
+            target/${{ matrix.target }}/release/teshi-im-bridge
+            target/${{ matrix.target }}/release/teshi-im-bridge.exe
             target/${{ matrix.target }}/release/teshi-desktop.exe
             target/${{ matrix.target }}/release/build-identity.json
           if-no-files-found: error
@@ -547,8 +556,11 @@ jobs:
             mkdir -p "${stage_dir}/share/teshi-browser-testing/extension/teshi-bridge"
             cp "${artifacts_dir}/teshi-${target}/${binary_name}" "${stage_dir}/"
             helper_name="teshi-update-helper"
+            im_bridge_name="teshi-im-bridge"
             [[ "${target}" == *"windows"* ]] && helper_name="${helper_name}.exe"
+            [[ "${target}" == *"windows"* ]] && im_bridge_name="${im_bridge_name}.exe"
             cp "${artifacts_dir}/teshi-${target}/${helper_name}" "${stage_dir}/"
+            cp "${artifacts_dir}/teshi-${target}/${im_bridge_name}" "${stage_dir}/"
             python -c 'import json,sys; assert json.load(open(sys.argv[1])) == json.load(open(sys.argv[2]))' "${artifacts_dir}/teshi-${target}/build-identity.json" "${artifacts_dir}/teshi-x86_64-pc-windows-msvc/build-identity.json"
 
             cp "${repo_dir}/resources/browser_service.py" "${stage_dir}/share/browser_service.py"
@@ -570,6 +582,7 @@ jobs:
             else
               chmod +x "${stage_dir}/teshi"
               chmod +x "${stage_dir}/teshi-update-helper"
+              chmod +x "${stage_dir}/teshi-im-bridge"
             fi
 
             python scripts/update_manifest.py bundle --root "${stage_dir}" --identity "${artifacts_dir}/teshi-${target}/build-identity.json" --target "${target}" --kind portable

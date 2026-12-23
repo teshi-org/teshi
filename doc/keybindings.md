@@ -28,7 +28,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `m` | Open model settings in Normal mode |
 | `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
 | `Alt+W` | Open the Workspace overlay from any tab or while typing (same as the top-bar Workspaces chip / `/workspace` / `:workspace`). Active modals keep ownership of input |
-| `Ctrl+G` | Show or hide the shared Requirements tree in Requirements, Test Points, Explore, and MindMap. In AI, toggle Chats. The Gherkin source editor keeps `Ctrl+G` as Set Given |
+| `Ctrl+G` | Toggle the requirement tree in Requirements, toggle the Chats sidebar in AI, or open/close the requirement-link picker modal in Test Points, Explore, and MindMap. The Gherkin source editor keeps `Ctrl+G` as Set Given |
 | `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
 
 Pane chords do not steal text input or Requirements visual selections. Existing
@@ -107,7 +107,7 @@ work while the prompt is open, and a left click closes it.
 | `p` | Toggle plaintext for redacted HTTP inspector fields |
 | `a` | Request an AI suggestion |
 | `e` | Open the selected file editor |
-| Ctrl+G | Show or hide the shared Requirements tree |
+| Ctrl+G | Open or close the requirement-link picker modal |
 | Esc | Clear the current interaction state |
 
 Features occupy the left column. In the right column, Scenarios sit above the
@@ -220,7 +220,7 @@ Ctrl+7, Ctrl+underscore, and Ctrl+Shift+minus.
 | `[` / `]` | Previous/next associated location |
 | `a` | Send the selected node to AI |
 | `p` | Show/hide the AI panel |
-| Ctrl+G | Show or hide the shared Requirements tree |
+| Ctrl+G | Open or close the requirement-link picker modal |
 | Enter | Focus the visible AI panel |
 | `o` | Open the scenario-location dropdown |
 
@@ -507,11 +507,13 @@ Markdown source.
 
 ## Test Points
 
-Test Points uses the shared Requirements tree, a 2D left-to-right MindMap canvas,
-and a Linked Inspector. **F10 → Requirement linkage** controls whether selecting
-a requirement locates a test point and filters Explore and MindMap. Every node
-displays its live coverage/execution status: `○` Uncovered, `◐` Linked, `⠋`
-Running, `✔` Passed, `✖` Failed.
+Test Points combines a 2D left-to-right MindMap canvas with a Linked Inspector,
+and shows a top-bar requirement-link badge (click or press `Ctrl+G` / `b` to
+open the requirement picker modal; click `×` to unlink). **F10 → Link
+requirement views** controls whether selecting a requirement in Requirements
+auto-links Test Points, Explore, and MindMap. Every node displays its live
+coverage/execution status: `○` Uncovered, `◐` Linked, `⠋` Running, `✔` Passed,
+`✖` Failed.
 
 ### Normal
 
@@ -519,8 +521,7 @@ Running, `✔` Passed, `✖` Failed.
 |-----|--------|
 | `h/j/k/l`, Left/Down/Up/Right | Navigate spatially across canvas nodes (parent, child, siblings); in Inspector Details move field selection/cursor |
 | Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between Canvas, Inspector Fields, and Requirement Links |
-| `/` | Search the shared Requirements tree when it is focused |
-| `b` / Ctrl+G | Show or hide the shared Requirements tree |
+| `b` / Ctrl+G | Open or close the requirement-link picker modal (`/` searches, `Enter` links, `o` opens Requirements, `x` unlinks) |
 | `Space` | Collapse or expand the selected branch |
 | `a` | Add child test point under the selected branch/node and edit inline (use `Sub / Title` with `/` to create nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |

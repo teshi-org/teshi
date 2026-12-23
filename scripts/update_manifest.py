@@ -50,7 +50,11 @@ def bundle(root, build, target, kind, require_desktop=True):
         raise ValueError("EXE bundles are Windows-only")
     suffix = ".exe" if "windows" in target else ""
     prefix = "bin/" if kind in ("msi", "exe") else ""
-    required = [prefix + "teshi" + suffix, prefix + "teshi-update-helper" + suffix]
+    required = [
+        prefix + "teshi" + suffix,
+        prefix + "teshi-update-helper" + suffix,
+        prefix + "teshi-im-bridge" + suffix,
+    ]
     if "windows" in target and require_desktop:
         required.append(prefix + "teshi-desktop.exe")
     for name in required:

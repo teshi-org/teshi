@@ -209,11 +209,12 @@ fn grouped_section_rows(
     build_grouped_section_card_rows(
         section,
         &groups,
-        app.selected_agent,
+        (!app.ai_chat_empty).then_some(app.selected_agent),
         settled,
         &app.ai_sidebar_collapsed_groups,
         &app.ai_sidebar_expanded_groups,
         focused_cursor.as_ref(),
+        app.ai_sidebar_group_limit(),
     )
 }
 
@@ -249,16 +250,17 @@ fn group_anchor(group: &crate::workspace_panel::SidebarGroup) -> NewChatAnchor {
 fn build_grouped_section_card_rows(
     section: AiSidebarSection,
     groups: &[crate::workspace_panel::SidebarGroup],
-    selected_agent: usize,
+    selected_agent: Option<usize>,
     settled: bool,
     collapsed: &std::collections::HashSet<String>,
     expanded_more: &std::collections::HashSet<String>,
     focused_cursor: Option<&AiSidebarCursor>,
+    cap: usize,
 ) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
     let mut rows = Vec::new();
     let mut cursor_span = None;
     let mut selected_card_span = None;
-    let cap = crate::workspace_panel::MAX_GROUP_VISIBLE_CARDS;
+    let cap = teshi_engine::normalize_ai_sidebar_group_limit(cap);
     for group in groups {
         let expanded = group.label.is_empty() || !collapsed.contains(&group.key);
         if !group.label.is_empty() {
@@ -299,7 +301,7 @@ fn build_grouped_section_card_rows(
             }
             first_card = false;
             let card_start = rows.len();
-            let selected = agent_idx == selected_agent;
+            let selected = selected_agent == Some(agent_idx);
             if selected {
                 selected_card_span = Some((card_start, 2));
             }
@@ -363,7 +365,8 @@ fn build_search_sidebar_rows(app: &App) -> (Vec<SidebarRow>, Option<(usize, usiz
         let selected = if app.ai_sidebar_searching {
             pos == selected_pos
         } else {
-            matches!(hit, SidebarSearchHit::OpenThread { agent_idx, .. } if agent_idx == app.selected_agent)
+            !app.ai_chat_empty
+                && matches!(hit, SidebarSearchHit::OpenThread { agent_idx, .. } if agent_idx == app.selected_agent)
         };
         if selected {
             selected_start = Some((card_start, 2));
@@ -703,7 +706,7 @@ fn sidebar_card_bottom_line(
         return Line::raw("").style(row_bg);
     }
 
-    let (left_raw, right_raw, is_acp) = match target {
+    let (left_raw, right_raw, is_acp, draft) = match target {
         CardTarget::OpenAgent(agent_idx) => {
             let left = app
                 .agent_sidebar_location_label(*agent_idx)
@@ -711,14 +714,28 @@ fn sidebar_card_bottom_line(
             let right = app
                 .agent_sidebar_backend_label(*agent_idx)
                 .unwrap_or_default();
-            let is_acp = app.agents.get(*agent_idx).is_some_and(|agent| {
+            let agent = app.agents.get(*agent_idx);
+            let is_acp = agent.is_some_and(|agent| {
                 agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
-                    || agent.selected_acp_id.is_some()
+                    && agent.effective_is_connected()
             });
-            (left, right, is_acp)
+            let draft = if agent.is_some_and(|agent| !agent.input.text().trim().is_empty()) {
+                super::ellipsize_to_cols(crate::i18n::t("chat.sidebar.draft"), content_w as u16)
+            } else {
+                String::new()
+            };
+            (left, right, is_acp, draft)
         }
     };
 
+    // Reserve room for the draft marker before fitting the directory and agent labels.
+    let draft_w = draft.width();
+    let draft_gap = if draft_w > 0 && draft_w < content_w {
+        " "
+    } else {
+        ""
+    };
+    let content_w = content_w - draft_w - draft_gap.len();
     let (left, right) = if left_raw.is_empty() && right_raw.is_empty() {
         (String::new(), String::new())
     } else if left_raw.is_empty() {
@@ -749,9 +766,7 @@ fn sidebar_card_bottom_line(
         theme::MUTED
     };
     let left_style = row_bg.fg(meta_fg);
-    let right_style = if settled && !selected {
-        row_bg.fg(theme::MUTED)
-    } else if is_acp {
+    let right_style = if is_acp {
         row_bg.fg(theme::INFO)
     } else {
         row_bg.fg(meta_fg)
@@ -760,6 +775,8 @@ fn sidebar_card_bottom_line(
 
     Line::from(vec![
         Span::styled(rail, rail_style),
+        Span::styled(draft, left_style.add_modifier(Modifier::BOLD)),
+        Span::styled(draft_gap, row_bg),
         Span::styled(left, left_style),
         Span::styled(" ".repeat(gap), row_bg),
         Span::styled(right, right_style),
@@ -1750,6 +1767,7 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
         || app.ai_interrupt_confirm
         || app.approval_panel_active
         || app.settings_panel_active
+        || app.authoring_ui.requirement_picker_open
         || app.help_guide.active
         || app.agent_profile_panel_active
         || app.authoring_ui.overlay_active()

@@ -273,6 +273,7 @@ def sync_workspace_lockfile_versions(new_version: str) -> None:
         "teshi-browser-broker",
         "teshi-cli",
         "teshi-core",
+        "teshi-im-bridge",
         "teshi-tui",
         "teshi-update",
         "teshi-update-helper",

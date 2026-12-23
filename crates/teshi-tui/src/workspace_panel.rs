@@ -796,8 +796,8 @@ fn detail_rows_from_resolved(
     rows
 }
 
-/// Maximum conversation cards shown per workspace group before a `+N more` toggle collapses the rest.
-pub const MAX_GROUP_VISIBLE_CARDS: usize = 5;
+/// Default maximum conversation cards shown per workspace group before a `+N more` toggle collapses the rest.
+pub const DEFAULT_GROUP_VISIBLE_CARDS: usize = teshi_engine::DEFAULT_AI_SIDEBAR_GROUP_LIMIT;
 
 /// One labeled cluster of conversation indices for the AI sidebar.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -37,5 +37,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-(root / "port").write_text(str(server.server_port), encoding="utf-8")
+# The runner treats the port file's existence as readiness.
+port_file = root / "port"
+pending_port = root / "port.tmp"
+pending_port.write_text(str(server.server_port), encoding="utf-8")
+pending_port.replace(port_file)
 server.serve_forever()

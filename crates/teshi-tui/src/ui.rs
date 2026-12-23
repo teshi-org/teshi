@@ -290,8 +290,128 @@ fn step_line_display(
     (out, pad, pad_start)
 }
 
-/// Workspace identity pinned to the right of the tab row: workspace chip,
-/// then build version.
+/// Renders the top-bar requirement-linkage badge on non-Requirements views
+/// (`TestPoints`, `Explore`, `MindMap`). Returns the horizontal width consumed
+/// (excluding any outer gap) so the caller can position neighboring controls.
+fn render_requirement_link_badge(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    row_y: u16,
+    right_edge: u16,
+    room: u16,
+) -> u16 {
+    if !matches!(
+        app.active_tab,
+        MainTab::TestPoints | MainTab::Explore | MainTab::MindMap
+    ) || room < 3
+    {
+        return 0;
+    }
+
+    if let Some(title) = app.linked_requirement_title().map(str::to_string) {
+        let close_text = " × ";
+        let close_w = close_text.width() as u16;
+        let full_label = crate::i18n::fill(
+            crate::i18n::t("topbar.req_link.linked"),
+            &[("title", title.as_str())],
+        );
+        let compact_label = crate::i18n::t("topbar.req_link.linked.compact").to_string();
+        let max_pill_w = room.min(30);
+        let (label, show_close) =
+            if (full_label.width() as u16).saturating_add(close_w) <= max_pill_w {
+                (full_label, true)
+            } else if max_pill_w >= 10 {
+                let prefix = " ◈ ";
+                let budget = max_pill_w.saturating_sub(prefix.width() as u16 + close_w);
+                let short = ellipsize_to_cols(&title, budget);
+                (format!("{prefix}{short}"), true)
+            } else if (compact_label.width() as u16).saturating_add(close_w) <= max_pill_w {
+                (compact_label, true)
+            } else if (" ◈".width() as u16).saturating_add(close_w) <= max_pill_w {
+                (" ◈".to_string(), true)
+            } else {
+                (" ◈ ".to_string(), false)
+            };
+        let label_w = label.width() as u16;
+        let total_w = label_w.saturating_add(if show_close { close_w } else { 0 });
+        if total_w == 0 || total_w > room {
+            return 0;
+        }
+        let pill_x = right_edge.saturating_sub(total_w);
+        let label_rect = Rect::new(pill_x, row_y, label_w, 1);
+        let mut label_style = Style::default()
+            .fg(theme::tab_accent(MainTab::Requirements))
+            .bg(theme::CHAT_CHIP_BG)
+            .add_modifier(Modifier::BOLD);
+        if app
+            .mouse_position
+            .is_some_and(|(mx, my)| label_rect.contains(ratatui::layout::Position::new(mx, my)))
+        {
+            label_style = label_style.bg(theme::HOVER_BG);
+        }
+        frame.render_widget(Paragraph::new(label).style(label_style), label_rect);
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect: label_rect,
+            action: Action::ReqLinkPickerOpen,
+            modal: false,
+        });
+        if show_close {
+            let close_rect = Rect::new(label_rect.right(), row_y, close_w, 1);
+            let mut close_style = Style::default()
+                .fg(theme::MUTED)
+                .bg(theme::CHAT_CHIP_BG)
+                .add_modifier(Modifier::BOLD);
+            if app
+                .mouse_position
+                .is_some_and(|(mx, my)| close_rect.contains(ratatui::layout::Position::new(mx, my)))
+            {
+                close_style = Style::default()
+                    .fg(theme::ERROR)
+                    .bg(theme::HOVER_BG)
+                    .add_modifier(Modifier::BOLD);
+            }
+            frame.render_widget(Paragraph::new(close_text).style(close_style), close_rect);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect: close_rect,
+                action: Action::ReqLinkClear,
+                modal: false,
+            });
+        }
+        return total_w;
+    }
+
+    let full = crate::i18n::t("topbar.req_link.unlinked");
+    let compact = crate::i18n::t("topbar.req_link.unlinked.compact");
+    let icon = " +◈ ";
+    let label = if (full.width() as u16) <= room {
+        full
+    } else if (compact.width() as u16) <= room {
+        compact
+    } else if (icon.width() as u16) <= room {
+        icon
+    } else {
+        return 0;
+    };
+    let w = label.width() as u16;
+    let rect = Rect::new(right_edge.saturating_sub(w), row_y, w, 1);
+    let mut style = theme::muted().bg(theme::TOPBAR_BG);
+    if app
+        .mouse_position
+        .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+    {
+        style = Style::default().fg(theme::PRIMARY).bg(theme::HOVER_BG);
+    }
+    frame.render_widget(Paragraph::new(label).style(style), rect);
+    app.clickable_regions.push(ClickableRegion::ActionButton {
+        rect,
+        action: Action::ReqLinkPickerOpen,
+        modal: false,
+    });
+    w
+}
+
+/// Workspace identity pinned to the right of the tab row: optional requirement
+/// link badge, workspace chip, then build version.
 ///
 /// The workspace chip stays across every tab when room permits, and the version
 /// yields first on narrow terminals.
@@ -334,22 +454,44 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     let mobile_ws_width = workspace_mobile.width() as u16;
     let icon_ws_width = workspace_icon.width() as u16;
 
+    let wants_req_badge = matches!(
+        app.active_tab,
+        MainTab::TestPoints | MainTab::Explore | MainTab::MindMap
+    );
+    let req_reserve = if wants_req_badge {
+        if app.is_requirement_linked() {
+            // Keep enough room for at least a readable linked pill + × when space permits.
+            16u16.min(room.saturating_sub(icon_ws_width + META_GAP))
+        } else {
+            (crate::i18n::t("topbar.req_link.unlinked.compact").width() as u16)
+                .min(room.saturating_sub(icon_ws_width + META_GAP))
+        }
+    } else {
+        0
+    };
+    let ws_budget = if req_reserve > 0 {
+        room.saturating_sub(req_reserve + META_GAP)
+            .max(icon_ws_width.min(room))
+    } else {
+        room
+    };
+
     // Pick workspace chip label (full -> truncated named -> compact -> mobile -> icon)
     // so mobile screens always keep a clickable Workspaces entry.
-    let workspace_label = if full_ws_width <= room {
+    let workspace_label = if full_ws_width <= ws_budget {
         Some((workspace_full, full_ws_width))
     } else if let Some(name) = workspace_name.as_deref()
-        && room >= 7
+        && ws_budget >= 7
     {
         let prefix = " ⊞ ";
-        let budget = room.saturating_sub(prefix.width() as u16 + 1);
+        let budget = ws_budget.saturating_sub(prefix.width() as u16 + 1);
         let short = ellipsize_to_cols(name, budget);
         let label = format!("{prefix}{short} ");
         let w = label.width() as u16;
         Some((label, w))
-    } else if compact_ws_width <= room {
+    } else if compact_ws_width <= ws_budget {
         Some((workspace_compact, compact_ws_width))
-    } else if mobile_ws_width <= room {
+    } else if mobile_ws_width <= ws_budget {
         Some((workspace_mobile, mobile_ws_width))
     } else if icon_ws_width <= room {
         Some((workspace_icon, icon_ws_width))
@@ -358,13 +500,30 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     };
     let ws_width_only = workspace_label.as_ref().map_or(0, |(_, width)| *width);
 
-    // Version yields first when the row cannot hold both controls.
+    // Version yields first when the row cannot hold all controls.
     let ws_plus_gap = if ws_width_only > 0 {
         ws_width_only + META_GAP
     } else {
         0
     };
-    let show_version = version_width > 0 && ws_plus_gap + version_width <= room;
+    let req_plus_gap_for_version = if wants_req_badge {
+        let desired = if let Some(title) = app.linked_requirement_title() {
+            let full_len = crate::i18n::fill(
+                crate::i18n::t("topbar.req_link.linked"),
+                &[("title", title)],
+            )
+            .width() as u16
+                + " × ".width() as u16;
+            full_len.min(30)
+        } else {
+            crate::i18n::t("topbar.req_link.unlinked").width() as u16
+        };
+        desired + META_GAP
+    } else {
+        0
+    };
+    let show_version =
+        version_width > 0 && ws_plus_gap + version_width + req_plus_gap_for_version <= room;
     let version_width = if show_version { version_width } else { 0 };
     let version_slot = if show_version {
         version_width + META_GAP
@@ -372,10 +531,11 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         0
     };
 
+    let mut left_cursor = row.right().saturating_sub(version_slot);
     if let Some((label, ws_width)) = workspace_label
-        && row.right().saturating_sub(version_slot + ws_width) >= tabs_end.saturating_add(1)
+        && left_cursor.saturating_sub(ws_width) >= tabs_end.saturating_add(1)
     {
-        let rect = Rect::new(row.right() - version_slot - ws_width, row.y, ws_width, 1);
+        let rect = Rect::new(left_cursor - ws_width, row.y, ws_width, 1);
         let mut style = if workspace_name.is_some() {
             Style::default()
                 .fg(theme::PRIMARY)
@@ -396,6 +556,11 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
             action: Action::WorkspacePanelOpen,
             modal: false,
         });
+        left_cursor = rect.x.saturating_sub(META_GAP);
+    }
+    if wants_req_badge {
+        let req_room = left_cursor.saturating_sub(tabs_end.saturating_add(1));
+        render_requirement_link_badge(frame, app, row.y, left_cursor, req_room);
     }
     if version_width > 0 {
         frame.render_widget(
@@ -429,6 +594,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.feature_tags.begin_frame();
     app.agent_mut().acp_controls_ui.clear_regions();
     app.chat_history_rect = None;
+    app.chat_scrollbar = None;
+    app.tree_panel_rect = None;
+    app.preview_panel_rect = None;
+    app.editor_panel_rect = None;
     app.ai_sidebar_rect = None;
     app.ai_sidebar_working_rect = None;
     app.ai_sidebar_settled_rect = None;
@@ -558,6 +727,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         || app.ai_interrupt_confirm
         || app.approval_panel_active
         || app.settings_panel_active
+        || app.authoring_ui.requirement_picker_open
         || app.help_guide.active
         || app.action_overflow_menu.is_some()
         || app.agent_profile_panel_active
@@ -636,6 +806,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         render_settings_panel(frame, app, frame.area());
     }
 
+    if app.authoring_ui.requirement_picker_open {
+        render_requirement_link_picker(frame, app, frame.area());
+    }
+
     if app.help_guide.active {
         help::render_help_guide(frame, app, frame.area());
     }
@@ -678,7 +852,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 
 /// Current Vim/GUI interaction mode badge for the global status bar.
 fn active_mode_badge(app: &App) -> (&'static str, Color) {
-    if app.authoring_ui.shared_tree_focused && app.authoring_ui.search_active {
+    if app.authoring_ui.requirement_picker_open && app.authoring_ui.search_active {
         return (crate::i18n::t("mode.badge.search"), theme::INFO);
     }
     match app.active_tab {
@@ -746,9 +920,6 @@ fn active_mode_badge(app: &App) -> (&'static str, Color) {
 
 /// Active tab and focused pane breadcrumb for the global status bar.
 fn active_pane_breadcrumb(app: &App) -> &'static str {
-    if app.authoring_ui.shared_tree_focused {
-        return crate::i18n::t("pane.crumb.req.tree");
-    }
     match app.active_tab {
         MainTab::Explore => {
             if app.explore_edit_mode {
@@ -944,6 +1115,7 @@ fn render_tree_pointer_feedback(frame: &mut Frame<'_>, app: &mut App) {
         || app.agent_profile_panel_active
         || app.approval_panel_active
         || app.settings_panel_active
+        || app.authoring_ui.requirement_picker_open
         || app.help_guide.active
         || app.action_overflow_menu.is_some()
         || app.quit_pending_confirm
@@ -1334,37 +1506,7 @@ fn render_confirm_dialog(
     register_dialog_buttons(app, rects, actions);
 }
 
-fn render_main_panel(frame: &mut Frame<'_>, app: &mut App, mut area: Rect) {
-    if !matches!(app.active_tab, MainTab::Requirements | MainTab::Ai) {
-        let ui = &mut app.authoring_ui;
-        ui.pane_areas = [Rect::default(); 3];
-        ui.scroll_limits = [[0; 2]; 3];
-        ui.pane_bars = [[None; 2]; 3];
-        if !ui.tree_collapsed
-            && ui.shared_tree_enabled
-            && !(app.active_tab == MainTab::Explore && app.explore_edit_mode)
-            && area.width >= 72
-            && area.height >= 3
-        {
-            let width = left_pane_width(area.width);
-            let sidebar = Rect::new(area.x, area.y, width, area.height);
-            ui.pane_areas[0] = sidebar;
-            ui.pointer = app.mouse_position;
-            render_requirements_tree_with_overflow(
-                frame,
-                ui,
-                &mut app.clickable_regions,
-                Some(&mut app.action_overflow_groups),
-                &mut app.req_tree_row_spans,
-                sidebar,
-                ui.shared_tree_focused,
-            );
-            area.x += width;
-            area.width -= width;
-        } else {
-            ui.shared_tree_focused = false;
-        }
-    }
+fn render_main_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     match app.active_tab {
         MainTab::MindMap => render_mindmap_panel(frame, app, area),
         MainTab::Explore => render_explore_panel(frame, app, area),
@@ -1494,9 +1636,12 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         wide_sidebar
     };
     let Some(sidebar_width) = sidebar_width else {
-        // Layout: chat only, keeping the full reading width.
+        // Layout: chat only, keeping the full reading width. Without a visible
+        // sidebar the user has no conversation picker on screen, so exit the
+        // initial blank-pane state instead of stranding them on an empty frame.
         app.ai_sidebar_visible = false;
         app.ai_sidebar_focused = false;
+        app.ai_chat_empty = false;
         // The chat is the only pane here, so it always owns the keyboard; passing
         // `false` would also dim a focused composer.
         chat::render_chat_panel(frame, app, area, true, chat::ChatPlacement::Tab);
@@ -1519,8 +1664,8 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 /// Renders the MindMap layout: tree (55%) + right panel (45%) split vertically into
-/// scenario preview (top) and AI chat (bottom). Ctrl+G hides the tree when the
-/// right panel is on screen so the preview and chat can use the full row.
+/// scenario preview (top) and AI chat (bottom). Ctrl+G opens the requirement-link
+/// picker modal; `p` toggles the right preview and AI panel.
 fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let show_ai = app.mindmap_ai_panel_visible && area.width >= 20;
     // On narrow phone screens (< 70 cols), show one full-width pane at a time
@@ -1776,13 +1921,29 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     if cols[0].width > 0 && cols[0].height > 0 {
+        app.clickable_regions.push(ClickableRegion::ExplorePane {
+            rect: cols[0],
+            column: ColumnFocus::Feature,
+        });
         render_explore_features(frame, app, cols[0]);
+    }
+    if !cols[1].is_empty() {
+        app.clickable_regions.push(ClickableRegion::ExplorePane {
+            rect: cols[1],
+            column: ColumnFocus::Scenario,
+        });
     }
     render_explore_scenarios(frame, app, cols[1]);
     if app.authoring_ui.requirement_filter.is_some()
         && app.explore_visible_scenario_indices().is_empty()
     {
         return;
+    }
+    if !cols[2].is_empty() {
+        app.clickable_regions.push(ClickableRegion::ExplorePane {
+            rect: cols[2],
+            column: ColumnFocus::Step,
+        });
     }
     render_explore_steps(frame, app, cols[2]);
     if app.explore_details_collapsed {
@@ -2653,7 +2814,10 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         ),
     ];
     if !app.catalog_selection_ready() {
-        let block = explore_block(crate::i18n::t("pane.feature_content"), false);
+        let block = explore_block(
+            crate::i18n::t("pane.feature_content"),
+            app.explore_focus == ColumnFocus::Scenario,
+        );
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let (list_area, action_area) = split_pane_action_rows(inner, &explore_actions);
@@ -4008,6 +4172,10 @@ fn apply_line_background(line: Line<'static>, bg: Style) -> Line<'static> {
 /// Renders the collapsible tree using `tui-tree-widget`.
 fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     if !app.mindmap_within_budget() {
+        app.clickable_regions.push(ClickableRegion::Tree {
+            rect: area,
+            rows: Rect::default(),
+        });
         frame.render_widget(
             Paragraph::new(crate::i18n::t("mindmap.budget"))
                 .wrap(ratatui::widgets::Wrap { trim: true })
@@ -4042,7 +4210,10 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
     let block_inner = block.inner(area);
     frame.render_widget(block, area);
     if block_inner.width == 0 || block_inner.height == 0 {
-        app.tree_panel_rect = Some(block_inner);
+        app.clickable_regions.push(ClickableRegion::Tree {
+            rect: area,
+            rows: Rect::default(),
+        });
         return;
     }
     let mindmap_actions = [
@@ -4087,11 +4258,20 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         .highlight_style(highlight_style);
 
     app.tree_panel_rect = Some(tree_inner);
-    app.clickable_regions.push(ClickableRegion::Tree);
 
     frame.render_stateful_widget(tree, tree_inner, &mut app.tree_state);
+    let offset = app.tree_state.get_offset();
+    let visible_rows = total_rows
+        .saturating_sub(offset)
+        .min(usize::from(tree_inner.height));
+    app.clickable_regions.push(ClickableRegion::Tree {
+        rect: area,
+        rows: Rect {
+            height: visible_rows as u16,
+            ..tree_inner
+        },
+    });
     if has_vbar {
-        let offset = app.tree_state.get_offset();
         let vbar = Rect::new(tree_inner.right(), tree_inner.y, 1, tree_inner.height);
         render_vertical_scrollbar(
             frame,
@@ -4126,7 +4306,8 @@ fn render_mindmap_scenario_preview(
         horizontal: 1,
         vertical: 1,
     }));
-    app.clickable_regions.push(ClickableRegion::PreviewPanel);
+    app.clickable_regions
+        .push(ClickableRegion::PreviewPanel { rect: area });
     if area.width < 10 || area.height < 3 {
         return;
     }
@@ -7516,22 +7697,25 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let show_subtitle = content.height >= 14;
     let header_rows = if show_subtitle { 3 } else { 2 };
     let rows_for_sections = content.height.saturating_sub(header_rows);
-    let section_height = if content.height >= 21 {
-        6
+    let (ai_chat_height, single_height) = if rows_for_sections >= 21 {
+        (9, 6)
+    } else if rows_for_sections >= 19 {
+        (9, 5)
     } else if rows_for_sections >= 15 {
-        5
-    } else if rows_for_sections >= 9 {
-        3
+        (7, 4)
+    } else if rows_for_sections >= 10 {
+        (4, 3)
     } else {
-        (rows_for_sections / 3).max(1)
+        let single = (rows_for_sections / 4).max(1);
+        (rows_for_sections.saturating_sub(single * 2).max(2), single)
     };
     let sections = Layout::vertical([
         Constraint::Length(1),                        // tab header
         Constraint::Length(1),                        // rule
         Constraint::Length(u16::from(show_subtitle)), // optional subtitle
-        Constraint::Length(section_height),           // AI Chat section
-        Constraint::Length(section_height),           // Language section
-        Constraint::Min(section_height.min(3)),       // requirement linkage section
+        Constraint::Length(ai_chat_height),           // AI Chat section (2 rows)
+        Constraint::Length(single_height),            // Language section (1 row)
+        Constraint::Min(single_height.min(3)),        // Requirements section (1 row)
     ])
     .split(content);
 
@@ -7562,41 +7746,50 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
     }
 
-    render_settings_row(
+    let group_limit_value = app.ai_sidebar_group_limit().to_string();
+    render_settings_section(
         frame,
         app,
         sections[3],
-        SettingsRow {
-            index: 0,
-            title: crate::i18n::t("settings.section.ai_chat"),
-            label: crate::i18n::t("settings.inject_prompt"),
-            hint: crate::i18n::t("settings.inject_prompt.hint"),
-            kind: SettingsRowKind::Checkbox(app.inject_prompt_sections),
-        },
+        crate::i18n::t("settings.section.ai_chat"),
+        &[
+            SettingsRow {
+                index: 0,
+                label: crate::i18n::t("settings.inject_prompt"),
+                hint: crate::i18n::t("settings.inject_prompt.hint"),
+                kind: SettingsRowKind::Checkbox(app.inject_prompt_sections),
+            },
+            SettingsRow {
+                index: 1,
+                label: crate::i18n::t("settings.ai_sidebar_group_limit"),
+                hint: crate::i18n::t("settings.ai_sidebar_group_limit.hint"),
+                kind: SettingsRowKind::Value(group_limit_value),
+            },
+        ],
     );
-    render_settings_row(
+    render_settings_section(
         frame,
         app,
         sections[4],
-        SettingsRow {
-            index: 1,
-            title: crate::i18n::t("settings.section.language"),
+        crate::i18n::t("settings.section.language"),
+        &[SettingsRow {
+            index: 2,
             label: crate::i18n::t("settings.ui_locale"),
             hint: crate::i18n::t("settings.ui_locale.hint"),
-            kind: SettingsRowKind::Value(crate::i18n::preference_label(app.ui_locale)),
-        },
+            kind: SettingsRowKind::Value(crate::i18n::preference_label(app.ui_locale).to_string()),
+        }],
     );
-    render_settings_row(
+    render_settings_section(
         frame,
         app,
         sections[5],
-        SettingsRow {
-            index: 2,
-            title: crate::i18n::t("settings.section.requirements"),
+        crate::i18n::t("settings.section.requirements"),
+        &[SettingsRow {
+            index: 3,
             label: crate::i18n::t("settings.requirement_linkage"),
             hint: crate::i18n::t("settings.requirement_linkage.hint"),
             kind: SettingsRowKind::Checkbox(app.requirement_linkage),
-        },
+        }],
     );
 }
 
@@ -7604,8 +7797,6 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 struct SettingsRow {
     /// Index into [`App::SETTINGS_ROWS`], shared with activation and selection.
     index: usize,
-    /// Bordered card title above the row.
-    title: &'static str,
     /// Row label to the right of the marker (or checkbox).
     label: &'static str,
     /// Muted explanation wrapped under the `└─` glyph.
@@ -7617,22 +7808,25 @@ struct SettingsRow {
 /// How the interactive Settings row presents its current value.
 enum SettingsRowKind {
     Checkbox(bool),
-    Value(&'static str),
+    Value(String),
 }
 
-/// Render one Settings section card with its selectable row.
+/// Render one Settings section card containing one or more selectable rows.
 ///
-/// The row registers a modal click target so pointer activation shares the
+/// Each row registers a modal click target so pointer activation shares the
 /// `SettingsPanelActivate(index)` path with Enter/Space.
-fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: SettingsRow) {
-    let SettingsRow {
-        index: row_index,
-        title,
-        label,
-        hint,
-        kind,
-    } = row;
-    let body = if area.height >= 3 {
+fn render_settings_section(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    title: &'static str,
+    rows: &[SettingsRow],
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let row_count = rows.len() as u16;
+    let body = if area.height >= row_count.saturating_add(2) {
         let section = theme::panel_block(title, false).title_style(
             Style::default()
                 .fg(theme::SECONDARY)
@@ -7644,7 +7838,11 @@ fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: Se
             return;
         }
         let pad_x: u16 = if section_inner.width < 40 { 1 } else { 2 };
-        let pad_y: u16 = if section_inner.height >= 3 { 1 } else { 0 };
+        let pad_y: u16 = if section_inner.height >= row_count.saturating_mul(2).saturating_add(2) {
+            1
+        } else {
+            0
+        };
         Rect::new(
             section_inner.x.saturating_add(pad_x),
             section_inner.y.saturating_add(pad_y),
@@ -7652,13 +7850,41 @@ fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: Se
             section_inner.height.saturating_sub(pad_y * 2),
         )
     } else {
-        // Ultra-short viewport fallback: render a borderless selectable row.
+        // Ultra-short viewport fallback: render borderless selectable rows.
         area
     };
     if body.width < 8 || body.height == 0 {
         return;
     }
 
+    let gap_count = row_count.saturating_sub(1);
+    let gap: u16 =
+        if gap_count > 0 && body.height >= row_count.saturating_mul(2).saturating_add(gap_count) {
+            1
+        } else {
+            0
+        };
+    let usable = body.height.saturating_sub(gap * gap_count);
+    let base_h = (usable / row_count).max(1);
+    let extra = usable % row_count;
+    let mut y = body.y;
+    for (idx, row) in rows.iter().enumerate() {
+        if y >= body.bottom() {
+            break;
+        }
+        let slot_h = base_h
+            .saturating_add(u16::from((idx as u16) < extra))
+            .min(body.bottom().saturating_sub(y));
+        render_settings_row_body(frame, app, Rect::new(body.x, y, body.width, slot_h), row);
+        y = y.saturating_add(slot_h).saturating_add(gap);
+    }
+}
+
+fn render_settings_row_body(frame: &mut Frame<'_>, app: &mut App, body: Rect, row: &SettingsRow) {
+    if body.width < 8 || body.height == 0 {
+        return;
+    }
+    let row_index = row.index;
     let selected = app.settings_panel_selection == row_index;
     let marker = if selected { "\u{25b6}" } else { " " };
     let hovered = app
@@ -7673,9 +7899,9 @@ fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: Se
         format!(" {marker} "),
         Style::default().fg(theme::PRIMARY),
     )];
-    match kind {
+    match &row.kind {
         SettingsRowKind::Checkbox(enabled) => {
-            let (check, check_style) = if enabled {
+            let (check, check_style) = if *enabled {
                 (
                     "[x]",
                     Style::default()
@@ -7687,13 +7913,13 @@ fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: Se
             };
             spans.push(Span::styled(check, check_style));
             spans.push(Span::raw(" "));
-            spans.push(Span::styled(label, label_style));
+            spans.push(Span::styled(row.label, label_style));
         }
         SettingsRowKind::Value(value) => {
-            spans.push(Span::styled(label, label_style));
+            spans.push(Span::styled(row.label, label_style));
             spans.push(Span::raw("  "));
             spans.push(Span::styled(
-                value,
+                value.clone(),
                 Style::default()
                     .fg(theme::PRIMARY)
                     .add_modifier(Modifier::BOLD),
@@ -7712,8 +7938,10 @@ fn render_settings_row(frame: &mut Frame<'_>, app: &mut App, area: Rect, row: Se
 
     let hint_width = body.width.saturating_sub(7) as usize;
     if body.height > 1 && hint_width > 0 {
-        let mut rows =
-            chat::wrap_line_to_width(Line::from(Span::styled(hint, theme::muted())), hint_width);
+        let mut rows = chat::wrap_line_to_width(
+            Line::from(Span::styled(row.hint, theme::muted())),
+            hint_width,
+        );
         for (index, row) in rows.iter_mut().enumerate() {
             row.spans
                 .insert(0, Span::raw(if index == 0 { "    └─ " } else { "       " }));
@@ -8385,6 +8613,326 @@ fn render_requirement_scrollbars(
     }
 }
 
+fn render_requirement_link_picker(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    app.authoring_ui.pane_areas = [Rect::default(); 3];
+    app.authoring_ui.scroll_limits = [[0; 2]; 3];
+    app.authoring_ui.pane_bars = [[None; 2]; 3];
+    if area.width < 20 || area.height < 6 {
+        return;
+    }
+    let width = area
+        .width
+        .saturating_sub(4)
+        .clamp(32.min(area.width), 68.min(area.width));
+    let height = area
+        .height
+        .saturating_sub(4)
+        .clamp(10.min(area.height), 26.min(area.height));
+    let panel = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    app.modal_card_rect = Some(panel);
+    dialog::dim_backdrop(frame, area);
+    frame.render_widget(Clear, panel);
+
+    let is_linked = app.is_requirement_linked();
+    let linked_title = app.linked_requirement_title().map(str::to_string);
+    let mouse_pos = app.mouse_position;
+
+    let ui = &mut app.authoring_ui;
+    ui.pane_areas = [Rect::default(); 3];
+    ui.scroll_limits = [[0; 2]; 3];
+    ui.pane_bars = [[None; 2]; 3];
+    ui.pointer = mouse_pos;
+
+    let title: Line<'static> = if ui.search_active || !ui.search_query.text().is_empty() {
+        let mut spans = search_query_spans(&ui.search_query, ui.search_active);
+        spans.push(Span::raw(format!(" · {}", ui.tree_status_title())));
+        Line::from(spans)
+    } else {
+        Line::from(crate::i18n::t("req.picker.title"))
+    };
+    let title_width = title.width() as u16;
+    let block = theme::popup_block(title);
+    let inner = block.inner(panel);
+    frame.render_widget(block, panel);
+
+    // Search trigger + confirm/clear chips on the modal top border.
+    let mut title_right_limit = panel.right().saturating_sub(1);
+    let searching = ui.search_active;
+    let search_has_text = !ui.search_query.text().is_empty();
+    if (searching || search_has_text) && title_right_limit > panel.x + 4 {
+        let clear_rect = Rect::new(title_right_limit.saturating_sub(3), panel.y, 3, 1);
+        app.clickable_regions
+            .push(ClickableRegion::ReqSearchClear { rect: clear_rect });
+        let (_, clear_style) = theme::action_chip_styles(theme::ActionTone::Warning);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(" ✗ ", clear_style))),
+            clear_rect,
+        );
+        title_right_limit = clear_rect.x.saturating_sub(1);
+    }
+    if searching && title_right_limit > panel.x + 4 {
+        let confirm_rect = Rect::new(title_right_limit.saturating_sub(3), panel.y, 3, 1);
+        app.clickable_regions
+            .push(ClickableRegion::ReqSearchConfirm { rect: confirm_rect });
+        let (_, confirm_style) = theme::action_chip_styles(theme::ActionTone::Success);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(" ✓ ", confirm_style))),
+            confirm_rect,
+        );
+        title_right_limit = confirm_rect.x.saturating_sub(1);
+    }
+    let trigger_w = title_width.min(title_right_limit.saturating_sub(panel.x + 1));
+    if trigger_w > 0 {
+        app.clickable_regions
+            .push(ClickableRegion::ReqSearchTrigger {
+                rect: Rect::new(panel.x + 1, panel.y, trigger_w, 1),
+            });
+    }
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let show_status = inner.height >= 5;
+    let show_footer = inner.height >= 3;
+    let mut y = inner.y;
+    let mut remaining_h = inner.height;
+
+    if show_status {
+        let status_rect = Rect::new(inner.x, y, inner.width, 1);
+        let status_line = if let Some(ref current) = linked_title {
+            let text = crate::i18n::fill(
+                crate::i18n::t("req.picker.linked_status"),
+                &[("title", current.as_str())],
+            );
+            Line::from(Span::styled(
+                ellipsize_to_cols(&text, inner.width),
+                Style::default()
+                    .fg(theme::tab_accent(MainTab::Requirements))
+                    .add_modifier(Modifier::BOLD),
+            ))
+        } else {
+            let text = crate::i18n::t("req.picker.unlinked_status");
+            Line::from(Span::styled(
+                ellipsize_to_cols(text, inner.width),
+                theme::muted(),
+            ))
+        };
+        frame.render_widget(Paragraph::new(status_line), status_rect);
+        y = y.saturating_add(1);
+        remaining_h = remaining_h.saturating_sub(1);
+    }
+
+    let footer_rect = if show_footer {
+        remaining_h = remaining_h.saturating_sub(1);
+        Some(Rect::new(
+            inner.x,
+            inner.y + inner.height.saturating_sub(1),
+            inner.width,
+            1,
+        ))
+    } else {
+        None
+    };
+
+    let tree_area = Rect::new(inner.x, y, inner.width, remaining_h);
+    ui.pane_areas[0] = tree_area;
+    app.req_tree_row_spans.clear();
+
+    if tree_area.width > 2 && tree_area.height > 0 {
+        if let Some(error) = &ui.project_identity_error {
+            frame.render_widget(
+                Paragraph::new(crate::i18n::fill(
+                    crate::i18n::t("req.tree.identity_error"),
+                    &[("error", error)],
+                ))
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .style(Style::default().fg(theme::ERROR)),
+                tree_area,
+            );
+        } else if !ui.discovered {
+            frame.render_widget(
+                Paragraph::new(crate::i18n::t("req.tree.none"))
+                    .style(Style::default().fg(theme::MUTED)),
+                tree_area,
+            );
+        } else if ui.tree_items.is_empty() {
+            ui.scroll_limits[0] = [0, 0];
+            let message = if ui.search_active || !ui.search_query.text().is_empty() {
+                crate::i18n::fill(
+                    crate::i18n::t("req.tree.no_match"),
+                    &[("query", ui.search_query.text())],
+                )
+            } else if ui.is_project_scope()
+                && let Some(ws_name) = ui.workspace_name.as_deref()
+            {
+                crate::i18n::fill(
+                    crate::i18n::t("req.tree.empty_workspace"),
+                    &[("name", ws_name)],
+                )
+            } else {
+                crate::i18n::t("req.tree.empty").to_string()
+            };
+            frame.render_widget(
+                Paragraph::new(message)
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .style(Style::default().fg(theme::MUTED)),
+                tree_area,
+            );
+        } else {
+            // Reserve 1 col on the left for the entry rail and 1 col on the right
+            // for the vertical scrollbar (matching requirement_tree_viewport).
+            let viewport = Rect::new(
+                tree_area.x.saturating_add(1),
+                tree_area.y,
+                tree_area.width.saturating_sub(2),
+                tree_area.height,
+            );
+            let wrap = RequirementTreeWrap {
+                labels: &ui.tree_labels,
+                selected: ui.tree_state.selected(),
+                opened: ui.tree_state.opened(),
+                width: viewport.width as usize,
+                max_rows: viewport.height as usize,
+            };
+            let wrapped = wrap.items(&ui.tree_items, &mut Vec::new());
+            let selected_id = ui.tree_state.selected();
+            let flattened_meta: Vec<(usize, bool)> = ui
+                .tree_state
+                .flatten(&wrapped)
+                .iter()
+                .map(|node| {
+                    (
+                        node.item.height(),
+                        node.identifier.as_slice() == selected_id,
+                    )
+                })
+                .collect();
+            let heights: Vec<usize> = flattened_meta.iter().map(|&(h, _)| h).collect();
+            let max_start = last_fitting_start(&heights, viewport.height as usize);
+            ui.horizontal_scroll[0] = 0;
+            if let Ok(tree) = Tree::new(&wrapped) {
+                let tree = tree.highlight_style(theme::selected_row(true));
+                frame.render_stateful_widget(tree, viewport, &mut ui.tree_state);
+            }
+            draw_requirement_entry_bars(
+                frame.buffer_mut(),
+                viewport,
+                &flattened_meta,
+                ui.tree_state.get_offset(),
+            );
+            let offset = ui.tree_state.get_offset();
+            let bottom = viewport.y + viewport.height;
+            let mut row_y = viewport.y;
+            for &row_h in heights.iter().skip(offset) {
+                if row_h > usize::from(bottom.saturating_sub(row_y)) {
+                    break;
+                }
+                app.req_tree_row_spans.push((row_y, row_h as u16));
+                row_y += row_h as u16;
+            }
+            // Hover highlight over picker rows.
+            if let Some((mx, my)) = mouse_pos
+                && viewport.contains(ratatui::layout::Position::new(mx, my))
+            {
+                for &(ry, rh) in &app.req_tree_row_spans {
+                    if my >= ry && my < ry.saturating_add(rh) {
+                        paint_hover(frame, Rect::new(viewport.x, ry, viewport.width, rh));
+                        break;
+                    }
+                }
+            }
+            // Synthetic bordered rect so render_requirement_scrollbars paints on panel's right border.
+            let bar_frame = Rect::new(
+                tree_area.x.saturating_sub(1),
+                tree_area.y.saturating_sub(1),
+                tree_area.width.saturating_add(2),
+                tree_area.height.saturating_add(2),
+            );
+            render_requirement_scrollbars(
+                frame,
+                ui,
+                0,
+                bar_frame,
+                (
+                    viewport.width as usize,
+                    max_start + viewport.height as usize,
+                ),
+                (0, ui.tree_state.get_offset()),
+                viewport.height,
+            );
+        }
+    }
+
+    if let Some(footer) = footer_rect {
+        let mut buttons: Vec<(&str, &str, Action, theme::ActionTone)> = Vec::new();
+        if !app.authoring_ui.tree_items.is_empty() {
+            buttons.push((
+                crate::i18n::t("req.picker.btn.link"),
+                " ↵ ",
+                Action::ReqLinkPickerConfirm,
+                theme::ActionTone::Primary,
+            ));
+        }
+        buttons.push((
+            crate::i18n::t("req.picker.btn.open_tab"),
+            " o ",
+            Action::ReqLinkPickerJump,
+            theme::ActionTone::Info,
+        ));
+        if is_linked {
+            buttons.push((
+                crate::i18n::t("req.picker.btn.unlink"),
+                " x ",
+                Action::ReqLinkClear,
+                theme::ActionTone::Warning,
+            ));
+        }
+        buttons.push((
+            crate::i18n::t("req.picker.btn.close"),
+            " Esc ",
+            Action::ReqLinkPickerClose,
+            theme::ActionTone::Neutral,
+        ));
+
+        let full_width: usize = buttons
+            .iter()
+            .map(|(full, _, _, _)| full.width())
+            .sum::<usize>()
+            + buttons.len().saturating_sub(1);
+        let use_compact = full_width > footer.width as usize;
+
+        let mut x = footer.x;
+        let right = footer.right();
+        for (full, compact, action, tone) in buttons {
+            let label = if use_compact { compact } else { full };
+            let w = label.width() as u16;
+            if w == 0 || x.saturating_add(w) > right {
+                continue;
+            }
+            let rect = Rect::new(x, footer.y, w, 1);
+            let (_, mut style) = theme::action_chip_styles(tone);
+            if mouse_pos
+                .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+            {
+                style = style.bg(theme::HOVER_BG);
+            }
+            frame.render_widget(Paragraph::new(label).style(style), rect);
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect,
+                action,
+                modal: true,
+            });
+            x = rect.right().saturating_add(1);
+        }
+    }
+}
+
 fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.authoring_ui.pane_areas = [Rect::default(); 3];
     app.authoring_ui.scroll_limits = [[0; 2]; 3];
@@ -8718,14 +9266,11 @@ fn render_requirements_tree_with_overflow(
         let bottom = viewport.y + viewport.height;
         let mut y = viewport.y;
         for &height in heights.iter().skip(offset) {
-            if y >= bottom {
+            if height > usize::from(bottom.saturating_sub(y)) {
                 break;
             }
-            let drawn = (height as u16).min(bottom.saturating_sub(y));
-            if drawn > 0 {
-                row_spans.push((y, drawn));
-            }
-            y = y.saturating_add(drawn);
+            row_spans.push((y, height as u16));
+            y += height as u16;
         }
     }
     render_requirement_scrollbars(
@@ -11394,37 +11939,13 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
     let canvas_focused = app.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::Tree;
     if area.width < 70 {
-        let mut switcher = vec![
+        let switcher = [
             (crate::i18n::t("mobile.pane.tp.canvas"), 0usize),
             (crate::i18n::t("mobile.pane.tp.inspector"), 1usize),
         ];
-        if app.authoring_ui.shared_tree_enabled {
-            switcher.push((crate::i18n::t("mobile.pane.tp.req"), 2usize));
-        }
-        let active_pane = if app.authoring_ui.shared_tree_focused {
-            2
-        } else if canvas_focused {
-            0
-        } else {
-            1
-        };
+        let active_pane = if canvas_focused { 0 } else { 1 };
         let body = render_mobile_pane_switcher(frame, app, area, &switcher, active_pane);
-        if active_pane == 2 {
-            let ui = &mut app.authoring_ui;
-            ui.pane_areas[0] = body;
-            ui.pointer = app.mouse_position;
-            render_requirements_tree_with_overflow(
-                frame,
-                ui,
-                &mut app.clickable_regions,
-                Some(&mut app.action_overflow_groups),
-                &mut app.req_tree_row_spans,
-                body,
-                true,
-            );
-            return;
-        }
-        let pane = if canvas_focused { 0 } else { 1 };
+        let pane = active_pane;
         app.clickable_regions
             .push(ClickableRegion::TestPointsPane { pane, rect: body });
         if canvas_focused {
@@ -13250,6 +13771,7 @@ mod truncate_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("Inject Teshi prompt context"), "{screen}");
+        assert!(screen.contains("Chats per sidebar group  3"), "{screen}");
         assert!(screen.contains("UI Language"), "{screen}");
         for label in [
             " General ",
@@ -13276,20 +13798,18 @@ mod truncate_tests {
             !screen.contains("Close [Esc]"),
             "key-hint footer is gone\n{screen}"
         );
-        assert!(app.clickable_regions.iter().any(|region| matches!(
-            region,
-            ClickableRegion::ActionButton {
-                action: Action::SettingsPanelActivate(0),
-                ..
-            }
-        )));
-        assert!(app.clickable_regions.iter().any(|region| matches!(
-            region,
-            ClickableRegion::ActionButton {
-                action: Action::SettingsPanelActivate(1),
-                ..
-            }
-        )));
+        for row in 0..4 {
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::SettingsPanelActivate(idx),
+                        ..
+                    } if *idx == row
+                )),
+                "Settings row {row} must be clickable"
+            );
+        }
         assert!(
             app.clickable_regions.iter().any(|region| matches!(
                 region,
@@ -16062,6 +16582,8 @@ mod gui_chrome_tests {
 
     #[test]
     fn test_explore_vertical_scrollbar_renders_and_pages_on_click() {
+        use crate::app::ColumnFocus;
+
         let mut app = App::from_args().expect("app init");
         app.set_ui_locale(teshi_engine::UiLocalePreference::En);
         app.project.features = (0..40)
@@ -16073,6 +16595,7 @@ mod gui_chrome_tests {
             })
             .collect();
         app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Scenario;
         let mut terminal = Terminal::new(TestBackend::new(120, 16)).unwrap();
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         let bar = app
@@ -16091,6 +16614,7 @@ mod gui_chrome_tests {
             KeyModifiers::NONE,
         )
         .unwrap();
+        assert_eq!(app.explore_focus, ColumnFocus::Feature);
         assert!(
             app.explore_viewports[0].offset > 0,
             "clicking below the thumb pages the Explore column down"
@@ -16396,26 +16920,78 @@ mod test_points_sidebar_tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
-    fn test_points_uses_the_shared_requirements_tree() {
+    fn non_requirements_tabs_show_topbar_link_badge_and_picker_modal_without_sidebar() {
+        let project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
         let mut app = App::from_args().expect("app init");
-        app.active_tab = MainTab::TestPoints;
-        app.authoring_ui.tree_collapsed = false;
-        app.authoring_ui.shared_tree_enabled = false;
-        app.handle_action(Action::ToggleLeftPane).unwrap();
+        app.project.root_dir = project.path().to_path_buf();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui
+            .create_document("auth.md", "Auth Flow")
+            .unwrap();
+        app.authoring_ui
+            .save_current_document(project.path())
+            .unwrap();
+        app.active_tab = MainTab::Requirements;
+        app.handle_action(Action::SelectTab(MainTab::TestPoints))
+            .unwrap();
+        assert!(app.is_requirement_linked());
 
         let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
 
-        assert_eq!(
-            app.authoring_ui.pane_areas[0].width,
-            super::left_pane_width(136),
-            "shared Requirements tree uses the shared left band inside the outer frame"
-        );
+        // No shared left requirements sidebar steals width from Test Points.
         assert!(!app.test_points_ui.fe_visible);
-        assert_eq!(
-            super::active_pane_breadcrumb(&app),
-            crate::i18n::t("pane.crumb.req.tree")
+        assert!(
+            !app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, ClickableRegion::TestPointsPane { pane: 2, .. }))
         );
+        let top_row: String = (0..140)
+            .map(|x| {
+                terminal
+                    .backend()
+                    .buffer()
+                    .cell((x, 0))
+                    .map_or(" ", |c| c.symbol())
+            })
+            .collect();
+        assert!(
+            top_row.contains("Auth Flow"),
+            "linked requirement badge should appear in top bar: {top_row:?}"
+        );
+        assert!(
+            top_row.contains('×'),
+            "linked requirement badge should include an unlink × button: {top_row:?}"
+        );
+
+        // Clicking the linked badge opens the Requirement Link Picker modal.
+        let badge_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: Action::ReqLinkPickerOpen,
+                    modal: false,
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("topbar requirement link badge hitbox");
+        app.handle_mouse_event(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            badge_rect.x,
+            badge_rect.y,
+            crossterm::event::KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.authoring_ui.requirement_picker_open);
+
+        // Render modal and verify search trigger & backdrop dismissal work.
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let card = app.modal_card_rect.expect("picker modal card rect");
         let trigger = app
             .clickable_regions
             .iter()
@@ -16423,7 +16999,7 @@ mod test_points_sidebar_tests {
                 ClickableRegion::ReqSearchTrigger { rect } => Some(*rect),
                 _ => None,
             })
-            .expect("shared tree exposes search trigger");
+            .expect("picker modal exposes search trigger");
         app.handle_mouse_event(
             crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             trigger.x,
@@ -16436,10 +17012,62 @@ mod test_points_sidebar_tests {
             super::active_mode_badge(&app).0,
             crate::i18n::t("mode.badge.search")
         );
-        assert!(
-            !app.clickable_regions.iter().any(|region| {
-                matches!(region, ClickableRegion::TestPointsPane { pane: 2, .. })
+
+        // Clicking outside the modal card closes the picker.
+        app.handle_mouse_event(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            card.x.saturating_sub(1),
+            card.y.saturating_sub(1),
+            crossterm::event::KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.authoring_ui.requirement_picker_open);
+
+        // Clicking the topbar × clears linkage and switches badge to subtle unlinked entry.
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let clear_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: Action::ReqLinkClear,
+                    modal: false,
+                } => Some(*rect),
+                _ => None,
             })
+            .expect("topbar requirement unlink × hitbox");
+        app.handle_mouse_event(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            clear_rect.x,
+            clear_rect.y,
+            crossterm::event::KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.is_requirement_linked());
+
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(
+            app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: Action::ReqLinkPickerOpen,
+                    modal: false,
+                    ..
+                }
+            )),
+            "unlinked state should still expose the subtle topbar entry to reopen the picker"
+        );
+        assert!(
+            !app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: Action::ReqLinkClear,
+                    modal: false,
+                    ..
+                }
+            )),
+            "unlinked state should not render an unlink × button"
         );
     }
 
@@ -16985,7 +17613,7 @@ mod test_points_sidebar_tests {
         let mut short = Terminal::new(TestBackend::new(40, 15)).unwrap();
         short.draw(|frame| render(frame, &mut app)).unwrap();
         assert!(has_action_button(&app, &Action::SettingsPanelClose));
-        for row in 0..3 {
+        for row in 0..4 {
             assert!(
                 has_action_button(&app, &Action::SettingsPanelActivate(row)),
                 "Settings row {row} must remain clickable at 40x15"
@@ -17017,5 +17645,80 @@ mod test_points_sidebar_tests {
                 "Model List button {expected:?} must remain clickable at 38x20"
             );
         }
+    }
+
+    #[test]
+    fn test_ai_tab_initial_entry_shows_blank_right_pane_and_focuses_first_workspace() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::ZhCn);
+        app.ai_chat_empty = true;
+        app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+
+        assert!(app.ai_chat_empty);
+        assert!(app.ai_sidebar_focused);
+        assert!(matches!(
+            app.ai_sidebar_cursor,
+            Some(crate::app::AiSidebarCursor::GroupHeader {
+                section: crate::app::AiSidebarSection::Active,
+                ..
+            })
+        ));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        // Right pane starts after the left sidebar width (42 on 120-col terminal).
+        let right_x = crate::ui::ai_sidebar_width(120).expect("AI sidebar fits") + 1;
+        let right_text: String = (2..22u16)
+            .map(|y| {
+                (right_x..119u16)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(
+            right_text.trim().is_empty(),
+            "right pane should be blank initially, got: {right_text:?}"
+        );
+        assert!(
+            app.chat_input_text_rect.is_none(),
+            "blank right pane should not render a live composer"
+        );
+
+        // Selecting a conversation reveals the right chat panel.
+        app.handle_action(Action::AgentSelect(0)).unwrap();
+        assert!(!app.ai_chat_empty);
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(
+            app.chat_input_text_rect.is_some(),
+            "selecting a conversation should render the chat composer"
+        );
+
+        // Switching away and returning preserves the selected conversation.
+        app.handle_action(Action::SelectTab(MainTab::Explore))
+            .unwrap();
+        app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+        assert!(!app.ai_chat_empty);
+    }
+
+    #[test]
+    fn test_ai_chat_empty_exits_on_narrow_screen_and_guards_tab_focus() {
+        let mut app = App::from_args().expect("app init");
+        app.ai_chat_empty = true;
+        app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+        assert!(app.ai_chat_empty);
+        assert!(app.ai_sidebar_focused);
+
+        // Tab/Shift+Tab while blank keeps focus on the sidebar instead of the empty pane.
+        app.handle_action(Action::AiFocusCycleNext).unwrap();
+        assert!(app.ai_sidebar_focused);
+        assert!(!app.ai_input_focused);
+        assert!(!app.ai_composer_button_focused);
+
+        // Narrow terminal (< 92 cols) has no visible sidebar, so rendering clears ai_chat_empty.
+        let mut narrow = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        narrow.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(!app.ai_chat_empty);
+        assert!(app.chat_input_text_rect.is_some());
     }
 }

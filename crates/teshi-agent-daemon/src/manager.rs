@@ -1563,7 +1563,15 @@ impl SessionManager {
                         let op = Operation::current()
                             .unwrap_or_else(|| Operation::new(Entry::Daemon, true));
                         op.record("agent_daemon", "queued", "ok", serde_json::Value::Null);
-                        self.sessions[idx].queue.push_back((display_text, Some(op)));
+                        if interrupt {
+                            // While connecting, prioritize an immediate prompt ahead of
+                            // earlier queued items so it runs first once ready.
+                            self.sessions[idx]
+                                .queue
+                                .push_front((display_text, Some(op)));
+                        } else {
+                            self.sessions[idx].queue.push_back((display_text, Some(op)));
+                        }
                         self.sessions[idx].touch_runtime();
                         self.sessions[idx].dirty = true;
                         let queue: Vec<String> = self.sessions[idx]
@@ -1996,6 +2004,10 @@ impl SessionManager {
                 }),
             );
         }
+        // Capture any streamed partial output before `backend.cancel()` clears
+        // the backend's live partial buffers.
+        let partial = std::mem::take(self.sessions[idx].backend.partial_response_mut());
+        let reasoning = self.sessions[idx].backend.take_partial_reasoning();
         self.sessions[idx].backend.cancel();
         if let Some(pending) = self.sessions[idx].pending_permission.take() {
             self.emit(DaemonEvent::PermissionResolved {
@@ -2035,8 +2047,6 @@ impl SessionManager {
                 .backend
                 .resolve_host_tool(&bg.call.id, Err("ACP turn cancelled".into()));
         }
-        let partial = std::mem::take(self.sessions[idx].backend.partial_response_mut());
-        let reasoning = self.sessions[idx].backend.take_partial_reasoning();
         if !partial.is_empty() || !reasoning.is_empty() {
             let msg = AiChatMessage {
                 role: AiRole::Assistant,

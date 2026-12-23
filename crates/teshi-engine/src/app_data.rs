@@ -34,6 +34,38 @@ pub const MIN_WINDOW_WIDTH: u32 = 1280;
 /// Minimum window height for desktop shells.
 pub const MIN_WINDOW_HEIGHT: u32 = 720;
 
+/// Default maximum conversation cards shown per workspace group in the AI
+/// sidebar before `+N more` collapses the rest.
+pub const DEFAULT_AI_SIDEBAR_GROUP_LIMIT: usize = 3;
+
+/// Preset choices cycled by the Settings panel for [`AppSettings::ai_sidebar_group_limit`].
+pub const AI_SIDEBAR_GROUP_LIMIT_PRESETS: [usize; 2] = [3, 5];
+
+/// Normalizes a configured AI sidebar group card limit so zero falls back to
+/// [`DEFAULT_AI_SIDEBAR_GROUP_LIMIT`].
+pub fn normalize_ai_sidebar_group_limit(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_AI_SIDEBAR_GROUP_LIMIT
+    } else {
+        limit
+    }
+}
+
+/// Returns the next preset value in [`AI_SIDEBAR_GROUP_LIMIT_PRESETS`] for the
+/// Settings picker (`3` -> `5` -> `3`). Custom non-preset values return
+/// [`DEFAULT_AI_SIDEBAR_GROUP_LIMIT`].
+pub fn next_ai_sidebar_group_limit(current: usize) -> usize {
+    match AI_SIDEBAR_GROUP_LIMIT_PRESETS
+        .iter()
+        .position(|&preset| preset == current)
+    {
+        Some(idx) => {
+            AI_SIDEBAR_GROUP_LIMIT_PRESETS[(idx + 1) % AI_SIDEBAR_GROUP_LIMIT_PRESETS.len()]
+        }
+        None => DEFAULT_AI_SIDEBAR_GROUP_LIMIT,
+    }
+}
+
 /// Environment-mutating unit tests in this crate must share one lock.
 ///
 /// `TESHI_APP_DATA_DIR` and the runtime-artifact overrides are process-global;
@@ -89,6 +121,16 @@ pub struct AppSettings {
     /// subdirectories exist. Missing keys default to following the OS.
     #[serde(default)]
     pub ui_locale: UiLocalePreference,
+    /// Maximum conversation cards shown per workspace group in the AI sidebar
+    /// before `+N more` collapses the rest.
+    ///
+    /// Missing keys and zero values normalize to
+    /// [`DEFAULT_AI_SIDEBAR_GROUP_LIMIT`] (`3`).
+    #[serde(
+        default = "default_ai_sidebar_group_limit",
+        deserialize_with = "deserialize_ai_sidebar_group_limit"
+    )]
+    pub ai_sidebar_group_limit: usize,
 }
 
 impl Default for AppSettings {
@@ -101,6 +143,7 @@ impl Default for AppSettings {
             inject_prompt_sections: default_inject_prompt_sections(),
             requirement_linkage: default_requirement_linkage(),
             ui_locale: UiLocalePreference::default(),
+            ai_sidebar_group_limit: default_ai_sidebar_group_limit(),
         }
     }
 }
@@ -111,6 +154,20 @@ fn default_requirement_linkage() -> bool {
 
 fn default_inject_prompt_sections() -> bool {
     true
+}
+
+fn default_ai_sidebar_group_limit() -> usize {
+    DEFAULT_AI_SIDEBAR_GROUP_LIMIT
+}
+
+fn deserialize_ai_sidebar_group_limit<'de, D>(
+    deserializer: D,
+) -> std::result::Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = usize::deserialize(deserializer)?;
+    Ok(normalize_ai_sidebar_group_limit(raw))
 }
 
 /// Persisted project-window preference for the Requirements tab.
@@ -913,6 +970,10 @@ mod tests {
     fn settings_default_keeps_prompt_sections_enabled() {
         assert!(AppSettings::default().inject_prompt_sections);
         assert_eq!(AppSettings::default().ui_locale, UiLocalePreference::System);
+        assert_eq!(
+            AppSettings::default().ai_sidebar_group_limit,
+            DEFAULT_AI_SIDEBAR_GROUP_LIMIT
+        );
     }
 
     #[test]
@@ -923,6 +984,45 @@ mod tests {
             serde_json::from_str(r#"{"last_project_parent":"C:/work"}"#).unwrap();
         assert!(settings.inject_prompt_sections);
         assert_eq!(settings.ui_locale, UiLocalePreference::System);
+        assert_eq!(
+            settings.ai_sidebar_group_limit,
+            DEFAULT_AI_SIDEBAR_GROUP_LIMIT
+        );
+    }
+
+    #[test]
+    fn ai_sidebar_group_limit_normalizes_zero_cycles_and_round_trips() {
+        let zero: AppSettings = serde_json::from_str(r#"{"ai_sidebar_group_limit":0}"#).unwrap();
+        assert_eq!(zero.ai_sidebar_group_limit, DEFAULT_AI_SIDEBAR_GROUP_LIMIT);
+        assert_eq!(next_ai_sidebar_group_limit(3), 5);
+        assert_eq!(next_ai_sidebar_group_limit(5), 3);
+        assert_eq!(
+            next_ai_sidebar_group_limit(8),
+            DEFAULT_AI_SIDEBAR_GROUP_LIMIT
+        );
+
+        with_isolated_env(|| {
+            let tmp = TempDir::new().unwrap();
+            let app = tmp.path().join("app");
+            unsafe { std::env::set_var("TESHI_APP_DATA_DIR", &app) };
+            fs::create_dir_all(&app).unwrap();
+
+            assert_eq!(
+                load_settings().unwrap().ai_sidebar_group_limit,
+                DEFAULT_AI_SIDEBAR_GROUP_LIMIT
+            );
+
+            let mut settings = load_settings().unwrap();
+            settings.ai_sidebar_group_limit = 5;
+            save_settings(&settings).unwrap();
+            assert_eq!(load_settings().unwrap().ai_sidebar_group_limit, 5);
+
+            // Unrelated load-modify-save writes preserve the group limit.
+            let project = tmp.path().join("project");
+            fs::create_dir_all(&project).unwrap();
+            remember_project_parent(&project).unwrap();
+            assert_eq!(load_settings().unwrap().ai_sidebar_group_limit, 5);
+        });
     }
 
     #[test]
