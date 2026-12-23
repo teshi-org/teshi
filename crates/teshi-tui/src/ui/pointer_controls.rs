@@ -557,8 +557,7 @@ fn selected_card_rail(
 fn render_top_line_parts(
     row_bg: Style,
     title: &str,
-    badge: String,
-    badge_style: Style,
+    badges: Vec<Span<'static>>,
     settled: bool,
     selected: bool,
     focus_on_other_row: bool,
@@ -568,7 +567,7 @@ fn render_top_line_parts(
     if content_w == 0 {
         return Line::raw("").style(row_bg);
     }
-    let right_w = badge.width();
+    let right_w: usize = badges.iter().map(Span::width).sum();
     let title_budget = content_w.saturating_sub(right_w + 1);
     let title_text = super::ellipsize_to_cols(title, title_budget as u16);
     let gap = content_w.saturating_sub(title_text.width() + right_w);
@@ -581,14 +580,14 @@ fn render_top_line_parts(
         row_bg.fg(theme::FG)
     };
 
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(prefix, prefix_style),
         Span::styled(title_text, title_style),
         Span::styled(" ".repeat(gap), row_bg),
-        Span::styled(badge, badge_style),
-        Span::styled(" ", row_bg),
-    ])
-    .style(row_bg)
+    ];
+    spans.extend(badges);
+    spans.push(Span::styled(" ", row_bg));
+    Line::from(spans).style(row_bg)
 }
 
 fn sidebar_card_top_line(
@@ -611,9 +610,12 @@ fn sidebar_card_top_line(
             let Some(agent) = app.agents.get(*agent_idx) else {
                 return Line::raw("").style(row_bg);
             };
-            let (badge, badge_style) = if row_hovered
-                && let Some((label, _)) = inline_settle_button_layout(line1_rect)
-            {
+            let has_draft = !agent.input.text().trim().is_empty();
+            let settle_button = row_hovered
+                .then(|| inline_settle_button_layout(line1_rect))
+                .flatten();
+            let show_settle_button = settle_button.is_some();
+            let (badge, badge_style) = if let Some((label, _)) = settle_button {
                 let style = if btn_hovered {
                     Style::default()
                         .fg(theme::FG)
@@ -666,6 +668,8 @@ fn sidebar_card_top_line(
                     crate::i18n::t("chat.sidebar.done").to_string(),
                     row_bg.fg(theme::SUCCESS).add_modifier(Modifier::BOLD),
                 )
+            } else if has_draft {
+                (String::new(), row_bg)
             } else {
                 let fg = if agent.status == AiStatus::Error {
                     theme::ERROR
@@ -676,11 +680,37 @@ fn sidebar_card_top_line(
                 };
                 (format_compact_age(agent.last_activity_at), row_bg.fg(fg))
             };
+            let draft = if has_draft {
+                let badge_gap = u16::from(!badge.is_empty());
+                let draft_budget = width.saturating_sub(2 + badge.width() as u16 + badge_gap);
+                let draft =
+                    super::ellipsize_to_cols(crate::i18n::t("chat.sidebar.draft"), draft_budget);
+                (!draft.is_empty()).then(|| {
+                    Span::styled(
+                        draft,
+                        row_bg.fg(theme::DRAFT_YELLOW).add_modifier(Modifier::BOLD),
+                    )
+                })
+            } else {
+                None
+            };
+            let badge = (!badge.is_empty()).then(|| Span::styled(badge, badge_style));
+            let (left_badge, right_badge) = if show_settle_button {
+                // The hover button must stay aligned with its right-anchored hit area.
+                (draft, badge)
+            } else {
+                (badge, draft)
+            };
+            let mut badges = Vec::new();
+            badges.extend(left_badge);
+            if !badges.is_empty() && right_badge.is_some() {
+                badges.push(Span::styled(" ", row_bg));
+            }
+            badges.extend(right_badge);
             render_top_line_parts(
                 row_bg,
                 &agent.title,
-                badge,
-                badge_style,
+                badges,
                 settled,
                 selected,
                 focus_on_other_row,
@@ -706,7 +736,7 @@ fn sidebar_card_bottom_line(
         return Line::raw("").style(row_bg);
     }
 
-    let (left_raw, right_raw, is_acp, draft) = match target {
+    let (left_raw, right_raw, is_acp) = match target {
         CardTarget::OpenAgent(agent_idx) => {
             let left = app
                 .agent_sidebar_location_label(*agent_idx)
@@ -719,23 +749,10 @@ fn sidebar_card_bottom_line(
                 agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Acp
                     && agent.effective_is_connected()
             });
-            let draft = if agent.is_some_and(|agent| !agent.input.text().trim().is_empty()) {
-                super::ellipsize_to_cols(crate::i18n::t("chat.sidebar.draft"), content_w as u16)
-            } else {
-                String::new()
-            };
-            (left, right, is_acp, draft)
+            (left, right, is_acp)
         }
     };
 
-    // Reserve room for the draft marker before fitting the directory and agent labels.
-    let draft_w = draft.width();
-    let draft_gap = if draft_w > 0 && draft_w < content_w {
-        " "
-    } else {
-        ""
-    };
-    let content_w = content_w - draft_w - draft_gap.len();
     let (left, right) = if left_raw.is_empty() && right_raw.is_empty() {
         (String::new(), String::new())
     } else if left_raw.is_empty() {
@@ -775,8 +792,6 @@ fn sidebar_card_bottom_line(
 
     Line::from(vec![
         Span::styled(rail, rail_style),
-        Span::styled(draft, left_style.add_modifier(Modifier::BOLD)),
-        Span::styled(draft_gap, row_bg),
         Span::styled(left, left_style),
         Span::styled(" ".repeat(gap), row_bg),
         Span::styled(right, right_style),
