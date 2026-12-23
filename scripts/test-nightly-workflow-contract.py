@@ -68,6 +68,14 @@ def main() -> int:
     require("CI is not green", "pending/failure diagnostic")
     require("cancel-in-progress: false", "non-cancelling publication concurrency")
     require("source_ref: ${{ needs.prepare.outputs.source_ref }}", "immutable release source")
+    require('      - "!v*-nightly*"', "nightly tags excluded from standalone Release pushes", RELEASE)
+    require('[[ "${tag}" == *-nightly* || "${prerelease}" == true ]]', "nightly release detection", RELEASE)
+    require(
+        '"${GITHUB_WORKFLOW_REF}" != "${GITHUB_REPOSITORY}/.github/workflows/nightly.yml@refs/heads/main"',
+        "only the gated main Nightly workflow can call Release for nightly builds",
+        RELEASE,
+    )
+    require('"${INPUT_INVOKED_VIA_CALL}" != true', "nightly requires a reusable workflow call", RELEASE)
     require("NIGHTLY_TAG_RE", "duplicate SHA nightly tag guard", VERSION_GATE)
     require("parsed_workspace <= latest_ver", "strictly-greater-than-stable guard", VERSION_GATE)
     require("Commit already published as stable release", "stable release commit skip guard", VERSION_GATE)

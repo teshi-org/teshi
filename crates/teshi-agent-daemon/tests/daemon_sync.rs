@@ -1281,20 +1281,7 @@ fn test_prompt_queued_while_connecting_is_sent_once_acp_is_ready() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_sessions = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    // SAFETY: serialized via ENV_LOCK.
-    unsafe {
-        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
-        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
-        std::env::set_var("TESHI_ACP_PROGRAM", python);
-        std::env::set_var(
-            "TESHI_ACP_ARGS_JSON",
-            serde_json::to_string(&vec![script.to_string_lossy().to_string(), "basic".into()])
-                .unwrap(),
-        );
-    }
+    let (_acp_env, ready_file) = hold_acp_session_setup(temp_sessions.path());
 
     let server = TestServer::start();
     let client =
@@ -1319,16 +1306,11 @@ fn test_prompt_queued_while_connecting_is_sent_once_acp_is_ready() {
         serde_json::json!(true),
         "a prompt sent while the ACP session connects must be queued: {ack}"
     );
+    std::fs::write(ready_file, "").unwrap();
     let _ = wait_for_event(
         &client,
         |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "queued-connect"),
     );
-
-    // SAFETY: serialized via ENV_LOCK.
-    unsafe {
-        std::env::remove_var("TESHI_ACP_PROGRAM");
-        std::env::remove_var("TESHI_ACP_ARGS_JSON");
-    }
 }
 
 #[test]
@@ -1835,20 +1817,7 @@ fn test_send_prompt_interrupt_while_connecting_queues_safely() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_sessions = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    // SAFETY: serialized via ENV_LOCK.
-    unsafe {
-        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
-        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
-        std::env::set_var("TESHI_ACP_PROGRAM", python);
-        std::env::set_var(
-            "TESHI_ACP_ARGS_JSON",
-            serde_json::to_string(&vec![script.to_string_lossy().to_string(), "basic".into()])
-                .unwrap(),
-        );
-    }
+    let (_acp_env, ready_file) = hold_acp_session_setup(temp_sessions.path());
 
     let server = TestServer::start();
     let client =
@@ -1873,16 +1842,11 @@ fn test_send_prompt_interrupt_while_connecting_queues_safely() {
         serde_json::json!(true),
         "interrupt: true while Connecting must safely queue instead of failing: {ack}"
     );
+    std::fs::write(ready_file, "").unwrap();
     let _ = wait_for_event(
         &client,
         |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "interrupt-connect"),
     );
-
-    // SAFETY: serialized via ENV_LOCK.
-    unsafe {
-        std::env::remove_var("TESHI_ACP_PROGRAM");
-        std::env::remove_var("TESHI_ACP_ARGS_JSON");
-    }
 }
 
 #[test]
@@ -1890,23 +1854,7 @@ fn test_send_prompt_interrupt_while_connecting_prioritizes_ahead_of_queue() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_sessions = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    // SAFETY: serialized via ENV_LOCK.
-    unsafe {
-        std::env::set_var("TESHI_SESSION_DIR", temp_sessions.path());
-        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
-        std::env::set_var("TESHI_ACP_PROGRAM", python);
-        std::env::set_var(
-            "TESHI_ACP_ARGS_JSON",
-            serde_json::to_string(&vec![
-                script.to_string_lossy().to_string(),
-                "commands_and_plan".into(),
-            ])
-            .unwrap(),
-        );
-    }
+    let (_acp_env, ready_file) = hold_acp_session_setup(temp_sessions.path());
 
     let server = TestServer::start();
     let client =
@@ -1944,6 +1892,7 @@ fn test_send_prompt_interrupt_while_connecting_prioritizes_ahead_of_queue() {
     let imm_ack = wait_for_ack(&client, imm_req);
     assert_eq!(imm_ack["queued"], serde_json::json!(true));
 
+    std::fs::write(ready_file, "").unwrap();
     let mut completions = 0usize;
     let mut user_order = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1982,12 +1931,6 @@ fn test_send_prompt_interrupt_while_connecting_prioritizes_ahead_of_queue() {
         ],
         "interrupt: true while Connecting must jump ahead of already-queued prompts"
     );
-
-    // SAFETY: serialized via ENV_LOCK.
-    unsafe {
-        std::env::remove_var("TESHI_ACP_PROGRAM");
-        std::env::remove_var("TESHI_ACP_ARGS_JSON");
-    }
 }
 
 #[test]
@@ -2343,14 +2286,7 @@ fn test_remote_channel_steer_while_connecting_queues_safely() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_sessions = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    let _acp_env = AcpEnvGuard::new(
-        temp_sessions.path(),
-        python,
-        serde_json::to_string(&vec![script.to_string_lossy().to_string(), "basic".into()]).unwrap(),
-    );
+    let (_acp_env, ready_file) = hold_acp_session_setup(temp_sessions.path());
 
     let server = TestServer::start();
     let client =
@@ -2422,10 +2358,30 @@ fn test_remote_channel_steer_while_connecting_queues_safely() {
     assert_eq!(body["queued"], serde_json::json!(true));
     assert_eq!(body["interrupted"], serde_json::json!(false));
 
+    std::fs::write(ready_file, "").unwrap();
     let _ = wait_for_event(
         &client,
         |e| matches!(e, DaemonEvent::TurnCompleted { session_id, .. } if session_id == "remote-connect-1"),
     );
+}
+
+// Keep the fake agent in session/new until the test sees every queued acknowledgement.
+fn hold_acp_session_setup(sessions_dir: &std::path::Path) -> (AcpEnvGuard, PathBuf) {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let ready_file = sessions_dir.join("allow-acp-session");
+    let env = AcpEnvGuard::new(
+        sessions_dir,
+        python,
+        serde_json::to_string(&[
+            script.to_str().unwrap(),
+            "gated_session",
+            ready_file.to_str().unwrap(),
+        ])
+        .unwrap(),
+    );
+    (env, ready_file)
 }
 
 struct AcpEnvGuard;

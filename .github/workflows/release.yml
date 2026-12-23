@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "!v*-nightly*"
   workflow_dispatch:
     inputs:
       release_tag:
@@ -85,8 +86,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          event="${{ github.event_name }}"
+          event="$GITHUB_EVENT_NAME"
           release_body=""
+          prerelease=false
           # Reusable workflows inherit the caller's github.event_name (e.g. push), not
           # workflow_call. Use an explicit caller flag instead of github.event_name.
           if [ "${INPUT_INVOKED_VIA_CALL}" = "true" ]; then
@@ -103,28 +105,28 @@ jobs:
             run_scope="${INPUT_RUN_SCOPE:-full}"
             release_body="${INPUT_RELEASE_BODY}"
           elif [ "${event}" = "workflow_dispatch" ]; then
-            tag="${{ github.event.inputs.release_tag }}"
+            tag="${INPUT_RELEASE_TAG}"
             source_ref="${tag}"
-            if echo "${tag}" | grep -q -- '-nightly'; then
-              prerelease=true
-            else
-              prerelease=false
-            fi
-            run_scope="${{ github.event.inputs.run_scope }}"
+            run_scope="${INPUT_RUN_SCOPE}"
           elif [ "${event}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             tag="${GITHUB_REF#refs/tags/}"
             # Releases API rejects refs/tags/* as target_commitish; GITHUB_SHA is
             # the peeled commit the tag points at and is valid for checkout too.
             source_ref="${GITHUB_SHA}"
-            if echo "${tag}" | grep -q -- '-nightly'; then
-              prerelease=true
-            else
-              prerelease=false
-            fi
             run_scope=full
           else
             echo "Unsupported release trigger: event=${event}, ref=${GITHUB_REF}" >&2
             exit 1
+          fi
+
+          # Only the Nightly workflow on main validates the source tree and version
+          # before calling Release. Keep every nightly build behind those checks.
+          if [[ "${tag}" == *-nightly* || "${prerelease}" == true ]]; then
+            if [[ "${GITHUB_WORKFLOW_REF}" != "${GITHUB_REPOSITORY}/.github/workflows/nightly.yml@refs/heads/main" ||
+                  "${INPUT_INVOKED_VIA_CALL}" != true ]]; then
+              echo "Start nightly releases with the Nightly workflow on main." >&2
+              exit 1
+            fi
           fi
 
           if [[ ! "${run_scope}" =~ ^(full|windows-only|windows-installer)$ ]]; then

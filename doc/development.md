@@ -15,8 +15,8 @@
 
 1. Branch from an up-to-date `main` as `dev/<github-handle>/<topic>`, for example `dev/lilinfangrelax/chat-dock`.
 2. Push the branch and open a pull request against `main`.
-3. CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) must pass. `main` is protected: required checks must succeed, and the organization-admin exception is the only bypass for a direct push.
-4. Queue the pull request (`Merge when ready`) instead of merging it directly. The merge queue runs CI on the exact merged tree; the post-merge `main` push reuses that green run for the identical tree instead of repeating it.
+3. CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) must pass. Submit changes to `main` through a pull request. Organization administrators can bypass the ruleset through a PR for emergencies.
+4. Queue the pull request (`Merge when ready`). The required merge queue runs CI on the tree it will merge. The post-merge `main` push can reuse the green result for the identical tree.
 
 Feature branches are short-lived, and `dev/` is only a branch-name prefix — there is no shared `dev` branch to sync with `main`.
 
@@ -336,7 +336,11 @@ Nightly builds publish the Windows per-user **setup.exe** from `main` as GitHub 
 | Trigger | Workflow |
 |---------|----------|
 | Daily 06:00 UTC | [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml). Catch-up only: skipped when `main` HEAD already has a nightly or stable tag, or CI has not verified it. |
-| Manual | `gh workflow run nightly.yml` |
+| Manual | `gh workflow run nightly.yml --ref main` |
+
+Use the Nightly workflow on `main` for all nightly builds so scheduled and manual
+runs pass the same source and version checks. Standalone Release dispatches reject
+nightly tags, and pushing a nightly tag does not trigger Release.
 
 CI has verified `main` HEAD when either the push CI run for that exact commit is green, or the merged pull request has a green CI run whose checkout had the same Git tree (`git rev-parse HEAD^{tree}`). Pull request CI runs on the merge with `main`, so a manual Nightly can be dispatched right after merging without waiting for the push run on `main`. A pull request tested against an older `main` has a different tree and still requires the push run. The gate lives in [`scripts/nightly_ci_gate.py`](../scripts/nightly_ci_gate.py).
 

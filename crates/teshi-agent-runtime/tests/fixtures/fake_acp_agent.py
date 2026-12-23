@@ -32,7 +32,7 @@ def config_options():
         options.append({"id": "permissions", "name": "Permissions", "type": "boolean", "currentValue": fast})
     return options
 
-if len(sys.argv) > 2:
+if len(sys.argv) > 2 and mode != "gated_session":
     marker = Path(sys.argv[2])
     marker.write_text(str(os.getpid()), encoding="utf-8")
 
@@ -289,6 +289,12 @@ for line in sys.stdin:
             "content": {"type": "text", "text": "replayed agent"}})
         send({"jsonrpc": "2.0", "id": message["id"], "result": {"sessionId": "saved-session"}})
     elif method == "session/new":
+        if mode == "gated_session":
+            ready_file = Path(sys.argv[2])
+            deadline = time.monotonic() + 15
+            while not ready_file.exists():
+                assert time.monotonic() < deadline, "test did not release ACP session setup"
+                time.sleep(0.01)
         if mode in ("auth_required", "auth_required_exit") and not authenticated:
             send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32000, "message": "Authentication required"}})
             if mode == "auth_required_exit":
