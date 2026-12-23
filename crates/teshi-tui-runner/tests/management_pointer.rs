@@ -331,6 +331,7 @@ fn command(terminal: &Terminal, command: &str) {
 }
 
 fn click_field(terminal: &Terminal, name: &str) {
+    terminal.expect_text(name, true, POSTCONDITION_MS).unwrap();
     let screen = terminal.screen().unwrap();
     let (row, col) = screen
         .lines()
