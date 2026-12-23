@@ -655,7 +655,10 @@ fn change_summary_pointer_select_jump_and_close_preserve_pending_source() {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        let port = fs::read_to_string(trace.join("port")).unwrap();
+        let port = fs::read_to_string(trace.join("port"))
+            .unwrap()
+            .parse::<u16>()
+            .expect("owned proposal server must publish a valid port");
         for (key, value) in &mut fixture.config.env {
             match key.as_str() {
                 "TESHI_LLM_API_KEY" => *value = "overlay-synthetic-key".into(),
