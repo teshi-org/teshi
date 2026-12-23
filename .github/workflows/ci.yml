@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # A merge queue builds the exact merged tree and runs this workflow there.
+  # Check the exact tree that the merge queue proposes to merge.
   merge_group:
 
 concurrency:
@@ -14,20 +14,18 @@ concurrency:
 
 permissions:
   contents: read
-  # The push gate reads run artifacts and merged pull requests.
+  # The reuse job reads workflow runs, artifacts, and pull requests.
   actions: read
   pull-requests: read
 
 jobs:
-  # A merge normally produces a new commit with the tree a green pull-request
-  # run already verified. Re-running the full workflow there only repeats the
-  # verification; a direct push has no such evidence and still runs everything.
   reuse:
     name: Reuse verified tree
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     outputs:
-      reused: ${{ steps.gate.outputs.reused }}
+      reused: ${{ steps.verdict.outputs.reused }}
+      evidence: ${{ steps.gate.outputs.state }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -41,47 +39,91 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
-          # A failed lookup must fall back to full CI, not block the push run.
-          state=$(python scripts/nightly_ci_gate.py --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --tree "$tree") || state="lookup-failed"
+          args=(--repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)" --tree "$tree")
+          if [[ "$GITHUB_EVENT_NAME" == "merge_group" ]]; then
+            args+=(--merge-group-event "$GITHUB_EVENT_PATH")
+          fi
+          # A failed lookup falls back to full CI.
+          state=$(python scripts/nightly_ci_gate.py "${args[@]}") || state="lookup-failed"
           echo "CI evidence for ${tree}: ${state}"
           echo "state=${state}" >> "$GITHUB_OUTPUT"
+          echo "tree=${tree}" >> "$GITHUB_OUTPUT"
           case "$state" in
             success:pull-request*|success:merge-group*)
-              echo "reused=true" >> "$GITHUB_OUTPUT"
-              ;;
-            *)
-              echo "reused=false" >> "$GITHUB_OUTPUT"
+              echo "matched=true" >> "$GITHUB_OUTPUT"
               ;;
           esac
-      - name: Explain the decision
+      - name: Record the verified queue tree and its original PR run
+        id: record-queue-marker
+        if: github.event_name == 'merge_group' && steps.gate.outputs.matched == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          TESTED_TREE: ${{ steps.gate.outputs.tree }}
+          CI_EVIDENCE: ${{ steps.gate.outputs.state }}
         run: |
-          if [ "${{ steps.gate.outputs.reused }}" = "true" ]; then
+          mkdir -p "${RUNNER_TEMP}/tested-tree"
+          printf '%s\n' "$TESTED_TREE" > "${RUNNER_TEMP}/tested-tree/tree.txt"
+          printf '%s\n' "$CI_EVIDENCE" > "${RUNNER_TEMP}/tested-tree/evidence.txt"
+      - name: Upload the verified queue tree marker
+        id: queue-marker
+        if: steps.record-queue-marker.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-tree-${{ steps.gate.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree/
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+      - name: Enable reuse after recording the evidence
+        id: verdict
+        if: steps.gate.outputs.matched == 'true' && (github.event_name == 'push' || steps.queue-marker.outcome == 'success')
+        run: echo 'reused=true' >> "$GITHUB_OUTPUT"
+      - name: Explain the decision
+        if: always()
+        shell: bash
+        env:
+          REUSED: ${{ steps.verdict.outputs.reused }}
+          CI_EVIDENCE: ${{ steps.gate.outputs.state }}
+          MARKER_OUTCOME: ${{ steps.queue-marker.outcome }}
+        run: |
+          if [[ "$REUSED" == "true" ]]; then
             echo "### Reused a green run for the identical source tree" >> "$GITHUB_STEP_SUMMARY"
-            echo "Evidence: ${{ steps.gate.outputs.state }}" >> "$GITHUB_STEP_SUMMARY"
-            echo "Heavy jobs are skipped; the tree was already verified." >> "$GITHUB_STEP_SUMMARY"
+            echo "Evidence: $CI_EVIDENCE" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "### Running full CI" >> "$GITHUB_STEP_SUMMARY"
-            echo "No green run exists for this exact tree (${{ steps.gate.outputs.state }})." >> "$GITHUB_STEP_SUMMARY"
+            echo "CI evidence: ${CI_EVIDENCE:-unavailable}; queue marker upload: ${MARKER_OUTCOME:-unavailable}." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   quality:
     name: Quality gates
     needs: reuse
-    if: always() && needs.reuse.outputs.reused != 'true'
+    # Keep the required checks running on the queue commit when reusing PR CI.
+    if: always() && (github.event_name != 'push' || needs.reuse.outputs.reused != 'true')
     runs-on: ubuntu-latest
     env:
+      REUSED: ${{ needs.reuse.outputs.reused }}
       # Keep panic file/line info in CI without full debuginfo. Do not change
       # workspace Cargo.toml; local debugging still uses the default profile.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
+      - name: Confirm matching PR CI
+        if: env.REUSED == 'true'
+        shell: bash
+        env:
+          CI_EVIDENCE: ${{ needs.reuse.outputs.evidence }}
+        run: printf '%s\n' "$CI_EVIDENCE"
       - name: Checkout
+        if: env.REUSED != 'true'
         uses: actions/checkout@v4
 
       # Pull request runs check out the merge with main, so this tree lets
       # Nightly reuse a green PR run when the merged main commit is identical.
       # The marker carries no verdict; Nightly still requires the run to succeed.
       - name: Record the tested source tree
+        if: env.REUSED != 'true'
         id: tested-tree
         shell: bash
         run: |
@@ -91,59 +133,87 @@ jobs:
           echo "tree=${tree}" >> "${GITHUB_OUTPUT}"
 
       - name: Upload the tested source tree marker
+        if: env.REUSED != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: tested-tree-${{ steps.tested-tree.outputs.tree }}
           path: ${{ runner.temp }}/tested-tree/tree.txt
           retention-days: 30
           if-no-files-found: error
+          overwrite: true
+
+      - name: Record the PR, base commit, tree and attempt for merge queue reuse
+        if: env.REUSED != 'true' && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-pr-${{ github.event.number }}-${{ github.event.pull_request.base.sha }}-${{ steps.tested-tree.outputs.tree }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tested-tree/tree.txt
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Install Rust toolchain
+        if: env.REUSED != 'true'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
           components: clippy, rustfmt
 
       - name: Set up Node.js
+        if: env.REUSED != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - name: Install system deps (Linux)
+        if: env.REUSED != 'true'
         run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libglib2.0-dev libgtk-3-dev libgraphene-1.0-0 libpango1.0-dev libcairo2-dev libatk1.0-dev
 
       - name: Cache cargo build artifacts
+        if: env.REUSED != 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        if: env.REUSED != 'true'
         run: cargo fmt --all --check
 
       - name: Check terminal runner formatting
+        if: env.REUSED != 'true'
         run: cargo fmt --manifest-path crates/teshi-tui-runner/Cargo.toml --check
 
       - name: Compilation check
+        if: env.REUSED != 'true'
         run: cargo check --workspace --exclude teshi-web --locked
 
       - name: Check Feature E2E ownership
+        if: env.REUSED != 'true'
         run: python scripts/check-feature-e2e-catalog.py
 
       - name: Check UI status-text gates
+        if: env.REUSED != 'true'
         run: python scripts/check-ui-status-gates.py
 
       - name: Check daemon session parity gates
+        if: env.REUSED != 'true'
         run: python scripts/check-daemon-session-gates.py
 
       - name: Check ACP architecture & packaging gates
+        if: env.REUSED != 'true'
         run: python scripts/check-acp-gates.py
 
       - name: Check private terms & personal paths
+        if: env.REUSED != 'true'
         run: python scripts/check-private-terms.py
 
       - name: Check TUI runner string gates
+        if: env.REUSED != 'true'
+        shell: bash
         env:
+          MERGE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ -n "${GITHUB_BASE_REF:-}" ] && git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF" 2>/dev/null; then
+          if [ -n "$MERGE_BASE_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$MERGE_BASE_SHA"
             python scripts/check-tui-runner-strings.py --base FETCH_HEAD
           elif [ -n "${BEFORE_SHA:-}" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
             python scripts/check-tui-runner-strings.py --base FETCH_HEAD
@@ -152,18 +222,23 @@ jobs:
           fi
 
       - name: Check CI and preflight parity gates
+        if: env.REUSED != 'true'
         run: python scripts/check-ci-preflight-parity.py
 
       - name: Check hosted UI WebSocket operation coverage
+        if: env.REUSED != 'true'
         run: python scripts/test-hosted-ui-transport.py
 
       - name: Check CI timeout and diagnostic infrastructure
+        if: env.REUSED != 'true'
         run: python -m unittest discover -s scripts/tests -p 'test_ci_*.py'
 
       - name: Validate Gherkin Features
+        if: env.REUSED != 'true'
         run: cargo run --locked -p teshi-cli -- check --all
 
       - name: Cache Python packages
+        if: env.REUSED != 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
@@ -172,11 +247,13 @@ jobs:
             ${{ runner.os }}-pip-
 
       - name: Run WinApp lossless capture and CLI contracts without a window
+        if: env.REUSED != 'true'
         run: |
           python -m pip install Pillow websockets playwright
           python -m unittest discover -s resources/tests -p 'test_winapp*.py'
 
       - name: Run deterministic browser broker contract tests
+        if: env.REUSED != 'true'
         run: |
           python -m unittest discover -s resources/tests -p 'test_browser_agent_broker.py'
           python -m unittest discover -s resources/tests -p 'test_browser_service_http.py'
@@ -185,9 +262,11 @@ jobs:
           node --test extension/teshi-bridge/tests/protocol.test.mjs extension/teshi-bridge/tests/network-capture.test.mjs
 
       - name: Run tests
+        if: env.REUSED != 'true'
         run: cargo test --workspace --exclude teshi-web --locked
 
       - name: Verify package inventory contracts
+        if: env.REUSED != 'true'
         run: |
           python scripts/test_release_package.py
           python scripts/test_update_manifest.py
@@ -196,12 +275,15 @@ jobs:
           python scripts/test-browser-agent-package.py
 
       - name: Run clippy with warnings denied
+        if: env.REUSED != 'true'
         run: cargo clippy --workspace --exclude teshi-web --locked --all-targets --all-features -- -D warnings
 
       - name: Lint terminal runner
+        if: env.REUSED != 'true'
         run: cargo clippy --manifest-path crates/teshi-tui-runner/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Build doc
+        if: env.REUSED != 'true'
         run: cargo doc --workspace --exclude teshi-web --locked --no-deps --document-private-items
 
   tui-build:
@@ -308,17 +390,27 @@ jobs:
   tui-tests:
     # Keep the existing required check name stable across the sharding change.
     name: Terminal interface tests (${{ matrix.os }})
-    if: always() && needs.reuse.outputs.reused != 'true'
+    if: always() && (github.event_name != 'push' || needs.reuse.outputs.reused != 'true')
     needs: [reuse, tui-build, tui-shards]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ needs.reuse.outputs.reused == 'true' && 'ubuntu-latest' || matrix.os }}
     timeout-minutes: 5
+    env:
+      REUSED: ${{ needs.reuse.outputs.reused }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
+      - name: Confirm matching PR CI
+        if: env.REUSED == 'true'
+        shell: bash
+        env:
+          CI_EVIDENCE: ${{ needs.reuse.outputs.evidence }}
+        run: printf '%s\n' "$CI_EVIDENCE"
       - uses: actions/checkout@v4
+        if: env.REUSED != 'true'
       - name: Require successful preparation and every shard
+        if: env.REUSED != 'true'
         shell: pwsh
         env:
           BUILD_RESULT: ${{ needs.tui-build.result }}
@@ -328,37 +420,45 @@ jobs:
             throw 'Every platform preparation job and required shard must succeed'
           }
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-build-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-directory-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/directory
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-backend-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/backend
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-terminal-self-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/terminal-self
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-terminal-a-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/terminal-a
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-terminal-b-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/terminal-b
       - uses: actions/download-artifact@v4
+        if: env.REUSED != 'true'
         with:
           name: terminal-terminal-c-${{ matrix.os }}
           path: ${{ runner.temp }}/teshi-ci/terminal-c
       - name: Verify compiled test coverage, Examples and actual capture files
+        if: env.REUSED != 'true'
         run: python scripts/run-ci-suite.py gate --inventory "${{ runner.temp }}/teshi-ci/build/inventory.json" --artifacts "${{ runner.temp }}/teshi-ci"
       - name: Upload the platform coverage gate result
-        if: always()
+        if: env.REUSED != 'true' && always()
         uses: actions/upload-artifact@v4
         with:
           name: terminal-gate-${{ matrix.os }}
@@ -368,25 +468,36 @@ jobs:
   desktop:
     name: teshi-desktop build (GPUI)
     needs: reuse
-    if: always() && needs.reuse.outputs.reused != 'true'
-    runs-on: windows-latest
+    if: always() && (github.event_name != 'push' || needs.reuse.outputs.reused != 'true')
+    runs-on: ${{ needs.reuse.outputs.reused == 'true' && 'ubuntu-latest' || 'windows-latest' }}
     env:
+      REUSED: ${{ needs.reuse.outputs.reused }}
       # Compile-only check: skip debuginfo to cut Windows link time and PDB size.
       CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
+      - name: Confirm matching PR CI
+        if: env.REUSED == 'true'
+        shell: bash
+        env:
+          CI_EVIDENCE: ${{ needs.reuse.outputs.evidence }}
+        run: printf '%s\n' "$CI_EVIDENCE"
       - name: Checkout
+        if: env.REUSED != 'true'
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
+        if: env.REUSED != 'true'
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
 
       - name: Cache cargo build artifacts
+        if: env.REUSED != 'true'
         uses: Swatinem/rust-cache@v2
 
       - name: Build teshi-desktop (GPUI)
+        if: env.REUSED != 'true'
         run: cargo build -p teshi-desktop --locked
 
   # Tauri-related CI suspended — frontend moving to GPUI

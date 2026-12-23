@@ -16,7 +16,7 @@
 1. Branch from an up-to-date `main` as `dev/<github-handle>/<topic>`, for example `dev/lilinfangrelax/chat-dock`.
 2. Push the branch and open a pull request against `main`.
 3. CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) must pass. Submit changes to `main` through a pull request. Organization administrators can bypass the ruleset through a PR for emergencies.
-4. Queue the pull request (`Merge when ready`). The required merge queue runs CI on the tree it will merge. The post-merge `main` push can reuse the green result for the identical tree.
+4. Queue the pull request (`Merge when ready`). The merge queue reuses a complete, green PR run when it tested the same tree against the same base commit. Otherwise it runs full CI. The post-merge `main` push can reuse the verified result.
 
 Feature branches are short-lived, and `dev/` is only a branch-name prefix — there is no shared `dev` branch to sync with `main`.
 

@@ -52,8 +52,13 @@ sharded measurements rather than these initial weights.
 3. The existing `Terminal interface tests (<platform>)` checks are final gates.
    They run even when dependencies fail, and require successful preparation and
    every shard, exact inventories, complete replay evidence and actual files.
-   The workflow also runs on `merge_group`: the merge queue builds the exact
-   merged tree and that green run becomes the evidence for the post-merge push.
+   On `merge_group`, CI first looks up the queued PR. It can reuse a completed
+   CI attempt on the same repository when all four required checks succeeded
+   and its marker matches the PR number, base commit and actual checked-out
+   tree. The four required checks on the queue commit report the original
+   PR run as evidence, and a tree marker carrying that reference is saved
+   for the subsequent push and Nightly. Missing evidence, a lookup error,
+   or a failed marker upload falls back to the full suite on the queue commit.
 4. Nightly continues consuming the success of the entire CI workflow for the
    exact source: the push run for the `main` commit, the merge-queue run of that
    commit, or the merged pull request's run when its `tested-tree-<tree>` marker
