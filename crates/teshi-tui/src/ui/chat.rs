@@ -9613,20 +9613,21 @@ mod tests {
         );
         assert!(text.contains("+2 more"), "expected +2 more toggle:\n{text}");
 
-        // Clicking `+2 more` expands all 7 cards and flips the row to `Show less`.
+        // Clicking `+2 more` reveals the 2 hidden cards and flips the row to
+        // `Collapse 2` (each reveal step uncovers at most 3 cards).
         let more_btn = app
             .clickable_regions
             .iter()
             .find_map(|region| match region {
                 crate::app::ClickableRegion::ActionButton {
                     rect,
-                    action: crate::keymap::Action::AiSidebarToggleGroupMore { section, key },
+                    action: crate::keymap::Action::AiSidebarRevealGroupMore { section, key },
                     ..
                 } => Some((*rect, *section, key.clone())),
                 _ => None,
             })
             .expect("show more clickable row");
-        app.handle_action(crate::keymap::Action::AiSidebarToggleGroupMore {
+        app.handle_action(crate::keymap::Action::AiSidebarRevealGroupMore {
             section: more_btn.1,
             key: more_btn.2,
         })
@@ -9635,7 +9636,35 @@ mod tests {
         draw_frame(&mut terminal, &mut app);
         let expanded_text = sidebar_text(terminal.backend().buffer());
         assert!(expanded_text.contains("Chat 1"), "{expanded_text}");
-        assert!(expanded_text.contains("Show less"), "{expanded_text}");
+        assert!(expanded_text.contains("Collapse 2"), "{expanded_text}");
+
+        // Clicking `Collapse 2` hides the revealed cards again and restores
+        // the `+2 more` row.
+        let less_btn = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiSidebarCollapseGroupMore { section, key },
+                    ..
+                } => Some((*rect, *section, key.clone())),
+                _ => None,
+            })
+            .expect("collapse clickable row");
+        app.handle_action(crate::keymap::Action::AiSidebarCollapseGroupMore {
+            section: less_btn.1,
+            key: less_btn.2,
+        })
+        .unwrap();
+        assert!(less_btn.0.width > 0);
+        draw_frame(&mut terminal, &mut app);
+        let collapsed_text = sidebar_text(terminal.backend().buffer());
+        assert!(
+            !collapsed_text.contains("Chat 1"),
+            "revealed card is hidden again after collapse:\n{collapsed_text}"
+        );
+        assert!(collapsed_text.contains("+2 more"), "{collapsed_text}");
 
         // Climbing to the group header highlights it with the focused rail `▌`
         // and lifted focused surface, and dims the selected card rail so only one row looks focused.
@@ -9676,6 +9705,129 @@ mod tests {
             terminal.backend().buffer()[(selected_card.x, selected_card.y)].fg,
             theme::PRIMARY_MUTED,
             "selected card must not also show the bright rail while group header is focused"
+        );
+    }
+
+    #[test]
+    fn sidebar_collapse_row_counts_actual_revealed_cards_after_group_shrinks() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_collapsed = false;
+        app.ai_sidebar_visible = true;
+        let now = std::time::SystemTime::now();
+        app.agents[0].title = "Chat 1".into();
+        app.agents[0].last_activity_at = now - std::time::Duration::from_secs(600);
+        for i in 1..9 {
+            let mut thread = crate::app::AgentThread::new(i, &format!("Chat {}", i + 1));
+            thread.last_activity_at = now - std::time::Duration::from_secs(600 - (i as u64) * 10);
+            app.agents.push(thread);
+        }
+        app.selected_agent = 8;
+        app.ai_sidebar_focused = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let draw_frame = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| crate::ui::render(frame, app))
+                .unwrap();
+        };
+        let sidebar = {
+            draw_frame(&mut terminal, &mut app);
+            app.ai_sidebar_rect.expect("sidebar rect")
+        };
+        let sidebar_text = |buf: &ratatui::buffer::Buffer| -> String {
+            (sidebar.y..sidebar.bottom())
+                .map(|y| {
+                    (sidebar.x..sidebar.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 9 cards capped at 3 start behind `+6 more`.
+        let text = sidebar_text(terminal.backend().buffer());
+        assert!(text.contains("+6 more"), "{text}");
+
+        // Two reveal clicks expose all 9 cards; the overflow row becomes
+        // `Collapse 3` (a step never reveals more than 3).
+        for expected in ["+3 more", "Collapse 3"] {
+            let more_btn = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    crate::app::ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AiSidebarRevealGroupMore { section, key },
+                        ..
+                    } => Some((*rect, *section, key.clone())),
+                    _ => None,
+                })
+                .expect("show more clickable row");
+            assert!(more_btn.0.width > 0);
+            app.handle_action(crate::keymap::Action::AiSidebarRevealGroupMore {
+                section: more_btn.1,
+                key: more_btn.2,
+            })
+            .unwrap();
+            draw_frame(&mut terminal, &mut app);
+            let text = sidebar_text(terminal.backend().buffer());
+            assert!(text.contains(expected), "expected {expected}:\n{text}");
+        }
+        assert!(
+            !sidebar_text(terminal.backend().buffer()).contains("+6 more"),
+            "reveal shrinks the overflow row"
+        );
+
+        // Settling the 3 oldest chats shrinks the Active group to 6 cards. The
+        // collapse row must count the 3 cards actually revealed past the cap.
+        app.agents[0].settled = true;
+        app.agents[1].settled = true;
+        app.agents[2].settled = true;
+        draw_frame(&mut terminal, &mut app);
+        let shrunk_text = sidebar_text(terminal.backend().buffer());
+        assert!(shrunk_text.contains("Collapse 3"), "{shrunk_text}");
+        assert!(
+            shrunk_text.contains("Chat 4"),
+            "all 6 remaining cards show after the shrink:\n{shrunk_text}"
+        );
+        assert!(
+            !shrunk_text.contains("+3 more"),
+            "nothing hides behind the cap anymore:\n{shrunk_text}"
+        );
+
+        // One click hides exactly the 3 revealed cards and restores `+3 more`.
+        let less_btn = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiSidebarCollapseGroupMore { section, key },
+                    ..
+                } => Some((*rect, *section, key.clone())),
+                _ => None,
+            })
+            .expect("collapse clickable row");
+        assert!(less_btn.0.width > 0);
+        app.handle_action(crate::keymap::Action::AiSidebarCollapseGroupMore {
+            section: less_btn.1,
+            key: less_btn.2,
+        })
+        .unwrap();
+        draw_frame(&mut terminal, &mut app);
+        let collapsed_text = sidebar_text(terminal.backend().buffer());
+        assert!(collapsed_text.contains("+3 more"), "{collapsed_text}");
+        assert!(
+            !collapsed_text.contains("Chat 6"),
+            "the 3 revealed cards hide again after one collapse:\n{collapsed_text}"
+        );
+        assert!(
+            collapsed_text.contains("Chat 7"),
+            "the 3rd newest card stays visible:\n{collapsed_text}"
         );
     }
 

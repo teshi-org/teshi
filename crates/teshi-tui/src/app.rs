@@ -2184,12 +2184,21 @@ pub(crate) enum AiSidebarCursor {
     },
     /// A conversation card (`App::agents` index).
     Agent(usize),
-    /// The `+N more` / `Show less` toggle row for a group exceeding the per-group card limit.
+    /// The `还有 N 条` row revealing more conversations past the per-group cap.
     GroupMore {
         section: AiSidebarSection,
         key: String,
     },
+    /// The `收起 N 条` row hiding conversations revealed past the per-group cap.
+    GroupLess {
+        section: AiSidebarSection,
+        key: String,
+    },
 }
+
+/// Conversations revealed or hidden per activation of a sidebar group's
+/// `还有 N 条` / `收起 N 条` overflow row.
+pub(crate) const AI_SIDEBAR_GROUP_MORE_STEP: usize = 3;
 
 /// Hit item returned by sidebar session search.
 #[derive(Clone)]
@@ -2610,8 +2619,9 @@ pub struct App {
     /// Keys match [`crate::workspace_panel::SidebarGroup::key`]. A collapsed
     /// group keeps its header so it can be expanded or given a new chat.
     pub(crate) ai_sidebar_collapsed_groups: HashSet<String>,
-    /// Workspace-group keys explicitly expanded past the default 5-card cap.
-    pub(crate) ai_sidebar_expanded_groups: HashSet<String>,
+    /// Per workspace-group key, how many conversation cards are revealed past
+    /// the configured per-group cap by its `还有 N 条` overflow row.
+    pub(crate) ai_sidebar_expanded_groups: HashMap<String, usize>,
     /// Focused row inside the AI sidebar tree while `ai_sidebar_focused` is true.
     pub(crate) ai_sidebar_cursor: Option<AiSidebarCursor>,
     /// Whether the AI sidebar search input currently captures typing.
@@ -5728,7 +5738,7 @@ impl App {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_expanded_groups: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -5968,7 +5978,7 @@ impl App {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_expanded_groups: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -6281,7 +6291,7 @@ impl App {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_expanded_groups: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -7726,7 +7736,8 @@ impl App {
         if self.ai_sidebar_focused
             && let Some(
                 AiSidebarCursor::GroupHeader { section, key }
-                | AiSidebarCursor::GroupMore { section, key },
+                | AiSidebarCursor::GroupMore { section, key }
+                | AiSidebarCursor::GroupLess { section, key },
             ) = self.ai_sidebar_cursor.as_ref()
         {
             let sections = self.agent_sidebar_sections();
@@ -7920,13 +7931,16 @@ impl App {
             .find(|group| group.indices.contains(&idx))
         {
             self.ai_sidebar_collapsed_groups.remove(&group.key);
-            if group
-                .indices
-                .iter()
-                .position(|&agent_idx| agent_idx == idx)
-                .is_some_and(|pos| pos >= cap)
+            if let Some(pos) = group.indices.iter().position(|&agent_idx| agent_idx == idx)
+                && pos >= cap
             {
-                self.ai_sidebar_expanded_groups.insert(group.key);
+                // Reveal just enough overflow steps so `idx` becomes visible.
+                let needed = pos + 1 - cap;
+                let entry = self
+                    .ai_sidebar_expanded_groups
+                    .entry(group.key.clone())
+                    .or_insert(0);
+                *entry = (*entry).max(needed);
             }
         }
     }
@@ -8125,13 +8139,80 @@ impl App {
         self.ai_sidebar_group_limit = teshi_engine::normalize_ai_sidebar_group_limit(limit);
     }
 
-    /// Maximum conversation cards shown in `key`'s group before `+N more`.
+    /// Maximum conversation cards shown in `key`'s group before its overflow
+    /// rows: the configured cap plus however many cards `还有 N 条` revealed.
     pub(crate) fn sidebar_group_visible_limit(&self, key: &str, total: usize) -> usize {
         let cap = self.ai_sidebar_group_limit();
-        if total <= cap || self.ai_sidebar_expanded_groups.contains(key) {
-            total
+        if total <= cap {
+            return total;
+        }
+        cap.saturating_add(self.sidebar_group_revealed_extra(key, total))
+    }
+
+    /// Cards actually revealed past `key`'s cap: the stored reveal count
+    /// clamped to the group's current overflow. A group that shrank (cards
+    /// moved to Working/Settled or closed) never counts more revealed cards
+    /// than it really shows, so `收起 N 条` stays consistent with the rows.
+    fn sidebar_group_revealed_extra(&self, key: &str, total: usize) -> usize {
+        let cap = self.ai_sidebar_group_limit();
+        if total <= cap {
+            return 0;
+        }
+        let extra = self
+            .ai_sidebar_expanded_groups
+            .get(key)
+            .copied()
+            .unwrap_or(0);
+        extra.min(total - cap)
+    }
+
+    /// Conversation count of `key`'s group in `section`, if the group exists.
+    fn sidebar_group_total(&self, section: AiSidebarSection, key: &str) -> Option<usize> {
+        let sections = self.agent_sidebar_sections();
+        self.sidebar_groups_for_section(&sections, section)
+            .into_iter()
+            .find(|group| group.key == key)
+            .map(|group| group.indices.len())
+    }
+
+    /// Cards still hidden behind `key`'s `还有 N 条` row, if the group exists.
+    fn sidebar_group_hidden_count(&self, section: AiSidebarSection, key: &str) -> Option<usize> {
+        let total = self.sidebar_group_total(section, key)?;
+        Some(total.saturating_sub(self.sidebar_group_visible_limit(key, total)))
+    }
+
+    /// Reveals up to [`AI_SIDEBAR_GROUP_MORE_STEP`] more conversations in
+    /// `key`'s group, shrinking its `还有 N 条` row.
+    fn reveal_ai_sidebar_group_more(&mut self, section: AiSidebarSection, key: &str) {
+        let Some(hidden) = self.sidebar_group_hidden_count(section, key) else {
+            return;
+        };
+        let step = AI_SIDEBAR_GROUP_MORE_STEP.min(hidden);
+        if step == 0 {
+            return;
+        }
+        *self
+            .ai_sidebar_expanded_groups
+            .entry(key.to_string())
+            .or_insert(0) += step;
+    }
+
+    /// Hides up to [`AI_SIDEBAR_GROUP_MORE_STEP`] conversations actually
+    /// revealed past `key`'s cap, growing its `还有 N 条` row back when
+    /// nothing is left. The stored reveal count is clamped to the group's
+    /// current overflow, so a shrunken group collapses by what it really
+    /// shows instead of silently doing nothing.
+    fn collapse_ai_sidebar_group_more(&mut self, section: AiSidebarSection, key: &str) {
+        let extra = self
+            .sidebar_group_total(section, key)
+            .map(|total| self.sidebar_group_revealed_extra(key, total))
+            .unwrap_or(0);
+        let remaining = extra.saturating_sub(AI_SIDEBAR_GROUP_MORE_STEP.min(extra));
+        if remaining == 0 {
+            self.ai_sidebar_expanded_groups.remove(key);
         } else {
-            cap
+            self.ai_sidebar_expanded_groups
+                .insert(key.to_string(), remaining);
         }
     }
 
@@ -8212,8 +8293,14 @@ impl App {
                 for &agent_idx in &group.indices[..limit] {
                     items.push(AiSidebarCursor::Agent(agent_idx));
                 }
-                if group.indices.len() > self.ai_sidebar_group_limit() {
+                if group.indices.len() > limit {
                     items.push(AiSidebarCursor::GroupMore {
+                        section,
+                        key: group.key.clone(),
+                    });
+                }
+                if self.sidebar_group_revealed_extra(&group.key, group.indices.len()) > 0 {
+                    items.push(AiSidebarCursor::GroupLess {
                         section,
                         key: group.key.clone(),
                     });
@@ -8248,8 +8335,14 @@ impl App {
                 for &agent_idx in &group.indices[..limit] {
                     items.push(AiSidebarCursor::Agent(agent_idx));
                 }
-                if group.indices.len() > self.ai_sidebar_group_limit() {
+                if group.indices.len() > limit {
                     items.push(AiSidebarCursor::GroupMore {
+                        section,
+                        key: group.key.clone(),
+                    });
+                }
+                if self.sidebar_group_revealed_extra(&group.key, group.indices.len()) > 0 {
+                    items.push(AiSidebarCursor::GroupLess {
                         section,
                         key: group.key.clone(),
                     });
@@ -8264,9 +8357,9 @@ impl App {
         match cursor {
             AiSidebarCursor::Shelf(_) => self.ai_sidebar_shelf_items(),
             AiSidebarCursor::GroupHeader { .. } => self.ai_sidebar_group_header_items(),
-            AiSidebarCursor::Agent(_) | AiSidebarCursor::GroupMore { .. } => {
-                self.ai_sidebar_session_items()
-            }
+            AiSidebarCursor::Agent(_)
+            | AiSidebarCursor::GroupMore { .. }
+            | AiSidebarCursor::GroupLess { .. } => self.ai_sidebar_session_items(),
         }
     }
 
@@ -8386,7 +8479,8 @@ impl App {
             Some(AiSidebarCursor::Agent(idx)) => self
                 .sidebar_group_of_agent(idx)
                 .map(|(section, key)| AiSidebarCursor::GroupHeader { section, key }),
-            Some(AiSidebarCursor::GroupMore { section, key }) => {
+            Some(AiSidebarCursor::GroupMore { section, key })
+            | Some(AiSidebarCursor::GroupLess { section, key }) => {
                 Some(AiSidebarCursor::GroupHeader { section, key })
             }
             Some(AiSidebarCursor::GroupHeader { section, .. })
@@ -8451,20 +8545,26 @@ impl App {
                 }
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
-                if !self.ai_sidebar_expanded_groups.contains(&key) {
-                    let cap = self.ai_sidebar_group_limit();
-                    self.ai_sidebar_expanded_groups.insert(key.clone());
-                    let sections = self.agent_sidebar_sections();
-                    let revealed = self
-                        .sidebar_groups_for_section(&sections, section)
+                let sections = self.agent_sidebar_sections();
+                let limit_before = self
+                    .sidebar_groups_for_section(&sections, section)
+                    .into_iter()
+                    .find(|group| group.key == key)
+                    .map(|group| self.sidebar_group_visible_limit(&group.key, group.indices.len()));
+                self.reveal_ai_sidebar_group_more(section, &key);
+                let revealed = limit_before.and_then(|limit| {
+                    self.sidebar_groups_for_section(&sections, section)
                         .into_iter()
                         .find(|group| group.key == key)
-                        .and_then(|group| group.indices.get(cap).copied());
-                    if let Some(agent_idx) = revealed {
-                        self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(agent_idx));
-                        return;
-                    }
+                        .and_then(|group| group.indices.get(limit).copied())
+                });
+                if let Some(agent_idx) = revealed {
+                    self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(agent_idx));
+                    return;
                 }
+                self.focus_visible_pane(true);
+            }
+            Some(AiSidebarCursor::GroupLess { .. }) => {
                 self.focus_visible_pane(true);
             }
             Some(AiSidebarCursor::Agent(_)) | None => {
@@ -8497,10 +8597,23 @@ impl App {
                 self.save_sidebar_workspace(false);
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
-                if !self.ai_sidebar_expanded_groups.remove(&key) {
-                    self.ai_sidebar_expanded_groups.insert(key.clone());
-                }
-                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
+                self.reveal_ai_sidebar_group_more(section, &key);
+                let still_hidden = self.sidebar_group_hidden_count(section, &key).unwrap_or(0) > 0;
+                self.ai_sidebar_cursor = Some(if still_hidden {
+                    AiSidebarCursor::GroupMore { section, key }
+                } else {
+                    AiSidebarCursor::GroupLess { section, key }
+                });
+                self.ai_sidebar_follow_selection = true;
+            }
+            Some(AiSidebarCursor::GroupLess { section, key }) => {
+                self.collapse_ai_sidebar_group_more(section, &key);
+                let still_revealed = self.ai_sidebar_expanded_groups.contains_key(&key);
+                self.ai_sidebar_cursor = Some(if still_revealed {
+                    AiSidebarCursor::GroupLess { section, key }
+                } else {
+                    AiSidebarCursor::GroupMore { section, key }
+                });
                 self.ai_sidebar_follow_selection = true;
             }
             // Session cards are leaves: Space does not collapse their parent.
@@ -20331,14 +20444,31 @@ impl App {
                 self.save_sidebar_workspace(false);
                 self.quit_pending_confirm = false;
             }
-            Action::AiSidebarToggleGroupMore { section, key } => {
-                if !self.ai_sidebar_expanded_groups.remove(&key) {
-                    self.ai_sidebar_expanded_groups.insert(key.clone());
-                }
+            Action::AiSidebarRevealGroupMore { section, key } => {
+                self.reveal_ai_sidebar_group_more(section, &key);
                 self.ai_input_focused = false;
                 self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
-                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
+                let still_hidden = self.sidebar_group_hidden_count(section, &key).unwrap_or(0) > 0;
+                self.ai_sidebar_cursor = Some(if still_hidden {
+                    AiSidebarCursor::GroupMore { section, key }
+                } else {
+                    AiSidebarCursor::GroupLess { section, key }
+                });
+                self.ai_sidebar_follow_selection = true;
+                self.quit_pending_confirm = false;
+            }
+            Action::AiSidebarCollapseGroupMore { section, key } => {
+                self.collapse_ai_sidebar_group_more(section, &key);
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
+                self.ai_sidebar_focused = true;
+                let still_revealed = self.ai_sidebar_expanded_groups.contains_key(&key);
+                self.ai_sidebar_cursor = Some(if still_revealed {
+                    AiSidebarCursor::GroupLess { section, key }
+                } else {
+                    AiSidebarCursor::GroupMore { section, key }
+                });
                 self.ai_sidebar_follow_selection = true;
                 self.quit_pending_confirm = false;
             }
@@ -20367,7 +20497,8 @@ impl App {
                     Some(
                         AiSidebarCursor::Shelf(_)
                         | AiSidebarCursor::GroupHeader { .. }
-                        | AiSidebarCursor::GroupMore { .. },
+                        | AiSidebarCursor::GroupMore { .. }
+                        | AiSidebarCursor::GroupLess { .. },
                     ) => {
                         self.toggle_ai_sidebar_focused_item();
                     }
@@ -32000,12 +32131,20 @@ pub(crate) mod tests {
                 })
             );
 
-            // `l` on `+4 more` expands all 7 items and lands on the 4th card (index 3).
+            // `l` on `+4 more` reveals 3 more cards and lands on the 4th card (index 3).
             app.handle_action(Action::AiSidebarExpand).unwrap();
-            assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
+            assert_eq!(
+                app.ai_sidebar_expanded_groups.get(&header_key),
+                Some(&3),
+                "one reveal step uncovers 3 cards, not the whole group"
+            );
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(3)));
             assert_eq!(app.selected_agent, 3);
-            assert_eq!(app.agent_sidebar_visible_order().len(), 8);
+            assert_eq!(
+                app.agent_sidebar_visible_order().len(),
+                7,
+                "6 active cards plus the unassigned chat after revealing 3"
+            );
 
             // `Space` on a session card is a no-op; climb with `h` then Space to collapse.
             app.handle_action(Action::AiSidebarToggleFocus).unwrap();
@@ -32022,11 +32161,16 @@ pub(crate) mod tests {
             app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
 
-            // Selecting an older hidden card (index 0) auto-expands both the group and `+more`.
+            // Selecting an older hidden card (index 0) auto-expands the group and
+            // reveals exactly enough overflow steps for the oldest card.
             app.ai_sidebar_expanded_groups.remove(&header_key);
             app.handle_action(Action::AgentSelect(0)).unwrap();
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
-            assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
+            assert_eq!(
+                app.ai_sidebar_expanded_groups.get(&header_key),
+                Some(&4),
+                "oldest card sits at position 6, so 6 + 1 - cap(3) = 4 extra cards"
+            );
             assert_eq!(app.selected_agent, 0);
 
             // Raising the configured limit to 5 shows 5 cards before `+2 more`.
@@ -32058,6 +32202,99 @@ pub(crate) mod tests {
             app.handle_action(Action::AiSidebarExpand).unwrap();
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
             assert_eq!(app.selected_agent, 1);
+        });
+    }
+
+    #[test]
+    fn sidebar_group_collapse_uses_actual_revealed_count_after_shrink() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            let now = SystemTime::now();
+            for i in 1..9 {
+                let mut thread = AgentThread::new(i, &format!("Chat {}", i + 1));
+                thread.last_activity_at = now - Duration::from_secs(600 - (i as u64) * 10);
+                app.agents.push(thread);
+            }
+
+            // The project group holds 9 cards, capped at 3 by default. Two
+            // reveal steps expose all 9 (stored reveal count is 6).
+            let indices: Vec<usize> = (0..app.agents.len()).collect();
+            let key = app
+                .sidebar_agent_groups(&indices, false)
+                .into_iter()
+                .find(|group| !group.is_unspecified)
+                .expect("project group")
+                .key;
+            for _ in 0..2 {
+                app.handle_action(Action::AiSidebarRevealGroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+                .unwrap();
+            }
+            assert_eq!(app.ai_sidebar_expanded_groups.get(&key), Some(&6));
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(0)
+            );
+
+            // Settling the 3 oldest cards shrinks the Active group to 6. Only
+            // 3 cards are actually revealed past the cap now, so one collapse
+            // must hide exactly those 3 instead of doing nothing.
+            app.agents[0].settled = true;
+            app.agents[1].settled = true;
+            app.agents[2].settled = true;
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(0),
+                "all 6 remaining cards stay visible after the shrink"
+            );
+
+            // Keyboard: Space on the `收起 N 条` row hides 3 cards and the
+            // restored `+3 more` row takes the cursor back.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupLess {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            });
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert_eq!(
+                app.ai_sidebar_expanded_groups.get(&key),
+                None,
+                "collapse clears the reveal count it could actually honor"
+            );
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(3),
+                "one collapse step hides the 3 actually revealed cards"
+            );
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+            );
+
+            // Mouse action path: reveal the 3 again, then collapse via the
+            // clickable row's action.
+            app.handle_action(Action::AiSidebarRevealGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+            assert_eq!(app.ai_sidebar_expanded_groups.get(&key), Some(&3));
+            app.handle_action(Action::AiSidebarCollapseGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+            assert_eq!(app.ai_sidebar_expanded_groups.get(&key), None);
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(3)
+            );
         });
     }
 
@@ -41871,7 +42108,7 @@ pub(crate) mod tests {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_expanded_groups: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -42182,7 +42419,7 @@ Feature: B
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_expanded_groups: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,

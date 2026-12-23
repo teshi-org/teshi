@@ -569,9 +569,18 @@ pub enum Action {
         /// Stable [`crate::workspace_panel::SidebarGroup::key`].
         key: String,
     },
-    /// Show all or cap to default count for one workspace group in the chat sidebar.
-    AiSidebarToggleGroupMore {
-        /// Shelf that owns the `+N more` row.
+    /// Reveal up to three more conversations hidden behind one workspace
+    /// group's `还有 N 条` overflow row in the chat sidebar.
+    AiSidebarRevealGroupMore {
+        /// Shelf that owns the overflow row.
+        section: AiSidebarSection,
+        /// Stable [`crate::workspace_panel::SidebarGroup::key`].
+        key: String,
+    },
+    /// Hide up to three conversations revealed past one workspace group's
+    /// default cap via its `收起` overflow row in the chat sidebar.
+    AiSidebarCollapseGroupMore {
+        /// Shelf that owns the overflow row.
         section: AiSidebarSection,
         /// Stable [`crate::workspace_panel::SidebarGroup::key`].
         key: String,

@@ -471,13 +471,13 @@ fn tool_definitions(allow_mutations: bool) -> Vec<Value> {
         ),
         tool(
             "acquire_browser_lease",
-            "Acquire an exclusive, bounded lease for one browser profile.",
+            "Acquire an exclusive browser-profile lease with an idle timeout refreshed by accepted browser operations.",
             json!({
                 "type": "object",
                 "properties": {
                     "extension_instance_id": { "type": "string", "minLength": 1 },
                     "owner_label": { "type": "string", "default": "mcp-agent" },
-                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": 60 },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": DEFAULT_BROWSER_LEASE_TTL_SECS },
                     "timeout_ms": timeout.clone()
                 },
                 "required": ["extension_instance_id"],
@@ -486,13 +486,13 @@ fn tool_definitions(allow_mutations: bool) -> Vec<Value> {
         ),
         tool(
             "renew_browser_lease",
-            "Renew a matching browser-profile lease before it expires.",
+            "Refresh a matching browser-profile lease before it expires, for example during a pause in browser operations.",
             json!({
                 "type": "object",
                 "properties": {
                     "extension_instance_id": { "type": "string", "minLength": 1 },
                     "lease_token": { "type": "string", "minLength": 1 },
-                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": 60 },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 300, "default": DEFAULT_BROWSER_LEASE_TTL_SECS },
                     "timeout_ms": timeout.clone()
                 },
                 "required": ["extension_instance_id", "lease_token"],

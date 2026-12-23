@@ -45,6 +45,8 @@ The broker isolates health, commands, pending requests, preview frames, diagnost
 
 For concurrent work, create one dedicated Chromium profile per agent, install the extension separately, and assign labels such as `agent-a` and `agent-b` in each popup. All profiles use the same loopback broker port.
 
+Each lease has a 300-second idle timeout by default. The broker refreshes it when a leased browser operation is dispatched or a broker-local capture operation succeeds. Discovery and extension heartbeats track browser availability independently of the lease. A lease that has already expired requires a new acquisition.
+
 ### Unpacked extension ID changes
 
 The extension manifest deliberately has no `key`: an unpacked checkout, MSI copy,
@@ -78,6 +80,34 @@ after that verification. A moved folder must be explicitly re-paired; it is neve
 implicitly trusted.
 
 Network capture is independently keyed by Profile/window/tab/capture ID. One lease owner may capture several explicit tabs in its Profile, while agents holding different Profile leases may capture concurrently. Active-tab changes move only the preview role and do not stop an explicit capture. Tab closure, Profile disconnect, broker replacement, or an external debugger detach ends only the affected capture and reports its termination reason.
+
+## Two capability paths: everyday P0/P1 testing vs P2 privileged access
+
+Feature negotiation stays a compatibility check: every session heartbeat declares the features the extension supports, and every broker generation declares the features it serves; an operation requires both to match. The shipped broker entry — `teshi --browser-broker-internal`, started automatically by `teshi browser sessions` and **Connect Chrome** — advertises `transport.v1`, `p0.control`, and the P1 observability features.
+
+**Everyday browser testing runs entirely on P0/P1 and never needs a grant.** With a dedicated profile and its exclusive lease:
+
+- **P0 navigation / DOM / pointer**: `navigate`, `snapshot`, `locator`, `execute` (`click`, `fill`, `type`, `press_key`, `assert_text`, ...), and `tab open|close|activate|new-window`.
+- **P1 artifacts and diagnostics**: `screenshot`, `pdf`, `evidence`, `console start|list|clear|stop`, and `network start|list|detail|clear|stop`.
+
+The standard loop is `sessions` → `tabs` → `lease acquire` → operations → `lease release`; the concrete commands are listed in [cli-usage.md](cli-usage.md) and in the [External coding agents](#external-coding-agents) block below.
+
+**P2 privileged access is explicit opt-in and is not enabled at the current entry.** The CLI exposes the full P2 surface (`grant create|list|revoke|expire`, `cookies`, `javascript`, `cdp`, `content-setting`, `extensions`) and the grant lifecycle itself works against the shared broker. However, the shipped broker generation advertises no `p2.*` feature, so P2 *dispatch* fails feature negotiation before it reaches the extension or any grant check (`browser_capability_unavailable: required browser feature is unavailable: p2.<feature>`). The same error also fires when the broker declares the feature but the extension in the selected Profile does not — a restart does not fix that case. To keep the two apart, the broker annotates negotiation failures with public scope metadata (`recovery.feature_unavailable` and `recovery.unavailable_from: ["broker"] / ["extension"] / both`), and the CLI's `recovery.guidance` hint follows it: a confirmed broker-only gap says the entry cannot provide the capability, an extension-only gap points at the teshi-bridge in the selected Profile, and brokers without the metadata get origin-neutral wording. P2 becomes usable only when the broker build explicitly registers the matching feature *and* the selected Profile's extension declares it; until then treat P2 as denied. P2 MCP tools remain absent by default.
+
+When a broker does advertise P2 features, each capability keeps its own gates. The permission column uses the Chromium manifest / permission-popup names from `teshi-bridge/manifest.json`:
+
+| Capability | Chromium manifest permission | Additional gates |
+| --- | --- | --- |
+| `javascript` | none — JS/CDP carry no Chrome optional permission | grant only |
+| `raw-cdp` | none | grant plus the policy method allowlist |
+| `cookies` (metadata) | `cookies` | grant bound to user/broker/project/caller/Profile; query scoped to the selected tab URL |
+| `cookie-values` | `cookies` | a separate value grant on top of the metadata grant |
+| `content-settings` | `contentSettings` | grant plus the allowlisted setting names |
+| `extension-management` | `management` | grant, metadata-only results |
+
+Teshi's heartbeats, policy files, and internal error messages report the snake-case equivalents (`content_settings`, `extension_management`); the extension maps the manifest permissions onto those ids.
+
+Cookie values always require their own `cookie-values` grant; a metadata grant never exposes values. A popup permission can never substitute for a grant, and revoking either gate fails closed without disabling P0/P1.
 
 ## Connect Chrome (default for locators)
 
@@ -116,7 +146,7 @@ Use JSON CLI operations or the equivalent local STDIO MCP tools:
 ```bash
 teshi browser sessions
 teshi browser tabs --session <instance-id>
-teshi browser lease acquire --session <instance-id> --owner agent-a --ttl 60
+teshi browser lease acquire --session <instance-id> --owner agent-a
 teshi browser locator --session <instance-id> --window 7 --tab 42 \
   --lease-token <token> --role button --text Save
 teshi browser execute --session <instance-id> --window 7 --tab 42 \

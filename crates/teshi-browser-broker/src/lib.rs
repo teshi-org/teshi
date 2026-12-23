@@ -37,4 +37,4 @@ pub use session::{
     ElementReferenceRecord, LEGACY_INSTANCE_ID, MAX_ELEMENT_REFERENCES, PreviewFrameRecord,
     SessionHealth, SessionRegistry,
 };
-pub use state::BrokerState;
+pub use state::{BrokerState, DEFAULT_BROWSER_LEASE_TTL_SECS};

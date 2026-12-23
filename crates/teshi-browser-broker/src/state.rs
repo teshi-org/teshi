@@ -29,7 +29,8 @@ use crate::session::{BrowserSessionRecord, SessionRegistry};
 
 const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MIN_LEASE_TTL_SECS: u64 = 5;
-const DEFAULT_LEASE_TTL_SECS: u64 = 60;
+/// Default idle timeout for an exclusive browser lease, in seconds.
+pub const DEFAULT_BROWSER_LEASE_TTL_SECS: u64 = 300;
 const MAX_LEASE_TTL_SECS: u64 = 3600;
 const MAX_PENDING_REQUESTS: usize = 128;
 const MAX_QUARANTINED_RESPONSES: usize = 32;
@@ -53,8 +54,16 @@ struct LeaseRecord {
     caller_label: String,
     broker_start_id: String,
     acquired_at_ms: u64,
+    idle_timeout: Duration,
     expires_at_ms: u64,
     expires_at: Instant,
+}
+
+impl LeaseRecord {
+    fn refresh(&mut self, now: Instant) {
+        self.expires_at = now + self.idle_timeout;
+        self.expires_at_ms = unix_ms().saturating_add(self.idle_timeout.as_secs() * 1000);
+    }
 }
 
 #[derive(Debug)]
@@ -2004,6 +2013,7 @@ impl BrokerState {
             caller_label: required_caller_context(request)?,
             broker_start_id: runtime.endpoint_record().broker_start_id,
             acquired_at_ms,
+            idle_timeout: Duration::from_secs(ttl_secs),
             expires_at_ms,
             expires_at: now + Duration::from_secs(ttl_secs),
         };
@@ -2030,18 +2040,14 @@ impl BrokerState {
         let caller = required_caller_context(request)?;
         let generation = runtime.endpoint_record().broker_start_id;
         let record = self.validate_lease(&instance_id, &token, &project, &caller, &generation)?;
-        let now = Instant::now();
-        let acquired_at_ms = record.acquired_at_ms;
-        let owner_label = record.owner_label.clone();
-        let expires_at_ms = unix_ms().saturating_add(ttl_secs.saturating_mul(1000));
-        record.expires_at = now + Duration::from_secs(ttl_secs);
-        record.expires_at_ms = expires_at_ms;
+        record.idle_timeout = Duration::from_secs(ttl_secs);
+        record.refresh(Instant::now());
         Ok(json!({
             "extension_instance_id": instance_id,
             "lease_token": token,
-            "owner_label": owner_label,
-            "acquired_at_ms": acquired_at_ms,
-            "expires_at_ms": expires_at_ms,
+            "owner_label": record.owner_label,
+            "acquired_at_ms": record.acquired_at_ms,
+            "expires_at_ms": record.expires_at_ms,
         }))
     }
 
@@ -2163,34 +2169,40 @@ impl BrokerState {
                         session.optional_permissions().clone(),
                     )
                 };
-                if !runtime
-                    .endpoint_record()
-                    .broker_features
+                let broker_features = &runtime.endpoint_record().broker_features;
+                let broker_provides_control = broker_features
                     .iter()
-                    .any(|feature| feature == "p0.control")
-                    || !session_supports_control
-                {
-                    return Err(BrokerError::new(
-                        BrokerErrorCode::BrowserCapabilityUnavailable,
-                        "this broker generation provides transport only; browser control is not enabled",
+                    .any(|feature| feature == "p0.control");
+                if !broker_provides_control || !session_supports_control {
+                    return Err(with_capability_unavailable_scope(
+                        BrokerError::new(
+                            BrokerErrorCode::BrowserCapabilityUnavailable,
+                            "this broker generation provides transport only; browser control is not enabled",
+                        ),
+                        "p0.control",
+                        broker_provides_control,
+                        session_supports_control,
                     ));
                 }
                 let required_features = required_features_for_operation(&request);
                 for required_feature in required_features {
-                    if !runtime
-                        .endpoint_record()
-                        .broker_features
+                    let broker_provides = broker_features
                         .iter()
-                        .any(|feature| feature == &required_feature)
-                        || !session_features
-                            .iter()
-                            .any(|feature| feature.feature == required_feature && feature.available)
-                    {
-                        return Err(BrokerError::new(
-                            BrokerErrorCode::BrowserCapabilityUnavailable,
-                            format!(
-                                "required browser feature is unavailable: {required_feature}"
+                        .any(|feature| feature == &required_feature);
+                    let session_provides = session_features
+                        .iter()
+                        .any(|feature| feature.feature == required_feature && feature.available);
+                    if !broker_provides || !session_provides {
+                        return Err(with_capability_unavailable_scope(
+                            BrokerError::new(
+                                BrokerErrorCode::BrowserCapabilityUnavailable,
+                                format!(
+                                    "required browser feature is unavailable: {required_feature}"
+                                ),
                             ),
+                            &required_feature,
+                            broker_provides,
+                            session_provides,
                         ));
                     }
                 }
@@ -2327,39 +2339,42 @@ impl BrokerState {
             }
         };
         let broker_start_id = runtime.endpoint_record().broker_start_id;
-        if matches!(
-            request.operation.as_str(),
-            "list_console_events" | "clear_console_capture"
-        ) {
-            let result = self.local_console_operation(
-                &request.operation,
-                &target,
-                &broker_start_id,
-                &project,
-                &caller,
-                &request.arguments,
-            );
-            self.retire_request(&request.request_id, Instant::now());
-            let _ = reply.send(result.map(|payload| operation_success(&request, payload)));
-            return;
-        }
         let include_network_body = request.operation == "get_network_request_detail"
             && request
                 .arguments
                 .get("include_body")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-        if request.operation == "list_network_requests"
-            || (request.operation == "get_network_request_detail" && !include_network_body)
-        {
-            let result = self.local_network_operation(
+        let local_result = if matches!(
+            request.operation.as_str(),
+            "list_console_events" | "clear_console_capture"
+        ) {
+            Some(self.local_console_operation(
                 &request.operation,
                 &target,
                 &broker_start_id,
                 &project,
                 &caller,
                 &request.arguments,
-            );
+            ))
+        } else if request.operation == "list_network_requests"
+            || (request.operation == "get_network_request_detail" && !include_network_body)
+        {
+            Some(self.local_network_operation(
+                &request.operation,
+                &target,
+                &broker_start_id,
+                &project,
+                &caller,
+                &request.arguments,
+            ))
+        } else {
+            None
+        };
+        if let Some(result) = local_result {
+            if result.is_ok() {
+                self.refresh_validated_lease(&instance_id);
+            }
             self.retire_request(&request.request_id, Instant::now());
             let _ = reply.send(result.map(|payload| operation_success(&request, payload)));
             return;
@@ -2623,10 +2638,25 @@ impl BrokerState {
                         self.retire_request(&request.request_id, Instant::now());
                         let _ = pending.reply.send(Err(error));
                     }
+                    return;
                 }
             }
         } else if self.action_metadata.contains_key(&request.request_id) {
             self.dispatched_actions.insert(request.request_id.clone());
+        }
+        if lease_required {
+            self.refresh_validated_lease(&instance_id);
+        }
+    }
+
+    fn refresh_validated_lease(&mut self, instance_id: &str) {
+        // The state task keeps validation and dispatch in the same event.
+        // Dispatch must not revive a lease that expired during preparation.
+        let now = Instant::now();
+        if let Some(lease) = self.leases.get_mut(instance_id)
+            && lease.expires_at > now
+        {
+            lease.refresh(now);
         }
     }
 
@@ -3611,7 +3641,7 @@ fn request_scope(
 fn bounded_ttl(value: Option<&Value>) -> u64 {
     value
         .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_LEASE_TTL_SECS)
+        .unwrap_or(DEFAULT_BROWSER_LEASE_TTL_SECS)
         .clamp(MIN_LEASE_TTL_SECS, MAX_LEASE_TTL_SECS)
 }
 
@@ -3681,6 +3711,33 @@ fn requires_lease(operation: &str) -> bool {
             | "access_browser_content_setting"
             | "list_browser_extensions"
     )
+}
+
+/// Annotates a capability negotiation failure with public scope metadata so a
+/// client can tell whether the running broker generation or the extension in
+/// the selected Profile is missing the feature. The stable code and message
+/// stay unchanged; only non-sensitive capability scope is exposed.
+fn with_capability_unavailable_scope(
+    mut error: BrokerError,
+    feature: &str,
+    broker_provides: bool,
+    session_provides: bool,
+) -> BrokerError {
+    error.recovery.insert(
+        "feature_unavailable".into(),
+        Value::String(feature.to_owned()),
+    );
+    let mut unavailable_from = Vec::new();
+    if !broker_provides {
+        unavailable_from.push(Value::String("broker".into()));
+    }
+    if !session_provides {
+        unavailable_from.push(Value::String("extension".into()));
+    }
+    error
+        .recovery
+        .insert("unavailable_from".into(), Value::Array(unavailable_from));
+    error
 }
 
 fn required_features_for_operation(request: &OperationRequest) -> Vec<String> {
@@ -4564,6 +4621,7 @@ mod tests {
                 caller_label: "caller-a".into(),
                 broker_start_id: broker_start_id.clone(),
                 acquired_at_ms: 1,
+                idle_timeout: Duration::from_secs(60),
                 expires_at_ms: u64::MAX,
                 expires_at: now + Duration::from_secs(60),
             },
@@ -5242,6 +5300,7 @@ mod tests {
                 caller_label: "caller-a".into(),
                 broker_start_id: "generation-a".into(),
                 acquired_at_ms: 1,
+                idle_timeout: Duration::from_secs(30),
                 expires_at_ms: 10_000,
                 expires_at: now + Duration::from_secs(30),
             },
@@ -5303,8 +5362,7 @@ mod tests {
             "project_root": "C:/project-a",
             "cmd": "acquire_browser_lease",
             "extension_instance_id": "profile-a",
-            "owner_label": "caller-a",
-            "ttl_secs": 60
+            "owner_label": "caller-a"
         }))
         .unwrap();
         let (acquire_reply, acquire_receiver) = oneshot::channel();
@@ -5312,6 +5370,11 @@ mod tests {
             .handle_operation(acquire, acquire_reply, &runtime)
             .await;
         let acquired = acquire_receiver.await.unwrap().unwrap();
+        assert_eq!(
+            acquired["expires_at_ms"].as_u64().unwrap()
+                - acquired["acquired_at_ms"].as_u64().unwrap(),
+            300_000
+        );
         let token = acquired["lease_token"].as_str().unwrap().to_owned();
 
         let renew: OperationRequest = serde_json::from_value(json!({
@@ -5322,7 +5385,7 @@ mod tests {
             "cmd": "renew_browser_lease",
             "extension_instance_id": "profile-a",
             "lease_token": token.clone(),
-            "ttl_secs": 60
+            "ttl_secs": 45
         }))
         .unwrap();
         let (renew_reply, renew_receiver) = oneshot::channel();
@@ -5330,6 +5393,10 @@ mod tests {
         assert_eq!(
             renew_receiver.await.unwrap().unwrap()["ok"].as_bool(),
             Some(true)
+        );
+        assert_eq!(
+            state.leases["profile-a"].idle_timeout,
+            Duration::from_secs(45)
         );
 
         let release: OperationRequest = serde_json::from_value(json!({
@@ -5349,6 +5416,81 @@ mod tests {
         assert_eq!(
             release_receiver.await.unwrap().unwrap()["ok"].as_bool(),
             Some(true)
+        );
+        assert!(!state.leases.contains_key("profile-a"));
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn accepted_browser_operation_refreshes_only_a_valid_live_lease() {
+        let mut config = crate::server::BrokerServerConfig::with_trusted_extension_origins(vec![
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        ]);
+        config.discovery_addr = "127.0.0.1:0".parse().unwrap();
+        config.broker_features = vec!["p0.control".into()];
+        let runtime = BrokerRuntime::start(config).await.unwrap();
+        let now = Instant::now();
+        let original_deadline = now + Duration::from_secs(15);
+        let idle_timeout = Duration::from_secs(45);
+        let mut state = BrokerState::new();
+        state.sessions.register_heartbeat(heartbeat(), now).unwrap();
+        state.leases.insert(
+            "profile-a".into(),
+            LeaseRecord {
+                token: "lease-secret".into(),
+                owner_label: "caller-a".into(),
+                project_root: "C:/project-a".into(),
+                caller_label: "caller-a".into(),
+                broker_start_id: runtime.endpoint_record().broker_start_id,
+                acquired_at_ms: 1,
+                idle_timeout,
+                expires_at_ms: unix_ms() + 15_000,
+                expires_at: original_deadline,
+            },
+        );
+        let snapshot = |request_id: &str, lease_token: &str| {
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "request_id": request_id,
+                "caller_label": "caller-a",
+                "project_root": "C:/project-a",
+                "cmd": "get_page_snapshot",
+                "target": target(),
+                "lease_token": lease_token
+            }))
+            .unwrap()
+        };
+
+        let (reply, receiver) = oneshot::channel();
+        state
+            .handle_operation(snapshot("invalid", "wrong-token"), reply, &runtime)
+            .await;
+        assert_eq!(
+            receiver.await.unwrap().unwrap_err().code,
+            BrokerErrorCode::InvalidBrowserLease
+        );
+        assert_eq!(state.leases["profile-a"].expires_at, original_deadline);
+
+        let (reply, _receiver) = oneshot::channel();
+        let before_dispatch = Instant::now();
+        let before_dispatch_ms = unix_ms();
+        state
+            .handle_operation(snapshot("accepted", "lease-secret"), reply, &runtime)
+            .await;
+        assert!(state.pending.contains_key("accepted"));
+        let lease = &state.leases["profile-a"];
+        assert!(lease.expires_at >= before_dispatch + idle_timeout);
+        assert!(lease.expires_at <= Instant::now() + idle_timeout);
+        assert!(lease.expires_at_ms >= before_dispatch_ms + 45_000);
+
+        state.leases.get_mut("profile-a").unwrap().expires_at = Instant::now();
+        let (reply, receiver) = oneshot::channel();
+        state
+            .handle_operation(snapshot("expired", "lease-secret"), reply, &runtime)
+            .await;
+        assert_eq!(
+            receiver.await.unwrap().unwrap_err().code,
+            BrokerErrorCode::ExpiredBrowserLease
         );
         assert!(!state.leases.contains_key("profile-a"));
         runtime.shutdown().await;
@@ -5411,6 +5553,7 @@ mod tests {
                 caller_label: "caller-a".into(),
                 broker_start_id: "generation-a".into(),
                 acquired_at_ms: 1,
+                idle_timeout: Duration::from_secs(30),
                 expires_at_ms: 2,
                 expires_at: now - Duration::from_secs(1),
             },
@@ -6626,6 +6769,7 @@ mod tests {
                 caller_label: "caller-a".into(),
                 broker_start_id: broker_start_id.clone(),
                 acquired_at_ms: 1,
+                idle_timeout: Duration::from_secs(30),
                 expires_at_ms: 2,
                 expires_at: now - Duration::from_secs(1),
             },
@@ -7040,6 +7184,7 @@ mod tests {
                 caller_label: "caller-a".into(),
                 broker_start_id: "broker-generation-a".into(),
                 acquired_at_ms: 1,
+                idle_timeout: Duration::from_secs(30),
                 expires_at_ms: 2,
                 expires_at: now - Duration::from_secs(1),
             },

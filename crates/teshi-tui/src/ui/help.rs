@@ -628,7 +628,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `j/k` / `↑/↓` | 上下滚动对话记录 |
 | `Ctrl+U` / `Ctrl+D` | 半页向上 / 向下滚动 |
 | `h` / `Ctrl+W h` | 焦点移至左侧会话列表 |
-| `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」 |
+| `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」/「收起 N 条」 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
 | `n` / `Alt+N` | 优先跳转到最近新完成的会话。之后按已完成、待确认、运行中轮转。`Alt+N` 全局生效。 |
@@ -680,7 +680,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `j/k` / `↑/↓` | Scroll transcript vertically |
 | `Ctrl+U` / `Ctrl+D` | Half-page scroll up / down |
 | `h` / `Ctrl+W h` | Move focus to the Chats sidebar |
-| `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces or `+N more` |
+| `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces, `+N more`, or `Collapse N` |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
 | `n` / `Alt+N` | Visit the newest completions first, then cycle through done, awaiting, and running conversations. `Alt+N` works globally. |

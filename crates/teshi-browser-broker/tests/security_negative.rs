@@ -393,6 +393,195 @@ async fn protocol_v0_cannot_attach_a_stream_or_bypass_current_authorization() {
     runtime.shutdown().await;
 }
 
+fn capability_heartbeat(features: Value, supported_operations: Value) -> Value {
+    json!({
+        "windows": [{
+            "id": 7,
+            "focused": true,
+            "tabs": [{
+                "id": 42,
+                "window_id": 7,
+                "url": "https://capability.example.test/",
+                "active": true,
+                "debuggable": true
+            }]
+        }],
+        "active_window_id": 7,
+        "active_tab_id": 42,
+        "features": features,
+        "supported_operations": supported_operations,
+        "optional_permissions": {}
+    })
+}
+
+fn capability_request(request_id: &str, cmd: &str, instance_id: &str) -> OperationRequest {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "request_id": request_id,
+        "caller_label": "capability-caller",
+        "project_root": "C:/capability-project",
+        "cmd": cmd,
+        "target": {
+            "extension_instance_id": instance_id,
+            "window_id": 7,
+            "tab_id": 42
+        }
+    }))
+    .expect("capability negotiation request")
+}
+
+#[tokio::test]
+async fn capability_negotiation_failures_identify_the_missing_side() {
+    // Case 1: the broker generation lacks p0.control while the selected
+    // Profile's extension declares it. The failure is broker-scoped.
+    let runtime = BrokerRuntime::start(test_config())
+        .await
+        .expect("start transport-only test broker");
+    let mut state = BrokerState::new();
+    let instance_id = state
+        .sessions
+        .register_heartbeat(
+            serde_json::from_value(capability_heartbeat(
+                json!([{"feature": "p0.control", "available": true}]),
+                json!(["get_page_snapshot"]),
+            ))
+            .expect("capability heartbeat payload"),
+            Instant::now(),
+        )
+        .expect("register capability heartbeat");
+    let error = run_operation(
+        &mut state,
+        &runtime,
+        capability_request("scope-broker-missing-p0", "get_page_snapshot", &instance_id),
+    )
+    .await
+    .expect_err("transport-only broker served a P0 operation");
+    assert_eq!(error.code, BrokerErrorCode::BrowserCapabilityUnavailable);
+    assert_eq!(
+        error.message,
+        "this broker generation provides transport only; browser control is not enabled"
+    );
+    assert_eq!(error.recovery["feature_unavailable"], "p0.control");
+    assert_eq!(error.recovery["unavailable_from"], json!(["broker"]));
+    runtime.shutdown().await;
+
+    // Case 2: the broker provides p0.control but the selected Profile's
+    // extension declares it unavailable. Restarting the broker cannot help.
+    let mut config = test_config();
+    config.broker_features = vec!["p0.control".into()];
+    let runtime = BrokerRuntime::start(config)
+        .await
+        .expect("start control-enabled test broker");
+    let mut state = BrokerState::new();
+    let instance_id = state
+        .sessions
+        .register_heartbeat(
+            serde_json::from_value(capability_heartbeat(
+                json!([{"feature": "p0.control", "available": false}]),
+                json!([]),
+            ))
+            .expect("capability heartbeat payload"),
+            Instant::now(),
+        )
+        .expect("register capability heartbeat");
+    let error = run_operation(
+        &mut state,
+        &runtime,
+        capability_request(
+            "scope-extension-missing-p0",
+            "get_page_snapshot",
+            &instance_id,
+        ),
+    )
+    .await
+    .expect_err("extension without p0.control served a P0 operation");
+    assert_eq!(error.code, BrokerErrorCode::BrowserCapabilityUnavailable);
+    assert_eq!(
+        error.message,
+        "this broker generation provides transport only; browser control is not enabled"
+    );
+    assert_eq!(error.recovery["feature_unavailable"], "p0.control");
+    assert_eq!(error.recovery["unavailable_from"], json!(["extension"]));
+    runtime.shutdown().await;
+
+    // Case 3: the broker declares p2.cookies but the selected Profile's
+    // extension does not. The metadata must name the extension, never the
+    // broker, so clients do not suggest replacing the broker generation.
+    let mut config = test_config();
+    config.broker_features = vec!["p0.control".into(), "p2.cookies".into()];
+    let runtime = BrokerRuntime::start(config)
+        .await
+        .expect("start cookies-enabled test broker");
+    let mut state = BrokerState::new();
+    let instance_id = state
+        .sessions
+        .register_heartbeat(
+            serde_json::from_value(capability_heartbeat(
+                json!([{"feature": "p0.control", "available": true}]),
+                json!([]),
+            ))
+            .expect("capability heartbeat payload"),
+            Instant::now(),
+        )
+        .expect("register capability heartbeat");
+    let error = run_operation(
+        &mut state,
+        &runtime,
+        capability_request(
+            "scope-extension-missing-p2",
+            "list_browser_cookies",
+            &instance_id,
+        ),
+    )
+    .await
+    .expect_err("extension without p2.cookies served a P2 operation");
+    assert_eq!(error.code, BrokerErrorCode::BrowserCapabilityUnavailable);
+    assert_eq!(
+        error.message,
+        "required browser feature is unavailable: p2.cookies"
+    );
+    assert_eq!(error.recovery["feature_unavailable"], "p2.cookies");
+    assert_eq!(error.recovery["unavailable_from"], json!(["extension"]));
+    runtime.shutdown().await;
+
+    // Case 4: neither side provides the feature; both are reported.
+    let mut config = test_config();
+    config.broker_features = vec!["p0.control".into()];
+    let runtime = BrokerRuntime::start(config)
+        .await
+        .expect("start control-enabled test broker");
+    let mut state = BrokerState::new();
+    let instance_id = state
+        .sessions
+        .register_heartbeat(
+            serde_json::from_value(capability_heartbeat(
+                json!([{"feature": "p0.control", "available": true}]),
+                json!([]),
+            ))
+            .expect("capability heartbeat payload"),
+            Instant::now(),
+        )
+        .expect("register capability heartbeat");
+    let error = run_operation(
+        &mut state,
+        &runtime,
+        capability_request(
+            "scope-both-missing-p2",
+            "list_browser_cookies",
+            &instance_id,
+        ),
+    )
+    .await
+    .expect_err("broker and extension without p2.cookies served a P2 operation");
+    assert_eq!(error.code, BrokerErrorCode::BrowserCapabilityUnavailable);
+    assert_eq!(error.recovery["feature_unavailable"], "p2.cookies");
+    assert_eq!(
+        error.recovery["unavailable_from"],
+        json!(["broker", "extension"])
+    );
+    runtime.shutdown().await;
+}
+
 #[tokio::test]
 async fn state_owner_rechecks_operation_envelope_before_dispatch() {
     let runtime = BrokerRuntime::start(test_config())

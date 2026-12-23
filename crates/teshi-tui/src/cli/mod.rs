@@ -27,6 +27,7 @@ pub mod workspace;
 use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, error::ErrorKind};
+use teshi_engine::DEFAULT_BROWSER_LEASE_TTL_SECS;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -1466,8 +1467,8 @@ pub struct BrowserLeaseAcquireArgs {
     /// Display-only lease owner label
     #[arg(long, default_value = "teshi-cli")]
     pub owner: String,
-    /// Requested lease lifetime in seconds (bounded by the broker)
-    #[arg(long, default_value_t = 60)]
+    /// Requested lease idle timeout in seconds (bounded by the broker)
+    #[arg(long, default_value_t = DEFAULT_BROWSER_LEASE_TTL_SECS)]
     pub ttl: u64,
 }
 
@@ -1479,8 +1480,8 @@ pub struct BrowserLeaseRenewArgs {
     /// Secret lease token returned by acquisition
     #[arg(long, allow_hyphen_values = true)]
     pub lease_token: String,
-    /// Requested lease lifetime in seconds (bounded by the broker)
-    #[arg(long, default_value_t = 60)]
+    /// Requested lease idle timeout in seconds (bounded by the broker)
+    #[arg(long, default_value_t = DEFAULT_BROWSER_LEASE_TTL_SECS)]
     pub ttl: u64,
 }
 

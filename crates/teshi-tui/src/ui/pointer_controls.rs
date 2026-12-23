@@ -53,8 +53,12 @@ struct GroupHeaderRow {
 struct GroupMoreRow {
     section: AiSidebarSection,
     key: String,
+    /// Cards still hidden when this row reveals more (`collapse == false`).
     hidden_count: usize,
-    expanded_all: bool,
+    /// Cards this row hides when it collapses (`collapse == true`).
+    collapse_count: usize,
+    /// `true` renders the `收起 N 条` row, `false` the `还有 N 条` row.
+    collapse: bool,
     focused: bool,
 }
 
@@ -253,7 +257,7 @@ fn build_grouped_section_card_rows(
     selected_agent: Option<usize>,
     settled: bool,
     collapsed: &std::collections::HashSet<String>,
-    expanded_more: &std::collections::HashSet<String>,
+    expanded_more: &std::collections::HashMap<String, usize>,
     focused_cursor: Option<&AiSidebarCursor>,
     cap: usize,
 ) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
@@ -292,8 +296,15 @@ fn build_grouped_section_card_rows(
             continue;
         }
         let total = group.indices.len();
-        let show_all = total <= cap || expanded_more.contains(&group.key);
-        let visible_limit = if show_all { total } else { cap };
+        // Clamp the stored reveal count to the group's current overflow so a
+        // shrunken group never counts more revealed cards than it shows.
+        let revealed = expanded_more
+            .get(&group.key)
+            .copied()
+            .unwrap_or(0)
+            .min(total.saturating_sub(cap));
+        let visible_limit = total.min(cap.saturating_add(revealed));
+        let hidden_count = total - visible_limit;
         let mut first_card = true;
         for &agent_idx in &group.indices[..visible_limit] {
             if !first_card {
@@ -320,7 +331,7 @@ fn build_grouped_section_card_rows(
                 settled,
             });
         }
-        if total > cap {
+        if hidden_count > 0 {
             let more_idx = rows.len();
             let more_focused = matches!(
                 focused_cursor,
@@ -333,9 +344,29 @@ fn build_grouped_section_card_rows(
             rows.push(SidebarRow::GroupMore(GroupMoreRow {
                 section,
                 key: group.key.clone(),
-                hidden_count: total - cap,
-                expanded_all: show_all,
+                hidden_count,
+                collapse_count: 0,
+                collapse: false,
                 focused: more_focused,
+            }));
+        }
+        if revealed > 0 {
+            let less_idx = rows.len();
+            let less_focused = matches!(
+                focused_cursor,
+                Some(AiSidebarCursor::GroupLess { section: s, key })
+                    if *s == section && key == &group.key
+            );
+            if less_focused {
+                cursor_span = Some((less_idx, 1));
+            }
+            rows.push(SidebarRow::GroupMore(GroupMoreRow {
+                section,
+                key: group.key.clone(),
+                hidden_count: 0,
+                collapse_count: crate::app::AI_SIDEBAR_GROUP_MORE_STEP.min(revealed),
+                collapse: true,
+                focused: less_focused,
             }));
         }
     }
@@ -513,6 +544,7 @@ fn sidebar_focus_on_other_row(app: &App) -> bool {
                 AiSidebarCursor::Shelf(_)
                     | AiSidebarCursor::GroupHeader { .. }
                     | AiSidebarCursor::GroupMore { .. }
+                    | AiSidebarCursor::GroupLess { .. }
             )
         )
 }
@@ -945,8 +977,11 @@ fn group_more_line(more: &GroupMoreRow, width: u16) -> Line<'static> {
     if width == 0 {
         return Line::raw("").style(bar);
     }
-    let text = if more.expanded_all {
-        crate::i18n::t("chat.sidebar.show_less").to_string()
+    let text = if more.collapse {
+        crate::i18n::fill(
+            crate::i18n::t("chat.sidebar.show_less"),
+            &[("count", &more.collapse_count.to_string())],
+        )
     } else {
         crate::i18n::fill(
             crate::i18n::t("chat.sidebar.show_more"),
@@ -1139,12 +1174,20 @@ fn render_card_list_region(
                 line
             }
             SidebarRow::GroupMore(more) => {
-                app.clickable_regions.push(ClickableRegion::ActionButton {
-                    rect: line1_rect,
-                    action: Action::AiSidebarToggleGroupMore {
+                let action = if more.collapse {
+                    Action::AiSidebarCollapseGroupMore {
                         section: more.section,
                         key: more.key.clone(),
-                    },
+                    }
+                } else {
+                    Action::AiSidebarRevealGroupMore {
+                        section: more.section,
+                        key: more.key.clone(),
+                    }
+                };
+                app.clickable_regions.push(ClickableRegion::ActionButton {
+                    rect: line1_rect,
+                    action,
                     modal: false,
                 });
                 group_more_line(more, list_area.width)
