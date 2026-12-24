@@ -912,6 +912,19 @@ pub(super) fn render_chat_panel(
         return;
     }
 
+    // Focusing a sidebar workspace/shelf/overflow row (never a conversation)
+    // swaps the right pane for the pick-a-session hint. The layout stays put,
+    // background tasks keep running, and per-thread draft/scroll state is
+    // untouched, so landing on a conversation card restores the chat exactly.
+    if placement == ChatPlacement::Tab && app.ai_sidebar_pick_session_focused() {
+        let block = theme::panel_block(Line::raw(""), false);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        render_pick_session_hint(frame, inner);
+        app.mention_popup_clipped = false;
+        return;
+    }
+
     app.clickable_regions
         .push(ClickableRegion::ChatPane { rect: area });
     let title = chat_panel_title(app, area, placement);
@@ -1623,6 +1636,29 @@ fn chats_chip_reserve(app: &App, area: Rect, placement: ChatPlacement) -> u16 {
     };
     let width = label.width() as u16;
     if width == 0 { 0 } else { width + 1 }
+}
+
+/// Centers the localized pick-a-session hint inside the right pane while a
+/// sidebar workspace/shelf/overflow row holds focus in place of the chat.
+fn render_pick_session_hint(frame: &mut Frame<'_>, inner: Rect) {
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let hint = crate::i18n::t("chat.pick_session");
+    let hint_w = (hint.width() as u16).min(inner.width);
+    if hint_w == 0 {
+        return;
+    }
+    let rect = Rect::new(
+        inner.x + inner.width.saturating_sub(hint_w) / 2,
+        inner.y + inner.height / 2,
+        hint_w,
+        1,
+    );
+    frame.render_widget(
+        Paragraph::new(Line::styled(hint, Style::default().fg(theme::MUTED))),
+        rect,
+    );
 }
 
 /// Title-bar toggle for the agent sidebar on the AI tab.
@@ -9614,7 +9650,8 @@ mod tests {
         assert!(text.contains("+2 more"), "expected +2 more toggle:\n{text}");
 
         // Clicking `+2 more` reveals the 2 hidden cards and flips the row to
-        // `Collapse 2` (each reveal step uncovers at most 3 cards).
+        // the count-less `Collapse` row (each reveal step uncovers at most 3
+        // cards; one collapse later resets the group to 3 in a single step).
         let more_btn = app
             .clickable_regions
             .iter()
@@ -9636,10 +9673,14 @@ mod tests {
         draw_frame(&mut terminal, &mut app);
         let expanded_text = sidebar_text(terminal.backend().buffer());
         assert!(expanded_text.contains("Chat 1"), "{expanded_text}");
-        assert!(expanded_text.contains("Collapse 2"), "{expanded_text}");
+        assert!(expanded_text.contains("Collapse"), "{expanded_text}");
+        assert!(
+            !expanded_text.contains("Collapse 2"),
+            "collapse row is count-less:\n{expanded_text}"
+        );
 
-        // Clicking `Collapse 2` hides the revealed cards again and restores
-        // the `+2 more` row.
+        // Clicking `Collapse` resets the group to 3 visible cards in one step
+        // and restores the `+4 more` row (7 shown - 3 visible = 4 hidden).
         let less_btn = app
             .clickable_regions
             .iter()
@@ -9664,10 +9705,10 @@ mod tests {
             !collapsed_text.contains("Chat 1"),
             "revealed card is hidden again after collapse:\n{collapsed_text}"
         );
-        assert!(collapsed_text.contains("+2 more"), "{collapsed_text}");
+        assert!(collapsed_text.contains("+4 more"), "{collapsed_text}");
 
-        // Climbing to the group header highlights it with the focused rail `▌`
-        // and lifted focused surface, and dims the selected card rail so only one row looks focused.
+        // Climbing to the group header moves the highlight off the previous
+        // conversation, which stays visible under the expanded header.
         app.handle_action(crate::keymap::Action::AiSidebarCollapse)
             .unwrap();
         draw_frame(&mut terminal, &mut app);
@@ -9689,27 +9730,38 @@ mod tests {
             theme::SIDEBAR_FOCUSED_BG,
             "focused group highlight should span the full header row"
         );
-        let selected_card = app
-            .clickable_regions
-            .iter()
-            .find_map(|region| match region {
-                crate::app::ClickableRegion::ActionButton {
-                    rect,
-                    action: crate::keymap::Action::AgentSelect(index),
-                    ..
-                } if *index == app.selected_agent => Some(*rect),
-                _ => None,
-            })
-            .expect("selected sidebar card");
-        assert_eq!(
-            terminal.backend().buffer()[(selected_card.x, selected_card.y)].fg,
-            theme::PRIMARY_MUTED,
-            "selected card must not also show the bright rail while group header is focused"
-        );
+        let conversation_rect = |app: &App| {
+            app.clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    crate::app::ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AgentSelect(index),
+                        ..
+                    } if *index == app.selected_agent => Some(*rect),
+                    _ => None,
+                })
+                .expect("conversation remains visible")
+        };
+        let previous_card = conversation_rect(&app);
+        assert_eq!(previous_card.height, 2);
+        for y in previous_card.y..previous_card.bottom() {
+            assert_eq!(header_buf[(previous_card.x, y)].symbol(), " ");
+            assert_eq!(header_buf[(previous_card.x, y)].bg, theme::SIDEBAR_BG);
+        }
+
+        app.handle_action(crate::keymap::Action::AiSidebarExpand)
+            .unwrap();
+        draw_frame(&mut terminal, &mut app);
+        assert_eq!(app.selected_agent, 6);
+        let card = conversation_rect(&app);
+        let card_buf = terminal.backend().buffer();
+        assert_eq!(card_buf[(card.x, card.y)].symbol(), "▌");
+        assert_eq!(card_buf[(card.x, card.y)].bg, theme::SIDEBAR_FOCUSED_BG);
     }
 
     #[test]
-    fn sidebar_collapse_row_counts_actual_revealed_cards_after_group_shrinks() {
+    fn sidebar_collapse_row_resets_group_to_three_after_shrink() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let (mut app, _project, _store) = activity_test_app();
@@ -9752,9 +9804,9 @@ mod tests {
         let text = sidebar_text(terminal.backend().buffer());
         assert!(text.contains("+6 more"), "{text}");
 
-        // Two reveal clicks expose all 9 cards; the overflow row becomes
-        // `Collapse 3` (a step never reveals more than 3).
-        for expected in ["+3 more", "Collapse 3"] {
+        // Two reveal clicks expose all 9 cards; the overflow row becomes the
+        // count-less `Collapse` row (a step never reveals more than 3).
+        for expected in ["+3 more", "Collapse"] {
             let more_btn = app
                 .clickable_regions
                 .iter()
@@ -9783,13 +9835,13 @@ mod tests {
         );
 
         // Settling the 3 oldest chats shrinks the Active group to 6 cards. The
-        // collapse row must count the 3 cards actually revealed past the cap.
+        // collapse row must still be offered (6 visible > the 3-card target).
         app.agents[0].settled = true;
         app.agents[1].settled = true;
         app.agents[2].settled = true;
         draw_frame(&mut terminal, &mut app);
         let shrunk_text = sidebar_text(terminal.backend().buffer());
-        assert!(shrunk_text.contains("Collapse 3"), "{shrunk_text}");
+        assert!(shrunk_text.contains("Collapse"), "{shrunk_text}");
         assert!(
             shrunk_text.contains("Chat 4"),
             "all 6 remaining cards show after the shrink:\n{shrunk_text}"
@@ -9799,7 +9851,8 @@ mod tests {
             "nothing hides behind the cap anymore:\n{shrunk_text}"
         );
 
-        // One click hides exactly the 3 revealed cards and restores `+3 more`.
+        // One click resets the group to 3 visible cards in a single step and
+        // restores `+3 more` (6 - 3 = 3 hidden again).
         let less_btn = app
             .clickable_regions
             .iter()
@@ -9832,6 +9885,217 @@ mod tests {
     }
 
     #[test]
+    fn ai_tab_non_session_row_focus_shows_pick_session_hint_and_restores_chat() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_visible = true;
+        app.ai_sidebar_collapsed = false;
+        app.ai_sidebar_focused = true;
+        app.agents[0].title = "Chat 1".into();
+        // Per-thread draft and scroll state must survive the empty state.
+        app.agents[0].input.set_text("keep my draft".into());
+        app.agents[0].scroll_offset = 4;
+        app.agents[0].scroll_anchor_top = Some(9);
+        let now = std::time::SystemTime::now();
+        for i in 1..8 {
+            let mut thread = crate::app::AgentThread::new(i, &format!("Chat {}", i + 1));
+            thread.last_activity_at = now - std::time::Duration::from_secs(600 - (i as u64) * 10);
+            app.agents.push(thread);
+        }
+        app.selected_agent = 0;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let draw_frame = |terminal: &mut Terminal<TestBackend>, app: &mut App| {
+            terminal
+                .draw(|frame| crate::ui::render(frame, app))
+                .unwrap();
+        };
+        let sidebar = {
+            draw_frame(&mut terminal, &mut app);
+            app.ai_sidebar_rect.expect("sidebar rect")
+        };
+        // Right-pane text: everything to the right of the sidebar.
+        let right_text = |buf: &ratatui::buffer::Buffer| -> String {
+            (sidebar.y..sidebar.bottom())
+                .map(|y| {
+                    (sidebar.right()..120)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let chat_panel_visible = |app: &App| -> bool {
+            app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, crate::app::ClickableRegion::ChatPane { .. }))
+        };
+
+        // Baseline: focusing a conversation card keeps the chat pane.
+        app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::Agent(0));
+        draw_frame(&mut terminal, &mut app);
+        assert!(chat_panel_visible(&app));
+        assert!(
+            !right_text(terminal.backend().buffer()).contains("Select a conversation"),
+            "focused conversation shows the chat, not the hint"
+        );
+
+        // The workspace header row doubles as the mouse/keyboard anchor.
+        let header = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    action: crate::keymap::Action::AiSidebarToggleGroup { section, key },
+                    ..
+                } => Some((*section, key.clone())),
+                _ => None,
+            })
+            .expect("workspace header row");
+
+        // Keyboard: focusing the header of the expanded group swaps in the hint.
+        app.ai_sidebar_collapsed_groups.remove(&header.1);
+        app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::GroupHeader {
+            section: header.0,
+            key: header.1.clone(),
+        });
+        draw_frame(&mut terminal, &mut app);
+        let expanded_text = right_text(terminal.backend().buffer());
+        assert!(
+            expanded_text.contains("Select a conversation"),
+            "{expanded_text}"
+        );
+        assert!(!chat_panel_visible(&app), "chat and input stay hidden");
+
+        // The collapsed state shows the same hint for the same row.
+        app.ai_sidebar_collapsed_groups.insert(header.1.clone());
+        draw_frame(&mut terminal, &mut app);
+        let collapsed_text = right_text(terminal.backend().buffer());
+        assert!(
+            collapsed_text.contains("Select a conversation"),
+            "{collapsed_text}"
+        );
+        assert!(!chat_panel_visible(&app));
+        app.ai_sidebar_collapsed_groups.remove(&header.1);
+
+        // The Settled shelf header (always docked) shows it too.
+        app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::Shelf(
+            crate::app::AiSidebarSection::Settled,
+        ));
+        draw_frame(&mut terminal, &mut app);
+        assert!(right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert!(!chat_panel_visible(&app));
+
+        // Revealing every card ends on the `收起` row (hint stays) and gives
+        // the older chat cards their mouse hit regions back.
+        for _ in 0..3 {
+            app.handle_action(crate::keymap::Action::AiSidebarRevealGroupMore {
+                section: header.0,
+                key: header.1.clone(),
+            })
+            .unwrap();
+        }
+        draw_frame(&mut terminal, &mut app);
+        assert!(right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert!(!chat_panel_visible(&app));
+
+        // Old-chat mouse parity: click the oldest card's hit region while the
+        // hint is up; the chat returns with draft and scroll intact.
+        let oldest = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                crate::app::ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AgentSelect(0),
+                    ..
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("oldest chat card hit region");
+        assert!(oldest.width > 0);
+        app.handle_action(crate::keymap::Action::AgentSelect(0))
+            .unwrap();
+        draw_frame(&mut terminal, &mut app);
+        assert!(chat_panel_visible(&app), "chat pane returns on card click");
+        assert!(!right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert_eq!(app.selected_agent, 0);
+        assert_eq!(
+            app.ai_sidebar_cursor,
+            Some(crate::app::AiSidebarCursor::Agent(0))
+        );
+        assert_eq!(
+            app.agents[0].input.text(),
+            "keep my draft",
+            "draft restored"
+        );
+        // (Scroll offset/anchor are per-thread and untouched by the empty
+        // state; the render pass legitimately clamps them to 0 while the
+        // empty transcript has nothing to scroll. The app-level test
+        // `ai_sidebar_pick_session_focus_preserves_thread_state` covers the
+        // no-render preservation.)
+
+        // Mouse click on the workspace header re-shows the hint, matching the
+        // keyboard path.
+        app.handle_action(crate::keymap::Action::AiSidebarToggleGroup {
+            section: header.0,
+            key: header.1.clone(),
+        })
+        .unwrap();
+        draw_frame(&mut terminal, &mut app);
+        assert!(right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert!(!chat_panel_visible(&app));
+    }
+
+    #[test]
+    fn ai_tab_pick_session_hint_yields_to_narrow_chat_only_layout() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_sidebar_visible = true;
+        app.ai_sidebar_collapsed = false;
+        app.ai_sidebar_focused = true;
+        app.agents[0].title = "Chat 1".into();
+        app.selected_agent = 0;
+        // The Settled shelf header is always docked, so it is a valid cursor
+        // without needing a workspace group key.
+        app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::Shelf(
+            crate::app::AiSidebarSection::Settled,
+        ));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        // Narrow terminals (< 92 cols) have no visible sidebar: the renderer
+        // exits sidebar focus so the hint can never strand the user, and the
+        // chat keeps the full reading width.
+        assert!(!app.ai_sidebar_focused);
+        assert!(
+            app.clickable_regions
+                .iter()
+                .any(|region| matches!(region, crate::app::ClickableRegion::ChatPane { .. })),
+            "narrow layout keeps the chat pane"
+        );
+        let full_text: String = (0..40)
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !full_text.contains("Select a conversation"),
+            "narrow layout never shows the hint:\n{full_text}"
+        );
+    }
+
+    #[test]
     fn sidebar_shelf_and_group_headers_match_card_focus_highlight() {
         use ratatui::{Terminal, backend::TestBackend};
 
@@ -9841,6 +10105,7 @@ mod tests {
         app.ai_sidebar_collapsed = false;
         app.ai_sidebar_focused = true;
         app.ai_sidebar_settled_expanded = true;
+        app.ai_chat_empty = false;
 
         let mut working = crate::app::AgentThread::new(1, "Working chat");
         working.status = AiStatus::Waiting;
@@ -9896,6 +10161,23 @@ mod tests {
                     .contains(ratatui::style::Modifier::BOLD)
             );
             assert_eq!(buf[(rect.right() - 2, rect.y)].fg, theme::PRIMARY);
+            let previous_card = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    crate::app::ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AgentSelect(0),
+                        ..
+                    } => Some(*rect),
+                    _ => None,
+                })
+                .expect("previous conversation remains visible");
+            assert_eq!(buf[(previous_card.x, previous_card.y)].symbol(), " ");
+            assert_eq!(
+                buf[(previous_card.x, previous_card.y)].bg,
+                theme::SIDEBAR_BG
+            );
         }
     }
 

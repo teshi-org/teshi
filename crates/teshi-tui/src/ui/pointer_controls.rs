@@ -55,9 +55,7 @@ struct GroupMoreRow {
     key: String,
     /// Cards still hidden when this row reveals more (`collapse == false`).
     hidden_count: usize,
-    /// Cards this row hides when it collapses (`collapse == true`).
-    collapse_count: usize,
-    /// `true` renders the `收起 N 条` row, `false` the `还有 N 条` row.
+    /// `true` renders the `收起` row, `false` the `还有 N 条` row.
     collapse: bool,
     focused: bool,
 }
@@ -210,13 +208,18 @@ fn grouped_section_rows(
         .ai_sidebar_focused
         .then(|| app.effective_ai_sidebar_cursor())
         .flatten();
+    // Keep the last thread available for the chat pane without painting it
+    // as selected while a workspace, shelf, or overflow row owns focus.
+    let selected_agent = (!app.ai_chat_empty
+        && matches!(focused_cursor, None | Some(AiSidebarCursor::Agent(_))))
+    .then_some(app.selected_agent);
     build_grouped_section_card_rows(
         section,
         &groups,
-        (!app.ai_chat_empty).then_some(app.selected_agent),
+        selected_agent,
         settled,
         &app.ai_sidebar_collapsed_groups,
-        &app.ai_sidebar_expanded_groups,
+        &app.ai_sidebar_group_visible_limits,
         focused_cursor.as_ref(),
         app.ai_sidebar_group_limit(),
     )
@@ -257,7 +260,7 @@ fn build_grouped_section_card_rows(
     selected_agent: Option<usize>,
     settled: bool,
     collapsed: &std::collections::HashSet<String>,
-    expanded_more: &std::collections::HashMap<String, usize>,
+    visible_limits: &std::collections::HashMap<String, usize>,
     focused_cursor: Option<&AiSidebarCursor>,
     cap: usize,
 ) -> (Vec<SidebarRow>, Option<(usize, usize)>) {
@@ -296,14 +299,10 @@ fn build_grouped_section_card_rows(
             continue;
         }
         let total = group.indices.len();
-        // Clamp the stored reveal count to the group's current overflow so a
-        // shrunken group never counts more revealed cards than it shows.
-        let revealed = expanded_more
-            .get(&group.key)
-            .copied()
-            .unwrap_or(0)
-            .min(total.saturating_sub(cap));
-        let visible_limit = total.min(cap.saturating_add(revealed));
+        // Groups the user never touched fall back to the configured cap;
+        // stored limits are clamped to the group's current size so a shrunken
+        // group never counts more cards than it holds.
+        let visible_limit = total.min(visible_limits.get(&group.key).copied().unwrap_or(cap));
         let hidden_count = total - visible_limit;
         let mut first_card = true;
         for &agent_idx in &group.indices[..visible_limit] {
@@ -345,12 +344,13 @@ fn build_grouped_section_card_rows(
                 section,
                 key: group.key.clone(),
                 hidden_count,
-                collapse_count: 0,
                 collapse: false,
                 focused: more_focused,
             }));
         }
-        if revealed > 0 {
+        // `收起` is offered whenever more than the collapse target is visible,
+        // including untouched groups under a 5-card cap.
+        if visible_limit > crate::app::AI_SIDEBAR_GROUP_COLLAPSE_TARGET {
             let less_idx = rows.len();
             let less_focused = matches!(
                 focused_cursor,
@@ -364,7 +364,6 @@ fn build_grouped_section_card_rows(
                 section,
                 key: group.key.clone(),
                 hidden_count: 0,
-                collapse_count: crate::app::AI_SIDEBAR_GROUP_MORE_STEP.min(revealed),
                 collapse: true,
                 focused: less_focused,
             }));
@@ -642,7 +641,7 @@ fn sidebar_card_top_line(
             let Some(agent) = app.agents.get(*agent_idx) else {
                 return Line::raw("").style(row_bg);
             };
-            let has_draft = !agent.input.text().trim().is_empty();
+            let has_draft = agent.has_unsent_draft();
             let settle_button = row_hovered
                 .then(|| inline_settle_button_layout(line1_rect))
                 .flatten();
@@ -978,10 +977,7 @@ fn group_more_line(more: &GroupMoreRow, width: u16) -> Line<'static> {
         return Line::raw("").style(bar);
     }
     let text = if more.collapse {
-        crate::i18n::fill(
-            crate::i18n::t("chat.sidebar.show_less"),
-            &[("count", &more.collapse_count.to_string())],
-        )
+        crate::i18n::t("chat.sidebar.show_less").to_string()
     } else {
         crate::i18n::fill(
             crate::i18n::t("chat.sidebar.show_more"),

@@ -293,7 +293,7 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | `gg/G`, Home/End | History top/bottom |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Scroll history |
 | Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing (same left-pane chord as the other tabs) |
-| `n` / Alt+N | Visit new completions in order of recency, then cycle through unread completions (✓), approvals, and running conversations. `Alt+N` works from any tab or while typing. |
+| `n` / Alt+N | Visit new completions in order of recency, then cycle through unread completions (✓), approvals, unsent drafts, and running conversations. Drafts follow the full sidebar order, including collapsed groups and cards beyond the visible cap. `Alt+N` works from any tab or while typing. |
 | Alt+W | Open the Workspace overlay (`Alt+W` works from any tab or while typing; same as the top-bar Workspaces chip) |
 | `i` / Enter | Focus input |
 | `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
@@ -309,14 +309,17 @@ longer switch Agents.
 **Ctrl+W h** (or plain `h`/Left while the chat is in Normal mode) moves focus from
 the chat to the Chats sidebar and **Ctrl+W l** moves back (the chord stops at
 the edges like other pane rows). A focused sidebar shows a highlighted border
-and behaves as a hierarchical workspace tree (each workspace shows up to 5 chats
-by default with a `+N more` toggle for the rest): `j/k` (Up/Down) move only among
+and behaves as a hierarchical workspace tree (each workspace shows 3 chats by
+default, switchable to 5, with a `+N more` toggle for the rest): `j/k` (Up/Down) move only among
 same-level siblings — sessions (skipping Settled), workspace headers (across
 Working/Settled shelves), or the Working/Settled shelf headers — and wrap at the
-ends; `Space` expands or collapses the focused shelf or workspace (or toggles
-`+N more`); `h`/Left climbs to the parent row without collapsing; `l`/Right drills
-into the first child when the parent is already expanded, or returns focus to the
-chat from a leaf card (collapsed parents are not auto-expanded); `Enter` toggles
+ends; `Space` expands or collapses the focused shelf or workspace; on a group's
+`+N more` row it reveals 3 more conversations, and the `Collapse` row resets
+that group to 3 visible conversations in one step (fewer only when it holds
+fewer); `h`/Left collapses an expanded workspace or moves to the parent row;
+`l`/Right expands a collapsed workspace, enters the first child of an expanded
+workspace or shelf, or returns focus to the chat from a leaf card. Expanding or
+collapsing a workspace keeps focus on its header. `Enter` toggles
 headers/`+N more` or opens the composer from a card; `i` jumps straight to the
 composer and `Esc` asks to quit Teshi.
 Clicking a conversation, workspace header, or shelf header focuses the sidebar

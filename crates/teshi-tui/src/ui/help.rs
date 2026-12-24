@@ -628,10 +628,11 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `j/k` / `↑/↓` | 上下滚动对话记录 |
 | `Ctrl+U` / `Ctrl+D` | 半页向上 / 向下滚动 |
 | `h` / `Ctrl+W h` | 焦点移至左侧会话列表 |
-| `h/j/k/l` / `Space` | 在会话列表中移动、折叠/展开工作区及「还有 N 条」/「收起 N 条」 |
+| `h` / `←`、`l` / `→` | 在会话列表中折叠、展开选中的工作区，或在层级间移动 |
+| `j/k` / `↑/↓`、`Space` | 在会话列表中上下移动或切换展开状态。「还有 N 条」每次多显示 3 条，「收起」恢复为 3 条 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
-| `n` / `Alt+N` | 优先跳转到最近新完成的会话。之后按已完成、待确认、运行中轮转。`Alt+N` 全局生效。 |
+| `n` / `Alt+N` | 优先跳转到最近新完成的会话。之后按已完成、待确认、草稿、运行中轮转。`Alt+N` 全局生效。 |
 | `Alt+W` | 打开工作区管理面板（全局生效） |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
 | `s` | 收尾 / 恢复当前会话 |
@@ -680,10 +681,11 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `j/k` / `↑/↓` | Scroll transcript vertically |
 | `Ctrl+U` / `Ctrl+D` | Half-page scroll up / down |
 | `h` / `Ctrl+W h` | Move focus to the Chats sidebar |
-| `h/j/k/l` / `Space` | Navigate Chats sidebar and collapse/expand workspaces, `+N more`, or `Collapse N` |
+| `h` / `←`, `l` / `→` | Collapse or expand the selected workspace, or navigate between levels in the Chats sidebar |
+| `j/k` / `↑/↓`, `Space` | Move up/down or toggle the focused row in the Chats sidebar. `+N more` reveals 3 more and `Collapse` resets the group to 3 |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
-| `n` / `Alt+N` | Visit the newest completions first, then cycle through done, awaiting, and running conversations. `Alt+N` works globally. |
+| `n` / `Alt+N` | Visit the newest completions first, then cycle through done, awaiting, drafts, and running conversations. `Alt+N` works globally. |
 | `Alt+W` | Open the Workspace overlay (works globally) |
 | `a` / `x` | New conversation / close current |
 | `s` | Settle / reopen conversation |

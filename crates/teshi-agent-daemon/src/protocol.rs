@@ -410,6 +410,13 @@ pub struct SessionSnapshot {
     pub pending_host_tool: Option<PendingHostToolView>,
     /// Daemon sequence number of the last normal turn completion.
     pub last_completed_seq: u64,
+    /// Latest normal turn completion and its read state, persisted with the
+    /// session so the unread ✓ badge survives client restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completion: Option<teshi_agent_runtime::session::PersistedCompletion>,
+    /// Unsent composer draft body. Kept out of the transcript and queue.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub draft: String,
     /// Startup/backend fallback warning, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_warning: Option<String>,
@@ -530,6 +537,23 @@ pub enum DaemonCommand {
         session_id: String,
         /// New settled flag.
         settled: bool,
+    },
+    /// Replace the session's unsent composer draft body.
+    ///
+    /// The daemon persists drafts on its regular save cadence; clients never
+    /// write `sessions/*.json` directly. An empty text clears the draft.
+    SetDraft {
+        /// Target session ID.
+        session_id: String,
+        /// New draft body (empty clears the persisted draft).
+        text: String,
+    },
+    /// Acknowledge that a client has shown the unread ✓ for a completion.
+    MarkCompletionSeen {
+        /// Target session ID.
+        session_id: String,
+        /// `completed_at_ms` of the completion being acknowledged.
+        completed_at_ms: u64,
     },
     /// Update shared sidebar preferences.
     SetSidebarPrefs {

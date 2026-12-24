@@ -48,6 +48,8 @@ IM_BRIDGE_LOCAL_ONLY_COMMANDS: dict[str, str] = {
     "CreateSession": "remote channels target existing approved project sessions only",
     "OpenSavedSession": "remote channels do not open archived sessions directly",
     "DeleteSession": "destructive history deletion is local-only",
+    "SetDraft": "unsent composer text belongs to interactive clients",
+    "MarkCompletionSeen": "interactive clients acknowledge displayed answers",
     "SetSidebarPrefs": "UI sidebar layout preferences are local-only",
     "SwitchBackend": "backend/provider switching requires local interactive setup",
     "ConnectAcp": "proactive ACP control discovery is local UI setup",
