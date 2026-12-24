@@ -140,6 +140,9 @@ impl Fixture {
         terminal.expect_text("sample", true, 10000).unwrap();
         let ai_tab = if self.narrow { "AI" } else { "AI [3]" };
         self.click(&terminal, ai_tab, "ai-tab");
+        if self.narrow {
+            self.click(&terminal, "‹ Chat", "open-chat");
+        }
         terminal
     }
 

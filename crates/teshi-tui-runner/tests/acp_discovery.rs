@@ -79,6 +79,9 @@ fn restored_agent_stays_disconnected_until_explicit_startup() {
         let settings = "⚙";
         terminal.expect_text("sample", true, 10000).unwrap();
         terminal.key("3").unwrap();
+        if cols < 92 {
+            terminal.click_text("‹ Chat", 5000).unwrap();
+        }
         terminal.expect_text("Not connected", true, 5000).unwrap();
         let output = PathBuf::from(std::env::var("TESHI_ACP_DISCOVERY_ARTIFACTS").unwrap())
             .join(cols.to_string());
@@ -285,6 +288,7 @@ fn failed_explicit_selection_does_not_retry_while_browsing_and_can_be_reselected
     .unwrap();
     terminal.expect_text("sample", true, 10000).unwrap();
     terminal.key("3").unwrap();
+    terminal.click_text("‹ Chat", 5000).unwrap();
     terminal
         .expect_text("No agent selected", true, 5000)
         .unwrap();

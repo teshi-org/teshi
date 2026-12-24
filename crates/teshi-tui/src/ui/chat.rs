@@ -980,8 +980,14 @@ pub(super) fn render_chat_panel(
         AiStatus::Waiting | AiStatus::AwaitingApproval
     ) && (!app.agent().input.is_empty()
         || !app.agent().attached_contexts.is_empty());
-    let input_width =
-        composer_text_width_for_state(inner.width, app.agent().input.is_empty(), busy_with_payload);
+    let compact_composer =
+        placement == ChatPlacement::Tab && super::ai_sidebar_width(frame.area().width).is_none();
+    let input_width = composer_text_width_for_state(
+        inner.width,
+        app.agent().input.is_empty(),
+        busy_with_payload,
+        compact_composer,
+    );
     let input_rows =
         visual_line_count_for_width(&app.agent().input, input_width).min((inner.height / 3).max(3));
     let input_height = (input_rows + 2).min(inner.height.saturating_sub(dock_height));
@@ -1080,6 +1086,7 @@ pub(super) fn render_chat_panel(
         app,
         Rect::new(inner.x, dock_y, inner.width, input_height),
         input_active,
+        compact_composer,
         &draft_attachments,
     );
     dock_y += input_height;
@@ -4338,9 +4345,13 @@ fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap
 
 /// Columns reserved on the empty first row for `#`/`/` chips and the newline hint.
 ///
-/// Narrow composers drop the newline hint first, then fall back to compact
-/// `#` / `/` chips so mobile screens keep 1-tap ACP and command triggers.
-fn composer_empty_affordance_width(inner_width: u16, button_width: u16) -> (u16, bool, bool, bool) {
+/// The compact composer keeps only the short trigger chips. Other layouts
+/// drop the newline hint and shorten the chip labels as space runs out.
+fn composer_empty_affordance_width(
+    inner_width: u16,
+    button_width: u16,
+    compact_composer: bool,
+) -> (u16, bool, bool, bool) {
     let triggers = composer_empty_trigger_labels(false);
     let chip_gap = 2u16;
     let chips_width = triggers
@@ -4354,11 +4365,11 @@ fn composer_empty_affordance_width(inner_width: u16, button_width: u16) -> (u16,
     let base = 2u16 + u16::from(button_width > 0);
     let with_all =
         base + chips_width + 2 + newline_width + u16::from(button_width > 0) + button_width;
-    if inner_width >= with_all {
+    if !compact_composer && inner_width >= with_all {
         return (chips_width + 2 + newline_width, true, false, true);
     }
     let with_chips = base + chips_width + u16::from(button_width > 0) + button_width;
-    if inner_width >= with_chips {
+    if !compact_composer && inner_width >= with_chips {
         return (chips_width, true, false, false);
     }
     let compact_triggers = composer_empty_trigger_labels(true);
@@ -4413,11 +4424,17 @@ fn composer_send_now_button_width(
 /// Editing width for the current draft. An empty composer reserves columns for
 /// the discovery chips / newline hint, while a busy composer with draft content
 /// reserves room for the companion immediate-send button when width permits.
-fn composer_text_width_for_state(outer_width: u16, empty: bool, busy_with_payload: bool) -> u16 {
+fn composer_text_width_for_state(
+    outer_width: u16,
+    empty: bool,
+    busy_with_payload: bool,
+    compact_composer: bool,
+) -> u16 {
     let inner = outer_width.saturating_sub(2);
     let button_width = composer_button_width(inner);
     if empty {
-        let (affordance_width, _, _, _) = composer_empty_affordance_width(inner, button_width);
+        let (affordance_width, _, _, _) =
+            composer_empty_affordance_width(inner, button_width, compact_composer);
         return inner
             .saturating_sub(2 + button_width + u16::from(button_width > 0) + affordance_width)
             .max(1);
@@ -4444,6 +4461,7 @@ fn render_empty_composer_affordances(
     show_chips: bool,
     compact_chips: bool,
     show_newline: bool,
+    compact_composer: bool,
 ) {
     if text_area.width == 0 || text_area.height == 0 {
         return;
@@ -4495,7 +4513,7 @@ fn render_empty_composer_affordances(
         }
     }
     let placeholder_budget = cursor_x.saturating_sub(text_area.x);
-    if placeholder_budget == 0 {
+    if compact_composer || placeholder_budget == 0 {
         return;
     }
     let busy = matches!(
@@ -4660,6 +4678,7 @@ fn render_chat_input(
     app: &mut App,
     area: Rect,
     active: bool,
+    compact_composer: bool,
     draft_attachments: &[(crate::chat_images::ImageMention, bool)],
 ) {
     let block = Block::default()
@@ -4686,12 +4705,17 @@ fn render_chat_input(
     let draft_empty = app.agent().input.is_empty();
     let (affordance_width, show_trigger_chips, compact_trigger_chips, show_newline_hint) =
         if draft_empty {
-            composer_empty_affordance_width(inner.width, button_width)
+            composer_empty_affordance_width(inner.width, button_width, compact_composer)
         } else {
             (0, false, false, false)
         };
-    let text_width = composer_text_width_for_state(area.width, draft_empty, busy && has_payload)
-        .min(inner.width.saturating_sub(2));
+    let text_width = composer_text_width_for_state(
+        area.width,
+        draft_empty,
+        busy && has_payload,
+        compact_composer,
+    )
+    .min(inner.width.saturating_sub(2));
     let text_x = inner.x + 2.min(inner.width);
     let text_area = Rect::new(text_x, inner.y, text_width, inner.height);
     // Register `ChatInput` before Send / trigger chips so reverse-order
@@ -4745,6 +4769,7 @@ fn render_chat_input(
             show_trigger_chips,
             compact_trigger_chips,
             show_newline_hint,
+            compact_composer,
         );
     } else {
         let display = Text::from(
@@ -7647,7 +7672,7 @@ mod tests {
         }
 
         let (mut app, _project, _store) = activity_test_app();
-        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
 
         // Cases: (draft, caret, expected glyphs under the block). An empty
         // focused composer paints the caret over the first placeholder cell.
@@ -7679,7 +7704,7 @@ mod tests {
         // A fresh backend: diff rendering skips wide-glyph continuation cells,
         // so a reused test buffer would keep the previous frame's block.
         app.ai_input_focused = false;
-        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
         let cells = cursor_cells(&mut terminal, &mut app);
         assert!(
             cells.is_empty(),
@@ -7769,6 +7794,40 @@ mod tests {
             !typed.contains(crate::i18n::t("chat.composer.trigger.acp")),
             "trigger chips hide after typing: {typed}"
         );
+    }
+
+    #[test]
+    fn mobile_ai_composer_leaves_empty_draft_blank() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agent_mut().input.set_text(String::new());
+        for width in [40, 68, 80, 91] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            app.handle_action(crate::keymap::Action::AgentSelect(app.selected_agent))
+                .unwrap();
+            app.ai_input_focused = true;
+            for status in [AiStatus::Idle, AiStatus::Waiting] {
+                app.agent_mut().status = status;
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let (text_area, _) = app.chat_input_text_rect.expect("composer text area");
+                assert!(text_area.width > 0);
+                let buffer = terminal.backend().buffer();
+                let y = text_area.top();
+                assert!(
+                    (text_area.left()..text_area.right()).all(|x| buffer[(x, y)].symbol() == " "),
+                    "empty draft should be blank at {width} columns while {status:?}"
+                );
+                let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+                assert!(!row.contains(crate::i18n::t("chat.composer.newline_hint")));
+            }
+        }
     }
 
     #[test]
@@ -10070,10 +10129,14 @@ mod tests {
         terminal
             .draw(|frame| crate::ui::render(frame, &mut app))
             .unwrap();
+        app.handle_action(crate::keymap::Action::AiToggleSidebar)
+            .unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
 
-        // Narrow terminals (< 92 cols) have no visible sidebar: the renderer
-        // exits sidebar focus so the hint can never strand the user, and the
-        // chat keeps the full reading width.
+        // Closing the narrow list leaves the full-width chat pane, even when
+        // a shelf header was focused in the list.
         assert!(!app.ai_sidebar_focused);
         assert!(
             app.clickable_regions

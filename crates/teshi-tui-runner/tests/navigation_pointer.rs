@@ -415,6 +415,7 @@ fn session_pointer_row_selects_target_history() {
     let terminal = fixture.launch();
     terminal.resize(55, 16).unwrap();
     terminal.key("3").unwrap();
+    terminal.click_text("‹ Chat", 5000).unwrap();
     terminal.expect_text("AI Chat", true, 5000).unwrap();
     terminal.key("Enter").unwrap();
     command(&terminal, "/sessions");

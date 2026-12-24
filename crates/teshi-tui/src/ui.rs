@@ -1592,12 +1592,18 @@ fn render_mobile_pane_switcher(
 
 /// Renders the AI chat panel with a sidebar for agent management.
 fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    app.last_ai_panel_width = area.width;
     if area.width < 18 || area.height < 3 {
         return;
     }
 
+    let first_render = app.last_ai_panel_width == 0;
+    app.last_ai_panel_width = area.width;
     let wide_sidebar = ai_sidebar_width(area.width);
+    if first_render && wide_sidebar.is_none() {
+        app.ai_narrow_sidebar_open = true;
+        app.ai_input_focused = false;
+        app.ai_composer_button_focused = false;
+    }
     if wide_sidebar.is_some() {
         app.ai_narrow_sidebar_open = false;
     } else if app.ai_narrow_sidebar_open {
@@ -17398,20 +17404,9 @@ mod test_points_sidebar_tests {
         let mut terminal = Terminal::new(TestBackend::new(42, 28)).unwrap();
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
 
-        assert!(
-            !app.ai_sidebar_visible,
-            "narrow chat starts with drawer closed"
-        );
-        assert!(
-            has_action_button(&app, &Action::AiToggleSidebar),
-            "Chats chip must be clickable at 42 cols"
-        );
-
-        // Open the full-width Chats drawer.
-        app.handle_action(Action::AiToggleSidebar).unwrap();
         assert!(app.ai_narrow_sidebar_open);
-        terminal.draw(|frame| render(frame, &mut app)).unwrap();
         assert!(app.ai_sidebar_visible);
+        assert!(app.chat_input_text_rect.is_none());
         assert!(
             has_action_button(&app, &Action::AiToggleSidebar),
             "Back button must be clickable inside narrow Chats drawer"
@@ -17425,6 +17420,18 @@ mod test_points_sidebar_tests {
         app.handle_action(Action::AgentSelect(1)).unwrap();
         assert_eq!(app.selected_agent, 1);
         assert!(!app.ai_narrow_sidebar_open);
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(app.chat_input_text_rect.is_some());
+        assert!(
+            has_action_button(&app, &Action::AiToggleSidebar),
+            "Chats chip must be clickable at 42 cols"
+        );
+
+        app.handle_action(Action::AiToggleSidebar).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        app.handle_action(Action::AiSidebarActivate).unwrap();
+        assert!(!app.ai_narrow_sidebar_open);
+        assert_eq!(app.selected_agent, 1);
 
         // Re-opening and pressing Esc (RequestQuit) closes the drawer instead of asking to quit.
         app.handle_action(Action::AiToggleSidebar).unwrap();
@@ -17446,6 +17453,9 @@ mod test_points_sidebar_tests {
             app.active_tab = MainTab::Ai;
             app.active_model_label = Some("gpt-5-turbo-preview".to_string());
             let mut terminal = Terminal::new(TestBackend::new(40, 28)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.handle_action(Action::AgentSelect(app.selected_agent))
+                .unwrap();
             terminal.draw(|frame| render(frame, &mut app)).unwrap();
 
             assert!(
@@ -17702,7 +17712,7 @@ mod test_points_sidebar_tests {
     }
 
     #[test]
-    fn test_ai_chat_empty_exits_on_narrow_screen_and_guards_tab_focus() {
+    fn test_ai_chat_empty_starts_in_narrow_session_list_and_guards_tab_focus() {
         let mut app = App::from_args().expect("app init");
         app.ai_chat_empty = true;
         app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
@@ -17715,8 +17725,14 @@ mod test_points_sidebar_tests {
         assert!(!app.ai_input_focused);
         assert!(!app.ai_composer_button_focused);
 
-        // Narrow terminal (< 92 cols) has no visible sidebar, so rendering clears ai_chat_empty.
         let mut narrow = Terminal::new(TestBackend::new(72, 24)).unwrap();
+        narrow.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(app.ai_chat_empty);
+        assert!(app.ai_narrow_sidebar_open);
+        assert!(app.chat_input_text_rect.is_none());
+
+        app.handle_action(Action::AgentSelect(app.selected_agent))
+            .unwrap();
         narrow.draw(|frame| render(frame, &mut app)).unwrap();
         assert!(!app.ai_chat_empty);
         assert!(app.chat_input_text_rect.is_some());

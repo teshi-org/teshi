@@ -20667,7 +20667,9 @@ impl App {
                         self.toggle_ai_sidebar_focused_item();
                     }
                     Some(AiSidebarCursor::Agent(idx)) => {
-                        if idx < self.agents.len() && self.selected_agent != idx {
+                        if self.ai_narrow_sidebar_open {
+                            self.handle_action(Action::AgentSelect(idx))?;
+                        } else if idx < self.agents.len() && self.selected_agent != idx {
                             self.select_sidebar_agent_from_cursor(idx);
                         }
                         self.focus_ai_input();
@@ -37592,7 +37594,12 @@ pub(crate) mod tests {
             [(120, true, true), (64, false, true), (40, false, true)]
         {
             let (mut app, _project, _store) = session_id_title_app();
-            let rows = render_rows(&mut app, width);
+            let mut rows = render_rows(&mut app, width);
+            if app.ai_narrow_sidebar_open {
+                app.handle_action(Action::AgentSelect(app.selected_agent))
+                    .unwrap();
+                rows = render_rows(&mut app, width);
+            }
             let rect = session_id_rect(&app)
                 .unwrap_or_else(|| panic!("width {width}: session ID should be clickable"));
             let row = &rows[rect.y as usize];

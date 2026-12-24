@@ -657,10 +657,10 @@ button; continuing is explicit and does not bypass generation review.
   switcher strip so every pane remains one tap away without `Ctrl+W` chords.
   Pane action strips automatically wrap to multiple rows when narrow and expose
   a clickable `⋯` overflow action sheet whenever any button still cannot fit.
-  Below 92 columns, AI collapses its sidebar into a full-width **Chats** drawer
-  toggled via the title-bar **Chats** (`≡`) chip or **Ctrl+G**; selecting a chat
-  or pressing `Esc` returns to the conversation. **[ / ]** still switches
-  conversations directly at these widths.
+  Below 92 columns, AI opens the full-width **Chats** drawer on the first visit.
+  Select a chat with the pointer or `Enter`, or press `Esc` to open the current
+  conversation. Reopen the drawer with the title-bar **Chats** (`≡`) chip or
+  **Ctrl+G**. **[ / ]** switches conversations directly in the chat pane.
 - The input focus border no longer adds a transient shortcut title. **Enter**
   sends; **Ctrl+J / Shift+Enter** inserts a newline, as before.
 
