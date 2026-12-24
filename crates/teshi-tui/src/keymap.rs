@@ -569,9 +569,18 @@ pub enum Action {
         /// Stable [`crate::workspace_panel::SidebarGroup::key`].
         key: String,
     },
-    /// Show all or cap to default count for one workspace group in the chat sidebar.
-    AiSidebarToggleGroupMore {
-        /// Shelf that owns the `+N more` row.
+    /// Reveal up to three more conversations hidden behind one workspace
+    /// group's `还有 N 条` overflow row in the chat sidebar.
+    AiSidebarRevealGroupMore {
+        /// Shelf that owns the overflow row.
+        section: AiSidebarSection,
+        /// Stable [`crate::workspace_panel::SidebarGroup::key`].
+        key: String,
+    },
+    /// Hide up to three conversations revealed past one workspace group's
+    /// default cap via its `收起` overflow row in the chat sidebar.
+    AiSidebarCollapseGroupMore {
+        /// Shelf that owns the overflow row.
         section: AiSidebarSection,
         /// Stable [`crate::workspace_panel::SidebarGroup::key`].
         key: String,
@@ -580,9 +589,9 @@ pub enum Action {
     AiSidebarPrev,
     /// Move the focused AI sidebar cursor to the next same-level sibling (wraps).
     AiSidebarNext,
-    /// Climb from the focused row to its parent shelf/workspace header (`h`).
+    /// Collapse the focused workspace or climb to the parent row (`h`/Left).
     AiSidebarCollapse,
-    /// Drill into the first child of the focused shelf/workspace, or leave a leaf card for the chat (`l`).
+    /// Open a workspace, enter the first child of an open header, or focus the chat from a card (`l`/Right).
     AiSidebarExpand,
     /// Toggle collapse/expand on the focused shelf, workspace group, or `+N more` row (`Space`).
     AiSidebarToggleFocus,
@@ -592,7 +601,8 @@ pub enum Action {
     AgentToggleSettle,
     AgentNext,
     AgentPrev,
-    /// Jump to the next conversation that finished with an unread answer (`✓ Done`).
+    /// Jump to the next conversation that needs attention: unread completions
+    /// (`✓ Done`) first, then approvals, unsent drafts, and running sessions.
     AgentNextCompleted,
     /// Select the visible conversation at this index without creating a turn.
     AgentSelect(usize),
@@ -1593,10 +1603,9 @@ impl Action {
         }
 
         // A focused Chat sidebar is a hierarchical tree: j/k move among
-        // same-level siblings (shelf / workspace / session); Space expands or
-        // collapses children; h climbs to the parent row; l drills into the
-        // first child (or returns to the transcript from a leaf card); Enter
-        // activates headers/cards; i jumps to composer.
+        // same-level siblings. h/l collapse or expand workspaces before moving
+        // between levels. Space toggles the focused header, Enter activates a
+        // header or card, and i jumps to the composer.
         if context.ai_sidebar_focused
             && !context.ai_input_focused
             && context.active_tab == MainTab::Ai

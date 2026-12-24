@@ -112,6 +112,7 @@ impl AgentThread {
     /// Hydrate this `AgentThread` from a daemon [`SessionSnapshot`], preserving
     /// window-local UI state (composer draft, scroll, folding).
     pub(crate) fn apply_daemon_snapshot(&mut self, snap: &SessionSnapshot) {
+        let first_snapshot = self.daemon_session_id.as_deref() != Some(snap.id.as_str());
         let was_connected = self.mirrored_connected
             || self
                 .mirrored_acp_controls
@@ -173,6 +174,28 @@ impl AgentThread {
                 .or_else(|| snap.project_root.clone())
         };
         self.completed_answers = snap.completed_answers.iter().copied().collect();
+        // Hydrate the unread completion record so a turn that finished while
+        // this window was closed still shows its ✓ exactly once. A record this
+        // window already knows about (or acknowledged locally) is never
+        // re-badged, even if an older snapshot still says unread.
+        let previous_completion_ms = self.last_completion.as_ref().map(|c| c.completed_at_ms);
+        self.last_completion = snap.last_completion.clone();
+        if let Some(completion) = snap.last_completion.as_ref()
+            && !completion.seen
+            && (self.unseen_completion
+                || previous_completion_ms != Some(completion.completed_at_ms))
+        {
+            self.unseen_completion = true;
+            self.pending_completion_ms = Some(completion.completed_at_ms);
+        }
+        // An empty composer in a known session can be a local clear waiting
+        // to sync. Only seed it from disk when first attaching to the session.
+        if first_snapshot {
+            self.daemon_draft_synced = snap.draft.clone();
+            if self.input.text().is_empty() && !snap.draft.is_empty() {
+                self.input.set_text(snap.draft.clone());
+            }
+        }
         self.generated_title = snap.generated_title.clone();
         self.agent_title = snap.agent_title.clone();
         self.custom_title = snap.custom_title.clone();
@@ -812,8 +835,25 @@ impl App {
                     self.agents[idx].last_activity_at = unix_ms_to_system_time(last_activity_ms);
                     if let Some(answer_idx) = completed_answer_index {
                         self.agents[idx].completed_answers.insert(answer_idx);
+                        // Mirror the daemon's completion record so the ✓ and
+                        // its real completion time survive this window closing.
+                        self.agents[idx].last_completion =
+                            Some(crate::session::PersistedCompletion {
+                                answer_index: answer_idx,
+                                completed_at_ms: last_activity_ms,
+                                seen: false,
+                            });
+                        self.agents[idx].daemon_completion_acked_ms = None;
                         if idx != self.selected_agent {
                             self.agents[idx].set_unseen_completion(true);
+                            // Order priority jumps by the completion's real
+                            // time rather than the moment the event arrived,
+                            // so turns landing together stay ordered.
+                            self.agents[idx].pending_completion_ms = Some(last_activity_ms);
+                        } else {
+                            // The user is already looking at this conversation;
+                            // acknowledge right away instead of badging it.
+                            self.agents[idx].set_unseen_completion(false);
                         }
                     }
                     if idx == self.selected_agent {
@@ -1767,6 +1807,79 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn snapshot_hydrates_offline_completion_and_draft() {
+        use teshi_agent_daemon::{ServerMessage, manager::SessionManager};
+
+        crate::session::with_temp_session_dir(|_| {
+            let project = tempfile::tempdir().unwrap();
+            let mut manager = SessionManager::new(0);
+            manager
+                .handle_command(
+                    "test-client",
+                    DaemonCommand::CreateSession {
+                        session_id: Some("offline-done".into()),
+                        project_root: Some(project.path().to_path_buf()),
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: false,
+                        backend_kind: AgentBackendKind::Native,
+                        backend_selected: false,
+                        acp_agent_id: None,
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            let ServerMessage::FullSnapshot { mut sessions, .. } = manager.full_snapshot() else {
+                panic!("expected session snapshot");
+            };
+            let mut snap = sessions.pop().unwrap();
+            // A turn that finished while this window was closed arrives with
+            // the snapshot still unread.
+            snap.last_completion = Some(teshi_agent_runtime::session::PersistedCompletion {
+                answer_index: 0,
+                completed_at_ms: 1735000000123,
+                seen: false,
+            });
+            snap.draft = "typed while away".into();
+
+            let mut thread = AgentThread::new(0, "Offline");
+            thread.apply_daemon_snapshot(&snap);
+            assert!(thread.unseen_completion);
+            assert_eq!(
+                thread.pending_completion_ms,
+                Some(1735000000123),
+                "the restored badge keeps its real completion time"
+            );
+            assert_eq!(thread.input.text(), "typed while away");
+            assert!(
+                thread.chat.queue.is_empty(),
+                "adopting a draft never queues it"
+            );
+            thread.input.set_text(String::new());
+
+            // A record the user already read never re-badges, even when a
+            // stale snapshot still claims unread.
+            thread.set_unseen_completion(false);
+            thread.apply_daemon_snapshot(&snap);
+            assert!(!thread.unseen_completion);
+            assert_eq!(thread.pending_completion_ms, None);
+            assert!(
+                thread.input.text().is_empty(),
+                "a snapshot still carrying the old draft must respect a local clear"
+            );
+
+            // A read record stays quiet on a fresh window too, while the
+            // draft is still adopted.
+            snap.last_completion.as_mut().unwrap().seen = true;
+            let mut fresh = AgentThread::new(1, "Read");
+            fresh.apply_daemon_snapshot(&snap);
+            assert!(!fresh.unseen_completion);
+            assert_eq!(fresh.pending_completion_ms, None);
+            assert_eq!(fresh.input.text(), "typed while away");
+        });
     }
 
     #[test]

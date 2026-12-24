@@ -37,11 +37,10 @@ Acquire one bounded profile lease before reading page content or resolving a loc
 ```bash
 teshi browser lease acquire \
   --session <extension_instance_id> \
-  --owner 'codex-playwright-locator' \
-  --ttl 60
+  --owner 'codex-playwright-locator'
 ```
 
-Keep the returned `lease_token` private. Renew it before expiry if the workflow takes longer than its TTL. A `browser_session_busy` response means another agent or UI owns the profile; do not retry in a tight loop or steal the session. Select a different dedicated profile or wait for its owner to release it.
+Keep the returned `lease_token` private and reuse it for the workflow. The broker refreshes the 300-second default idle timeout when it accepts a leased browser operation. For workflows that need a longer pause, request a longer `--ttl` or renew before expiry. If the lease expires, acquire a new one and refresh any page references. A `browser_session_busy` response means another agent or UI owns the profile. Select a different dedicated profile or wait for its owner to release it.
 
 ## Read page content
 

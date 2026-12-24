@@ -69,6 +69,23 @@ pub fn with_session_dir_override<R>(dir: PathBuf, f: impl FnOnce(&Path) -> R) ->
     f(&dir)
 }
 
+/// The most recent normally-completed turn of a conversation, persisted so the
+/// unread "✓" badge survives restarting the TUI.
+///
+/// Only the latest completion is tracked: older ones are superseded, and once
+/// `seen` is set a completion never resurrects on reopen.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PersistedCompletion {
+    /// Index of the assistant answer that finished the turn.
+    pub answer_index: usize,
+    /// Unix epoch milliseconds when the turn completed normally. Used to order
+    /// priority jumps after a restart, so no in-process clock is persisted.
+    pub completed_at_ms: u64,
+    /// Whether the user has already seen the completion (focused, jumped to, or
+    /// started a new turn). Read completions stay read across restarts.
+    pub seen: bool,
+}
+
 /// A saved AI chat session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -119,6 +136,15 @@ pub struct Session {
         deserialize_with = "completed_answers_compat"
     )]
     pub completed_answers: Vec<usize>,
+    /// Latest normal turn completion and its read state, so the unread "✓"
+    /// badge survives a restart. Absent in legacy sessions and in sessions
+    /// whose latest completion was already read before this existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completion: Option<PersistedCompletion>,
+    /// Unsent composer draft text. Restored into the input box on reopen and
+    /// never sent automatically; kept out of the transcript and queue.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub draft: String,
     /// Title produced by the automatic naming call after a finished turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_title: Option<String>,
@@ -234,6 +260,8 @@ impl Session {
             workspace_id: None,
             pending_messages: Default::default(),
             completed_answers: Vec::new(),
+            last_completion: None,
+            draft: String::new(),
             generated_title: None,
             agent_title: None,
             custom_title: None,
@@ -655,6 +683,49 @@ mod tests {
         }))
         .unwrap();
         assert!(idle.completed_answers.is_empty());
+    }
+
+    #[test]
+    fn sessions_without_completion_or_draft_state_load_with_defaults() {
+        let session: super::Session = serde_json::from_value(serde_json::json!({
+            "id": "old", "created_at": "1", "updated_at": "1", "model_label": null,
+            "message_count": 0, "messages": [], "completed_answers": [2]
+        }))
+        .unwrap();
+        assert!(session.last_completion.is_none());
+        assert!(session.draft.is_empty());
+    }
+
+    #[test]
+    fn completion_and_draft_state_round_trip() {
+        let session = super::Session {
+            last_completion: Some(super::PersistedCompletion {
+                answer_index: 4,
+                completed_at_ms: 1_700_000_000_123,
+                seen: false,
+            }),
+            draft: "unsent draft".to_string(),
+            ..super::Session::from_messages(Vec::new(), None)
+        };
+        let json = serde_json::to_value(&session).unwrap();
+        assert_eq!(
+            json["last_completion"]["answer_index"],
+            serde_json::json!(4)
+        );
+        assert_eq!(json["last_completion"]["seen"], serde_json::json!(false));
+        assert_eq!(json["draft"], serde_json::json!("unsent draft"));
+
+        let loaded: super::Session = serde_json::from_value(json).unwrap();
+        assert_eq!(loaded.last_completion, session.last_completion);
+        assert_eq!(loaded.draft, "unsent draft");
+    }
+
+    #[test]
+    fn empty_draft_and_read_completion_omit_fields_from_json() {
+        let session = super::Session::from_messages(Vec::new(), None);
+        let json = serde_json::to_value(&session).unwrap();
+        assert!(json.get("draft").is_none());
+        assert!(json.get("last_completion").is_none());
     }
 
     #[test]

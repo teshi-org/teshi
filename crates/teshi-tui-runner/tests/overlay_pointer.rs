@@ -118,6 +118,15 @@ impl Fixture {
         terminal
     }
 
+    fn open_chat(&self, terminal: &Terminal) {
+        terminal.key("3").unwrap();
+        if self.config.cols < 92 {
+            terminal.click_text("‹ Chat", WAIT_MS).unwrap();
+        }
+        terminal.expect_text("AI Chat", true, WAIT_MS).unwrap();
+        terminal.key("Enter").unwrap();
+    }
+
     fn session_path(&self, name: &str) -> PathBuf {
         self.root
             .path()
@@ -238,9 +247,7 @@ fn close_app(terminal: &Terminal) {
 fn session_footer_flow(cols: u16, rows: u16, stage: &str) {
     let fixture = Fixture::new(cols, rows);
     let terminal = fixture.launch();
-    terminal.key("3").unwrap();
-    terminal.expect_text("AI Chat", true, WAIT_MS).unwrap();
-    terminal.key("Enter").unwrap();
+    fixture.open_chat(&terminal);
     command(&terminal, "/sessions");
     terminal.expect_text("Load [Enter]", true, WAIT_MS).unwrap();
     capture(&terminal, &format!("{stage}-session-open"));
@@ -310,9 +317,7 @@ fn approval_close_footer_returns_to_unchanged_chat() {
     for (cols, rows, stage) in [(150, 30, "normal"), (55, 16, "narrow")] {
         let fixture = Fixture::new(cols, rows);
         let terminal = fixture.launch();
-        terminal.key("3").unwrap();
-        terminal.expect_text("AI Chat", true, WAIT_MS).unwrap();
-        terminal.key("Enter").unwrap();
+        fixture.open_chat(&terminal);
         command(&terminal, "/resume");
         terminal
             .expect_text("SESSION_Alpha_BODY", true, WAIT_MS)
@@ -458,9 +463,7 @@ fn generation_scope_iteration_cancel_and_confirm_preserve_sources() {
             .unwrap()
             .join(".teshi/generation-state.json");
         let terminal = fixture.launch();
-        terminal.key("3").unwrap();
-        terminal.expect_text("AI Chat", true, WAIT_MS).unwrap();
-        terminal.key("Enter").unwrap();
+        fixture.open_chat(&terminal);
         // Keep the command visible on one row even in the narrow input pane.
         command(&terminal, "/generate scope");
         terminal
@@ -671,9 +674,7 @@ fn change_summary_pointer_select_jump_and_close_preserve_pending_source() {
             .env
             .push(("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()));
         let terminal = fixture.launch();
-        terminal.key("3").unwrap();
-        terminal.expect_text("AI Chat", true, WAIT_MS).unwrap();
-        terminal.key("Enter").unwrap();
+        fixture.open_chat(&terminal);
         terminal
             .write("Propose a Beta step change for human review.")
             .unwrap();

@@ -466,8 +466,8 @@ teshi browser tabs --session <id> # Windows/tabs scoped to one profile
 teshi browser lookup [--session <id>] [--label <name>] [--browser-name Chromium] [--tab <id>]
 teshi browser profile-label set --session <id> --label <unique-name>
 teshi browser profile-label clear --session <id>
-teshi browser lease acquire --session <id> --owner <label> [--ttl 60]
-teshi browser lease renew --session <id> --lease-token <token> [--ttl 60]
+teshi browser lease acquire --session <id> --owner <label> [--ttl 300]
+teshi browser lease renew --session <id> --lease-token <token> [--ttl 300]
 teshi browser lease release --session <id> --lease-token <token>
 teshi browser snapshot            # Page accessibility tree
 teshi browser navigate <url>      # Navigate active tab
@@ -507,6 +507,8 @@ teshi browser network clear|stop --session <id> --window <id> --tab <id> --lease
 
 Explicit agent operations require the composite session/window/tab target and an exclusive profile lease. Existing commands may omit them only when one eligible target exists. When several profiles are live, omission fails with `ambiguous_browser_target` and performs no mutation. Machine-readable failures contain a stable `code`, actionable `error`, and non-sensitive `recovery` object and exit non-zero.
 
+The lease expires after 300 seconds of inactivity by default. An accepted browser operation using the lease refreshes its idle deadline using the configured `--ttl`. Use `lease renew` when you need to extend the deadline during a pause, and use `lease release` when finished.
+
 Project locator configuration lives in `.teshi/settings.json`; `playwright_test_id_attributes` defaults to `["data-testid"]` and may contain project-specific alternatives.
 
 P1 diagnostic commands appear in session discovery under `capabilities.supported_operations`; upload is advertised in `capabilities.supported_actions`. Console and network buffers are target-scoped, lease-protected, and bounded by age, entry count, and bytes. Network capture requires one or more exact `--host` filters; it never treats suffix-similar or wildcard hosts as matches. `--request-body` retains bounded raw bodies for matching requests, while list output remains metadata-only. Request detail includes the retained request body; response bodies still require `network detail --include-body`. Authorization, Cookie, token, password, secret, and caller-configured metadata fields are redacted by default, but explicitly captured request bodies are not redacted.
@@ -515,9 +517,15 @@ Add `--monitor` to `navigate` or a mutating `execute` call to capture one bounde
 
 Activating a tab changes the active tab but does not focus its browser window unless `--focus-window` is supplied. Tab grouping is optional organization: an unavailable grouping API returns `organized: false` and a `tab_group_unavailable` warning while leaving the tabs open.
 
+### Everyday testing path (P0/P1, no grants)
+
+Navigation, DOM/pointer actions, assertions, screenshots, PDF, evidence, Console, and Network capture are all P0/P1: with a dedicated browser Profile and its exclusive lease (`lease acquire` / `lease release`), run the commands in the list above. No P2 grant, no popup permission, and no policy file is involved; everyday browser testing never needs them. See [browser-modes.md](browser-modes.md) for the two capability paths and what feature negotiation checks.
+
 ### Privileged browser capabilities (P2)
 
-P2 is denied by default. Start with a dedicated browser Profile, acquire its lease, and approve only the exact optional permission in the `teshi-bridge` popup. Then create a short-lived grant; interactive creation requires `--yes`. Non-interactive grants additionally require `.teshi/browser-policy.json` and an exact `--acknowledge-capability`.
+P2 is denied by default and is not enabled at the current broker entry. The commands below exist, and the grant lifecycle (`grant create|list|revoke|expire`) works against the shared broker, but the shipped broker generation advertises no `p2.*` feature: a P2 dispatch fails feature negotiation (`browser_capability_unavailable: required browser feature is unavailable: p2.<feature>`) before any grant check. The same error also fires when the broker declares the feature but the extension in the selected Profile does not; the broker's `recovery.feature_unavailable` / `recovery.unavailable_from` metadata tells the two sides apart, and the CLI's `recovery.guidance` hint follows it (broker-only gap → this entry cannot provide the capability; extension-only gap → check the teshi-bridge in the selected Profile, restarting the broker will not help). P2 becomes usable only when a broker build explicitly registers the matching feature and the selected Profile's extension declares it.
+
+When a broker advertises P2 features, start with a dedicated browser Profile, acquire its lease, and approve only the exact optional permission in the `teshi-bridge` popup. Then create a short-lived grant; interactive creation requires `--yes`. Non-interactive grants additionally require `.teshi/browser-policy.json` and an exact `--acknowledge-capability`. JavaScript and raw CDP carry no Chrome optional permission; a popup permission can never substitute for a grant.
 
 ```powershell
 teshi browser grant create --capability cookies --yes --session <id> --window <id> --tab <id> --lease-token <lease>

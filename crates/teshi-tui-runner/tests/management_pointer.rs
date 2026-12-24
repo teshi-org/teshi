@@ -321,8 +321,11 @@ fn serve_registry(mut connection: TcpStream, payload: &[u8], requests: &Mutex<Ve
     let _ = connection.write_all(&response);
 }
 
-fn command(terminal: &Terminal, command: &str) {
+fn command(terminal: &Terminal, narrow: bool, command: &str) {
     terminal.key("3").unwrap();
+    if narrow {
+        terminal.click_text("‹ Chat", 5000).unwrap();
+    }
     terminal.expect_text("AI Chat", true, 5000).unwrap();
     terminal.key("Enter").unwrap();
     terminal.write(command).unwrap();
@@ -584,7 +587,7 @@ fn model_form_fields_save_cancel(narrow: bool) {
 fn auth_overview_close(narrow: bool) {
     let fixture = Fixture::new("auth-close", narrow);
     let terminal = fixture.launch();
-    command(&terminal, "/auth");
+    command(&terminal, narrow, "/auth");
     terminal.expect_text("Auth Management", true, 1500).unwrap();
     fixture.click(
         &terminal,
@@ -622,7 +625,7 @@ fn click_sidebar(terminal: &Terminal, text: &str) {
 fn agent_profile_sidebar_apply(narrow: bool) {
     let fixture = Fixture::new("agent-profile", narrow);
     let terminal = fixture.launch();
-    command(&terminal, "/agent-profile");
+    command(&terminal, narrow, "/agent-profile");
     terminal
         .expect_text("Agent Configuration", true, 1500)
         .unwrap();
@@ -671,7 +674,7 @@ fn backend_picker(narrow: bool) {
     let store = fixture.seed_installed();
     let installed = fs::read(store.join("installed.json")).unwrap();
     let terminal = fixture.launch();
-    command(&terminal, "/agent");
+    command(&terminal, narrow, "/agent");
     terminal
         .expect_text("Select Agent for this session", true, 1500)
         .unwrap();
@@ -729,7 +732,7 @@ fn installed_picker(narrow: bool) {
     let store = fixture.seed_installed();
     let installed = fs::read(store.join("installed.json")).unwrap();
     let terminal = fixture.launch();
-    command(&terminal, "/acp");
+    command(&terminal, narrow, "/acp");
     terminal
         .expect_text("Installed ACP Agents", true, 1500)
         .unwrap();
@@ -767,7 +770,7 @@ fn registry_picker(narrow: bool) {
         ("NO_PROXY".into(), "127.0.0.1,localhost,::1".into()),
     ]);
     let terminal = fixture.launch();
-    command(&terminal, "/acp");
+    command(&terminal, narrow, "/acp");
     terminal
         .expect_text("Installed ACP Agents", true, 5000)
         .unwrap();

@@ -6,17 +6,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
-use serde_json::json;
+use serde_json::{Value, json};
 use teshi_engine::{
     BrowserAction, BrowserAgentError, BrowserAgentErrorCode, BrowserConsoleLevel,
-    BrowserElementInput, BrowserFeatureId, BrowserMode, BrowserOperation, BrowserOperations,
-    BrowserPrivilegedCapability, BrowserScreenshotFormat, BrowserTarget, BrowserWaitCondition,
-    LocatorIntent, PageContextRevision, PlaywrightLocatorCandidate, RuntimeConfig, StepBinding,
-    TeshiEngine, chrome_broker_pairing_approve, chrome_broker_pairing_list,
-    chrome_broker_pairing_remove, chrome_broker_pairing_store, default_browser_service_script,
-    default_winapp_service_script, ensure_user_chrome_broker, fetch_chrome_broker_endpoint,
-    load_project_settings, open_project, read_active_step, send_sidecar_command_with_timeout,
-    start_browser_sidecar, stop_browser_sidecar,
+    BrowserElementInput, BrowserFeatureId, BrowserMode, BrowserOperation, BrowserOperationResponse,
+    BrowserOperations, BrowserPrivilegedCapability, BrowserScreenshotFormat, BrowserTarget,
+    BrowserWaitCondition, LocatorIntent, PageContextRevision, PlaywrightLocatorCandidate,
+    RuntimeConfig, StepBinding, TeshiEngine, chrome_broker_pairing_approve,
+    chrome_broker_pairing_list, chrome_broker_pairing_remove, chrome_broker_pairing_store,
+    default_browser_service_script, default_winapp_service_script, ensure_user_chrome_broker,
+    fetch_chrome_broker_endpoint, load_project_settings, open_project, read_active_step,
+    send_sidecar_command_with_timeout, start_browser_sidecar, stop_browser_sidecar,
 };
 
 use super::browser_endpoint::{
@@ -880,11 +880,130 @@ fn execute_typed_operation_value(
         .with_project_root(project_root.to_string_lossy());
     match client.execute(&operation) {
         Ok(response) => Ok(response.payload),
-        Err(error) => {
-            eprintln!("{}", serde_json::to_string_pretty(&error.to_wire_value())?);
-            Err(error.into())
-        }
+        Err(error) => Err(browser_agent_cli_error(error)?),
     }
+}
+
+/// Shared CLI error output for typed browser failures: attach entry-level
+/// guidance, print the wire envelope, and convert the failure into the anyhow
+/// error the command layer returns. Both the explicit and the implicit
+/// compatibility paths report through this function, so an implicit
+/// `BrowserCapabilityUnavailable` never loses `recovery.guidance` or the
+/// broker/extension scope metadata.
+fn browser_agent_cli_error(error: BrowserAgentError) -> Result<anyhow::Error> {
+    let error = with_capability_guidance(error);
+    eprintln!("{}", serde_json::to_string_pretty(&error.to_wire_value())?);
+    Ok(error.into())
+}
+
+/// Adds entry-level recovery guidance to capability negotiation failures so an
+/// operator gets an accurate suggestion instead of retrying a surface that
+/// cannot serve the request. When the broker ships structured scope metadata
+/// (`feature_unavailable` / `unavailable_from`), the guidance names the side
+/// that is actually missing the feature: a broker-only gap is an entry-level
+/// limitation, while an extension-only gap points at the selected Profile and
+/// must not suggest replacing or restarting the broker. Older brokers without
+/// that metadata fall back to wording that allows either origin and never
+/// recommends stopping the broker. The machine-readable envelope, stable code,
+/// original message, and existing recovery entries stay unchanged.
+fn with_capability_guidance(mut error: BrowserAgentError) -> BrowserAgentError {
+    if error.code != BrowserAgentErrorCode::BrowserCapabilityUnavailable
+        || error.recovery.contains_key("guidance")
+    {
+        return error;
+    }
+    let feature = error
+        .recovery
+        .get("feature_unavailable")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let sources: Vec<&str> = error
+        .recovery
+        .get("unavailable_from")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let broker_missing = sources.contains(&"broker");
+    let extension_missing = sources.contains(&"extension");
+    let guidance = match (feature.as_deref(), broker_missing, extension_missing) {
+        (Some(feature), true, false) => Some(broker_side_capability_guidance(feature)),
+        (Some(feature), false, true) => Some(extension_side_capability_guidance(feature)),
+        (Some(feature), true, true) => Some(format!(
+            "{} {}",
+            broker_side_capability_guidance(feature),
+            extension_side_capability_guidance(feature)
+        )),
+        _ => legacy_capability_guidance(&error.message),
+    };
+    if let Some(guidance) = guidance {
+        error.recovery.insert("guidance".into(), json!(guidance));
+    }
+    error
+}
+
+fn broker_side_capability_guidance(feature: &str) -> String {
+    if feature.starts_with("p2.") {
+        format!(
+            "the running broker entry does not provide the P2 privileged feature {feature}, so \
+             this operation cannot succeed with this broker generation; everyday P0/P1 testing \
+             (navigate, snapshot, DOM/pointer actions, assertions, screenshots, console, network) \
+             needs only the profile lease and no grant"
+        )
+    } else if feature == "p0.control" {
+        "the running broker generation provides transport only; stop that broker process and \
+         rerun `teshi browser sessions` so a full P0/P1 broker generation starts"
+            .to_owned()
+    } else {
+        format!(
+            "the running broker entry does not provide {feature}; check the broker generation \
+             serving this endpoint"
+        )
+    }
+}
+
+fn extension_side_capability_guidance(feature: &str) -> String {
+    if feature == "p0.control" {
+        "the extension in the selected browser Profile does not declare p0.control; restarting \
+         or replacing the broker cannot fix this and may interrupt other Profiles — reconnect or \
+         update the teshi-bridge extension in the selected Profile"
+            .to_owned()
+    } else {
+        format!(
+            "the extension in the selected browser Profile does not declare {feature}; \
+             restarting or replacing the broker does not change this — check that the selected \
+             Profile runs the current teshi-bridge and has approved the optional permissions this \
+             capability requires"
+        )
+    }
+}
+
+/// Guidance for brokers that predate structured scope metadata: the same
+/// message can be emitted when either the broker generation or the extension
+/// in the selected Profile is missing the feature, so the wording must allow
+/// both origins and must not recommend stopping the broker.
+fn legacy_capability_guidance(message: &str) -> Option<String> {
+    if message.contains("transport only") || message.contains("p0.control") {
+        return Some(
+            "the running broker generation or the extension in the selected browser Profile is \
+             not providing p0.control; check both the broker generation serving this endpoint and \
+             the teshi-bridge extension in the selected Profile before changing anything"
+                .to_owned(),
+        );
+    }
+    if message.contains("p2.") {
+        let feature = message
+            .split_once("required browser feature is unavailable: ")
+            .map(|(_, feature)| feature.trim())
+            .filter(|feature| !feature.is_empty())
+            .unwrap_or("the requested P2 privileged feature");
+        return Some(format!(
+            "the running broker generation or the extension in the selected browser Profile does \
+             not provide {feature}; confirm that the broker serving this endpoint advertises it \
+             and that the teshi-bridge in the selected Profile declares it before retrying — \
+             everyday P0/P1 testing needs only the profile lease and no grant"
+        ));
+    }
+    None
 }
 
 /// Execute one legacy compatibility command through the typed Rust broker when
@@ -972,12 +1091,23 @@ fn execute_implicit_rust_browser_operation(
         extension_instance_id,
         lease_token,
     });
-    if let Err(error) = release
-        && result.is_ok()
-    {
-        return Err(error.into());
+    implicit_operation_payload(result, release)
+}
+
+/// Finish one implicit compatibility operation after its lease has already
+/// been released. The main operation keeps its error priority and is reported
+/// through the shared CLI error output, so implicit `snapshot`/`navigate`
+/// capability failures carry the same guidance and broker/extension scope as
+/// explicit operations; a lease-release failure only surfaces when the
+/// operation itself succeeded.
+fn implicit_operation_payload(
+    result: Result<BrowserOperationResponse, BrowserAgentError>,
+    release: Result<BrowserOperationResponse, BrowserAgentError>,
+) -> Result<serde_json::Value> {
+    match result {
+        Ok(response) => release.map(|_| response.payload).map_err(Into::into),
+        Err(error) => Err(browser_agent_cli_error(error)?),
     }
-    result.map(|response| response.payload).map_err(Into::into)
 }
 
 fn doctor(project_root: &Path) -> Result<()> {
@@ -2567,5 +2697,361 @@ mod tests {
             evidence_dir: None,
         };
         assert!(replay_screenshots_supported(temp.path(), &args).unwrap());
+    }
+
+    fn capability_error(
+        message: &str,
+        recovery: BTreeMap<String, serde_json::Value>,
+    ) -> BrowserAgentError {
+        BrowserAgentError {
+            code: BrowserAgentErrorCode::BrowserCapabilityUnavailable,
+            message: message.into(),
+            recovery,
+        }
+    }
+
+    fn structured_scope(recovery: &BTreeMap<String, serde_json::Value>) -> (String, Vec<String>) {
+        let feature = recovery["feature_unavailable"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let sources = recovery["unavailable_from"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (feature, sources)
+    }
+
+    fn guidance_of(error: &BrowserAgentError) -> String {
+        error
+            .recovery
+            .get("guidance")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn structured_p2_broker_only_gap_names_the_broker_entry() {
+        let error = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p2.cookies",
+            BTreeMap::from([
+                (
+                    "feature_unavailable".into(),
+                    serde_json::json!("p2.cookies"),
+                ),
+                ("unavailable_from".into(), serde_json::json!(["broker"])),
+            ]),
+        ));
+        let guidance = guidance_of(&error);
+        assert!(
+            guidance.contains("broker entry does not provide the P2 privileged feature p2.cookies")
+        );
+        assert!(guidance.contains("no grant"));
+        // A confirmed broker-only gap must not point at the selected Profile.
+        assert!(!guidance.contains("selected browser Profile"));
+        // The stable code, message, and scope metadata stay unchanged.
+        assert_eq!(
+            error.message,
+            "required browser feature is unavailable: p2.cookies"
+        );
+        let wire = error.to_wire_value();
+        assert_eq!(wire["code"], "browser_capability_unavailable");
+        assert_eq!(wire["recovery"]["feature_unavailable"], "p2.cookies");
+        assert!(
+            wire["recovery"]["guidance"]
+                .as_str()
+                .is_some_and(|text| text.contains("no grant"))
+        );
+    }
+
+    #[test]
+    fn structured_p2_extension_only_gap_points_at_the_profile_extension() {
+        // The broker declares the feature but the selected Profile's extension
+        // does not: restarting or replacing the broker must not be suggested.
+        let error = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p2.javascript",
+            BTreeMap::from([
+                (
+                    "feature_unavailable".into(),
+                    serde_json::json!("p2.javascript"),
+                ),
+                ("unavailable_from".into(), serde_json::json!(["extension"])),
+            ]),
+        ));
+        let guidance = guidance_of(&error);
+        assert!(
+            guidance.contains(
+                "extension in the selected browser Profile does not declare p2.javascript"
+            )
+        );
+        assert!(guidance.contains("teshi-bridge"));
+        assert!(!guidance.contains("broker entry does not provide"));
+        assert!(!guidance.contains("stop that broker"));
+        assert!(!guidance.contains("teshi browser sessions"));
+        let (feature, sources) = structured_scope(&error.recovery);
+        assert_eq!(feature, "p2.javascript");
+        assert_eq!(sources, vec!["extension".to_owned()]);
+    }
+
+    #[test]
+    fn structured_p0_broker_only_gap_keeps_the_restart_guidance() {
+        let error = with_capability_guidance(capability_error(
+            "this broker generation provides transport only; browser control is not enabled",
+            BTreeMap::from([
+                (
+                    "feature_unavailable".into(),
+                    serde_json::json!("p0.control"),
+                ),
+                ("unavailable_from".into(), serde_json::json!(["broker"])),
+            ]),
+        ));
+        let guidance = guidance_of(&error);
+        assert!(guidance.contains("stop that broker process"));
+        assert!(guidance.contains("teshi browser sessions"));
+        assert!(!guidance.contains("selected browser Profile"));
+    }
+
+    #[test]
+    fn structured_p0_extension_only_gap_avoids_broker_restart_advice() {
+        let error = with_capability_guidance(capability_error(
+            "this broker generation provides transport only; browser control is not enabled",
+            BTreeMap::from([
+                (
+                    "feature_unavailable".into(),
+                    serde_json::json!("p0.control"),
+                ),
+                ("unavailable_from".into(), serde_json::json!(["extension"])),
+            ]),
+        ));
+        let guidance = guidance_of(&error);
+        assert!(
+            guidance
+                .contains("extension in the selected browser Profile does not declare p0.control")
+        );
+        assert!(!guidance.contains("stop that broker"));
+        assert!(!guidance.contains("teshi browser sessions"));
+    }
+
+    #[test]
+    fn structured_both_sides_missing_mentions_both() {
+        let error = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p2.cookies",
+            BTreeMap::from([
+                (
+                    "feature_unavailable".into(),
+                    serde_json::json!("p2.cookies"),
+                ),
+                (
+                    "unavailable_from".into(),
+                    serde_json::json!(["broker", "extension"]),
+                ),
+            ]),
+        ));
+        let guidance = guidance_of(&error);
+        assert!(guidance.contains("broker entry does not provide"));
+        assert!(
+            guidance
+                .contains("extension in the selected browser Profile does not declare p2.cookies")
+        );
+    }
+
+    #[test]
+    fn legacy_broker_without_scope_metadata_allows_both_origins() {
+        // Old brokers emit the same messages without structured metadata; the
+        // wording must allow either origin and never recommend stopping the
+        // broker, because an extension-only gap would make a restart useless
+        // and disruptive to other Profiles.
+        let p2_error = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p2.cookies",
+            BTreeMap::new(),
+        ));
+        let guidance = guidance_of(&p2_error);
+        assert!(
+            guidance.contains("broker generation or the extension in the selected browser Profile")
+        );
+        assert!(guidance.contains("p2.cookies"));
+        assert!(guidance.contains("no grant"));
+        assert!(!guidance.contains("stop that broker"));
+        assert!(!guidance.contains("teshi browser sessions"));
+
+        let p0_error = with_capability_guidance(capability_error(
+            "this broker generation provides transport only; browser control is not enabled",
+            BTreeMap::new(),
+        ));
+        let guidance = guidance_of(&p0_error);
+        assert!(
+            guidance.contains("broker generation or the extension in the selected browser Profile")
+        );
+        assert!(guidance.contains("p0.control"));
+        assert!(!guidance.contains("stop that broker"));
+        assert!(!guidance.contains("teshi browser sessions"));
+    }
+
+    #[test]
+    fn existing_recovery_entries_survive_and_guidance_is_not_overwritten() {
+        let mut recovery = BTreeMap::from([
+            (
+                "feature_unavailable".into(),
+                serde_json::json!("p2.cookies"),
+            ),
+            ("unavailable_from".into(), serde_json::json!(["broker"])),
+            (
+                "retry".into(),
+                serde_json::json!("do_not_retry_automatically"),
+            ),
+        ]);
+        let error = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p2.cookies",
+            recovery.clone(),
+        ));
+        assert_eq!(error.recovery["retry"], "do_not_retry_automatically");
+        assert!(error.recovery.contains_key("guidance"));
+        recovery.insert("guidance".into(), serde_json::json!("custom guidance"));
+        let preserved = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p2.cookies",
+            recovery,
+        ));
+        assert_eq!(
+            preserved.recovery["guidance"],
+            serde_json::json!("custom guidance")
+        );
+    }
+
+    #[test]
+    fn unrelated_capability_errors_keep_their_metadata() {
+        let error = with_capability_guidance(capability_error(
+            "required browser feature is unavailable: p1.network_batch_transport",
+            BTreeMap::new(),
+        ));
+        assert!(error.recovery.is_empty());
+
+        let denied = with_capability_guidance(BrowserAgentError {
+            code: BrowserAgentErrorCode::BrowserCapabilityDenied,
+            message: "a valid capability grant is required".into(),
+            recovery: BTreeMap::new(),
+        });
+        assert!(denied.recovery.is_empty());
+    }
+
+    fn operation_response(operation: &str, payload: serde_json::Value) -> BrowserOperationResponse {
+        BrowserOperationResponse {
+            schema_version: 1,
+            operation: operation.to_owned(),
+            request_id: "implicit-test".to_owned(),
+            broker_identity: None,
+            payload,
+        }
+    }
+
+    #[test]
+    fn implicit_capability_failure_reports_guidance_like_the_explicit_path() {
+        // Regression: the implicit snapshot/navigate path used to surface the
+        // raw message only, dropping recovery.guidance and the broker/
+        // extension scope metadata that the explicit path prints.
+        let result: Result<BrowserOperationResponse, BrowserAgentError> = Err(capability_error(
+            "required browser feature is unavailable: p2.cookies",
+            BTreeMap::from([
+                ("feature_unavailable".into(), json!("p2.cookies")),
+                ("unavailable_from".into(), json!(["extension"])),
+            ]),
+        ));
+        let release: Result<BrowserOperationResponse, BrowserAgentError> = Ok(operation_response(
+            "release_browser_lease",
+            json!({"released": true}),
+        ));
+        let error =
+            implicit_operation_payload(result, release).expect_err("implicit operation failed");
+        let agent_error = error
+            .downcast_ref::<BrowserAgentError>()
+            .expect("implicit failure keeps the typed browser error");
+        let guidance = agent_error
+            .recovery
+            .get("guidance")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        assert!(guidance.contains("selected browser Profile"));
+        assert!(!guidance.contains("stop that broker"));
+        // The shared wire envelope carries the guidance and the scope metadata.
+        let wire = agent_error.to_wire_value();
+        assert_eq!(wire["code"], "browser_capability_unavailable");
+        assert_eq!(wire["recovery"]["feature_unavailable"], "p2.cookies");
+        assert_eq!(wire["recovery"]["unavailable_from"], json!(["extension"]));
+        assert!(wire["recovery"]["guidance"].as_str().is_some());
+    }
+
+    #[test]
+    fn implicit_main_operation_error_outranks_a_release_failure() {
+        let result: Result<BrowserOperationResponse, BrowserAgentError> = Err(capability_error(
+            "this broker generation provides transport only; browser control is not enabled",
+            BTreeMap::from([
+                ("feature_unavailable".into(), json!("p0.control")),
+                ("unavailable_from".into(), json!(["broker"])),
+            ]),
+        ));
+        let release: Result<BrowserOperationResponse, BrowserAgentError> = Err(BrowserAgentError {
+            code: BrowserAgentErrorCode::BrowserOperationFailed,
+            message: "lease release failed".into(),
+            recovery: BTreeMap::new(),
+        });
+        let error =
+            implicit_operation_payload(result, release).expect_err("implicit operation failed");
+        let agent_error = error
+            .downcast_ref::<BrowserAgentError>()
+            .expect("the main operation error keeps its priority");
+        assert_eq!(
+            agent_error.message,
+            "this broker generation provides transport only; browser control is not enabled"
+        );
+        // A confirmed broker-only P0 gap keeps the restart suggestion.
+        let guidance = agent_error
+            .recovery
+            .get("guidance")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        assert!(guidance.contains("stop that broker process"));
+    }
+
+    #[test]
+    fn implicit_release_failure_surfaces_only_when_the_operation_succeeded() {
+        let release_failure = || BrowserAgentError {
+            code: BrowserAgentErrorCode::BrowserOperationFailed,
+            message: "lease release failed".into(),
+            recovery: BTreeMap::new(),
+        };
+        // A successful operation still reports a failed release, unchanged.
+        let error = implicit_operation_payload(
+            Ok(operation_response(
+                "navigate",
+                json!({"url": "https://example.test/"}),
+            )),
+            Err(release_failure()),
+        )
+        .expect_err("release failure was swallowed");
+        let agent_error = error
+            .downcast_ref::<BrowserAgentError>()
+            .expect("typed error");
+        assert_eq!(agent_error.message, "lease release failed");
+        // Release failures are not capability negotiations: no guidance is attached.
+        assert!(agent_error.recovery.is_empty());
+
+        // The success path returns the operation payload unchanged.
+        let payload = implicit_operation_payload(
+            Ok(operation_response(
+                "navigate",
+                json!({"url": "https://example.test/"}),
+            )),
+            Ok(operation_response(
+                "release_browser_lease",
+                json!({"released": true}),
+            )),
+        )
+        .expect("implicit operation succeeded");
+        assert_eq!(payload, json!({"url": "https://example.test/"}));
     }
 }
