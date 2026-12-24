@@ -2320,8 +2320,7 @@ struct PendingRemoteSessionDelete {
     rx: Receiver<Result<String, String>>,
 }
 
-/// Snapshot of AI-relevant keyboard focus used to detect focus changes after
-/// `Alt+N` (`jump_to_next_attention_agent`) lands on an unread completion.
+/// Snapshot of AI-relevant keyboard focus used to acknowledge completions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AiFocusSnapshot {
     active_tab: MainTab,
@@ -2333,6 +2332,16 @@ struct AiFocusSnapshot {
     history_search_active: bool,
     composer_editor_active: bool,
     overlay_active: bool,
+}
+
+impl AiFocusSnapshot {
+    fn changed_chat_focus(self, next: Self) -> bool {
+        self.active_tab == MainTab::Ai
+            && next.active_tab == MainTab::Ai
+            && (self.ai_sidebar_focused != next.ai_sidebar_focused
+                || self.ai_input_focused != next.ai_input_focused
+                || self.ai_composer_button_focused != next.ai_composer_button_focused)
+    }
 }
 
 /// Tracks a conversation jumped to via `Alt+N` while its `unseen_completion`
@@ -7533,23 +7542,25 @@ impl App {
         }
     }
 
-    fn sync_attention_jump_watch(&mut self, prev_agent: (usize, usize), allow_clear: bool) {
-        if !allow_clear {
-            return;
-        }
-        let Some(watch) = self.attention_jump_watch else {
-            return;
-        };
+    fn acknowledge_completion_on_focus_change(
+        &mut self,
+        prev_agent: (usize, usize),
+        prev_focus: AiFocusSnapshot,
+    ) {
         let current_agent = (self.selected_agent, self.agent().id);
-        if current_agent != (watch.agent_idx, watch.agent_id) || prev_agent != current_agent {
+        if prev_agent != current_agent || !self.agent().unseen_completion {
             self.attention_jump_watch = None;
             return;
         }
-        if !self.agent().unseen_completion {
-            self.attention_jump_watch = None;
-            return;
-        }
-        if self.ai_focus_snapshot() != watch.landing_focus {
+        self.attention_jump_watch = self
+            .attention_jump_watch
+            .filter(|watch| current_agent == (watch.agent_idx, watch.agent_id));
+        let focus = self.ai_focus_snapshot();
+        if prev_focus.changed_chat_focus(focus)
+            || self
+                .attention_jump_watch
+                .is_some_and(|watch| focus != watch.landing_focus)
+        {
             self.agent_mut().set_unseen_completion(false);
             self.attention_jump_watch = None;
         }
@@ -17054,9 +17065,12 @@ impl App {
 
     pub fn handle_action(&mut self, action: Action) -> Result<()> {
         let prev_agent = (self.selected_agent, self.agent().id);
+        let prev_focus = self.ai_focus_snapshot();
         let allow_clear = !matches!(action, Action::AgentNextCompleted);
         let result = self.handle_action_inner(action);
-        self.sync_attention_jump_watch(prev_agent, allow_clear);
+        if allow_clear {
+            self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
+        }
         result
     }
 
@@ -20828,7 +20842,7 @@ impl App {
                     self.selected_agent = index;
                     self.expand_sidebar_group_for_agent(index);
                     self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(index));
-                    // Selecting never clears the ✓ completion mark (doc-5).
+                    // Keep the ✓ mark when moving to another conversation.
                     if self.agents[index].settled {
                         self.ai_sidebar_settled_expanded = true;
                     }
@@ -23957,8 +23971,9 @@ impl App {
         modifiers: KeyModifiers,
     ) -> Result<()> {
         let prev_agent = (self.selected_agent, self.agent().id);
+        let prev_focus = self.ai_focus_snapshot();
         let result = self.handle_mouse_event_inner(kind, col, row, modifiers);
-        self.sync_attention_jump_watch(prev_agent, true);
+        self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
         result
     }
 
@@ -33941,16 +33956,24 @@ pub(crate) mod tests {
         app.ai_input_focused = false;
         app.ai_sidebar_visible = true;
 
+        app.agent_mut().note_normal_completion(0);
+        app.agent_mut().set_unseen_completion(true);
         app.handle_action(Action::FocusPrevColumn).unwrap();
         assert!(app.ai_sidebar_focused);
         assert!(!app.ai_input_focused);
+        assert!(!app.agent().unseen_completion);
+        assert!(app.agent().last_completion.as_ref().unwrap().seen);
 
         // Moving left again stops at the edge, like every other pane row.
+        app.agent_mut().note_normal_completion(0);
+        app.agent_mut().set_unseen_completion(true);
         app.handle_action(Action::FocusPrevColumn).unwrap();
         assert!(app.ai_sidebar_focused);
+        assert!(app.agent().unseen_completion);
 
         app.handle_action(Action::FocusNextColumn).unwrap();
         assert!(!app.ai_sidebar_focused);
+        assert!(!app.agent().unseen_completion);
         app.handle_action(Action::FocusNextColumn).unwrap();
         assert!(!app.ai_sidebar_focused);
 
@@ -33958,6 +33981,11 @@ pub(crate) mod tests {
         app.handle_action(Action::FocusPrevColumn).unwrap();
         app.handle_action(Action::AiFocusInput).unwrap();
         assert!(!app.ai_sidebar_focused);
+        app.agent_mut().set_unseen_completion(true);
+        app.handle_action(Action::AiBlurInput).unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(!app.agent().unseen_completion);
+
         app.ai_sidebar_focused = true;
         app.handle_action(Action::AiToggleSidebar).unwrap();
         assert!(app.ai_sidebar_collapsed);
@@ -45039,16 +45067,23 @@ Feature: B
         let agent = app.selected_agent;
         let left = MouseEventKind::Down(MouseButton::Left);
 
+        app.agent_mut().set_unseen_completion(true);
         app.handle_mouse_event(left, blank.0, blank.1, KeyModifiers::NONE)
             .unwrap();
         assert!(!app.ai_sidebar_focused);
         assert!(!app.ai_sidebar_searching);
         assert!(!app.ai_input_focused);
         assert!(app.chat_selection.is_none());
+        assert!(!app.agent().unseen_completion);
 
+        app.agent_mut().set_unseen_completion(true);
+        app.handle_mouse_event(left, blank.0, blank.1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(app.agent().unseen_completion);
         app.handle_mouse_event(left, sidebar.x, sidebar.bottom() - 1, KeyModifiers::NONE)
             .unwrap();
         assert!(app.ai_sidebar_focused);
+        assert!(!app.agent().unseen_completion);
 
         // Closing a modal by clicking the chat must leave the sidebar focused.
         app.settings_panel_active = true;
