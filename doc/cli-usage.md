@@ -381,6 +381,7 @@ teshi run path/to/project/             # all scenarios in a directory tree
 teshi run --scenario "Successful login" path/to/file.feature
 teshi run --explain path/              # show which runner each scenario routes to
 teshi run --explain --json path/       # the same, as JSON
+teshi run --progress --report run.json path/to/file.feature
 teshi run --runner-cmd "behat" --runner-cwd app path/   # ad-hoc: one runner for everything
 ```
 
@@ -390,6 +391,11 @@ must match exactly one rule or the run is rejected before it starts.
 failure or runner error, `3` blocked only (no failures). The removed `[runner]`
 section and `TESHI_RUNNER_*` variables fail with a migration hint. See
 [runner-protocol.md](runner-protocol.md).
+
+Use `--progress` to read scenario and step progress, outcomes, and evidence
+locations in the terminal. `--report` writes a JSON record for later inspection,
+including why a selection could not be routed. In Explore, press `r` and select a
+scenario or step to inspect its current outcome and evidence in Run Details.
 
 Requirement-library CLI E2E lives in `features/en-US/` and `features/zh-CN/` as `@cli` files and uses `teshi-requirement-cli-runner`. English CLI files are `requirement_*.feature`; Chinese CLI files use titles such as `需求列表.feature`. Run one locale's CLI files, not the whole language directory (that also contains `@web-ui` scenarios):
 

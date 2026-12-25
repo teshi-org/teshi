@@ -10,7 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use teshi_engine::run_routing::{
-    BuiltinExecutor, RouteDecision, RouteRequest, RunPlan, RunRoutes, RunnerKind,
+    BuiltinExecutor, CaseRoute, RouteDecision, RoutePlanError, RouteRequest, RunPlan, RunRoutes,
+    RunnerKind,
 };
 use teshi_engine::runner_protocol::{RUNNER_PROTOCOL_VERSION, RunnerHandshake};
 
@@ -25,6 +26,12 @@ pub struct RunnerConfig {
     pub cwd: Option<PathBuf>,
     /// Extra environment variables.
     pub env: HashMap<String, String>,
+    /// Whether this process runner is a visual replay engine that must emit
+    /// per-step `step_screenshot` evidence to pass acceptance.
+    ///
+    /// Generic external `cmd` runners speaking protocol v1 default to `false`;
+    /// visual builtins (such as `builtin = "tui"`) set this to `true`.
+    pub require_visual_evidence: bool,
 }
 
 /// How one batch of scenarios is executed.
@@ -133,6 +140,85 @@ pub struct RunAttachment {
     pub step_id: Option<String>,
 }
 
+/// Structured measurement or threshold assertion emitted by a runner (`metric` event).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RunMetric {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub name: String,
+    pub value: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+}
+
+impl RunMetric {
+    /// Formats `value` (and optional `unit`) for human-readable displays.
+    #[must_use]
+    pub fn formatted_value(&self) -> String {
+        let raw = match &self.value {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Null => "null".to_string(),
+            other => other.to_string(),
+        };
+        match self.unit.as_deref().filter(|unit| !unit.is_empty()) {
+            Some(unit) => format!("{raw} {unit}"),
+            None => raw,
+        }
+    }
+
+    /// Formats a compact one-line summary for `--progress` and clipboard copy.
+    #[must_use]
+    pub fn format_summary(&self) -> String {
+        let mut out = format!("{} = {}", self.name, self.formatted_value());
+        if let Some(expected) = self.expected.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!(" (expected {expected})"));
+        }
+        out
+    }
+
+    /// Parses a `metric` protocol event payload.
+    pub(crate) fn from_event(value: &serde_json::Value) -> Option<Self> {
+        let name = value
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let metric_value = value.get("value")?.clone();
+        let step_id = value
+            .get("step_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let unit = value
+            .get("unit")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let expected = value
+            .get("expected")
+            .or_else(|| value.get("threshold"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let passed = value.get("passed").and_then(|v| v.as_bool());
+        Some(Self {
+            step_id,
+            name,
+            value: metric_value,
+            unit,
+            expected,
+            passed,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunError {
     pub message: String,
@@ -182,6 +268,10 @@ pub enum RunEvent {
         kind: String,
         path: String,
     },
+    Metric {
+        case_id: Option<String>,
+        metric: RunMetric,
+    },
     EndRun {
         passed: usize,
         failed: usize,
@@ -226,7 +316,7 @@ impl RunEvent {
             Self::StartRun { run_id, total } => json!({
                 "type": "start_run", "run_id": run_id, "total": total,
                 "protocol_version": RUNNER_PROTOCOL_VERSION,
-                "capabilities": ["steps", "artifacts", "blocked", "http_exchange"],
+                "capabilities": ["steps", "artifacts", "blocked", "http_exchange", "metrics"],
             }),
             Self::StartCase { case_id, name } => {
                 json!({"type": "start_case", "case_id": case_id, "name": name})
@@ -264,6 +354,16 @@ impl RunEvent {
             } => json!({
                 "type": "artifact", "case_id": case_id, "step_id": step_id,
                 "kind": kind, "path": path,
+            }),
+            Self::Metric { case_id, metric } => json!({
+                "type": "metric",
+                "case_id": case_id,
+                "step_id": metric.step_id,
+                "name": metric.name,
+                "value": metric.value,
+                "unit": metric.unit,
+                "expected": metric.expected,
+                "passed": metric.passed,
             }),
             Self::EndRun {
                 passed,
@@ -334,6 +434,7 @@ pub fn executor_for(kind: &RunnerKind) -> Executor {
             args: args.clone(),
             cwd: cwd.clone(),
             env: env.clone(),
+            require_visual_evidence: false,
         }),
     }
 }
@@ -398,17 +499,66 @@ pub fn prepare_project_routes(
 pub fn start_routed_run(
     project_root: &Path,
     routes: &std::result::Result<RunRoutes, String>,
-    cases: Vec<RunCase>,
+    cases: &[RunCase],
 ) -> Result<(Receiver<RunEvent>, Sender<()>)> {
     let routes = routes
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let batches = plan_batches(project_root, routes, &cases)?;
+    let batches = plan_batches(project_root, routes, cases)?;
     let meta = HashMap::from([(
         "project_root".to_string(),
         project_root.to_string_lossy().into_owned(),
     )]);
     Ok(spawn_routed_run(project_root.to_path_buf(), batches, meta))
+}
+
+/// Routes and starts an interactive run in runnable-subset mode.
+///
+/// Matched scenarios execute while unmatched scenarios are returned alongside
+/// the event stream so the UI can mark them as not started with their routing
+/// reasons. Ambiguous, unreadable, or all-unmatched selections still fail
+/// before starting any runner.
+///
+/// # Errors
+/// Returns the stored configuration error or a routing error when no scenario
+/// can run or when any rule conflict occurs.
+pub fn start_interactive_routed_run(
+    project_root: &Path,
+    routes: &std::result::Result<RunRoutes, String>,
+    cases: &[RunCase],
+) -> Result<(Receiver<RunEvent>, Sender<()>, Vec<CaseRoute>)> {
+    let routes = routes
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let partial = plan_partial_batches(project_root, routes, cases)?;
+    let meta = HashMap::from([(
+        "project_root".to_string(),
+        project_root.to_string_lossy().into_owned(),
+    )]);
+    let (rx, cancel) = spawn_routed_run(project_root.to_path_buf(), partial.batches, meta);
+    Ok((rx, cancel, partial.unrouted))
+}
+
+/// Result of partial batch planning: runnable batches plus unmatched scenarios.
+pub struct PartialBatches {
+    /// Matched executor batches.
+    pub batches: Vec<ExecBatch>,
+    /// Scenarios that matched zero rules.
+    pub unrouted: Vec<CaseRoute>,
+}
+
+pub(crate) fn run_rejection_details(error: &anyhow::Error) -> (String, HashMap<&str, String>) {
+    if let Some(RoutePlanError::Unrouted(routes)) = error.downcast_ref::<RoutePlanError>() {
+        let reasons = routes
+            .iter()
+            .filter_map(|route| Some((route.id.as_str(), route.problem()?)))
+            .collect();
+        return (
+            "Another selected scenario could not be routed".into(),
+            reasons,
+        );
+    }
+    (format!("{error:#}"), HashMap::new())
 }
 
 /// Routes cases through the project's `[[runners]]` into executor batches.
@@ -423,6 +573,29 @@ pub fn plan_batches(
 ) -> Result<Vec<ExecBatch>> {
     let plan = routes.plan(project_root, &route_requests(cases))?;
     Ok(batches_from_plan(plan, cases))
+}
+
+/// Routes matched scenarios into executor batches while keeping unmatched
+/// scenarios separate for runnable-subset execution.
+///
+/// # Errors
+/// Returns the routing error when no runner is configured, any scenario is
+/// ambiguous/unreadable, or zero scenarios match a rule.
+pub fn plan_partial_batches(
+    project_root: &Path,
+    routes: &RunRoutes,
+    cases: &[RunCase],
+) -> Result<PartialBatches> {
+    let plan = routes.plan_partial(project_root, &route_requests(cases))?;
+    Ok(PartialBatches {
+        batches: batches_from_plan(
+            RunPlan {
+                batches: plan.batches,
+            },
+            cases,
+        ),
+        unrouted: plan.unrouted,
+    })
 }
 
 /// Spawn an external runner and return its event stream, an owned
@@ -478,6 +651,7 @@ pub fn tui_runner_config(command: Option<String>) -> RunnerConfig {
         args: Vec::new(),
         cwd: None,
         env: HashMap::new(),
+        require_visual_evidence: true,
     }
 }
 
@@ -679,10 +853,11 @@ fn run_child(
                 .find(|s| s.name == case.scenario)
             {
                 let nonvisual_case =
-                    request
-                        .meta
-                        .get("runner_mode")
-                        .is_some_and(|mode| mode == "cli")
+                    !config.require_visual_evidence
+                        || request
+                            .meta
+                            .get("runner_mode")
+                            .is_some_and(|mode| mode == "cli")
                         || feature.tags.iter().chain(&scenario.tags).any(|tag| {
                             matches!(tag.trim_start_matches('@'), "cli" | "logic" | "unit")
                         })
@@ -713,7 +888,8 @@ fn run_child(
     let stdout_file = std::fs::File::create(directory.join("stdout.ndjson"))?;
     let stderr_file = std::fs::File::create(directory.join("stderr.txt"))?;
     let evidence = std::sync::Arc::new(std::sync::Mutex::new(evidence));
-    let mut cmd = Command::new(&config.cmd);
+    let resolved_cmd = resolve_runner_command(&config.cmd);
+    let mut cmd = Command::new(&resolved_cmd);
     cmd.args(&config.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1085,6 +1261,13 @@ pub(crate) fn parse_event_line(line: &str) -> Option<RunEvent> {
                 .unwrap_or_default()
                 .to_string(),
         }),
+        "metric" => Some(RunEvent::Metric {
+            case_id: value
+                .get("case_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            metric: RunMetric::from_event(&value)?,
+        }),
         "end_run" => Some(RunEvent::EndRun {
             passed: value.get("passed").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             failed: value.get("failed").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
@@ -1189,6 +1372,10 @@ pub struct RunCliOptions {
     pub explain: bool,
     /// Emit `explain` output as JSON.
     pub json: bool,
+    /// Display a readable progress stream and result summary.
+    pub progress: bool,
+    /// Fail before starting if any selected scenario has no matching rule.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1209,6 +1396,12 @@ struct RunCaseReport {
     error: Option<String>,
     steps: Vec<RunStepReport>,
     attachments: Vec<RunAttachment>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    metrics: Vec<RunMetric>,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -1218,6 +1411,8 @@ struct RunSummary {
     failed: usize,
     skipped: usize,
     blocked: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    unmapped: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1238,11 +1433,14 @@ struct RunReport {
     cases: Vec<RunCaseReport>,
     runner_error: Option<String>,
     runner_exit: Option<RunExitReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planning_error: Option<String>,
 }
 
 struct RunReportCollector {
     report: RunReport,
     case_indexes: HashMap<String, usize>,
+    evidence_directory: Option<PathBuf>,
 }
 
 impl RunReportCollector {
@@ -1260,6 +1458,7 @@ impl RunReportCollector {
                 error: None,
                 steps: Vec::new(),
                 attachments: Vec::new(),
+                metrics: Vec::new(),
             });
         }
         let now = unix_timestamp_ms();
@@ -1278,8 +1477,10 @@ impl RunReportCollector {
                 cases: reports,
                 runner_error: None,
                 runner_exit: None,
+                planning_error: None,
             },
             case_indexes,
+            evidence_directory: None,
         }
     }
 
@@ -1387,6 +1588,14 @@ impl RunReportCollector {
                     });
                 }
             }
+            RunEvent::Metric {
+                case_id: Some(case_id),
+                metric,
+            } => {
+                if let Some(case) = self.case_mut(case_id) {
+                    case.metrics.push(metric.clone());
+                }
+            }
             RunEvent::RunnerError { message } => {
                 self.report.runner_error = Some(message.clone());
             }
@@ -1395,6 +1604,29 @@ impl RunReportCollector {
                     code: *code,
                     success: *success,
                 });
+            }
+            RunEvent::Other(event) if event["type"] == "run_evidence" => {
+                self.evidence_directory = event["run_id"]
+                    .as_str()
+                    .map(|id| Path::new(".teshi/logs/replay-screenshots").join(id));
+            }
+            RunEvent::Other(event)
+                if event["type"] == "step_screenshot" && event["capture_status"] == "available" =>
+            {
+                if let (Some(directory), Some(case_id), Some(file)) = (
+                    &self.evidence_directory,
+                    event["case_id"].as_str(),
+                    event["screenshot_file"].as_str(),
+                ) {
+                    let path = directory.join(file).to_string_lossy().into_owned();
+                    if let Some(case) = self.case_mut(case_id) {
+                        case.attachments.push(RunAttachment {
+                            kind: "screenshot".into(),
+                            path,
+                            step_id: event["step_id"].as_str().map(str::to_string),
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -1444,15 +1676,50 @@ impl RunReportCollector {
                 .iter()
                 .filter(|case| case.status == "blocked")
                 .count(),
+            unmapped: self
+                .report
+                .cases
+                .iter()
+                .filter(|case| case.status == "unmapped")
+                .count(),
         };
-        self.report.status = if self.report.summary.failed > 0 {
+        self.report.status = if self.report.summary.failed > 0
+            || !exited
+            || (runner_failed && self.report.summary.blocked == 0)
+        {
             "failed"
         } else if self.report.summary.blocked > 0 {
             "blocked"
+        } else if self.report.summary.passed == 0 && self.report.summary.skipped > 0 {
+            "skipped"
         } else {
             "passed"
         }
         .to_string();
+        self.report.finished_at_unix_ms = unix_timestamp_ms();
+    }
+
+    fn mark_unmapped(&mut self, unrouted: &[CaseRoute]) {
+        for route in unrouted {
+            if let Some(case) = self.case_mut(&route.id) {
+                case.status = "unmapped".to_string();
+                case.error = route.problem();
+            }
+        }
+    }
+
+    fn reject(&mut self, error: &anyhow::Error) {
+        let (fallback, reasons) = run_rejection_details(error);
+        for case in &mut self.report.cases {
+            case.error = Some(
+                reasons
+                    .get(case.case_id.as_str())
+                    .unwrap_or(&fallback)
+                    .clone(),
+            );
+        }
+        self.report.status = "not_started".into();
+        self.report.planning_error = Some(error.to_string());
         self.report.finished_at_unix_ms = unix_timestamp_ms();
     }
 
@@ -1508,28 +1775,56 @@ pub fn run_with_options(opts: RunCliOptions) -> Result<()> {
         anyhow::bail!("no scenarios found to run");
     }
 
-    let batches = if let Some(cmd) = opts.runner_cmd.clone() {
+    let (batches, unrouted) = if let Some(cmd) = opts.runner_cmd.clone() {
         anyhow::ensure!(
             !opts.explain,
             "--explain inspects [[runners]] routing and cannot be combined with --runner-cmd"
         );
         let cwd = opts.runner_cwd.as_ref().map(|cwd| project_root.join(cwd));
-        vec![ExecBatch {
-            name: "--runner-cmd".into(),
-            executor: Executor::Process(RunnerConfig {
-                cmd,
-                args: opts.runner_args.clone(),
-                cwd,
-                env: HashMap::new(),
-            }),
-            cases,
-        }]
+        (
+            vec![ExecBatch {
+                name: "--runner-cmd".into(),
+                executor: Executor::Process(RunnerConfig {
+                    cmd,
+                    args: opts.runner_args.clone(),
+                    cwd,
+                    env: HashMap::new(),
+                    require_visual_evidence: false,
+                }),
+                cases: cases.clone(),
+            }],
+            Vec::new(),
+        )
     } else {
-        let routes = teshi_engine::run_routing::load_run_routes(&project_root)?;
         if opts.explain {
+            let routes = teshi_engine::run_routing::load_run_routes(&project_root)?;
             return explain_routes(&project_root, &routes, &cases, opts.json);
         }
-        plan_batches(&project_root, &routes, &cases)?
+        let planned = teshi_engine::run_routing::load_run_routes(&project_root)
+            .map_err(anyhow::Error::from)
+            .and_then(|routes| {
+                if opts.strict {
+                    plan_batches(&project_root, &routes, &cases)
+                        .map(|batches| (batches, Vec::new()))
+                } else {
+                    plan_partial_batches(&project_root, &routes, &cases)
+                        .map(|partial| (partial.batches, partial.unrouted))
+                }
+            });
+        match planned {
+            Ok(planned) => planned,
+            Err(error) => {
+                if opts.progress {
+                    println!("Run not started · 0/{} scenarios executed", cases.len());
+                }
+                if let Some(path) = &opts.report_path {
+                    let mut report = RunReportCollector::new(&feature_path, "", &cases);
+                    report.reject(&error);
+                    report.write(path)?;
+                }
+                return Err(error);
+            }
+        }
     };
     let mut meta = HashMap::new();
     meta.insert(
@@ -1565,15 +1860,78 @@ pub fn run_with_options(opts: RunCliOptions) -> Result<()> {
         .flat_map(|batch| batch.cases.iter().cloned())
         .collect();
     let report_path = opts.report_path.clone();
-    let mut report = report_path
-        .as_ref()
-        .map(|_| RunReportCollector::new(&feature_path, &runner_names, &all_cases));
+    let mut report = report_path.as_ref().map(|_| {
+        let mut collector = RunReportCollector::new(&feature_path, &runner_names, &cases);
+        collector.mark_unmapped(&unrouted);
+        collector
+    });
+    let progress = opts.progress.then(|| {
+        all_cases
+            .iter()
+            .map(|case| (case.id.as_str(), case.scenario.as_str()))
+            .collect::<HashMap<_, _>>()
+    });
+    let total_selected = cases.len();
+    let unmapped_count = unrouted.len();
+    let mut emitted_unmapped = false;
     let (rx, _cancel) = spawn_routed_run(project_root, batches, meta);
     let mut failed = false;
     let mut blocked = 0;
     let mut exited = false;
     while let Ok(event) = rx.recv() {
-        println!("{}", event.to_protocol_json());
+        if let Some(cases) = &progress {
+            if matches!(event, RunEvent::StartRun { .. }) && unmapped_count > 0 {
+                println!(
+                    "Running {}/{} scenario(s) ({unmapped_count} unmapped)",
+                    all_cases.len(),
+                    total_selected
+                );
+                if !emitted_unmapped {
+                    emitted_unmapped = true;
+                    for route in &unrouted {
+                        println!(
+                            "  UNMAPPED {} :: {} · {}",
+                            route.feature,
+                            route.scenario,
+                            route.problem().unwrap_or_default()
+                        );
+                    }
+                }
+            } else if let RunEvent::EndRun {
+                passed,
+                failed,
+                skipped,
+                blocked,
+            } = &event
+                && unmapped_count > 0
+            {
+                println!(
+                    "Result · {passed} passed · {failed} failed · {blocked} blocked · {skipped} skipped · {unmapped_count} unmapped"
+                );
+            } else {
+                print_run_progress(&event, cases);
+            }
+        } else {
+            println!("{}", event.to_protocol_json());
+            if matches!(event, RunEvent::StartRun { .. })
+                && !unrouted.is_empty()
+                && !emitted_unmapped
+            {
+                emitted_unmapped = true;
+                for route in &unrouted {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "type": "case_unmapped",
+                            "case_id": route.id,
+                            "feature": route.feature,
+                            "name": route.scenario,
+                            "reason": route.problem().unwrap_or_default(),
+                        })
+                    );
+                }
+            }
+        }
         if let Some(report) = &mut report {
             report.observe(&event);
         }
@@ -1590,12 +1948,14 @@ pub fn run_with_options(opts: RunCliOptions) -> Result<()> {
             failed |= *count > 0;
             blocked = *blocked_count;
         }
-        if matches!(
-            event,
-            RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
-        ) {
-            exited = matches!(event, RunEvent::RunnerExit { .. });
-            break;
+        match event {
+            RunEvent::RunnerExit { success, .. } => {
+                exited = true;
+                failed |= !success && blocked == 0;
+                break;
+            }
+            RunEvent::RunnerError { .. } => break,
+            _ => {}
         }
     }
     if let Some(report) = &mut report {
@@ -1613,6 +1973,126 @@ pub fn run_with_options(opts: RunCliOptions) -> Result<()> {
     Ok(())
 }
 
+fn print_run_progress(event: &RunEvent, cases: &HashMap<&str, &str>) {
+    let case = |id: &str| cases.get(id).copied().unwrap_or("Unknown scenario");
+    let reason = |message: Option<&str>| match message {
+        Some(message) => format!(" · {message}"),
+        None => String::new(),
+    };
+    let elapsed = |duration: Option<u64>| match duration {
+        Some(ms) => format!(" ({ms} ms)"),
+        None => String::new(),
+    };
+    match event {
+        RunEvent::StartRun {
+            total: Some(total), ..
+        } => println!("Running {total} scenario(s)"),
+        RunEvent::StartCase { case_id, .. } => println!("  Running {}", case(case_id)),
+        RunEvent::StartStep { step_id, text, .. } => {
+            println!("    → {}", text.as_deref().unwrap_or(step_id));
+        }
+        RunEvent::EndStep {
+            status, message, ..
+        } => {
+            println!(
+                "      {}{}",
+                status.as_deref().unwrap_or("no step result"),
+                reason(message.as_deref())
+            );
+        }
+        RunEvent::CasePassed {
+            case_id,
+            duration_ms,
+        } => {
+            println!("  PASS {}{}", case(case_id), elapsed(*duration_ms));
+        }
+        RunEvent::CaseFailed {
+            case_id,
+            duration_ms,
+            error,
+        } => {
+            println!(
+                "  FAIL {}{} · {}",
+                case(case_id),
+                elapsed(*duration_ms),
+                error.message
+            );
+            for attachment in &error.attachments {
+                println!("    {} · {}", attachment.kind, attachment.path);
+            }
+        }
+        RunEvent::CaseBlocked {
+            case_id,
+            reason,
+            category,
+        } => {
+            println!(
+                "  BLOCKED {} · {}",
+                case(case_id),
+                blocked_message(reason.as_deref(), category.as_deref())
+            );
+        }
+        RunEvent::CaseSkipped {
+            case_id,
+            reason: message,
+        } => {
+            println!("  SKIPPED {}{}", case(case_id), reason(message.as_deref()));
+        }
+        RunEvent::Artifact { kind, path, .. } => println!("    {kind} · {path}"),
+        RunEvent::Metric { metric, .. } => {
+            let mark = match metric.passed {
+                Some(true) => "✓",
+                Some(false) => "✗",
+                None => "•",
+            };
+            println!("    {mark} {}", metric.format_summary());
+        }
+        RunEvent::Log {
+            case_id: None,
+            message,
+        } => println!("{message}"),
+        RunEvent::Other(event) => match event["type"].as_str() {
+            Some("target_preparing") => println!(
+                "    Preparing {} target · {}",
+                event["target_kind"].as_str().unwrap_or("replay"),
+                event["action"].as_str().unwrap_or("prepare")
+            ),
+            Some("target_ready") => println!(
+                "    Target ready{}",
+                reason(
+                    event["title"]
+                        .as_str()
+                        .or_else(|| event["process"].as_str())
+                )
+            ),
+            Some("target_lost") => println!("    Target lost{}", reason(event["message"].as_str())),
+            Some("step_screenshot") if event["capture_status"] == "available" => {
+                if let Some(file) = event["screenshot_file"].as_str() {
+                    println!("    Screenshot · {file}");
+                }
+            }
+            Some("run_evidence") => {
+                if let Some(id) = event["run_id"].as_str() {
+                    println!("    Evidence · .teshi/logs/replay-screenshots/{id}");
+                }
+            }
+            _ => {}
+        },
+        RunEvent::EndRun {
+            passed,
+            failed,
+            skipped,
+            blocked,
+        } => {
+            println!(
+                "Result · {passed} passed · {failed} failed · {blocked} blocked · {skipped} skipped"
+            );
+        }
+        RunEvent::RunnerError { message } => println!("Runner error · {message}"),
+        _ => {}
+    }
+}
+
 /// Prints how every selected scenario routes, without executing anything.
 fn explain_routes(
     project_root: &Path,
@@ -1627,7 +2107,9 @@ fn explain_routes(
         for route in &decisions {
             let decision = match &route.decision {
                 RouteDecision::Routed { runner } => format!("-> {runner}"),
-                RouteDecision::Unmatched => "UNMATCHED".to_string(),
+                RouteDecision::Unmatched => {
+                    format!("UNMATCHED ({})", route.problem().unwrap_or_default())
+                }
                 RouteDecision::Ambiguous { runners } => {
                     format!("AMBIGUOUS ({})", runners.join(", "))
                 }
@@ -1750,6 +2232,26 @@ fn case_outcome(event: &RunEvent) -> Option<(&str, CaseOutcome)> {
         RunEvent::CaseBlocked { case_id, .. } => Some((case_id, CaseOutcome::Blocked)),
         _ => None,
     }
+}
+
+/// On Unix hosts where `teshi.toml` declares bare `cmd = "python"` but only
+/// `python3` is installed on `PATH`, fall back to `python3` automatically.
+fn resolve_runner_command(cmd: &str) -> String {
+    #[cfg(unix)]
+    if cmd == "python" && !command_on_path("python") && command_on_path("python3") {
+        return "python3".to_string();
+    }
+    cmd.to_string()
+}
+
+#[cfg(unix)]
+fn command_on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| {
+            let candidate = dir.join(name);
+            candidate.is_file()
+        })
+    })
 }
 
 fn spawn_batch(
@@ -2124,7 +2626,8 @@ fn event_case_id(event: &RunEvent) -> Option<&str> {
         RunEvent::StartStep { case_id, .. }
         | RunEvent::EndStep { case_id, .. }
         | RunEvent::Log { case_id, .. }
-        | RunEvent::Artifact { case_id, .. } => case_id.as_deref(),
+        | RunEvent::Artifact { case_id, .. }
+        | RunEvent::Metric { case_id, .. } => case_id.as_deref(),
         RunEvent::Other(value) => value["case_id"].as_str(),
         _ => None,
     }
@@ -2423,7 +2926,7 @@ mod tests {
             error.contains("[[runners]]"),
             "missing migration hint: {error}"
         );
-        let started = start_routed_run(project.path(), &routes, Vec::new());
+        let started = start_routed_run(project.path(), &routes, &[]);
         assert!(started.is_err(), "a legacy config must not start a run");
     }
 
@@ -2435,6 +2938,7 @@ mod tests {
                 args: vec!["/C".into(), "ping -n 30 127.0.0.1 > NUL".into()],
                 cwd: None,
                 env: HashMap::new(),
+                require_visual_evidence: false,
             }
         } else {
             RunnerConfig {
@@ -2442,6 +2946,7 @@ mod tests {
                 args: vec!["-c".into(), "sleep 30".into()],
                 cwd: None,
                 env: HashMap::new(),
+                require_visual_evidence: false,
             }
         };
         let request = RunRequest::run(Vec::new(), HashMap::new());
@@ -2500,6 +3005,28 @@ mod tests {
             kind: "text".into(),
             path: "screen.txt".into(),
         });
+        collector.observe(&RunEvent::Metric {
+            case_id: Some("f0:s0".into()),
+            metric: RunMetric {
+                step_id: Some("4".into()),
+                name: "realized_containers".into(),
+                value: serde_json::json!(36),
+                unit: Some("cards".into()),
+                expected: Some("<= 48".into()),
+                passed: Some(true),
+            },
+        });
+        collector.observe(&RunEvent::Other(serde_json::json!({
+            "type": "run_evidence",
+            "run_id": "current-run",
+        })));
+        collector.observe(&RunEvent::Other(serde_json::json!({
+            "type": "step_screenshot",
+            "capture_status": "available",
+            "case_id": "f0:s0",
+            "step_id": "4",
+            "screenshot_file": "step.png",
+        })));
         collector.observe(&RunEvent::CasePassed {
             case_id: "f0:s0".into(),
             duration_ms: Some(12),
@@ -2516,10 +3043,79 @@ mod tests {
         assert_eq!(collector.report.summary.blocked, 1);
         assert_eq!(collector.report.cases[0].steps[0].status, "passed");
         assert_eq!(collector.report.cases[0].attachments[0].path, "screen.txt");
+        assert_eq!(collector.report.cases[0].metrics.len(), 1);
+        assert_eq!(
+            collector.report.cases[0].metrics[0].name,
+            "realized_containers"
+        );
+        assert_eq!(
+            collector.report.cases[0].metrics[0].format_summary(),
+            "realized_containers = 36 cards (expected <= 48)"
+        );
+        let screenshot = &collector.report.cases[0].attachments[1];
+        assert_eq!(screenshot.step_id.as_deref(), Some("4"));
+        assert_eq!(
+            Path::new(&screenshot.path),
+            Path::new(".teshi/logs/replay-screenshots/current-run/step.png")
+        );
         assert_eq!(collector.report.cases[1].status, "blocked");
         assert_eq!(
             collector.report.cases[1].error.as_deref(),
             Some("[target_unavailable] browser session unavailable")
+        );
+    }
+
+    #[test]
+    fn report_collector_keeps_unmapped_cases_without_marking_them_failed() {
+        let cases = vec![
+            RunCase {
+                id: "f0:s0".into(),
+                feature_path: "features/a.feature".into(),
+                scenario: "routed".into(),
+                line_number: Some(3),
+                until_line: Some(5),
+            },
+            RunCase {
+                id: "f1:s0".into(),
+                feature_path: "features/b.feature".into(),
+                scenario: "unwired".into(),
+                line_number: Some(3),
+                until_line: Some(5),
+            },
+        ];
+        let mut collector = RunReportCollector::new(Path::new("features"), "nunit", &cases);
+        collector.mark_unmapped(&[CaseRoute {
+            id: "f1:s0".into(),
+            feature: "features/b.feature".into(),
+            scenario: "unwired".into(),
+            tags: Vec::new(),
+            decision: RouteDecision::Unmatched,
+        }]);
+        collector.observe(&RunEvent::StartCase {
+            case_id: "f0:s0".into(),
+            name: Some("routed".into()),
+        });
+        collector.observe(&RunEvent::CasePassed {
+            case_id: "f0:s0".into(),
+            duration_ms: Some(15),
+        });
+        collector.observe(&RunEvent::RunnerExit {
+            code: Some(0),
+            success: true,
+        });
+        collector.finish(true);
+
+        assert_eq!(collector.report.status, "passed");
+        assert_eq!(collector.report.summary.passed, 1);
+        assert_eq!(collector.report.summary.failed, 0);
+        assert_eq!(collector.report.summary.unmapped, 1);
+        assert_eq!(collector.report.cases[1].status, "unmapped");
+        assert!(
+            collector.report.cases[1]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("features/b.feature")
         );
     }
 }
@@ -2568,6 +3164,7 @@ mod evidence_tests {
                 ],
                 cwd: None,
                 env: HashMap::from([("TESHI_EVIDENCE_RUNNER_CHILD".into(), "1".into())]),
+                require_visual_evidence: true,
             };
             let mut meta = HashMap::from([(
                 "project_root".into(),
@@ -2612,6 +3209,66 @@ mod evidence_tests {
             );
             assert!(directory.join("stderr.txt").is_file());
         }
+    }
+
+    #[test]
+    fn external_cmd_runner_passes_without_step_screenshots() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("sync.feature"),
+            "Feature: Sync\n  Scenario: Output\n    Then output exists\n",
+        )
+        .unwrap();
+        let config = RunnerConfig {
+            cmd: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            args: vec![
+                "--exact".into(),
+                "runner::evidence_tests::evidence_runner_child".into(),
+                "--nocapture".into(),
+            ],
+            cwd: None,
+            env: HashMap::from([("TESHI_EVIDENCE_RUNNER_CHILD".into(), "1".into())]),
+            require_visual_evidence: false,
+        };
+        let meta = HashMap::from([(
+            "project_root".into(),
+            project.path().to_string_lossy().into_owned(),
+        )]);
+        let request = RunRequest::run(
+            vec![RunCase {
+                id: "case".into(),
+                feature_path: "sync.feature".into(),
+                scenario: "Output".into(),
+                line_number: None,
+                until_line: None,
+            }],
+            meta,
+        );
+        let (tx, rx) = mpsc::channel();
+        let (_cancel, cancel_rx) = mpsc::channel();
+        let evidence =
+            teshi_engine::replay_evidence::ReplayEvidenceRun::create(project.path()).unwrap();
+        run_child(config, request, evidence, tx, cancel_rx).unwrap();
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RunEvent::RunnerExit { success: true, .. })),
+            "external cmd runner should pass without step_screenshot events: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunEvent::RunnerError { .. })),
+            "unexpected runner error: {events:?}"
+        );
+        let runs = teshi_engine::replay_evidence::list_replay_runs(project.path()).unwrap();
+        assert_eq!(runs[0].status, "passed");
+        assert_eq!(runs[0].evidence.required, 0);
+        assert_eq!(runs[0].evidence.not_applicable, 1);
     }
 }
 
@@ -2686,6 +3343,7 @@ mod protocol_tests {
                     (CHILD_MODE.into(), mode.into()),
                     (CHILD_CASE.into(), case_id.into()),
                 ]),
+                require_visual_evidence: false,
             }),
             cases: vec![RunCase {
                 id: case_id.into(),

@@ -877,7 +877,11 @@ impl TestPointsUiState {
                                 RunStatus::Failed => any_failed = true,
                                 RunStatus::Running => any_running = true,
                                 RunStatus::Passed => passed_count += 1,
-                                RunStatus::Idle | RunStatus::Skipped | RunStatus::Blocked => {}
+                                RunStatus::Idle
+                                | RunStatus::Queued
+                                | RunStatus::NotStarted
+                                | RunStatus::Skipped
+                                | RunStatus::Blocked => {}
                             }
                         } else if runner_active {
                             // Preserve Linked until this specific scenario transitions to Running.

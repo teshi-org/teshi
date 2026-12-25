@@ -1473,6 +1473,8 @@ pub enum RunDetailTab {
     Screenshots,
     /// HTTP exchanges and their folded bodies.
     Api,
+    /// Structured measurements and threshold checks (`metric` events).
+    Metrics,
     /// Runner log lines, always case-level.
     Logs,
     /// Recordings and unknown artifact kinds.
@@ -1485,6 +1487,7 @@ impl RunDetailTab {
         match self {
             Self::Screenshots => "Screenshots",
             Self::Api => "API",
+            Self::Metrics => "Metrics",
             Self::Logs => "Logs",
             Self::Files => "Files",
         }
@@ -1614,6 +1617,10 @@ impl ExploreHistory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Idle,
+    /// The scenario is waiting for its runner to start it.
+    Queued,
+    /// The selection was rejected before its runner started.
+    NotStarted,
     Running,
     Passed,
     Failed,
@@ -1636,6 +1643,8 @@ pub struct CaseDetail {
     pub logs: Vec<String>,
     /// HTTP exchanges for this case (redacted unless inspector_plaintext).
     pub exchanges: Vec<teshi_core::HttpExchange>,
+    /// Structured measurements and threshold checks emitted for this case.
+    pub metrics: Vec<runner::RunMetric>,
     /// Step start/end records in scenario order.
     pub steps: Vec<StepRunRecord>,
     /// When true, Explore fetches plaintext exchanges from the API sidecar.
@@ -1800,6 +1809,7 @@ fn case_id_of(event: &RunEvent) -> Option<&str> {
         | RunEvent::CaseBlocked { case_id, .. } => Some(case_id),
         RunEvent::Log { case_id, .. }
         | RunEvent::Artifact { case_id, .. }
+        | RunEvent::Metric { case_id, .. }
         | RunEvent::StartStep { case_id, .. }
         | RunEvent::EndStep { case_id, .. } => case_id.as_deref(),
         RunEvent::HttpExchange(exchange) => exchange.case_id.as_deref(),
@@ -1829,6 +1839,7 @@ fn history_to_detail(case: crate::run_history::HistoryCase) -> CaseDetail {
             .collect(),
         logs: case.logs,
         exchanges: case.exchanges,
+        metrics: case.metrics,
         steps: case
             .steps
             .into_iter()
@@ -1871,6 +1882,7 @@ fn empty_running_detail(case_id: String) -> CaseDetail {
         attachments: Vec::new(),
         logs: Vec::new(),
         exchanges: Vec::new(),
+        metrics: Vec::new(),
         steps: Vec::new(),
         inspector_plaintext: false,
         started_at: None,
@@ -1881,14 +1893,16 @@ fn empty_running_detail(case_id: String) -> CaseDetail {
 
 #[derive(Debug, Clone, Default)]
 pub struct RunSummary {
-    /// Scenario count for the last Explore run. Still filled by the runner;
-    /// the Explore pane strip no longer paints this summary.
-    #[allow(dead_code)]
+    /// Scenario count for the latest run request.
     pub total: usize,
+    /// The request failed before any runner started.
+    pub not_started: bool,
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
     pub blocked: usize,
+    /// Selected scenarios that had no matching runner rule in subset mode.
+    pub unmapped: usize,
 }
 
 /// UI state for the step-keyword list opened by editing a keyword prefix.
@@ -14497,8 +14511,13 @@ impl App {
                     self.explore_history.active_run_id = Some(run_id);
                 }
                 if let Some(total) = total {
+                    let unmapped = self
+                        .explore_run_summary
+                        .as_ref()
+                        .map_or(0, |summary| summary.unmapped);
                     self.explore_run_summary = Some(RunSummary {
-                        total,
+                        total: total + unmapped,
+                        unmapped,
                         ..RunSummary::default()
                     });
                 }
@@ -14509,7 +14528,8 @@ impl App {
                     self.explore_case_status.insert(key, RunStatus::Running);
                     self.explore_case_details
                         .entry(key)
-                        .or_insert_with(|| empty_running_detail(case_id.clone()));
+                        .or_insert_with(|| empty_running_detail(case_id.clone()))
+                        .status = RunStatus::Running;
                 }
             }
             RunEvent::CasePassed {
@@ -14628,19 +14648,36 @@ impl App {
                     });
                 }
             }
+            RunEvent::Metric { case_id, metric } => {
+                if let Some(case_id) = case_id
+                    && let Some(key) = self.explore_case_map.get(&case_id).copied()
+                {
+                    let detail = self
+                        .explore_case_details
+                        .entry(key)
+                        .or_insert_with(|| empty_running_detail(case_id.clone()));
+                    detail.metrics.push(metric);
+                }
+            }
             RunEvent::EndRun {
                 passed,
                 failed,
                 skipped,
                 blocked,
             } => {
-                let total = passed + failed + skipped + blocked;
+                let unmapped = self
+                    .explore_run_summary
+                    .as_ref()
+                    .map_or(0, |summary| summary.unmapped);
+                let total = passed + failed + skipped + blocked + unmapped;
                 self.explore_run_summary = Some(RunSummary {
                     total,
                     passed,
                     failed,
                     skipped,
                     blocked,
+                    unmapped,
+                    not_started: false,
                 });
                 self.status = if blocked > 0 {
                     crate::i18n::fill(
@@ -14676,6 +14713,9 @@ impl App {
                 if let Some(case_id) = case_id
                     && let Some(key) = self.explore_case_map.get(&case_id).copied()
                 {
+                    if key == self.current_detail_key() {
+                        self.follow_live_step(text.as_deref(), Some(&step_id));
+                    }
                     let detail = self
                         .explore_case_details
                         .entry(key)
@@ -14933,38 +14973,65 @@ impl App {
             self.status = crate::i18n::t("status.no_scenarios_to_run").to_string();
             return;
         }
-        // Routing is validated before any state changes, so an unroutable
-        // selection leaves the previous results visible.
-        let case_ids: Vec<String> = cases.iter().map(|case| case.id.clone()).collect();
+        self.start_interactive_run(cases);
+    }
+
+    fn start_interactive_run(&mut self, cases: Vec<RunCase>) {
         let total = cases.len();
-        let started = runner::start_routed_run(&self.project.root_dir, &self.run_routes, cases);
-        let (rx, cancel) = match started {
-            Ok(started) => started,
+        let started =
+            runner::start_interactive_routed_run(&self.project.root_dir, &self.run_routes, &cases);
+        let rejection = started.as_ref().err().map(runner::run_rejection_details);
+        let unmapped_reasons: HashMap<String, String> = started
+            .as_ref()
+            .ok()
+            .map(|(_, _, unrouted)| {
+                unrouted
+                    .iter()
+                    .filter_map(|route| Some((route.id.clone(), route.problem()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.reset_explore_run_state();
+        self.explore_run_summary = Some(RunSummary {
+            total,
+            not_started: rejection.is_some(),
+            unmapped: unmapped_reasons.len(),
+            ..RunSummary::default()
+        });
+        for case in cases {
+            let Some(key) = parse_case_key(&case.id) else {
+                continue;
+            };
+            let mut detail = empty_running_detail(case.id.clone());
+            if let Some((fallback, reasons)) = &rejection {
+                detail.status = RunStatus::NotStarted;
+                detail.message = Some(reasons.get(case.id.as_str()).unwrap_or(fallback).clone());
+            } else if let Some(reason) = unmapped_reasons.get(&case.id) {
+                detail.status = RunStatus::NotStarted;
+                detail.message = Some(reason.clone());
+            } else {
+                detail.status = RunStatus::Queued;
+            }
+            self.explore_case_status.insert(key, detail.status);
+            self.explore_case_details.insert(key, detail);
+            self.explore_case_map.insert(case.id, key);
+        }
+        match started {
+            Ok((rx, cancel, _unrouted)) => {
+                self.runner_rx = Some(rx);
+                self.runner_cancel = Some(cancel);
+                self.status = crate::i18n::t("status.run_started").into();
+            }
             Err(err) => {
-                let message = format!("{err:#}");
+                let message = err.to_string();
                 let first_line = message.lines().next().unwrap_or_default();
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.run_not_started"),
                     &[("first_line", &crate::i18n::arg(&first_line))],
                 );
-                return;
-            }
-        };
-        self.reset_explore_run_state();
-        self.explore_run_summary = Some(RunSummary {
-            total,
-            ..RunSummary::default()
-        });
-        for case_id in case_ids {
-            if let Some((fi, si)) = parse_case_key(&case_id) {
-                self.explore_case_map.insert(case_id, (fi, si));
-                self.explore_case_status
-                    .insert((fi, si), RunStatus::Running);
             }
         }
-        self.runner_rx = Some(rx);
-        self.runner_cancel = Some(cancel);
-        self.status = crate::i18n::t("status.run_started").to_string();
+        self.refresh_test_points_exec_statuses();
     }
 
     fn build_explore_cases(&self) -> Vec<RunCase> {
@@ -15220,10 +15287,7 @@ impl App {
         self.reset_detail_selection();
     }
 
-    /// Status chip for the selected step; falls back to the case status.
-    ///
-    /// When the runner has not yet emitted an end status for the step, a live
-    /// case stays `Running`; otherwise the case outcome is shown.
+    /// Status chip for the selected step, or the case for case-only results.
     pub(crate) fn detail_selection_status(&self) -> RunStatus {
         let Some(detail) = self.current_detail() else {
             return RunStatus::Idle;
@@ -15235,12 +15299,17 @@ impl App {
                 Some("skipped") => return RunStatus::Skipped,
                 Some("blocked") => return RunStatus::Blocked,
                 Some("running") => return RunStatus::Running,
-                Some(_) => return detail.status,
                 None if detail.status == RunStatus::Running => return RunStatus::Running,
-                None => {}
+                _ => return RunStatus::Idle,
             }
         }
-        detail.status
+        if detail.steps.is_empty() {
+            detail.status
+        } else if detail.status == RunStatus::Running {
+            RunStatus::Queued
+        } else {
+            RunStatus::Idle
+        }
     }
 
     /// Run record of the Gherkin step currently selected in Steps.
@@ -15382,6 +15451,22 @@ impl App {
             .collect()
     }
 
+    /// Structured metrics for the selected step (plus case-level metrics).
+    pub(crate) fn detail_metrics(&self) -> Vec<runner::RunMetric> {
+        let Some(detail) = self.current_detail() else {
+            return Vec::new();
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .metrics
+            .iter()
+            .filter(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
+            .cloned()
+            .collect()
+    }
+
     /// Content families that have something to show for this step.
     pub(crate) fn detail_tabs(&self) -> Vec<RunDetailTab> {
         let mut tabs = Vec::new();
@@ -15390,6 +15475,9 @@ impl App {
         }
         if !self.detail_exchanges().is_empty() {
             tabs.push(RunDetailTab::Api);
+        }
+        if !self.detail_metrics().is_empty() {
+            tabs.push(RunDetailTab::Metrics);
         }
         if self
             .current_detail()
@@ -15444,6 +15532,7 @@ impl App {
         match self.active_detail_tab() {
             Some(RunDetailTab::Screenshots) => self.detail_screenshots().len(),
             Some(RunDetailTab::Api) => self.detail_exchanges().len(),
+            Some(RunDetailTab::Metrics) => self.detail_metrics().len(),
             Some(RunDetailTab::Logs) => self.current_detail().map_or(0, |detail| detail.logs.len()),
             Some(RunDetailTab::Files) => self.detail_files().len(),
             None => 0,
@@ -15509,7 +15598,7 @@ impl App {
                     self.explore_details_expanded.insert(id);
                 }
             }
-            Some(RunDetailTab::Screenshots | RunDetailTab::Files) => {
+            Some(RunDetailTab::Screenshots | RunDetailTab::Files | RunDetailTab::Metrics) => {
                 self.status = "This artifact has no folded detail".into();
             }
             Some(RunDetailTab::Logs) => {
@@ -15570,7 +15659,7 @@ impl App {
                     None => self.status = format!("Cannot open {}", file.reported),
                 }
             }
-            Some(RunDetailTab::Logs) => self.explore_detail_copy_path(),
+            Some(RunDetailTab::Logs | RunDetailTab::Metrics) => self.explore_detail_copy_path(),
             None => {
                 self.status = "No run details for this step".into();
             }
@@ -15605,7 +15694,7 @@ impl App {
                     self.open_detail_file(Path::new(&exchange.url));
                 }
             }
-            Some(RunDetailTab::Logs) | None => {
+            Some(RunDetailTab::Logs | RunDetailTab::Metrics) | None => {
                 self.status = "Nothing to open here".into();
             }
         }
@@ -15634,6 +15723,10 @@ impl App {
                 .detail_exchanges()
                 .get(selection)
                 .map(|exchange| exchange.url.clone()),
+            Some(RunDetailTab::Metrics) => self
+                .detail_metrics()
+                .get(selection)
+                .map(runner::RunMetric::format_summary),
             Some(RunDetailTab::Logs) => self
                 .current_detail()
                 .and_then(|detail| detail.logs.get(selection).cloned()),
@@ -16616,17 +16709,26 @@ impl App {
         if self.explore_history.pinned(key) {
             return;
         }
-        // Manual batches record no evidence; keep their live result.
-        if self.explore_history.active_run_id.is_none() {
+        // A manual or rejected batch may have no manifest for this case.
+        // Keep its live result if history only has evidence from an older run.
+        let Some(run_id) = self.explore_history.active_run_id.clone() else {
             return;
-        }
-        let previous = self.explore_case_details.remove(&key);
-        if !self.load_history_case(key, 0) {
-            // Runs without a manifest (for example a manual batch) keep their
-            // live result.
-            if let Some(previous) = previous {
-                self.explore_case_details.insert(key, previous);
-            }
+        };
+        self.ensure_history_for(key);
+        let case = self
+            .explore_history
+            .scenarios
+            .get(&key)
+            .and_then(|history| history.case_at(0))
+            .filter(|case| {
+                case.run_id == run_id
+                    && self.explore_case_status.get(&key).is_some_and(|status| {
+                        *status == history_status(case.status.as_deref(), &case.run_status)
+                    })
+            })
+            .cloned();
+        if let Some(case) = case {
+            self.install_history_case(key, 0, case);
         }
     }
 
@@ -23407,38 +23509,7 @@ impl App {
             return Ok(());
         }
 
-        let case_ids: Vec<String> = cases.iter().map(|c| c.id.clone()).collect();
-        let total = cases.len();
-        let (rx, cancel) =
-            match runner::start_routed_run(&self.project.root_dir, &self.run_routes, cases) {
-                Ok(started) => started,
-                Err(err) => {
-                    let message = format!("{err:#}");
-                    let first_line = message.lines().next().unwrap_or_default();
-                    self.status = crate::i18n::fill(
-                        crate::i18n::t("status.run_not_started"),
-                        &[("first_line", &crate::i18n::arg(&first_line))],
-                    );
-                    return Ok(());
-                }
-            };
-
-        self.reset_explore_run_state();
-        self.explore_run_summary = Some(RunSummary {
-            total,
-            ..RunSummary::default()
-        });
-        for case_id in case_ids {
-            if let Some((fi, si)) = parse_case_key(&case_id) {
-                self.explore_case_map.insert(case_id, (fi, si));
-                self.explore_case_status
-                    .insert((fi, si), RunStatus::Running);
-            }
-        }
-        self.runner_rx = Some(rx);
-        self.runner_cancel = Some(cancel);
-        self.refresh_test_points_exec_statuses();
-        self.status = format!("Running {total} scenario(s) for selected test point(s)...");
+        self.start_interactive_run(cases);
         Ok(())
     }
 
@@ -44101,7 +44172,8 @@ Feature: B
 
     #[test]
     fn detail_selection_status_follows_the_selected_step() {
-        let content = "Feature: Login\n  Scenario: Detail\n    Given one\n    Then two\n";
+        let content =
+            "Feature: Login\n  Scenario: Detail\n    Given one\n    Then two\n    And three\n";
         let mut app = App::from_args().expect("app init");
         app.project.features = vec![teshi_core::gherkin::parse_feature(
             content,
@@ -44128,6 +44200,83 @@ Feature: B
         assert_eq!(app.detail_selection_status(), RunStatus::Passed);
         app.explore_selected_step = 1;
         assert_eq!(app.detail_selection_status(), RunStatus::Failed);
+        app.explore_selected_step = 2;
+        assert_eq!(app.detail_selection_status(), RunStatus::Idle);
+    }
+
+    #[test]
+    fn rejected_run_shows_each_scenario_reason_in_explore() {
+        let project = tempdir().unwrap();
+        let path = project.path().join("library.feature");
+        let content = "Feature: Library\n  Scenario: Search\n    Given a library\n  Scenario: Refresh\n    Given a library\n";
+        fs::write(&path, content).unwrap();
+        fs::write(
+            project.path().join("teshi.toml"),
+            "[[runners]]\nname = 'winapp'\nbuiltin = 'winapp'\n[runners.match]\npaths = ['other.feature']\n",
+        )
+        .unwrap();
+        let mut app = App::from_args().expect("app init");
+        app.project.root_dir = project.path().to_path_buf();
+        app.project.features = vec![teshi_core::gherkin::parse_feature(content, path)];
+        app.run_routes = crate::runner::load_project_routes(project.path());
+        app.explore_selected_feature = 0;
+        app.explore_focus = ColumnFocus::Feature;
+        app.start_interactive_run(app.build_explore_cases());
+
+        assert!(app.runner_rx.is_none());
+        let summary = app.explore_run_summary.as_ref().unwrap();
+        assert!(summary.not_started);
+        assert_eq!(summary.total, 2);
+        for scenario in 0..2 {
+            let detail = &app.explore_case_details[&(0, scenario)];
+            assert_eq!(detail.status, RunStatus::NotStarted);
+            assert!(
+                detail
+                    .message
+                    .as_deref()
+                    .unwrap()
+                    .contains("library.feature")
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_run_starts_routed_subset_and_marks_unmapped_not_started() {
+        let project = tempdir().unwrap();
+        let path = project.path().join("mixed.feature");
+        let content = "Feature: Mixed\n  @manual\n  Scenario: ManualOne\n    Given a\n  Scenario: UnwiredOne\n    Given b\n";
+        fs::write(&path, content).unwrap();
+        fs::write(
+            project.path().join("teshi.toml"),
+            "[[runners]]\nname = 'manual'\nbuiltin = 'manual'\n[runners.match]\ntags = ['@manual']\n",
+        )
+        .unwrap();
+        let mut app = App::from_args().expect("app init");
+        app.project.root_dir = project.path().to_path_buf();
+        app.project.features = vec![teshi_core::gherkin::parse_feature(content, path)];
+        app.run_routes = crate::runner::load_project_routes(project.path());
+        app.explore_selected_feature = 0;
+        app.explore_focus = ColumnFocus::Feature;
+        app.start_interactive_run(app.build_explore_cases());
+
+        assert!(app.runner_rx.is_some());
+        let summary = app.explore_run_summary.as_ref().unwrap();
+        assert!(!summary.not_started);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.unmapped, 1);
+        assert_eq!(app.explore_case_details[&(0, 0)].status, RunStatus::Queued);
+        let unmapped = &app.explore_case_details[&(0, 1)];
+        assert_eq!(unmapped.status, RunStatus::NotStarted);
+        assert!(
+            unmapped
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("mixed.feature")
+        );
+        if let Some(cancel) = app.runner_cancel.take() {
+            let _ = cancel.send(());
+        }
     }
 
     #[test]
@@ -44528,6 +44677,7 @@ Feature: B
                 attachments: Vec::new(),
                 logs: vec!["querying rows".into(), "deadline exceeded".into()],
                 exchanges: Vec::new(),
+                metrics: Vec::new(),
                 steps: vec![crate::app::StepRunRecord {
                     step_id: "step-1".into(),
                     text: "user exports CSV".into(),
@@ -44701,6 +44851,7 @@ Feature: B
                 attachments: Vec::new(),
                 logs: vec!["export timed out".into()],
                 exchanges: Vec::new(),
+                metrics: Vec::new(),
                 steps: Vec::new(),
                 inspector_plaintext: false,
                 started_at: None,

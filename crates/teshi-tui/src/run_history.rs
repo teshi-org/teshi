@@ -18,6 +18,7 @@ const MAX_LOGS: usize = 2000;
 /// One case reconstructed from a run manifest.
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryCase {
+    pub run_id: String,
     pub started_at: String,
     pub run_status: String,
     pub case_id: String,
@@ -30,6 +31,7 @@ pub(crate) struct HistoryCase {
     pub steps: Vec<HistoryStep>,
     pub logs: Vec<String>,
     pub exchanges: Vec<teshi_core::HttpExchange>,
+    pub metrics: Vec<crate::runner::RunMetric>,
     pub attachments: Vec<HistoryAttachment>,
     pub screenshots: Vec<ScreenshotRef>,
 }
@@ -155,6 +157,7 @@ fn load_case(
     let target_ids = target_case_ids(project, feature, scenario, lines, events)?;
     let window = target_window(events, &target_ids);
     let mut case = HistoryCase {
+        run_id: run_id.to_string(),
         started_at: value["started_at"].as_str().unwrap_or_default().to_string(),
         run_status: value["status"].as_str().unwrap_or_default().to_string(),
         case_id: target_ids.iter().next().cloned().unwrap_or_default(),
@@ -167,11 +170,11 @@ fn load_case(
         steps: Vec::new(),
         logs: Vec::new(),
         exchanges: Vec::new(),
+        metrics: Vec::new(),
         attachments: Vec::new(),
         screenshots: Vec::new(),
     };
     let mut seen_screenshots = HashSet::new();
-    let mut seen_attachments = HashSet::new();
     let has_explicit_steps = events.iter().any(|event| {
         event["case_id"]
             .as_str()
@@ -235,27 +238,26 @@ fn load_case(
             "case_passed" | "case_failed" | "case_skipped" | "case_blocked" if targeted => {
                 case.status = Some(kind.trim_start_matches("case_").to_string());
                 case.duration_ms = event["duration_ms"].as_u64();
-                case.message = event["error"]["message"]
-                    .as_str()
-                    .or_else(|| event["reason"].as_str())
-                    .map(str::to_string);
+                case.message = if kind == "case_blocked" {
+                    Some(crate::runner::blocked_message(
+                        event["reason"].as_str(),
+                        event["category"].as_str(),
+                    ))
+                } else {
+                    event["error"]["message"]
+                        .as_str()
+                        .or_else(|| event["reason"].as_str())
+                        .map(str::to_string)
+                };
                 case.stack = event["error"]["stack"].as_str().map(str::to_string);
-                collect_attachments(
-                    &directory,
-                    project,
-                    event,
-                    &mut case.attachments,
-                    &mut seen_attachments,
-                );
+                collect_attachments(&directory, project, event, &mut case.attachments);
             }
             "end_example" if targeted => {
-                collect_attachments(
-                    &directory,
-                    project,
-                    event,
-                    &mut case.attachments,
-                    &mut seen_attachments,
-                );
+                collect_attachments(&directory, project, event, &mut case.attachments);
+            }
+            "artifact" if targeted => {
+                case.attachments
+                    .extend(read_attachment(&directory, project, event));
             }
             "step_screenshot" if targeted => {
                 let status = event["status"].as_str().unwrap_or("unknown");
@@ -318,6 +320,11 @@ fn load_case(
                     case.exchanges.push(exchange);
                 }
             }
+            "metric" if targeted => {
+                if let Some(metric) = crate::runner::RunMetric::from_event(event) {
+                    case.metrics.push(metric);
+                }
+            }
             "log" if targeted => {
                 push_log(
                     &mut case.logs,
@@ -335,6 +342,11 @@ fn load_case(
             _ => {}
         }
     }
+
+    let mut seen_attachments = HashSet::new();
+    case.attachments.retain(|attachment| {
+        seen_attachments.insert((attachment.path.clone(), attachment.step_id.clone()))
+    });
 
     if case.status.is_none() {
         let failed = case
@@ -448,7 +460,6 @@ fn collect_attachments(
     project: &Path,
     event: &Value,
     attachments: &mut Vec<HistoryAttachment>,
-    seen: &mut HashSet<String>,
 ) {
     let Some(items) = event["error"]["attachments"]
         .as_array()
@@ -456,23 +467,27 @@ fn collect_attachments(
     else {
         return;
     };
-    for item in items {
-        let Some(reported) = item["path"].as_str().filter(|path| !path.trim().is_empty()) else {
-            continue;
-        };
-        if !seen.insert(reported.to_string()) {
-            continue;
-        }
-        let kind = item["type"]
-            .as_str()
-            .or_else(|| item["kind"].as_str())
-            .unwrap_or("artifact");
-        attachments.push(HistoryAttachment {
-            kind: kind.to_string(),
-            path: resolve_artifact(directory, project, reported),
-            step_id: item["step_id"].as_str().map(str::to_string),
-        });
-    }
+    attachments.extend(
+        items
+            .iter()
+            .filter_map(|item| read_attachment(directory, project, item)),
+    );
+}
+
+fn read_attachment(directory: &Path, project: &Path, item: &Value) -> Option<HistoryAttachment> {
+    let reported = item["path"]
+        .as_str()
+        .filter(|path| !path.trim().is_empty())?;
+    let kind = item["type"]
+        .as_str()
+        .filter(|kind| *kind != "artifact")
+        .or_else(|| item["kind"].as_str())
+        .unwrap_or("artifact");
+    Some(HistoryAttachment {
+        kind: kind.to_string(),
+        path: resolve_artifact(directory, project, reported),
+        step_id: item["step_id"].as_str().map(str::to_string),
+    })
 }
 
 fn resolve_artifact(directory: &Path, project: &Path, reported: &str) -> PathBuf {
@@ -537,6 +552,11 @@ mod tests {
             {"type": "stderr", "message": "starting"},
             {"type": "start_step", "case_id": "f0:s0", "step_id": "f0:s0:L3", "text": "Given a"},
             {"type": "end_step", "case_id": "f0:s0", "step_id": "f0:s0:L3", "status": "passed"},
+            {"type": "artifact", "case_id": "f0:s0", "step_id": "f0:s0:L3",
+             "kind": "log", "path": "assertion.txt"},
+            {"type": "metric", "case_id": "f0:s0", "step_id": "f0:s0:L3",
+             "name": "realized_containers", "value": 36, "unit": "cards",
+             "expected": "<= 48", "passed": true},
             {"type": "step_screenshot", "case_id": "f0:s0", "step_id": "f0:s0:L3",
              "feature": "demo.feature", "scenario": "First", "step_line": 3,
              "step_text": "Given a", "status": "passed", "capture_status": "available",
@@ -556,6 +576,12 @@ mod tests {
         assert_eq!(case.steps.len(), 1);
         assert_eq!(case.logs, vec!["starting"]);
         assert_eq!(case.screenshots.len(), 1);
+        assert_eq!(case.attachments.len(), 1);
+        assert_eq!(case.attachments[0].kind, "log");
+        assert_eq!(case.attachments[0].step_id.as_deref(), Some("f0:s0:L3"));
+        assert_eq!(case.metrics.len(), 1);
+        assert_eq!(case.metrics[0].name, "realized_containers");
+        assert_eq!(case.metrics[0].passed, Some(true));
         history.scan_all();
         assert_eq!(
             history.case_at(1).map(|case| case.started_at.as_str()),

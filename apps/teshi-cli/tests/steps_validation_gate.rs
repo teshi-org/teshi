@@ -154,7 +154,7 @@ fn directory_run_validates_only_the_selected_directory() {
     let history = teshi_engine::replay_evidence::list_replay_runs(project.path()).unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].test_status, "interrupted");
-    assert_eq!(history[0].evidence.not_executed, 3);
+    assert_eq!(history[0].evidence.not_applicable, 3);
     assert!(
         !String::from_utf8_lossy(&output.stderr).contains("missing_step_separator"),
         "sibling diagnostic leaked into selected run: {}",

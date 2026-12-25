@@ -441,11 +441,39 @@ pub struct CaseRoute {
     pub decision: RouteDecision,
 }
 
+impl CaseRoute {
+    /// Explains a routing rejection using the path and tags the rules evaluated.
+    pub fn problem(&self) -> Option<String> {
+        match &self.decision {
+            RouteDecision::Unmatched => Some(format!(
+                "no runner rule in teshi.toml matches path `{}` and tags [{}]",
+                self.feature,
+                self.tags.join(", ")
+            )),
+            RouteDecision::Ambiguous { runners } => {
+                Some(format!("matches several rules: {}", runners.join(", ")))
+            }
+            RouteDecision::Unreadable { reason } => Some(reason.clone()),
+            RouteDecision::Routed { .. } => None,
+        }
+    }
+}
+
 /// Scenarios grouped by executor, in order of first appearance.
 #[derive(Debug, Clone)]
 pub struct RunPlan {
     /// Batches executed one after another.
     pub batches: Vec<RunBatch>,
+}
+
+/// Result of partial (runnable-subset) routing: matched batches alongside
+/// unmatched scenarios that were skipped before execution.
+#[derive(Debug, Clone)]
+pub struct PartialRunPlan {
+    /// Batches executed one after another.
+    pub batches: Vec<RunBatch>,
+    /// Scenarios that matched zero rules (`RouteDecision::Unmatched`).
+    pub unrouted: Vec<CaseRoute>,
 }
 
 /// One executor and the cases it runs, in request order.
@@ -474,13 +502,8 @@ fn describe_unrouted(routes: &[CaseRoute]) -> String {
         routes.len()
     )];
     for route in routes {
-        let reason = match &route.decision {
-            RouteDecision::Unmatched => format!("no rule matches tags [{}]", route.tags.join(", ")),
-            RouteDecision::Ambiguous { runners } => {
-                format!("matches several rules: {}", runners.join(", "))
-            }
-            RouteDecision::Unreadable { reason } => reason.clone(),
-            RouteDecision::Routed { .. } => continue,
+        let Some(reason) = route.problem() else {
+            continue;
         };
         lines.push(format!(
             "  {} / {}: {reason}",
@@ -598,6 +621,57 @@ impl RunRoutes {
         if !unrouted.is_empty() {
             return Err(RoutePlanError::Unrouted(unrouted));
         }
+        Ok(RunPlan {
+            batches: self.group_batches(routes),
+        })
+    }
+
+    /// Groups matched scenarios into executor batches while allowing unmatched
+    /// scenarios to remain unrouted for runnable-subset execution.
+    ///
+    /// Ambiguous or unreadable scenarios still fail closed, and a selection
+    /// with zero matched scenarios still returns [`RoutePlanError::Unrouted`]
+    /// so nothing pretends to have succeeded when nothing ran.
+    ///
+    /// # Errors
+    /// Returns [`RoutePlanError::NoRunners`] without rules, or
+    /// [`RoutePlanError::Unrouted`] when any scenario is ambiguous/unreadable
+    /// or when no scenario matches a rule.
+    pub fn plan_partial(
+        &self,
+        project_root: &Path,
+        cases: &[RouteRequest],
+    ) -> Result<PartialRunPlan, RoutePlanError> {
+        if self.rules.is_empty() {
+            return Err(RoutePlanError::NoRunners);
+        }
+        let routes = self.resolve(project_root, cases);
+        let hard_errors: Vec<CaseRoute> = routes
+            .iter()
+            .filter(|route| {
+                matches!(
+                    route.decision,
+                    RouteDecision::Ambiguous { .. } | RouteDecision::Unreadable { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        if !hard_errors.is_empty() {
+            return Err(RoutePlanError::Unrouted(hard_errors));
+        }
+        let unrouted: Vec<CaseRoute> = routes
+            .iter()
+            .filter(|route| matches!(route.decision, RouteDecision::Unmatched))
+            .cloned()
+            .collect();
+        let batches = self.group_batches(routes);
+        if batches.is_empty() && !unrouted.is_empty() {
+            return Err(RoutePlanError::Unrouted(unrouted));
+        }
+        Ok(PartialRunPlan { batches, unrouted })
+    }
+
+    fn group_batches(&self, routes: Vec<CaseRoute>) -> Vec<RunBatch> {
         let mut batches: Vec<RunBatch> = Vec::new();
         for route in routes {
             let RouteDecision::Routed { runner } = route.decision else {
@@ -615,7 +689,7 @@ impl RunRoutes {
                 }
             }
         }
-        Ok(RunPlan { batches })
+        batches
     }
 }
 
@@ -963,7 +1037,7 @@ exclude_paths = ["features/*/special.feature"]
             message.contains("matches several rules: terminal, api"),
             "{message}"
         );
-        assert!(message.contains("no rule matches tags [cli]"), "{message}");
+        assert!(message.contains("and tags [cli]"), "{message}");
 
         let empty = project("[api]\nbase_url = \"x\"\n", &FEATURES);
         let routes = load_run_routes_with_env(empty.path(), no_env).expect("no rules is valid");
@@ -971,6 +1045,45 @@ exclude_paths = ["features/*/special.feature"]
             routes.plan(empty.path(), &[request("a1", "features/a.feature", "one")]),
             Err(RoutePlanError::NoRunners)
         ));
+    }
+
+    #[test]
+    fn test_plan_partial_runs_matched_subset_and_rejects_ambiguous_or_all_unmatched() {
+        let dir = project(RULES, &FEATURES);
+        let routes = load_run_routes_with_env(dir.path(), no_env).expect("routes");
+
+        let partial = routes
+            .plan_partial(
+                dir.path(),
+                &[
+                    request("a1", "features/a.feature", "one"),
+                    request("c", "features/c.feature", "four"),
+                ],
+            )
+            .expect("mixed matched + unmatched should produce a partial plan");
+        assert_eq!(partial.batches.len(), 1);
+        assert_eq!(partial.batches[0].rule.name, "terminal");
+        assert_eq!(partial.batches[0].case_ids, vec!["a1"]);
+        assert_eq!(partial.unrouted.len(), 1);
+        assert_eq!(partial.unrouted[0].id, "c");
+
+        let all_unmatched = routes
+            .plan_partial(dir.path(), &[request("c", "features/c.feature", "four")])
+            .expect_err("all-unmatched selection must still reject");
+        assert!(matches!(all_unmatched, RoutePlanError::Unrouted(ref r) if r.len() == 1));
+
+        let ambiguous = routes
+            .plan_partial(
+                dir.path(),
+                &[
+                    request("a1", "features/a.feature", "one"),
+                    request("a2", "features/a.feature", "two"),
+                ],
+            )
+            .expect_err("ambiguous rules must still fail closed");
+        assert!(
+            matches!(ambiguous, RoutePlanError::Unrouted(ref r) if r.len() == 1 && r[0].id == "a2")
+        );
     }
 
     #[test]

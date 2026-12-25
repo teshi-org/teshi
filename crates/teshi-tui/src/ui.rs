@@ -3133,22 +3133,45 @@ fn explore_scenarios_title(app: &App) -> String {
 /// The tab footer no longer carries tab workflows, so the pane border keeps the
 /// last run's summary visible instead of dropping it.
 fn explore_run_summary_label(app: &App) -> String {
-    let total = explore_scenario_count(app);
-    match &app.explore_run_summary {
-        Some(summary) => {
-            let template = if summary.blocked > 0 {
-                crate::i18n::t("explore.summary.blocked")
-            } else {
-                crate::i18n::t("explore.summary")
-            };
-            template
-                .replace("{passed}", &summary.passed.to_string())
-                .replace("{total}", &summary.total.to_string())
-                .replace("{failed}", &summary.failed.to_string())
-                .replace("{blocked}", &summary.blocked.to_string())
-        }
-        None => crate::i18n::t("explore.summary.idle").replace("{total}", &total.to_string()),
+    let Some(summary) = &app.explore_run_summary else {
+        return crate::i18n::t("explore.summary.idle").into();
+    };
+    let total = summary.total.to_string();
+    let completed =
+        summary.passed + summary.failed + summary.blocked + summary.skipped + summary.unmapped;
+    if summary.not_started {
+        return crate::i18n::t("explore.summary.not_started").replace("{total}", &total);
     }
+    if completed < summary.total {
+        return crate::i18n::t("explore.summary.progress")
+            .replace("{total}", &total)
+            .replace("{completed}", &completed.to_string());
+    }
+    let template = if summary.blocked > 0 {
+        crate::i18n::t("explore.summary.blocked")
+    } else {
+        crate::i18n::t("explore.summary")
+    };
+    let mut label = template
+        .replace("{passed}", &summary.passed.to_string())
+        .replace("{total}", &total)
+        .replace("{failed}", &summary.failed.to_string())
+        .replace("{blocked}", &summary.blocked.to_string());
+    if summary.skipped > 0 {
+        label.push_str(", ");
+        label.push_str(
+            &crate::i18n::t("explore.summary.skipped")
+                .replace("{skipped}", &summary.skipped.to_string()),
+        );
+    }
+    if summary.unmapped > 0 {
+        label.push_str(", ");
+        label.push_str(
+            &crate::i18n::t("explore.summary.unmapped")
+                .replace("{unmapped}", &summary.unmapped.to_string()),
+        );
+    }
+    label
 }
 
 /// Gherkin syntax spans for one source line. `keyword_kind` overrides the
@@ -5452,13 +5475,23 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     render_explore_details_toggle_chip(frame, app, area, true, !app.explore_edit_mode);
 
     let detail = app.current_detail().cloned();
-    let status = app.detail_selection_status();
+    let active_step = detail
+        .as_ref()
+        .filter(|case| case.status == RunStatus::Running)
+        .and_then(|case| case.steps.last())
+        .filter(|step| step.status.is_none() && !step.text.is_empty());
+    let status = if active_step.is_some() {
+        RunStatus::Running
+    } else {
+        app.detail_selection_status()
+    };
     // Target prep replaces the step title briefly while a Feature target is
     // launching or attaching, so progress stays visible without a third row.
     let step_text = app
         .explore_history
         .target_status()
         .map(str::to_string)
+        .or_else(|| active_step.map(|step| step.text.clone()))
         .or_else(|| app.explore_selected_step_text())
         .unwrap_or_else(|| "-".into());
     let tabs = app.detail_tabs();
@@ -5492,7 +5525,34 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         width: body_area.width,
         height: body_area.height - header_height,
     };
-    let (tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, header_area.width);
+    let (mut tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, header_area.width);
+    if let Some(case) = &detail
+        && !matches!(
+            case.status,
+            RunStatus::Idle | RunStatus::Queued | RunStatus::NotStarted | RunStatus::Running
+        )
+    {
+        let (outcome, color) = run_status_label(case.status);
+        let elapsed = case
+            .duration_ms
+            .map(|ms| format!(" · {ms} ms"))
+            .unwrap_or_default();
+        let text = format!(
+            "{} · {outcome}{elapsed}",
+            crate::i18n::t("explore.run.scenario")
+        );
+        if tabs_line.spans.is_empty() {
+            tabs_line = Line::styled(text, Style::default().fg(color));
+        } else if tabs_line.width() + UnicodeWidthStr::width(text.as_str())
+            < header_area.width as usize
+        {
+            tabs_line = detail_line_with_right_spans(
+                tabs_line.spans,
+                vec![Span::styled(text, Style::default().fg(color))],
+                header_area.width,
+            );
+        }
+    }
     let run_key = app.current_detail_key();
     let run_selected = app.explore_history.selected(run_key).unwrap_or(0);
     let menu_open = app.explore_history.menu().is_some();
@@ -5565,6 +5625,18 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     let pixels = app.inline_images.has_pixels();
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut content = DetailContent::default();
+    if matches!(
+        active_tab,
+        Some(
+            crate::app::RunDetailTab::Screenshots
+                | crate::app::RunDetailTab::Metrics
+                | crate::app::RunDetailTab::Logs
+                | crate::app::RunDetailTab::Files
+        )
+    ) && let Some(detail) = &detail
+    {
+        push_case_message(&mut lines, detail, content_area.width);
+    }
     match active_tab {
         Some(crate::app::RunDetailTab::Screenshots) => {
             let shots = app.detail_screenshots();
@@ -5589,6 +5661,10 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 detail.as_ref(),
                 content_area.width,
             );
+        }
+        Some(crate::app::RunDetailTab::Metrics) => {
+            let metrics = app.detail_metrics();
+            content = push_metric_rows(&mut lines, &metrics, selection, content_area.width);
         }
         Some(crate::app::RunDetailTab::Logs) => {
             if let Some(detail) = detail.as_ref() {
@@ -5786,6 +5862,8 @@ fn run_status_label(status: RunStatus) -> (&'static str, Color) {
         RunStatus::Blocked => ("BLOCKED", theme::WARNING),
         RunStatus::Skipped => ("SKIPPED", theme::MUTED),
         RunStatus::Running => ("RUNNING", theme::WARNING),
+        RunStatus::Queued => (crate::i18n::t("explore.run.queued"), theme::MUTED),
+        RunStatus::NotStarted => (crate::i18n::t("explore.run.not_started"), theme::WARNING),
         RunStatus::Idle => ("UNKNOWN", theme::MUTED),
     }
 }
@@ -5896,13 +5974,10 @@ fn detail_step_status_line(
     run_selector: Option<Vec<Span<'static>>>,
     width: u16,
 ) -> Line<'static> {
-    let (label, background) = match status {
-        RunStatus::Passed => ("PASSED", theme::SUCCESS),
-        RunStatus::Failed => ("FAILED", theme::ERROR),
-        RunStatus::Blocked => ("BLOCKED", theme::WARNING),
-        RunStatus::Running => ("RUNNING", theme::WARNING),
-        RunStatus::Skipped => ("SKIPPED", theme::MUTED),
-        RunStatus::Idle => ("IDLE", theme::MUTED),
+    let (label, background) = if status == RunStatus::Idle {
+        ("IDLE", theme::MUTED)
+    } else {
+        run_status_label(status)
     };
     let selector_width = run_selector.as_ref().map_or(0, |spans| {
         spans
@@ -5911,7 +5986,7 @@ fn detail_step_status_line(
             .sum::<usize>()
     });
     // Reserve the status chip plus a gap; leave the selector its natural width.
-    let reserved = selector_width + 12;
+    let reserved = selector_width + UnicodeWidthStr::width(label) + 3;
     let spans = vec![
         Span::styled(
             truncate_ellipsis(step_text, width.saturating_sub(reserved as u16) as usize),
@@ -5941,6 +6016,7 @@ fn detail_tabs_line(
         let count = match tab {
             crate::app::RunDetailTab::Screenshots => app.detail_screenshots().len(),
             crate::app::RunDetailTab::Api => app.detail_exchanges().len(),
+            crate::app::RunDetailTab::Metrics => app.detail_metrics().len(),
             crate::app::RunDetailTab::Logs => {
                 app.current_detail().map_or(0, |detail| detail.logs.len())
             }
@@ -6077,6 +6153,67 @@ fn push_screenshot_rows(
     content
 }
 
+/// Structured measurements and threshold checks emitted by a runner.
+fn push_metric_rows(
+    lines: &mut Vec<Line<'static>>,
+    metrics: &[crate::runner::RunMetric],
+    selection: usize,
+    width: u16,
+) -> DetailContent {
+    let mut content = DetailContent::default();
+    if metrics.is_empty() {
+        lines.push(Line::styled(
+            "  No metrics for this step",
+            Style::default().fg(theme::MUTED),
+        ));
+        return content;
+    }
+    for (index, metric) in metrics.iter().enumerate() {
+        let start = lines.len();
+        let selected = index == selection;
+        let (glyph, glyph_color, value_color) = match metric.passed {
+            Some(true) => ("✓ ", theme::SUCCESS, theme::FG),
+            Some(false) => ("✗ ", theme::ERROR, theme::ERROR),
+            None => ("• ", theme::MUTED, theme::FG),
+        };
+        let left = vec![
+            Span::styled(glyph, Style::default().fg(glyph_color)),
+            Span::styled(metric.name.clone(), Style::default().fg(theme::FG)),
+        ];
+        let right = Span::styled(
+            metric.formatted_value(),
+            Style::default()
+                .fg(value_color)
+                .add_modifier(Modifier::BOLD),
+        );
+        let line = select_detail_line(detail_line_with_right(left, right, width), selected, width);
+        if selected {
+            content.selected_line = Some(start);
+        }
+        lines.push(line);
+        if let Some(expected) = metric.expected.as_deref().filter(|s| !s.is_empty()) {
+            let expected_color = if metric.passed == Some(false) {
+                theme::ERROR
+            } else {
+                theme::MUTED
+            };
+            lines.push(pad_detail_line(
+                Line::styled(
+                    format!("  expected {expected}"),
+                    Style::default().fg(expected_color),
+                ),
+                width,
+            ));
+        }
+        content.items.push(DetailItemRange {
+            index,
+            start,
+            end: lines.len(),
+        });
+    }
+    content
+}
+
 /// Recordings and unknown artifact kinds; never silently dropped.
 fn push_file_rows(
     lines: &mut Vec<Line<'static>>,
@@ -6169,18 +6306,15 @@ fn push_exchange_rows(
         && let Some(message) = detail.message.as_deref()
         && !message.trim().is_empty()
     {
-        let color = if detail.status == RunStatus::Blocked {
-            theme::WARNING
+        let label = if detail.status == RunStatus::Failed {
+            "assertion failed  "
         } else {
-            theme::ERROR
+            ""
         };
         lines.push(pad_detail_line(
             Line::styled(
-                format!(
-                    " assertion failed  {}",
-                    message.lines().next().unwrap_or("")
-                ),
-                Style::default().fg(color),
+                format!(" {label}{}", message.lines().next().unwrap_or("")),
+                theme::status_style(detail.status),
             ),
             width,
         ));
@@ -6378,6 +6512,19 @@ fn push_empty_detail_rows(
 ) {
     lines.push(pad_detail_line(Line::raw(""), width));
     if let Some(detail) = detail {
+        if push_case_message(lines, detail, width) {
+            return;
+        }
+        if status == RunStatus::Queued && detail.status == RunStatus::Queued {
+            lines.extend(chat::wrap_line_to_width(
+                Line::styled(
+                    crate::i18n::t("explore.run.waiting"),
+                    theme::status_style(status),
+                ),
+                width as usize,
+            ));
+            return;
+        }
         lines.push(pad_detail_line(
             Line::styled(
                 "  No evidence recorded for this step",
@@ -6395,21 +6542,6 @@ fn push_empty_detail_rows(
                 ),
                 width,
             ));
-        }
-        if let Some(message) = detail.message.as_deref()
-            && !message.trim().is_empty()
-        {
-            let color = if status == RunStatus::Blocked {
-                theme::WARNING
-            } else {
-                theme::ERROR
-            };
-            for line in message.lines().take(3) {
-                lines.push(pad_detail_line(
-                    Line::styled(format!("  {line}"), Style::default().fg(color)),
-                    width,
-                ));
-            }
         }
     } else {
         lines.push(pad_detail_line(
@@ -6430,6 +6562,23 @@ fn push_empty_detail_rows(
             width,
         ));
     }
+}
+
+fn push_case_message(lines: &mut Vec<Line<'static>>, detail: &CaseDetail, width: u16) -> bool {
+    let Some(message) = detail
+        .message
+        .as_deref()
+        .filter(|message| !message.trim().is_empty())
+    else {
+        return false;
+    };
+    for line in message.lines() {
+        lines.extend(chat::wrap_line_to_width(
+            Line::styled(format!("  {line}"), theme::status_style(detail.status)),
+            width as usize,
+        ));
+    }
+    true
 }
 
 fn render_detail_actions(
@@ -6479,6 +6628,12 @@ fn render_detail_actions(
                 theme::ActionTone::Neutral,
             ),
         ],
+        Some(crate::app::RunDetailTab::Metrics) => vec![ActionItem::new(
+            "Copy metric [y]",
+            "Copy",
+            Action::ExploreCopyPath,
+            theme::ActionTone::Neutral,
+        )],
         Some(crate::app::RunDetailTab::Logs) => vec![ActionItem::new(
             "Copy line [y]",
             "Copy",
@@ -13984,6 +14139,7 @@ mod truncate_tests {
             ],
             logs: (0..3).map(|index| format!("log line {index}")).collect(),
             exchanges: vec![exchange("e1", 200), exchange("e2", 201)],
+            metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1:L4".into(),
                 text: "status is 200".into(),
@@ -14321,6 +14477,7 @@ mod truncate_tests {
             }],
             logs: Vec::new(),
             exchanges: Vec::new(),
+            metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1".into(),
                 text: "status is 200".into(),
@@ -14392,6 +14549,7 @@ mod truncate_tests {
             attachments: Vec::new(),
             logs: Vec::new(),
             exchanges: vec![exchange],
+            metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1:L4".into(),
                 text: "status is 200".into(),
@@ -14448,6 +14606,65 @@ mod truncate_tests {
     }
 
     #[test]
+    fn run_details_renders_metrics_tab_with_pass_fail_and_expected() {
+        let root = std::env::temp_dir().join("teshi-run-details-metrics");
+        let mut app = detail_render_app(&root);
+        let detail = CaseDetail {
+            case_id: "f0:s1".into(),
+            status: RunStatus::Failed,
+            duration_ms: Some(180),
+            message: Some("container cap exceeded".into()),
+            stack: None,
+            attachments: Vec::new(),
+            logs: Vec::new(),
+            exchanges: Vec::new(),
+            metrics: vec![
+                crate::runner::RunMetric {
+                    step_id: Some("f0:s1:L4".into()),
+                    name: "realized_containers".into(),
+                    value: serde_json::json!(36),
+                    unit: Some("cards".into()),
+                    expected: Some("<= 48".into()),
+                    passed: Some(true),
+                },
+                crate::runner::RunMetric {
+                    step_id: None,
+                    name: "working_set_mb".into(),
+                    value: serde_json::json!(612.5),
+                    unit: Some("MB".into()),
+                    expected: Some("<= 512".into()),
+                    passed: Some(false),
+                },
+            ],
+            steps: vec![crate::app::StepRunRecord {
+                step_id: "f0:s1:L4".into(),
+                text: "status is 200".into(),
+                status: Some("failed".into()),
+                message: Some("container cap exceeded".into()),
+            }],
+            inspector_plaintext: false,
+            started_at: None,
+            screenshots: Vec::new(),
+            historical: false,
+        };
+        app.explore_case_details.insert((0, 0), detail);
+        app.explore_details_tab = crate::app::RunDetailTab::Metrics;
+
+        let screen = draw_detail_screen(&mut app, 160, 32);
+        for expected in [
+            "Metrics 2",
+            "realized_containers",
+            "36 cards",
+            "expected <= 48",
+            "working_set_mb",
+            "612.5 MB",
+            "expected <= 512",
+        ] {
+            assert!(screen.contains(expected), "missing {expected:?}: {screen}");
+        }
+    }
+
+    #[test]
     fn run_detail_http_rows_keep_redacted_values_and_lazy_bodies() {
         let exchange = teshi_core::HttpExchange::from_value(&serde_json::json!({
             "type": "http_exchange",
@@ -14475,6 +14692,7 @@ mod truncate_tests {
             attachments: Vec::new(),
             logs: Vec::new(),
             exchanges: vec![exchange.clone()],
+            metrics: Vec::new(),
             steps: Vec::new(),
             inspector_plaintext: false,
             started_at: None,
@@ -14553,7 +14771,7 @@ mod truncate_tests {
         );
         app.project.features = vec![feature];
         app.explore_selected_feature = 0;
-        assert_eq!(explore_run_summary_label(&app), "0/2 passed");
+        assert_eq!(explore_run_summary_label(&app), "No run yet");
         app.explore_run_summary = Some(crate::app::RunSummary {
             total: 2,
             passed: 1,
@@ -14562,7 +14780,7 @@ mod truncate_tests {
         });
         assert_eq!(explore_run_summary_label(&app), "1/2 passed, 1 failed");
         app.explore_run_summary = Some(crate::app::RunSummary {
-            total: 2,
+            total: 3,
             passed: 1,
             failed: 1,
             blocked: 1,
@@ -14570,7 +14788,7 @@ mod truncate_tests {
         });
         assert_eq!(
             explore_run_summary_label(&app),
-            "1/2 passed, 1 failed, 1 blocked"
+            "1/3 passed, 1 failed, 1 blocked"
         );
     }
 

@@ -71,6 +71,8 @@ reported as **blocked**, never as a failure:
 | `target_unconfigured` | No `.teshi/cdp-endpoint.json` for the project | — |
 | `target_unavailable` | Endpoint unreachable or page snapshot fails (`teshi browser doctor`) | WinApp service cannot start, or no window is attached |
 | `platform_unsupported` | — | Not running on Windows |
+| `replay_plan_incomplete` | — | Selected steps lack confirmed bindings or have other replay coverage gaps |
+| `replay_plan_unavailable` | — | The selected replay plan could not be loaded |
 
 Once steps run, any error is a failure. Each scenario keeps its own replay
 evidence run under `.teshi/logs/replay-screenshots/`.
@@ -82,12 +84,21 @@ absolute path, the project is the nearest ancestor containing `teshi.toml` or
 a `.teshi` directory; the search stops at the user's home directory, so a
 stray `~/.teshi` never captures Features below it.
 
-### Every scenario routes to exactly one runner
+### Every scenario routes to at most one runner (subset mode vs `--strict`)
 
-Before anything starts, every selected scenario is resolved. A scenario that
-matches no rule, more than one rule, or cannot be read rejects the whole run
-with a list of offending scenarios. Nothing is guessed, and there is no
-fallback runner.
+Before anything starts, every selected scenario is resolved. Ambiguous matches
+(more than one rule), unreadable scenarios, or a selection where **zero**
+scenarios match any rule reject the whole run with a list of offending
+scenarios. Nothing is guessed, and there is no fallback runner.
+
+When a selection mixes matched scenarios and unmatched scenarios:
+
+- **Default (runnable-subset mode)** — `teshi run` and interactive Explore runs
+  execute every matched batch and report unmatched scenarios as `unmapped`
+  (`case_unmapped` events in NDJSON, `UNMAPPED` lines under `--progress`,
+  `status: "unmapped"` in `--report`, and `NOT STARTED` in Explore Run Details).
+- **Strict mode (`teshi run --strict`)** — rejects the whole run before starting
+  if any selected scenario is unmatched (recommended for CI gates).
 
 Use `teshi run --explain` (or `--explain --json`) to print the decision for each
 scenario without executing anything.
@@ -143,6 +154,7 @@ version and the optional event families the runner will emit:
 | `artifacts` | `artifact` |
 | `blocked` | `case_blocked` |
 | `http_exchange` | `http_exchange` |
+| `metrics` | `metric` |
 
 Unknown capability names are ignored. A runner without optional events
 declares `"capabilities": []`.
@@ -168,6 +180,7 @@ reported the same way.
 {"type":"start_step","case_id":"f0:s1","step_id":"f0:s1:L13","text":"I log in"}
 {"type":"end_step","case_id":"f0:s1","step_id":"f0:s1:L13","status":"passed"}
 {"type":"artifact","case_id":"f0:s1","step_id":"f0:s1:L13","kind":"screenshot","path":"/abs/.teshi/logs/replay-screenshots/<run>/after-login.png"}
+{"type":"metric","case_id":"f0:s1","step_id":"f0:s1:L13","name":"realized_containers","value":36,"unit":"cards","expected":"<= 48","passed":true}
 {"type":"http_exchange","exchange_id":"e1","case_id":"f0:s1","step_id":"f0:s1:L14","template":"login.json.j2","method":"POST","url":"https://example.test/login","status":200}
 {"type":"case_passed","case_id":"f0:s1","duration_ms":1234}
 {"type":"case_failed","case_id":"f0:s2","duration_ms":567,"error":{"message":"Assertion failed","stack":"...","attachments":[{"kind":"screenshot","path":"/abs/a.png","step_id":"f0:s2:L9"}]}}
@@ -179,10 +192,15 @@ reported the same way.
 
 ### Evidence correlation
 
-`artifact` and `http_exchange` accept an optional `step_id`. When it is absent,
-the evidence belongs to the case: Explore Run Details shows it on every step of
-that case. When it is present, the row is shown only on the matching step.
-`case_failed.error.attachments[]` accepts the same optional `step_id`.
+`artifact`, `metric`, and `http_exchange` accept an optional `step_id`. When it
+is absent, the evidence belongs to the case: Explore Run Details shows it on
+every step of that case. When it is present, the row is shown only on the
+matching step. `case_failed.error.attachments[]` accepts the same optional
+`step_id`.
+
+`metric` requires `name` and `value`; `unit`, `expected` (alias `threshold`),
+and `passed` (`true`/`false`) are optional. Metrics appear in `--progress`,
+`--report`, and the `Metrics` tab of Explore Run Details.
 
 Artifact paths may be absolute or relative to the project root, but the UI
 opens them only when they resolve under
@@ -191,10 +209,9 @@ the project root.
 
 ### Blocked
 
-`case_blocked` means the scenario could not be judged because its target was
-unavailable (no browser session, no window, missing credentials). It is not a
-pass and not an assertion failure. `category` is a short machine-readable
-reason such as `target_unavailable` or `credentials_unavailable`.
+`case_blocked` means the scenario could not be judged because a prerequisite
+was missing, such as a target window, credentials, or confirmed replay
+bindings. `category` gives the machine-readable reason.
 
 ## `teshi run` output
 
@@ -210,6 +227,9 @@ stdout, so its output can itself be consumed as a v1 runner stream:
   violated the protocol.
 
 Runner stderr is forwarded as `log` events. Teshi's own errors go to stderr.
+Use `--progress` for readable progress and outcomes on stdout. Use `--report PATH`
+to retain case and step results and attachment paths. If routing is rejected,
+the report records `not_started` and gives the reason for each selected case.
 
 Exit codes:
 
@@ -224,4 +244,7 @@ Exit codes:
 Each external batch writes its own run under
 `.teshi/logs/replay-screenshots/<run>/` with `stdout.ndjson`, `stderr.txt`
 and the recorded events, including `runner_handshake` and any
-`protocol_error`. See [replay-evidence.md](replay-evidence.md).
+`protocol_error`. Generic external `cmd` runners speaking protocol v1 do not
+require per-step `step_screenshot` captures to pass acceptance; visual replay
+completeness applies only to visual replay builtins (`browser`, `winapp`,
+`tui`). See [replay-evidence.md](replay-evidence.md).
