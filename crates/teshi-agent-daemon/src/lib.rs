@@ -3,12 +3,13 @@
 pub mod client;
 pub mod manager;
 pub mod manifest;
+mod notify;
 pub mod protocol;
 pub mod server;
 pub mod tool_host;
 mod transport;
 
-pub use client::{ClientNotification, DaemonClient};
+pub use client::{ClientConnectOptions, ClientNotification, DaemonClient};
 pub use manifest::{
     AGENT_DAEMON_DIR_ENV, AgentDaemonManifest, ConnectedEndpoint, STANDALONE_ENV, agent_daemon_dir,
     daemon_process_alive, ensure_agent_daemon, ensure_agent_daemon_with_exe, generate_token,

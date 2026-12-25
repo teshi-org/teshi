@@ -118,7 +118,7 @@ pub async fn run_agent_daemon_internal(opts: AgentDaemonInternalOptions) -> Resu
         "user agent daemon listening"
     );
 
-    let result = serve_with_listener(listener, token, None).await;
+    let result = serve_with_listener_internal(listener, token, None, true).await;
 
     if let Err(err) = remove_manifest_if_matches(&opts.state_dir, &manifest) {
         if result.is_ok() {
@@ -132,6 +132,8 @@ pub async fn run_agent_daemon_internal(opts: AgentDaemonInternalOptions) -> Resu
 /// Run the HTTP/WebSocket daemon server on an already-bound loopback listener.
 ///
 /// Pass `external_shutdown` in tests to coordinate deterministic shutdown.
+/// OS desktop notifications remain disabled in this test-friendly entry point;
+/// the detached user daemon ([`run_agent_daemon_internal`]) enables them.
 ///
 /// # Errors
 /// Returns Axum serve errors.
@@ -140,8 +142,21 @@ pub async fn serve_with_listener(
     token: String,
     external_shutdown: Option<CancellationToken>,
 ) -> Result<()> {
+    serve_with_listener_internal(listener, token, external_shutdown, false).await
+}
+
+async fn serve_with_listener_internal(
+    listener: tokio::net::TcpListener,
+    token: String,
+    external_shutdown: Option<CancellationToken>,
+    enable_desktop_notifications: bool,
+) -> Result<()> {
     let port = listener.local_addr()?.port();
-    let manager = Arc::new(AsyncMutex::new(SessionManager::new(port)));
+    let mut session_manager = SessionManager::new(port);
+    if enable_desktop_notifications {
+        session_manager.enable_desktop_notifications();
+    }
+    let manager = Arc::new(AsyncMutex::new(session_manager));
     let shutdown = external_shutdown.unwrap_or_default();
     let process_endpoint = teshi_update::processes::inspect(std::process::id())
         .ok()
@@ -377,6 +392,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket, chunked: bo
         protocol_version,
         active_project_root,
         since_seq,
+        handles_terminal_notifications,
         ..
     }) = hello_frame
     else {
@@ -414,6 +430,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket, chunked: bo
             client_id.clone(),
             active_project_root,
             since_seq,
+            handles_terminal_notifications,
         );
         (rx, initial)
     };

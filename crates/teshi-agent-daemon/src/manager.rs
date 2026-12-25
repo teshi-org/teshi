@@ -25,6 +25,7 @@ use teshi_core::llm::{
 };
 use tokio::sync::broadcast;
 
+use crate::notify::{DesktopNotification, DesktopNotifier, NotificationUrgency};
 use crate::protocol::{
     AGENT_DAEMON_PROTOCOL_VERSION, DaemonCommand, DaemonEvent, DaemonSessionSummary,
     DaemonStatusResponse, PendingFileChangeView, PendingHostToolView, PendingPermissionView,
@@ -89,6 +90,8 @@ pub struct ConnectedClientInfo {
     pub client_id: String,
     /// Active project root currently open in this client, if any.
     pub active_project_root: Option<PathBuf>,
+    /// Whether this client emits local terminal notifications (OSC 777) for live events.
+    pub handles_terminal_notifications: bool,
 }
 
 /// Internal tracking for a parked host tool call (either ACP MCP or Native LLM batch).
@@ -872,6 +875,7 @@ fn build_projected_chat_messages(
 /// Central daemon coordinator managing all sessions, live backends, and client broadcasts.
 pub struct SessionManager {
     assistant: assistant::Coordinator,
+    notifier: DesktopNotifier,
     started_at: Instant,
     port: u16,
     acp_pool: Arc<AcpConnectionPool>,
@@ -899,6 +903,7 @@ impl SessionManager {
         let (bg_tool_tx, bg_tool_rx) = std::sync::mpsc::channel();
         let mut manager = Self {
             assistant: assistant::Coordinator::new(),
+            notifier: DesktopNotifier::disabled(),
             started_at: Instant::now(),
             port,
             acp_pool: Arc::new(AcpConnectionPool::new()),
@@ -953,6 +958,24 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Enable OS desktop notifications for events when no terminal-notifying client is attached.
+    pub(crate) fn enable_desktop_notifications(&mut self) {
+        self.notifier = DesktopNotifier::system();
+    }
+
+    /// Install a custom notifier backend for unit tests.
+    #[cfg(test)]
+    fn set_notifier_for_test(&mut self, notifier: DesktopNotifier) {
+        self.notifier = notifier;
+    }
+
+    /// Whether at least one connected client emits local terminal notifications (OSC 777).
+    pub(crate) fn has_terminal_notifying_client(&self) -> bool {
+        self.clients
+            .values()
+            .any(|info| info.handles_terminal_notifications)
+    }
+
     /// Subscribe to live broadcast events.
     pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {
         self.events_tx.subscribe()
@@ -965,12 +988,14 @@ impl SessionManager {
         client_id: String,
         active_project_root: Option<PathBuf>,
         since_seq: Option<u64>,
+        handles_terminal_notifications: bool,
     ) -> ServerMessage {
         self.clients.insert(
             conn_id,
             ConnectedClientInfo {
                 client_id,
                 active_project_root,
+                handles_terminal_notifications,
             },
         );
         if self.restore_error.is_none()
@@ -1074,6 +1099,7 @@ impl SessionManager {
 
     fn emit(&mut self, event: DaemonEvent) -> u64 {
         self.record_delivery(&event);
+        self.maybe_notify_desktop(&event);
         self.seq = self.seq.wrapping_add(1);
         let sequenced = SequencedEvent {
             seq: self.seq,
@@ -1085,6 +1111,120 @@ impl SessionManager {
         self.journal.push_back(sequenced.clone());
         let _ = self.events_tx.send(sequenced);
         self.seq
+    }
+
+    /// Dispatch an OS desktop notification when no OSC-777-capable TUI client is attached.
+    fn maybe_notify_desktop(&self, event: &DaemonEvent) {
+        if !self.notifier.is_enabled() || self.has_terminal_notifying_client() {
+            return;
+        }
+        let notification = match event {
+            DaemonEvent::PermissionRequested {
+                session_id,
+                permission,
+            } => {
+                let session_title = self.session_notification_title(session_id, "Agent");
+                let labels: Vec<&str> = permission
+                    .options
+                    .iter()
+                    .map(teshi_agent::backend::PermissionChoice::display_label)
+                    .filter(|label| !label.is_empty())
+                    .collect();
+                let body = if labels.is_empty() {
+                    format!("{session_title}: permission requested")
+                } else {
+                    format!("{session_title}: {}", labels.join(" / "))
+                };
+                DesktopNotification {
+                    title: "Teshi - Approval required".into(),
+                    body,
+                    urgency: NotificationUrgency::Critical,
+                }
+            }
+            DaemonEvent::FileChangeRequested { session_id, change } => {
+                let session_title = self.session_notification_title(session_id, "Agent");
+                let detail = match (change.file_path.trim(), change.description.trim()) {
+                    ("", "") => "file change awaiting approval".to_string(),
+                    (path, "") => path.to_string(),
+                    ("", desc) => desc.to_string(),
+                    (path, desc) => format!("{path} - {desc}"),
+                };
+                DesktopNotification {
+                    title: "Teshi - Approval required".into(),
+                    body: format!("{session_title}: {detail}"),
+                    urgency: NotificationUrgency::Critical,
+                }
+            }
+            DaemonEvent::TurnFailed { session_id, error } => {
+                let session_title = self.session_notification_title(session_id, "Agent turn");
+                let body = if error.trim().is_empty() {
+                    session_title
+                } else {
+                    format!("{session_title}: {}", error.trim())
+                };
+                DesktopNotification {
+                    title: "Teshi - Task failed".into(),
+                    body,
+                    urgency: NotificationUrgency::Critical,
+                }
+            }
+            DaemonEvent::TurnCompleted {
+                session_id,
+                model,
+                finish_reason,
+                completed_answer_index,
+                ..
+            } => {
+                if finish_reason.as_deref() == Some("cancelled") {
+                    return;
+                }
+                let Ok(idx) = self.find_session_idx(session_id) else {
+                    return;
+                };
+                let session = &self.sessions[idx];
+                let session_title = self.session_notification_title(session_id, "Agent turn");
+                if completed_answer_index.is_some() {
+                    // Only notify on normal completion once the turn exceeded the duration
+                    // threshold so quick interactive turns do not spam the notification center.
+                    if session.task_elapsed < self.notifier.completed_min_duration() {
+                        return;
+                    }
+                    let body = if model.trim().is_empty() {
+                        session_title
+                    } else {
+                        format!("{session_title} ({})", model.trim())
+                    };
+                    DesktopNotification {
+                        title: "Teshi - Task completed".into(),
+                        body,
+                        urgency: NotificationUrgency::Normal,
+                    }
+                } else if let Some(reason) = finish_reason.as_deref()
+                    && matches!(
+                        reason,
+                        "refusal" | "max_tokens" | "length" | "max_turn_requests"
+                    )
+                {
+                    DesktopNotification {
+                        title: "Teshi - Task interrupted".into(),
+                        body: format!("{session_title} ({reason})"),
+                        urgency: NotificationUrgency::Normal,
+                    }
+                } else {
+                    return;
+                }
+            }
+            _ => return,
+        };
+        self.notifier.send(notification);
+    }
+
+    fn session_notification_title(&self, session_id: &str, fallback: &str) -> String {
+        self.find_session_idx(session_id)
+            .ok()
+            .map(|idx| self.sessions[idx].display_title())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| fallback.to_string())
     }
 
     fn find_session_idx(&self, session_id: &str) -> Result<usize> {
@@ -3687,5 +3827,167 @@ mod tests {
             None,
             "unassigned sessions must not execute project tools"
         );
+    }
+
+    #[test]
+    fn test_desktop_notifications_deduplicate_and_honor_duration_threshold() {
+        let storage = tempfile::tempdir().unwrap();
+        teshi_agent_runtime::session::with_session_dir_override(storage.path().into(), |_| {
+            let captured = Arc::new(std::sync::Mutex::new(Vec::<DesktopNotification>::new()));
+            let sink_captured = Arc::clone(&captured);
+            let mut manager = SessionManager::new(0);
+            manager.set_notifier_for_test(DesktopNotifier::with_sink(
+                Duration::from_secs(15),
+                Arc::new(move |notification| {
+                    sink_captured.lock().unwrap().push(notification);
+                }),
+            ));
+
+            let session_id = "notify-session".to_string();
+            manager
+                .handle_command(
+                    "test",
+                    DaemonCommand::CreateSession {
+                        session_id: Some(session_id.clone()),
+                        project_root: None,
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: true,
+                        backend_kind: AgentBackendKind::Native,
+                        backend_selected: true,
+                        acp_agent_id: None,
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            let idx = manager.find_session_idx(&session_id).unwrap();
+            manager.sessions[idx].custom_title = Some("Refactor auth".into());
+
+            // While an OSC-777-capable TUI client is attached, the daemon skips OS notifications.
+            manager.register_client("conn-tui".into(), "tui-1".into(), None, None, true);
+            assert!(manager.has_terminal_notifying_client());
+
+            manager.sessions[idx].task_elapsed = Duration::from_secs(30);
+            manager.emit(DaemonEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                model: "gpt-5".into(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("stop".into()),
+                detail: None,
+                completed_answer_index: Some(0),
+                last_activity_ms: 1000,
+            });
+            manager.emit(DaemonEvent::TurnFailed {
+                session_id: session_id.clone(),
+                error: "timeout".into(),
+            });
+            assert!(
+                captured.lock().unwrap().is_empty(),
+                "daemon must suppress desktop notifications when an OSC 777 client is connected"
+            );
+
+            // A non-terminal client does not suppress daemon notifications once the TUI leaves.
+            manager.register_client("conn-web".into(), "web-1".into(), None, None, false);
+            manager.unregister_client("conn-tui");
+            assert!(!manager.has_terminal_notifying_client());
+
+            manager.emit(DaemonEvent::PermissionRequested {
+                session_id: session_id.clone(),
+                permission: PendingPermissionView {
+                    request_id: 1,
+                    options: vec![
+                        teshi_agent::backend::PermissionChoice {
+                            id: "allow".into(),
+                            label: Some("Allow once".into()),
+                            kind: Some("allow_once".into()),
+                        },
+                        teshi_agent::backend::PermissionChoice {
+                            id: "reject".into(),
+                            label: Some("Reject".into()),
+                            kind: Some("reject_once".into()),
+                        },
+                    ],
+                },
+            });
+            manager.emit(DaemonEvent::FileChangeRequested {
+                session_id: session_id.clone(),
+                change: PendingFileChangeView {
+                    call_id: "call-1".into(),
+                    project_root: PathBuf::from("/proj"),
+                    file_path: "features/auth.feature".into(),
+                    absolute_path: PathBuf::from("/proj/features/auth.feature"),
+                    description: "Add login scenario".into(),
+                    is_new_file: false,
+                    old_content: String::new(),
+                    new_content: String::new(),
+                },
+            });
+            manager.emit(DaemonEvent::TurnFailed {
+                session_id: session_id.clone(),
+                error: "upstream 502".into(),
+            });
+
+            // Short completion (< 15s) and cancelled turns are skipped.
+            manager.sessions[idx].task_elapsed = Duration::from_secs(5);
+            manager.emit(DaemonEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                model: "gpt-5".into(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("stop".into()),
+                detail: None,
+                completed_answer_index: Some(0),
+                last_activity_ms: 2000,
+            });
+            manager.sessions[idx].task_elapsed = Duration::from_secs(20);
+            manager.emit(DaemonEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                model: "gpt-5".into(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("cancelled".into()),
+                detail: None,
+                completed_answer_index: None,
+                last_activity_ms: 2500,
+            });
+
+            // Long normal completion (>= 15s) emits a Normal notification.
+            manager.emit(DaemonEvent::TurnCompleted {
+                session_id,
+                model: "gpt-5".into(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("stop".into()),
+                detail: None,
+                completed_answer_index: Some(1),
+                last_activity_ms: 3000,
+            });
+
+            let events = captured.lock().unwrap().clone();
+            assert_eq!(
+                events.len(),
+                4,
+                "expected 4 desktop notifications: {events:?}"
+            );
+            assert_eq!(events[0].title, "Teshi - Approval required");
+            assert_eq!(events[0].body, "Refactor auth: Allow once / Reject");
+            assert_eq!(events[0].urgency, NotificationUrgency::Critical);
+
+            assert_eq!(events[1].title, "Teshi - Approval required");
+            assert_eq!(
+                events[1].body,
+                "Refactor auth: features/auth.feature - Add login scenario"
+            );
+            assert_eq!(events[1].urgency, NotificationUrgency::Critical);
+
+            assert_eq!(events[2].title, "Teshi - Task failed");
+            assert_eq!(events[2].body, "Refactor auth: upstream 502");
+            assert_eq!(events[2].urgency, NotificationUrgency::Critical);
+
+            assert_eq!(events[3].title, "Teshi - Task completed");
+            assert_eq!(events[3].body, "Refactor auth (gpt-5)");
+            assert_eq!(events[3].urgency, NotificationUrgency::Normal);
+        });
     }
 }

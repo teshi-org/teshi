@@ -451,6 +451,12 @@ pub enum ClientMessage {
         /// Last sequence number previously processed by this client for delta replay.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         since_seq: Option<u64>,
+        /// Whether this client emits local terminal notifications (OSC 777) for live events.
+        ///
+        /// When at least one connected client sets this to `true`, the daemon skips
+        /// redundant OS desktop notifications to avoid alerting the user twice.
+        #[serde(default)]
+        handles_terminal_notifications: bool,
     },
     /// Updates the client's active project directory after a project switch.
     UpdateContext {
@@ -1060,6 +1066,7 @@ mod tests {
             build_identity: teshi_core::version::build_identity(),
             active_project_root: Some(PathBuf::from("/tmp/project")),
             since_seq: Some(42),
+            handles_terminal_notifications: true,
         };
         let encoded = serde_json::to_string(&hello).unwrap();
         let decoded: ClientMessage = serde_json::from_str(&encoded).unwrap();
@@ -1067,6 +1074,7 @@ mod tests {
             decoded,
             ClientMessage::Hello {
                 since_seq: Some(42),
+                handles_terminal_notifications: true,
                 ..
             }
         ));
