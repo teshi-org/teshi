@@ -432,10 +432,25 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     }
 
     let version_text = format!("v{}", app.version);
-    let workspace_name = app.sidebar_workspace().map(|ws| ws.name);
-    let workspace_full = match workspace_name.as_deref() {
-        Some(name) => {
-            crate::i18n::fill(crate::i18n::t("topbar.workspace_named"), &[("name", name)])
+    let mobile = row.width < MOBILE_TABS_MAX_WIDTH;
+    let location = app
+        .topbar_workspace_location()
+        .map(|(name, directory)| (name, directory.filter(|_| !mobile)));
+    let named_workspace =
+        |name: &str| crate::i18n::fill(crate::i18n::t("topbar.workspace_named"), &[("name", name)]);
+    let directory_suffix = |directory: &str| {
+        crate::i18n::fill(
+            crate::i18n::t("topbar.workspace_directory_suffix"),
+            &[("directory", directory)],
+        )
+    };
+    let workspace_full = match location.as_ref() {
+        Some((name, directory)) => {
+            let mut location_text = name.clone();
+            if let Some(directory) = directory {
+                location_text.push_str(&directory_suffix(directory));
+            }
+            named_workspace(&location_text)
         }
         None => crate::i18n::t("topbar.workspace").to_string(),
     };
@@ -480,12 +495,33 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     // so mobile screens always keep a clickable Workspaces entry.
     let workspace_label = if full_ws_width <= ws_budget {
         Some((workspace_full, full_ws_width))
-    } else if let Some(name) = workspace_name.as_deref()
+    } else if mobile
+        && let Some((name, _)) = location.as_ref()
+        && let name_budget = ws_budget.saturating_sub(named_workspace("").width() as u16)
+        && name_budget >= 2
+    {
+        let label = named_workspace(&ellipsize_to_cols(name, name_budget));
+        let width = label.width() as u16;
+        Some((label, width))
+    } else if let Some((name, directory)) = location.as_ref()
         && ws_budget >= 7
     {
         let prefix = " ⊞ ";
         let budget = ws_budget.saturating_sub(prefix.width() as u16 + 1);
-        let short = ellipsize_to_cols(name, budget);
+        let suffix_padding = directory_suffix("").width() as u16;
+        let short = if let Some(directory) = directory
+            && budget >= suffix_padding + 4
+        {
+            let text_budget = budget - suffix_padding;
+            let name_budget = text_budget
+                .div_ceil(2)
+                .max(text_budget.saturating_sub(directory.width() as u16));
+            let name = ellipsize_to_cols(name, name_budget);
+            let directory = middle_ellipsize_to_cols(directory, text_budget - name.width() as u16);
+            format!("{name}{}", directory_suffix(&directory))
+        } else {
+            ellipsize_to_cols(name, budget)
+        };
         let label = format!("{prefix}{short} ");
         let w = label.width() as u16;
         Some((label, w))
@@ -536,7 +572,7 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         && left_cursor.saturating_sub(ws_width) >= tabs_end.saturating_add(1)
     {
         let rect = Rect::new(left_cursor - ws_width, row.y, ws_width, 1);
-        let mut style = if workspace_name.is_some() {
+        let mut style = if location.is_some() {
             Style::default()
                 .fg(theme::PRIMARY)
                 .bg(theme::CHAT_CHIP_BG)
@@ -553,7 +589,7 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         frame.render_widget(Paragraph::new(label).style(style), rect);
         app.clickable_regions.push(ClickableRegion::ActionButton {
             rect,
-            action: Action::WorkspacePanelOpen,
+            action: Action::WorkspacePanelLocate,
             modal: false,
         });
         left_cursor = rect.x.saturating_sub(META_GAP);
@@ -11178,7 +11214,7 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         WorkspacePanelView::Detail => {
             let selection = app.workspace_panel.selection;
-            let current = app.project.root_dir.clone();
+            let current = app.workspace_panel_directory();
             let workspace = app.workspace_panel.detail_workspace().cloned();
             let title = workspace.as_ref().map_or_else(
                 || crate::i18n::t("workspace.panel.browse").to_string(),
@@ -11197,7 +11233,7 @@ fn render_workspace_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     .enumerate()
                     .map(|(index, row)| {
                         picker_row(
-                            detail_row_label(workspace, &row, &current),
+                            detail_row_label(workspace, &row, current),
                             index == selection,
                         )
                     })
@@ -13199,7 +13235,7 @@ mod truncate_tests {
             app.clickable_regions.iter().any(|region| matches!(
                 region,
                 ClickableRegion::ActionButton {
-                    action: Action::WorkspacePanelOpen,
+                    action: Action::WorkspacePanelLocate,
                     modal: false,
                     ..
                 }
@@ -16498,7 +16534,7 @@ mod gui_chrome_tests {
                 .iter()
                 .find_map(|r| match r {
                     ClickableRegion::ActionButton {
-                        action: Action::WorkspacePanelOpen,
+                        action: Action::WorkspacePanelLocate,
                         modal: false,
                         rect,
                     } => Some(*rect),
@@ -17372,7 +17408,7 @@ mod test_points_sidebar_tests {
                     "locale {locale:?} {width}x{height}: all 5 tabs must be clickable"
                 );
                 assert!(
-                    has_action_button(&app, &Action::WorkspacePanelOpen),
+                    has_action_button(&app, &Action::WorkspacePanelLocate),
                     "locale {locale:?} {width}x{height}: Workspaces chip must be clickable"
                 );
                 assert!(

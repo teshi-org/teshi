@@ -27,7 +27,7 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `s` / `Ctrl+S` | Save the active editable buffer in Normal mode |
 | `m` | Open model settings in Normal mode |
 | `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
-| `Alt+W` | Open the Workspace overlay from any tab or while typing (same as the top-bar Workspaces chip / `/workspace` / `:workspace`). Active modals keep ownership of input |
+| `Alt+W` | Open workspace details with the current directory highlighted, or show the workspace list if it has no workspace. Works from any tab or while typing. Active modals keep ownership of input |
 | `Ctrl+G` | Toggle the requirement tree in Requirements, toggle the Chats sidebar in AI, or open/close the requirement-link picker modal in Test Points, Explore, and MindMap. The Gherkin source editor keeps `Ctrl+G` as Set Given |
 | `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
 
@@ -294,7 +294,7 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Scroll history |
 | Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing (same left-pane chord as the other tabs) |
 | `n` / Alt+N | Visit new completions in order of recency, then cycle through unread completions (✓), approvals, unsent drafts, and running conversations. Drafts follow the full sidebar order, including collapsed groups and cards beyond the visible cap. `Alt+N` works from any tab or while typing. |
-| Alt+W | Open the Workspace overlay (`Alt+W` works from any tab or while typing; same as the top-bar Workspaces chip) |
+| Alt+W | Open workspace details at the current directory, just like clicking the top-bar Workspace label |
 | `i` / Enter | Focus input |
 | `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
 | Ctrl+Shift+C | Copy the chat selection |

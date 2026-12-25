@@ -105,8 +105,10 @@ pub enum NewChatAnchor {
 pub enum Action {
     /// Open the session Agent selector from the chat configuration row.
     AiOpenAgentSelector,
-    /// Open the workspace management overlay (`Alt+W`, top-bar chip, `/workspace`).
+    /// Open the workspace list from the Project Picker.
     WorkspacePanelOpen,
+    /// Open workspace details at the top-bar directory (`Alt+W` or click).
+    WorkspacePanelLocate,
     /// Switch to the next directory of the workspace shown on the composer border.
     WorkspaceNextMember,
     /// Start creating a new workspace inside the workspace overlay.
@@ -1528,10 +1530,10 @@ impl Action {
         if matches!(event.code, KeyCode::Char('n' | 'N')) && event.modifiers == KeyModifiers::ALT {
             return Some(Self::AgentNextCompleted);
         }
-        // Global workspace overlay: same entry as the top-bar chip / `/workspace`.
+        // Locate the current directory, just like clicking the top-bar chip.
         // Active modals return earlier, so they keep ownership of input.
         if matches!(event.code, KeyCode::Char('w' | 'W')) && event.modifiers == KeyModifiers::ALT {
-            return Some(Self::WorkspacePanelOpen);
+            return Some(Self::WorkspacePanelLocate);
         }
         // Ctrl+G controls the shared requirement tree and the AI sidebar. The Gherkin
         // editor keeps the chord as Set Given.
@@ -5466,7 +5468,7 @@ mod tests {
             );
         }
 
-        // Alt+W opens the workspace overlay from the same global contexts.
+        // Alt+W locates the current directory from the same global contexts.
         for context in [
             KeyContext {
                 active_tab: MainTab::Explore,
@@ -5488,7 +5490,7 @@ mod tests {
                     KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
                     context
                 ),
-                Some(Action::WorkspacePanelOpen)
+                Some(Action::WorkspacePanelLocate)
             );
         }
         // Active project/workspace overlays keep ownership; Alt+W must not steal.

@@ -913,6 +913,155 @@ fn cancel_ends_the_turn_without_replacing_the_acp_session() {
 }
 
 #[test]
+fn test_prompt_submitted_after_cancel_ack_waits_for_settle() {
+    let mut backend = backend("cancel_settle");
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "first question")],
+            None,
+        )
+        .unwrap();
+    wait_for_first_chunk(&mut backend);
+    backend.cancel();
+
+    // The fixture sends the title after acknowledging cancellation. Wait for
+    // it before submitting so no follow-up is parked in the cancelled turn.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "cancel acknowledgment never arrived"
+        );
+        match backend.try_next_event() {
+            Ok(Some(AgentBackendEvent::SessionTitle { title: Some(title) }))
+                if title == "Cancel acknowledged" =>
+            {
+                break;
+            }
+            Ok(Some(event)) => panic!("unexpected post-cancel event: {event:?}"),
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Empty) => {
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => panic!("event channel disconnected: {error}"),
+        }
+    }
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "follow-up")], None)
+        .unwrap();
+    let events = events_until_terminal(&mut backend);
+    assert!(retry_attempts(&events).is_empty(), "{events:?}");
+    assert!(
+        matches!(events.last(), Some(AgentBackendEvent::Completed { .. })),
+        "{events:?}"
+    );
+    let chunks: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentBackendEvent::MessageChunk { content } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunks, ["second-turn-ok"], "{events:?}");
+}
+
+fn events_after_immediate_send(mode: &str) -> (AgentBackendRuntime, Vec<AgentBackendEvent>) {
+    let mut backend = backend(mode);
+    backend.start().unwrap();
+    backend
+        .submit_turn(
+            None,
+            vec![ChatMessage::text("user", "first question")],
+            None,
+        )
+        .unwrap();
+    wait_for_first_chunk(&mut backend);
+    let session_id = backend.acp_controls().unwrap().session_id;
+    backend.cancel();
+    backend.start().unwrap();
+    backend
+        .submit_turn(None, vec![ChatMessage::text("user", "follow-up")], None)
+        .unwrap();
+    let events = events_until_terminal(&mut backend);
+    assert_eq!(backend.acp_controls().unwrap().session_id, session_id);
+    (backend, events)
+}
+
+#[test]
+fn test_fast_abort_or_empty_end_turn_after_cancel_retries_once_and_mutes_notice() {
+    for (mode, succeeds) in [
+        ("cancel_fast_end_abort", true),
+        ("cancel_fast_end_empty", true),
+        ("cancel_fast_end_always", false),
+    ] {
+        let (backend, events) = events_after_immediate_send(mode);
+        assert_eq!(retry_attempts(&events), [(1, 1)], "{mode}: {events:?}");
+        assert!(
+            events.iter().any(|event| matches!(
+                event, AgentBackendEvent::Retrying { delay, .. } if delay.is_zero()
+            )),
+            "{mode}: {events:?}"
+        );
+        let chunks: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentBackendEvent::MessageChunk { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        if succeeds {
+            assert_eq!(chunks, ["second-turn-ok"], "{mode}: {events:?}");
+            assert!(
+                matches!(events.last(), Some(AgentBackendEvent::Completed { .. })),
+                "{events:?}"
+            );
+        } else {
+            assert!(chunks.is_empty(), "{events:?}");
+            assert!(
+                matches!(events.last(), Some(AgentBackendEvent::Failed(_))),
+                "{events:?}"
+            );
+        }
+        assert!(
+            backend
+                .messages()
+                .iter()
+                .all(|message| !message.content.contains("aborted")),
+            "{mode}: {:?}",
+            backend.messages()
+        );
+    }
+}
+
+#[test]
+fn test_end_turn_after_cancel_with_tool_work_or_after_one_second_is_not_retried() {
+    for mode in ["cancel_fast_end_tool", "cancel_fast_end_slow"] {
+        let (backend, events) = events_after_immediate_send(mode);
+        assert!(retry_attempts(&events).is_empty(), "{mode}: {events:?}");
+        assert!(
+            matches!(events.last(), Some(AgentBackendEvent::Completed { .. })),
+            "{mode}: {events:?}"
+        );
+        if mode == "cancel_fast_end_slow" {
+            assert!(
+                backend
+                    .messages()
+                    .iter()
+                    .any(|message| message.content.contains("Request was aborted."))
+            );
+        } else {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, AgentBackendEvent::ExternalToolActivity { .. }))
+            );
+        }
+    }
+}
+
+#[test]
 fn test_second_immediate_prompt_supersedes_deferred_prompt_while_cancelling() {
     let temp = tempfile::tempdir().unwrap();
     let marker = temp.path().join("agent.pid");

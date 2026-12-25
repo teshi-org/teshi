@@ -234,7 +234,10 @@ impl App {
             } else {
                 self.project.root_dir.join(&feature.path)
             };
-            let path = teshi_engine::path_util::display_relative(display_root, &absolute);
+            let Some(path) = teshi_engine::path_util::logical_relative(display_root, &absolute)
+            else {
+                continue;
+            };
             let searchable = path.to_lowercase();
             files.insert((path, true), (index, searchable, absolute.clone()));
         }

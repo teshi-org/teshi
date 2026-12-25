@@ -4538,50 +4538,12 @@ fn render_empty_composer_affordances(
     );
 }
 
-/// Formats the composer workspace badge as `<full-path>(<branch>)` (or
-/// `<full-path>` when no branch is known), middle-ellipsizing the path while
-/// keeping `(<branch>)` intact if the composer border is narrower than the full
-/// label.
-fn format_workspace_badge(
-    path: &std::path::Path,
-    branch: Option<&str>,
-    max_width: u16,
-) -> Option<String> {
-    if max_width == 0 {
-        return None;
-    }
-    let path_text = path.display().to_string();
-    let max_cols = usize::from(max_width);
-    let Some(branch) = branch.filter(|branch| !branch.is_empty()) else {
-        return Some(if path_text.width() <= max_cols {
-            path_text
-        } else {
-            super::middle_ellipsize_to_cols(&path_text, max_width)
-        });
-    };
-    let full = format!("{path_text}({branch})");
-    if full.width() <= max_cols {
-        return Some(full);
-    }
-    let suffix = format!("({branch})");
-    let suffix_width = suffix.width();
-    if suffix_width + 2 <= max_cols {
-        let path_budget = (max_cols - suffix_width) as u16;
-        Some(format!(
-            "{}{suffix}",
-            super::middle_ellipsize_to_cols(&path_text, path_budget)
-        ))
-    } else {
-        Some(super::middle_ellipsize_to_cols(&full, max_width))
-    }
-}
-
 /// Label drawn on the composer toolbar for the selected conversation directory.
 ///
 /// Unassigned conversations are not pinned to a member directory, so they run
 /// in the currently open directory and pair the `Unspecified` tag with that
 /// directory when width permits.
-fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
+fn composer_dir_badge_text(app: &App, max_text: u16) -> Option<String> {
     if max_text == 0 {
         return None;
     }
@@ -4602,17 +4564,8 @@ fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
         }
         None => max_text,
     };
-    let workspace_label = app
-        .workspace_context()
-        .map(|context| (context.member_path.clone(), context.branch.clone()));
-    let dir_name = if let Some((member_path, context_branch)) = workspace_label {
-        let branch = app.cached_git_branch(&member_path).or(context_branch);
-        format_workspace_badge(&member_path, branch.as_deref(), dir_budget)
-            .unwrap_or_else(|| crate::dir_picker::dir_display_name(&member_path))
-    } else {
-        let dir = app.agent_dir(app.selected_agent).to_path_buf();
-        crate::dir_picker::dir_display_name(&dir)
-    };
+    let dir = app.agent_dir(app.selected_agent);
+    let dir_name = super::middle_ellipsize_to_cols(&dir.to_string_lossy(), dir_budget);
     let raw_name = match prefix {
         Some(label) if !dir_name.is_empty() => format!("{label}{sep}{dir_name}"),
         Some(label) => label.to_string(),
@@ -4627,7 +4580,7 @@ fn composer_dir_badge_text(app: &mut App, max_text: u16) -> Option<String> {
 }
 
 /// Label and reserved columns for the right-aligned directory badge, computed once per frame.
-fn composer_dir_badge_for_area(app: &mut App, area: Rect) -> Option<(String, u16)> {
+fn composer_dir_badge_for_area(app: &App, area: Rect) -> Option<(String, u16)> {
     if area.width < 16 {
         return None;
     }
@@ -4644,8 +4597,7 @@ fn composer_dir_badge_for_area(app: &mut App, area: Rect) -> Option<(String, u16
 }
 
 /// Draws the selected conversation's working directory on the right of the
-/// composer toolbar (`<full-path>(<branch>)`, or a directory name when the
-/// conversation is outside a workspace; unassigned chats prefix `Unspecified · `).
+/// composer toolbar. Unassigned chats prefix the path with `Unspecified · `.
 ///
 /// Clicking opens the lightweight directory picker without replacing the
 /// workspace or existing chat history.
@@ -8982,39 +8934,20 @@ mod tests {
     }
 
     #[test]
-    fn format_workspace_badge_renders_full_path_and_branch() {
-        let path = std::path::Path::new("/home/user/Projects/teshi-worktrees/fix-tui-scroll");
-        assert_eq!(
-            format_workspace_badge(path, Some("fix/tui-scroll"), 100).as_deref(),
-            Some("/home/user/Projects/teshi-worktrees/fix-tui-scroll(fix/tui-scroll)")
-        );
-        assert_eq!(
-            format_workspace_badge(path, None, 100).as_deref(),
-            Some("/home/user/Projects/teshi-worktrees/fix-tui-scroll")
-        );
-    }
+    fn composer_dir_badge_shows_standalone_path_and_ellipsizes_when_narrow() {
+        let (mut app, project, _store) = activity_test_app();
+        let dir = project.path().join("projects").join("standalone-project");
+        app.agent_mut().member_dir = Some(dir.clone());
 
-    #[test]
-    fn format_workspace_badge_ellipsizes_path_while_keeping_branch_on_narrow_width() {
-        let path = std::path::Path::new("/home/user/Projects/teshi-worktrees/fix-tui-scroll");
-        let rendered = format_workspace_badge(path, Some("fix/tui-scroll"), 40)
-            .expect("narrow badge should still render");
-        assert!(
-            rendered.width() <= 40,
-            "rendered width overflow: {rendered}"
-        );
-        assert!(
-            rendered.ends_with("(fix/tui-scroll)"),
-            "branch suffix should stay intact: {rendered}"
-        );
-        assert!(
-            rendered.contains('…'),
-            "path should be ellipsized: {rendered}"
-        );
-        assert_eq!(
-            format_workspace_badge(path, Some("fix/tui-scroll"), 0),
-            None
-        );
+        let full = composer_dir_badge_text(&app, u16::MAX).expect("directory badge");
+        assert_eq!(full.trim(), dir.to_string_lossy());
+
+        let narrow = composer_dir_badge_text(&app, 25).expect("narrow directory badge");
+        let narrow = narrow.trim();
+        assert!(narrow.width() <= 25, "{narrow}");
+        assert!(narrow.contains('…'), "{narrow}");
+        assert!(narrow.ends_with("project"), "{narrow}");
+        assert_eq!(composer_dir_badge_text(&app, 0), None);
     }
 
     #[test]
@@ -9023,7 +8956,7 @@ mod tests {
         let (mut app, project, _store) = activity_test_app();
         app.agents[0].unassigned_dir = true;
         app.agents[0].member_dir = None;
-        let dir_name = crate::dir_picker::dir_display_name(project.path());
+        let dir_name = project.path().to_string_lossy();
 
         for locale in [
             teshi_engine::EffectiveUiLocale::En,
@@ -9031,12 +8964,12 @@ mod tests {
         ] {
             crate::i18n::set_effective_locale(locale);
             let unspecified = crate::i18n::t("workspace.sidebar.unspecified");
-            let badge = composer_dir_badge_text(&mut app, 60).expect("badge should render");
+            let badge = composer_dir_badge_text(&app, u16::MAX).expect("badge should render");
             assert_eq!(badge, format!(" {unspecified} · {dir_name} "));
 
             // When the width is too tight for both label and directory, keep
             // the unspecified tag without a trailing separator.
-            let tight = composer_dir_badge_text(&mut app, unspecified.width() as u16 + 2)
+            let tight = composer_dir_badge_text(&app, unspecified.width() as u16 + 2)
                 .expect("tight badge should render");
             assert_eq!(tight, format!(" {unspecified} "));
         }

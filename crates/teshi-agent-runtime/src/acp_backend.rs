@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use base64::Engine as _;
@@ -121,6 +121,10 @@ const SHUTDOWN_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_sec
 /// teardown; the next turn then reconnects and re-seeds the saved transcript.
 const CANCEL_ACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Allow the agent to release cancelled turn state after replying to the RPC.
+const CANCEL_SETTLE_DELAY: Duration = Duration::from_millis(200);
+const FAST_END_TURN_WINDOW: Duration = Duration::from_secs(1);
+
 struct PromptPayload {
     operation: Operation,
     blocks: Vec<PromptBlock>,
@@ -130,6 +134,8 @@ struct PromptPayload {
     /// Monotonic turn generation assigned by [`AcpAgentBackend::submit_turn`]
     /// so stale turn events from a cancelled turn are dropped on the frontend.
     turn_generation: u64,
+    /// Classifies an immediate send independently of when the worker sees it.
+    queued_at: Instant,
 }
 
 enum WorkerCommand {
@@ -190,6 +196,7 @@ struct WorkerOutput {
     auth_generation: u64,
     turn_generation: Option<u64>,
     has_session_title: Arc<std::sync::atomic::AtomicBool>,
+    host_tool_calls: Option<Arc<AtomicU64>>,
 }
 
 impl WorkerOutput {
@@ -199,6 +206,7 @@ impl WorkerOutput {
             auth_generation: 0,
             turn_generation: None,
             has_session_title: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            host_tool_calls: None,
         }
     }
 
@@ -218,6 +226,12 @@ impl WorkerOutput {
     fn reset_session_title(&self) {
         self.has_session_title
             .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn host_tool_call_count(&self) -> u64 {
+        self.host_tool_calls
+            .as_ref()
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
     /// Sends a session-level event that must never be filtered by turn generation
@@ -626,7 +640,11 @@ impl AcpAgentBackend {
             let (events_tx, events_rx) = mpsc::channel();
             self.auth_generation = 0;
             self.turn_generation = 0;
-            let output = WorkerOutput::new(events_tx);
+            let mut output = WorkerOutput::new(events_tx);
+            output.host_tool_calls = self
+                .tool_bridge
+                .as_ref()
+                .map(crate::tool_bridge::ToolBridge::call_count);
             let startup =
                 Operation::current().unwrap_or_else(|| Operation::new(Entry::Daemon, false));
             let provider = config.provider_id.as_deref().filter(|id| {
@@ -902,6 +920,7 @@ impl AcpAgentBackend {
                 blocks,
                 history_preamble,
                 turn_generation: next_turn_gen,
+                queued_at: Instant::now(),
             }))
             .map_err(|_| anyhow::anyhow!("ACP worker exited"))?;
         self.turn_generation = next_turn_gen;
@@ -2000,32 +2019,52 @@ async fn drain_restore_replay<W>(
     }
 }
 
-/// Drain and discard muted updates left over from a cancelled turn before
-/// unmuting for the next prompt, while still applying session control updates.
+/// Drain stragglers during the settle delay, then fence already-read updates
+/// before dispatching another prompt on the same session.
 async fn drain_muted_updates<W>(
     client: &AcpClient<W>,
     session_id: &str,
     updates_rx: &mut async_mpsc::Receiver<AcpEvent>,
     controls: &Mutex<AcpControls>,
+    output: &WorkerOutput,
+    until: tokio::time::Instant,
 ) where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let flush = client.flush_session_events(Some(session_id));
-    tokio::pin!(flush);
+    let settle = async {
+        tokio::time::sleep_until(until).await;
+        client.flush_session_events(Some(session_id)).await;
+    };
+    tokio::pin!(settle);
     loop {
         tokio::select! {
-            biased;
-            update = updates_rx.recv() => match update {
-                Some(event) => apply_control_update(&event, session_id, controls),
-                None => break,
-            },
-            () = &mut flush => {
+            Some(event) = updates_rx.recv() => {
+                route_settling_update(event, session_id, controls, output);
+            }
+            () = &mut settle => {
                 while let Ok(event) = updates_rx.try_recv() {
-                    apply_control_update(&event, session_id, controls);
+                    route_settling_update(event, session_id, controls, output);
                 }
                 break;
             }
         }
+    }
+}
+
+fn route_settling_update(
+    update: AcpEvent,
+    session_id: &str,
+    controls: &Mutex<AcpControls>,
+    output: &WorkerOutput,
+) {
+    apply_control_update(&update, session_id, controls);
+    // Commands and titles describe the session. Turn output and unsolicited
+    // errors can still arrive from the attempt that just ended.
+    if matches!(&update, AcpEvent::SessionUpdate(params) if matches!(
+        params.pointer("/update/sessionUpdate").and_then(serde_json::Value::as_str),
+        Some("available_commands_update" | "session_info_update")
+    )) {
+        forward_update(update, output, false);
     }
 }
 
@@ -2207,6 +2246,10 @@ impl CommandQueue {
             return Some(cmd);
         }
         self.rx.try_recv().ok()
+    }
+
+    fn defer_prompt(&mut self, prompt: PromptPayload) {
+        self.buffered.push_front(WorkerCommand::Prompt(prompt));
     }
 
     async fn wait_for_shutdown(&mut self) {
@@ -2705,6 +2748,7 @@ async fn run_session_body(
     }
     let mut shutdown = false;
     let mut worker_submitted_prompt = false;
+    let mut cancel_settle_until: Option<tokio::time::Instant> = None;
     output.reset_session_title();
     let mut exit_rx = client.subscribe_exit();
     loop {
@@ -2715,6 +2759,10 @@ async fn run_session_body(
         let command = tokio::select! {
             command = commands.recv() => match command { Some(command) => command, None => break },
             Some(update) = updates_rx.recv() => {
+                if cancel_settle_until.is_some() {
+                    route_settling_update(update, &session.id, &controls, &output);
+                    continue;
+                }
                 apply_control_update(&update, &session.id, &controls);
                 if forward_update(update, &output, false) {
                     invalidate_lease = true;
@@ -2813,15 +2861,29 @@ async fn run_session_body(
                 }
             }
             WorkerCommand::Prompt(payload) => {
-                let mut operation = payload.operation;
+                let operation = payload.operation;
                 output.set_turn_generation(Some(payload.turn_generation));
+                let mut post_cancel_attempt = cancel_settle_until
+                    .filter(|until| payload.queued_at < until.into_std())
+                    .map(|_| PostCancelAttempt::Initial);
+                if let Some(until) = cancel_settle_until {
+                    tokio::select! {
+                        biased;
+                        () = commands.wait_for_shutdown() => break,
+                        () = drain_muted_updates(&client, &session.id, &mut updates_rx, &controls, &output, until) => {}
+                    }
+                    if !client.is_alive() {
+                        invalidate_lease = true;
+                        let _ = output.send_session_event(AgentBackendEvent::Failed(
+                            "ACP process exited after cancelling turn".into(),
+                        ));
+                        break;
+                    }
+                }
                 let mut first_output = false;
-                let mut started = Instant::now();
-                let mut prompt = materialize_prompt(
-                    payload,
-                    remote_context_restored,
-                    &mut worker_submitted_prompt,
-                );
+                let started = Instant::now();
+                let mut payload = Some(payload);
+                let mut prompt = Vec::new();
                 // Retries spent on the current user turn, and whether any of its
                 // attempts showed output or ran tools. Once one has, a retry asks
                 // the agent to continue instead of resending the request.
@@ -2853,31 +2915,27 @@ async fn run_session_body(
                         break;
                     }
                     if pre_drain.cancelled_before_dispatch {
-                        match pre_drain.deferred_prompt {
-                            Some(next) => {
-                                operation = next.operation;
-                                output.set_turn_generation(Some(next.turn_generation));
-                                first_output = false;
-                                started = Instant::now();
-                                prompt = materialize_prompt(
-                                    next,
-                                    remote_context_restored,
-                                    &mut worker_submitted_prompt,
-                                );
-                                retries = 0;
-                                progressed = false;
-                                continue;
-                            }
-                            None => break,
+                        if let Some(next) = pre_drain.deferred_prompt {
+                            commands.defer_prompt(next);
                         }
+                        break;
                     }
+                    if let Some(payload) = payload.take() {
+                        prompt = materialize_prompt(
+                            payload,
+                            remote_context_restored,
+                            &mut worker_submitted_prompt,
+                        );
+                    }
+                    cancel_settle_until = None;
 
-                    // Scoped so the turn future's borrow of `prompt` ends before
-                    // a deferred prompt or a retry replaces it.
-                    let (stop, deferred_prompt, retry_reason, turn_cancelled) = operation.scope(async {
+                    // End the future's borrow of `prompt` before a retry can replace it.
+                    let (stop, deferred_prompt, retry_reason, turn_cancelled, retry_after_cancel) = operation.scope(async {
                         const EARLY_CANCEL_WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
                         const EARLY_CANCEL_NUDGE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
+                        let attempt_started = tokio::time::Instant::now();
+                        let host_tool_calls = output.host_tool_call_count();
                         let mut turn = Box::pin(client.prompt_blocks(&session, &prompt));
                         // Poll once before `select!` so `PromptSlotGuard` acquires
                         // `prompt_running` and spawns `session/prompt` dispatch
@@ -2900,8 +2958,12 @@ async fn run_session_body(
                         let mut deferred_prompt: Option<PromptPayload> = None;
                         let mut protocol_failed = false;
                         let mut turn_failed = false;
-                        let mut attempt = TurnAttempt::default();
+                        let mut attempt = TurnAttempt {
+                            abort_candidate: post_cancel_attempt.map(|_| String::new()),
+                            ..TurnAttempt::default()
+                        };
                         let mut retry_reason = None;
+                        let mut retry_after_cancel = false;
                         loop {
                             let cancelled = cancel_operation.is_some();
                             let turn_result = if let Some(result) = pending_result.take() {
@@ -2912,6 +2974,13 @@ async fn run_session_body(
                                     Some(update) = updates_rx.recv() => {
                                         apply_control_update(&update, &session.id, &controls);
                                         protocol_failed |= attempt.route(update, &output, cancelled);
+                                        record_first_progress(operation, started, &mut first_output, attempt.progressed);
+                                        None
+                                    }
+                                    () = tokio::time::sleep_until(attempt_started + FAST_END_TURN_WINDOW),
+                                        if !cancelled && attempt.has_buffered_abort_text() =>
+                                    {
+                                        attempt.flush_abort_candidate(&output);
                                         record_first_progress(operation, started, &mut first_output, attempt.progressed);
                                         None
                                     }
@@ -2948,7 +3017,7 @@ async fn run_session_body(
                                                     cancel_operation = Some(cancel);
                                                     turn_cancelled = true;
                                                     cancel_deadline = tokio::time::Instant::now() + CANCEL_ACK_BUDGET;
-                                                    if started.elapsed() < EARLY_CANCEL_WINDOW {
+                                                    if attempt_started.elapsed() < EARLY_CANCEL_WINDOW {
                                                         cancel_nudge_pending = true;
                                                         nudge_deadline = tokio::time::Instant::now() + EARLY_CANCEL_NUDGE_DELAY;
                                                     }
@@ -3011,6 +3080,7 @@ async fn run_session_body(
                                 }
                             };
                             if let Some(result) = turn_result {
+                                let attempt_elapsed = attempt_started.elapsed();
                                 while let Ok(update) = updates_rx.try_recv() {
                                     apply_control_update(&update, &session.id, &controls);
                                     protocol_failed |= attempt.route(update, &output, cancelled);
@@ -3034,7 +3104,27 @@ async fn run_session_body(
                                             "ACP process exited while cancelling turn".into(),
                                         ));
                                     }
+                                } else if !protocol_failed && !progressed
+                                    && attempt_elapsed < FAST_END_TURN_WINDOW
+                                    && host_tool_calls == output.host_tool_call_count()
+                                    && let Some(post_cancel_attempt) = post_cancel_attempt
+                                    && result.as_ref().is_ok_and(|completion| attempt.is_fast_abort(completion))
+                                {
+                                    match post_cancel_attempt {
+                                        PostCancelAttempt::Initial => retry_after_cancel = true,
+                                        PostCancelAttempt::Retried => {
+                                            operation.record("acp_runtime", "prompt_failed", "failed", serde_json::json!({
+                                                "error_code":"fast_end_turn_after_cancel_retry",
+                                                "duration_ms":attempt_elapsed.as_millis(),
+                                            }));
+                                            let _ = output.send(AgentBackendEvent::Failed(
+                                                "ACP agent ended the prompt without a response after retrying".into(),
+                                            ));
+                                        }
+                                    }
                                 } else if !protocol_failed {
+                                    attempt.flush_abort_candidate(&output);
+                                    record_first_progress(operation, started, &mut first_output, attempt.progressed);
                                     let transient = match &result {
                                         Ok(_) => attempt.notice.take().map(|notice| notice.trim().to_string()),
                                         Err(error) if acp_retry::is_transient_prompt_error(error) => Some(error.to_string()),
@@ -3102,6 +3192,7 @@ async fn run_session_body(
                             deferred_prompt,
                             retry_reason,
                             turn_cancelled,
+                            retry_after_cancel,
                         )
                     }).await;
                     if stop {
@@ -3115,10 +3206,42 @@ async fn run_session_body(
                         }
                         break;
                     }
-                    if turn_cancelled && deferred_prompt.is_some() {
-                        drain_muted_updates(&client, &session.id, &mut updates_rx, &controls).await;
+                    if turn_cancelled {
+                        cancel_settle_until =
+                            Some(tokio::time::Instant::now() + CANCEL_SETTLE_DELAY);
+                        if let Some(next) = deferred_prompt {
+                            commands.defer_prompt(next);
+                        }
+                        break;
+                    }
+                    if retry_after_cancel {
+                        post_cancel_attempt = Some(PostCancelAttempt::Retried);
+                        operation.record("acp_runtime", "retry", "started", serde_json::json!({
+                            "event":"fallback_triggered", "trigger_reason":"fast_end_turn_after_cancel",
+                            "from_branch":"prompt", "to_branch":"resend", "attempt":1,
+                        }));
+                        let _ = output.send(AgentBackendEvent::Retrying {
+                            attempt: 1,
+                            max_attempts: 1,
+                            delay: Duration::ZERO,
+                            reason: "ACP agent ended the prompt immediately after cancellation"
+                                .into(),
+                        });
+                        tokio::select! {
+                            biased;
+                            () = commands.wait_for_shutdown() => {
+                                shutdown = true;
+                                break;
+                            }
+                            () = drain_muted_updates(
+                                &client, &session.id, &mut updates_rx, &controls, &output,
+                                tokio::time::Instant::now(),
+                            ) => {}
+                        }
+                        continue;
                     }
                     if let Some(reason) = retry_reason {
+                        post_cancel_attempt = None;
                         let Some(delay) = turn_retry.delay(retries) else {
                             shutdown = true;
                             let _ = output.send(AgentBackendEvent::Failed(
@@ -3178,22 +3301,7 @@ async fn run_session_body(
                             }
                         }
                     }
-                    match deferred_prompt {
-                        Some(next) => {
-                            operation = next.operation;
-                            output.set_turn_generation(Some(next.turn_generation));
-                            first_output = false;
-                            started = Instant::now();
-                            prompt = materialize_prompt(
-                                next,
-                                remote_context_restored,
-                                &mut worker_submitted_prompt,
-                            );
-                            retries = 0;
-                            progressed = false;
-                        }
-                        None => break,
-                    }
+                    break;
                 }
                 output.set_turn_generation(None);
                 if shutdown {
@@ -3608,11 +3716,101 @@ struct TurnAttempt {
     notice: Option<String>,
     /// Whether the attempt streamed answer text or reported tool activity.
     progressed: bool,
+    /// Holds split abort notices until the completion confirms a fast abort.
+    /// Cleared as soon as the attempt reports work or ordinary output.
+    abort_candidate: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum PostCancelAttempt {
+    Initial,
+    Retried,
+}
+
+const ABORT_NOTICES: &[&str] = &[
+    "aborted",
+    "[aborted]",
+    "aborterror",
+    "request aborted",
+    "request was aborted",
+    "the request was aborted",
+    "operation aborted",
+    "operation was aborted",
+    "the operation was aborted",
+    "this operation was aborted",
+    "turn was aborted",
+    "the turn was aborted",
+    "the user aborted a request",
+];
+
+fn is_abort_notice_or_empty(text: &str, streaming: bool) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    let mut body = lower.trim_end_matches('.');
+    for prefix in ["error:", "[session error]", "[aborted] ", "aborterror:"] {
+        if streaming && prefix.starts_with(body) {
+            return true;
+        }
+        if let Some(rest) = body.strip_prefix(prefix) {
+            body = rest.trim_start();
+        }
+    }
+    ABORT_NOTICES
+        .iter()
+        .any(|notice| *notice == body || (streaming && notice.starts_with(body)))
 }
 
 impl TurnAttempt {
-    /// Forwards `update` like [`forward_update`], except that a
-    /// transient-failure notice waits for the turn's outcome.
+    fn is_fast_abort(&self, completion: &teshi_acp::PromptCompletion) -> bool {
+        matches!(
+            completion.stop_reason.as_deref(),
+            Some("end_turn" | "endTurn")
+        ) && self
+            .abort_candidate
+            .as_deref()
+            .is_some_and(|content| is_abort_notice_or_empty(content, false))
+            && completion
+                .detail
+                .as_deref()
+                .is_none_or(|detail| is_abort_notice_or_empty(detail, false))
+    }
+
+    fn has_buffered_abort_text(&self) -> bool {
+        self.abort_candidate
+            .as_ref()
+            .is_some_and(|text| !text.is_empty())
+    }
+
+    fn hold_abort_candidate(&mut self, content: &str, output: &WorkerOutput) -> bool {
+        const MAX_ABORT_NOTICE_BYTES: usize = 256;
+        if let Some(buffer) = &mut self.abort_candidate
+            && buffer.len().saturating_add(content.len()) <= MAX_ABORT_NOTICE_BYTES
+        {
+            buffer.push_str(content);
+            if !is_abort_notice_or_empty(buffer, true) {
+                self.flush_abort_candidate(output);
+            }
+            return true;
+        }
+        self.flush_abort_candidate(output);
+        false
+    }
+
+    fn flush_abort_candidate(&mut self, output: &WorkerOutput) {
+        if let Some(content) = self.abort_candidate.take()
+            && !content.is_empty()
+        {
+            if !content.trim().is_empty() {
+                self.record_progress(output);
+            }
+            let _ = output.send(AgentBackendEvent::MessageChunk { content });
+        }
+    }
+
+    /// Hold possible retry notices until the outcome distinguishes them from
+    /// normal streamed output.
     fn route(&mut self, update: AcpEvent, output: &WorkerOutput, muted: bool) -> bool {
         if muted {
             if let AcpEvent::Error(error) = &update {
@@ -3624,14 +3822,31 @@ impl TurnAttempt {
             AcpEvent::AgentMessageChunk(content)
                 if acp_retry::transient_notice(content).is_some() =>
             {
+                self.flush_abort_candidate(output);
                 self.notice = Some(content.clone());
+                return false;
+            }
+            AcpEvent::AgentMessageChunk(content) if self.hold_abort_candidate(content, output) => {
                 return false;
             }
             AcpEvent::AgentMessageChunk(content) if !content.trim().is_empty() => {
                 self.record_progress(output);
             }
-            AcpEvent::AgentImageChunk(_) => self.record_progress(output),
-            AcpEvent::ToolCall(_) | AcpEvent::ToolCallUpdate(_) => self.record_progress(output),
+            AcpEvent::AgentImageChunk(_) | AcpEvent::ToolCall(_) | AcpEvent::ToolCallUpdate(_) => {
+                self.flush_abort_candidate(output);
+                self.record_progress(output);
+            }
+            AcpEvent::PermissionRequest(_) => self.flush_abort_candidate(output),
+            AcpEvent::SessionUpdate(params)
+                if matches!(
+                    params
+                        .pointer("/update/sessionUpdate")
+                        .and_then(serde_json::Value::as_str),
+                    Some("agent_thought_chunk" | "plan" | "plan_update")
+                ) =>
+            {
+                self.flush_abort_candidate(output)
+            }
             _ => {}
         }
         forward_update(update, output, muted)

@@ -61,6 +61,7 @@ pub struct ToolBridge {
     tools: Arc<RwLock<Vec<ToolDefinition>>>,
     allowed_names: Vec<String>,
     requests: mpsc::Receiver<HostToolRequest>,
+    call_count: Arc<AtomicU64>,
     pending: HashMap<String, HostToolRequest>,
     shutdown: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -101,6 +102,8 @@ impl ToolBridge {
         );
         let tools = Arc::new(RwLock::new(config.tools.clone()));
         let catalog = Arc::clone(&tools);
+        let call_count = Arc::new(AtomicU64::new(0));
+        let incoming_calls = Arc::clone(&call_count);
         let (requests_tx, requests) = mpsc::sync_channel(32);
         let (shutdown, mut shutdown_rx) = oneshot::channel();
         let worker = thread::Builder::new().name("teshi-authoring-mcp".into()).spawn(move || {
@@ -118,8 +121,9 @@ impl ToolBridge {
                             let token = token.clone();
                             let tools = Arc::clone(&catalog);
                             let requests = requests_tx.clone();
+                            let incoming_calls = Arc::clone(&incoming_calls);
                             connections.spawn(async move {
-                                let _ = serve_connection(socket, &token, &tools, &requests, &NEXT_CALL_ID).await;
+                                let _ = serve_connection(socket, &token, &tools, &requests, &incoming_calls).await;
                             });
                         }
                     }
@@ -135,6 +139,7 @@ impl ToolBridge {
             tools,
             allowed_names,
             requests,
+            call_count,
             pending: HashMap::new(),
             shutdown: Some(shutdown),
             worker: Some(worker),
@@ -144,6 +149,11 @@ impl ToolBridge {
     /// ACP descriptor containing the private proxy environment.
     pub fn server(&self) -> teshi_acp::McpServer {
         self.server.clone()
+    }
+
+    /// Shares the count of calls admitted by this bridge with the ACP worker.
+    pub(crate) fn call_count(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.call_count)
     }
 
     /// Update the allowed tool catalog before sending the next turn.
@@ -233,7 +243,7 @@ async fn serve_connection(
     token: &str,
     tools: &RwLock<Vec<ToolDefinition>>,
     requests: &mpsc::SyncSender<HostToolRequest>,
-    serial: &AtomicU64,
+    call_count: &AtomicU64,
 ) -> Result<()> {
     let mut socket = tokio::io::BufReader::new(socket);
     let mut frame = Vec::new();
@@ -303,11 +313,15 @@ async fn serve_connection(
                     } else {
                         let (response, receiver) = oneshot::channel();
                         let call = ToolCall {
-                            id: format!("teshi-mcp-{}", serial.fetch_add(1, Ordering::Relaxed)),
+                            id: format!(
+                                "teshi-mcp-{}",
+                                NEXT_CALL_ID.fetch_add(1, Ordering::Relaxed)
+                            ),
                             name: name.into(),
                             arguments: arguments.to_string(),
                             execution_duration_ms: None,
                         };
+                        call_count.fetch_add(1, Ordering::Relaxed);
                         match requests.try_send(HostToolRequest { call, response }) {
                             Ok(()) => {
                                 // EOF means the proxy/agent disconnected. Drop the
@@ -589,10 +603,12 @@ mod tests {
     #[test]
     fn host_results_and_manual_approval_return_to_original_call() {
         let mut bridge = bridge();
+        let call_count = bridge.call_count();
         for outcome in [
             Ok("requirements saved".to_string()),
             Err("User rejected the change".to_string()),
         ] {
+            let before = call_count.load(Ordering::Relaxed);
             let (address, token) = connection(&bridge);
             let caller = thread::spawn(move || {
                 call(
@@ -602,6 +618,7 @@ mod tests {
                 )
             });
             let request = wait_request(&bridge);
+            assert_eq!(call_count.load(Ordering::Relaxed), before + 1);
             assert_eq!(request.call.name, "submit_requirements");
             assert!(request.call.arguments.contains("Auth"));
             let id = request.call.id.clone();

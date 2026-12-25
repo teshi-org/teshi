@@ -834,27 +834,7 @@ impl App {
                     self.agents[idx].last_input_tokens = input_tokens;
                     self.agents[idx].last_activity_at = unix_ms_to_system_time(last_activity_ms);
                     if let Some(answer_idx) = completed_answer_index {
-                        self.agents[idx].completed_answers.insert(answer_idx);
-                        // Mirror the daemon's completion record so the ✓ and
-                        // its real completion time survive this window closing.
-                        self.agents[idx].last_completion =
-                            Some(crate::session::PersistedCompletion {
-                                answer_index: answer_idx,
-                                completed_at_ms: last_activity_ms,
-                                seen: false,
-                            });
-                        self.agents[idx].daemon_completion_acked_ms = None;
-                        if idx != self.selected_agent {
-                            self.agents[idx].set_unseen_completion(true);
-                            // Order priority jumps by the completion's real
-                            // time rather than the moment the event arrived,
-                            // so turns landing together stay ordered.
-                            self.agents[idx].pending_completion_ms = Some(last_activity_ms);
-                        } else {
-                            // The user is already looking at this conversation;
-                            // acknowledge right away instead of badging it.
-                            self.agents[idx].set_unseen_completion(false);
-                        }
+                        self.agents[idx].note_normal_completion(answer_idx, last_activity_ms);
                     }
                     if idx == self.selected_agent {
                         self.status = crate::i18n::fill(
@@ -2344,6 +2324,97 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(15));
             }
             assert_eq!(app_b.agents[0].title, "Mirrored Across Windows");
+        });
+    }
+
+    #[test]
+    fn selected_daemon_completion_stays_unread_until_composer_blurs() {
+        use crate::{
+            app::{ClickableRegion, MainTab},
+            keymap::Action,
+        };
+
+        crate::session::with_temp_session_dir(|_| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let mut app = test_app_in_dir(project.path(), store.path());
+            app.active_tab = MainTab::Ai;
+            app.ai_chat_empty = false;
+            app.ai_sidebar_collapsed = false;
+            app.ai_input_focused = true;
+            app.ai_sidebar_focused = false;
+            let idx = app.selected_agent;
+            app.agents[idx].daemon_session_id = Some("selected".into());
+            app.agents[idx].status = AiStatus::Waiting;
+            let completed_at_ms = 1_735_000_000_123;
+
+            for (seq, event) in [
+                DaemonEvent::TurnCompleted {
+                    session_id: "selected".into(),
+                    model: "test".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    finish_reason: None,
+                    detail: None,
+                    completed_answer_index: Some(0),
+                    last_activity_ms: completed_at_ms,
+                },
+                DaemonEvent::SessionStatusChanged {
+                    session_id: "selected".into(),
+                    status: SessionStatus::Idle,
+                    last_error: None,
+                    tool_status: None,
+                    task_started_ms: None,
+                    task_elapsed_ms: 1_000,
+                },
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                    seq: seq as u64 + 1,
+                    event,
+                }));
+                assert!(
+                    app.agents[idx].unseen_completion,
+                    "daemon event {seq} must leave the selected conversation unread"
+                );
+                assert!(!app.agents[idx].last_completion.as_ref().unwrap().seen);
+            }
+
+            let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+            let mut draw_has_badge = |app: &mut App| {
+                terminal
+                    .draw(|frame| crate::ui::render(frame, app))
+                    .unwrap();
+                let card = app
+                    .clickable_regions
+                    .iter()
+                    .find_map(|region| match region {
+                        ClickableRegion::ActionButton {
+                            rect,
+                            action: Action::AgentSelect(index),
+                            ..
+                        } if *index == idx => Some(*rect),
+                        _ => None,
+                    })
+                    .expect("selected conversation card");
+                let buffer = terminal.backend().buffer();
+                (card.x..card.right()).any(|x| buffer[(x, card.y)].symbol() == "✓")
+            };
+            for _ in 0..2 {
+                assert!(draw_has_badge(&mut app));
+                assert!(app.ai_input_focused);
+                assert_eq!(app.agents[idx].pending_completion_ms, Some(completed_at_ms));
+                assert!(!app.agents[idx].last_completion.as_ref().unwrap().seen);
+            }
+
+            app.handle_action(Action::AiBlurInput).unwrap();
+            assert!(!app.ai_input_focused);
+            assert!(!app.agents[idx].unseen_completion);
+            assert!(app.agents[idx].last_completion.as_ref().unwrap().seen);
+            assert!(!draw_has_badge(&mut app));
         });
     }
 

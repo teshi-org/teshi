@@ -7,6 +7,8 @@ use anyhow::Result;
 use teshi_engine::workspace::{self, WorkspaceRegistry};
 use teshi_engine::{ProjectGeneration, ProjectIdentity, ProjectStamp, RecentProjectEntry};
 
+use crate::app::MainTab;
+
 /// A project-scoped object that must be resolved before activation can change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirtyProjectObject {
@@ -180,12 +182,22 @@ pub fn collect_switch_targets(
     targets
 }
 
+/// The entry point and navigation to apply when a project switch succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectSwitchOrigin {
+    ProjectPicker,
+    Workspace,
+    ChatDirectory,
+    WorktreeCreate,
+    ChatView { tab: MainTab, agent_id: usize },
+}
+
 /// A pending request that has not reached commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingProjectSwitch {
     pub target: ProjectIdentity,
     pub dirty: Vec<DirtyProjectObject>,
-    pub select_chat_directory: bool,
+    pub(crate) origin: ProjectSwitchOrigin,
 }
 
 /// State shared by the switch UI and project-scoped event guards.
@@ -247,7 +259,7 @@ impl ProjectSwitchState {
         self.pending = Some(PendingProjectSwitch {
             target: target.clone(),
             dirty,
-            select_chat_directory: false,
+            origin: ProjectSwitchOrigin::ProjectPicker,
         });
         self.quiesce_deadline = None;
         self.overlay = if busy {
@@ -486,7 +498,7 @@ mod tests {
             Some(PendingProjectSwitch {
                 target,
                 dirty,
-                select_chat_directory: false
+                origin: ProjectSwitchOrigin::ProjectPicker,
             })
         );
         assert!(matches!(state.overlay, SwitchOverlay::Dirty { .. }));

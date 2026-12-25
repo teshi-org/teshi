@@ -313,9 +313,9 @@ fn read_source(path: &Path) -> Result<String, String> {
 }
 
 /// Validates a replacement before discarding dirty edits, retaining one bounded source at a time.
-pub(crate) fn validate_replacement(root: &Path) -> Result<(), String> {
+pub(crate) fn validate_replacement(root: &Path, recursive: bool) -> Result<(), String> {
     let cancelled = std::sync::atomic::AtomicBool::new(false);
-    for path in discover_bounded(root, true, &cancelled)? {
+    for path in discover_bounded(root, recursive, &cancelled)? {
         let _ = read_source(&path)?;
     }
     Ok(())
