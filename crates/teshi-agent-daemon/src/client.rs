@@ -80,6 +80,13 @@ enum Outbound {
     },
 }
 
+/// Optional client capabilities advertised during the daemon `Hello` handshake.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientConnectOptions {
+    /// Whether this client emits local terminal notifications (OSC 777) for live events.
+    pub handles_terminal_notifications: bool,
+}
+
 /// Non-blocking handle to the persistent user-level agent daemon.
 ///
 /// Dropping the handle closes the WebSocket cleanly without stopping the daemon.
@@ -124,6 +131,24 @@ impl DaemonClient {
         state_dir: Option<PathBuf>,
         active_project_root: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::connect_with_options(
+            manifest,
+            state_dir,
+            active_project_root,
+            ClientConnectOptions::default(),
+        )
+    }
+
+    /// Connect to the daemon described by `manifest` with explicit client capability options.
+    ///
+    /// # Errors
+    /// Returns errors if the background runtime or OS thread cannot be spawned.
+    pub fn connect_with_options(
+        manifest: AgentDaemonManifest,
+        state_dir: Option<PathBuf>,
+        active_project_root: Option<PathBuf>,
+        options: ClientConnectOptions,
+    ) -> Result<Self> {
         let client_id = format!("tui-{}", uuid::Uuid::new_v4().simple());
         let (outbound_tx, outbound_rx) = async_mpsc::unbounded_channel();
         let (inbound_tx, inbound_rx) = mpsc::channel();
@@ -145,6 +170,7 @@ impl DaemonClient {
                     worker_manifest,
                     state_dir,
                     active_project_root,
+                    options,
                     outbound_rx,
                     inbound_tx,
                     shutdown_rx,
@@ -226,11 +252,13 @@ impl Drop for DaemonClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_client_loop(
     client_id: String,
     mut manifest: AgentDaemonManifest,
     state_dir: Option<PathBuf>,
     mut active_project_root: Option<PathBuf>,
+    options: ClientConnectOptions,
     mut outbound_rx: async_mpsc::UnboundedReceiver<Outbound>,
     inbound_tx: mpsc::Sender<ClientNotification>,
     mut shutdown_rx: oneshot::Receiver<()>,
@@ -316,6 +344,7 @@ async fn run_client_loop(
             build_identity: teshi_core::version::build_identity(),
             active_project_root: active_project_root.clone(),
             since_seq: last_seq,
+            handles_terminal_notifications: options.handles_terminal_notifications,
         };
         let Ok(hello_json) = serde_json::to_string(&hello) else {
             return;

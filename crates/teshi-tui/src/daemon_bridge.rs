@@ -358,12 +358,12 @@ impl App {
             ClientNotification::Replayed { events, .. } => {
                 self.daemon_connected = true;
                 for evt in events {
-                    self.apply_daemon_event(evt);
+                    self.apply_daemon_event_inner(evt, false);
                 }
             }
             ClientNotification::Event(evt) => {
                 self.daemon_connected = true;
-                self.apply_daemon_event(evt);
+                self.apply_daemon_event_inner(evt, true);
             }
             ClientNotification::Ack { req_id, .. } => {
                 self.daemon_pending_prompt_reqs.remove(&req_id);
@@ -544,7 +544,12 @@ impl App {
             .position(|a| a.daemon_session_id.as_deref() == Some(session_id))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn apply_daemon_event(&mut self, sequenced: SequencedEvent) {
+        self.apply_daemon_event_inner(sequenced, true);
+    }
+
+    fn apply_daemon_event_inner(&mut self, sequenced: SequencedEvent, is_live: bool) {
         match sequenced.event {
             DaemonEvent::SessionCreated { session } => {
                 let is_newly_requested = self.daemon_pending_select_ids.remove(&session.id);
@@ -856,11 +861,25 @@ impl App {
                             self.agents[idx].set_unseen_completion(false);
                         }
                     }
+                    let session_title = self.agents[idx].title.clone();
+                    let finish_reason_copy = self.agents[idx].last_finish_reason.clone();
                     if idx == self.selected_agent {
                         self.status = crate::i18n::fill(
                             crate::i18n::t("status.ai_response_received"),
                             &[("model", &crate::i18n::arg(&model))],
                         );
+                    }
+                    if is_live {
+                        if completed_answer_index.is_some() {
+                            crate::terminal_notify::notify_turn_completed(&session_title, &model);
+                        } else if let Some(reason) = finish_reason_copy.as_deref()
+                            && matches!(
+                                reason,
+                                "refusal" | "max_tokens" | "length" | "max_turn_requests"
+                            )
+                        {
+                            crate::terminal_notify::notify_turn_interrupted(&session_title, reason);
+                        }
                     }
                 }
             }
@@ -870,6 +889,7 @@ impl App {
                         crate::i18n::t("status.ai_error"),
                         &[("error", &crate::i18n::arg(&error))],
                     );
+                    let session_title = self.agents[idx].title.clone();
                     self.agents[idx].chat.clear_rates();
                     self.agents[idx].set_ai_error(display.clone());
                     self.agents[idx].task_started = None;
@@ -879,6 +899,9 @@ impl App {
                     self.agents[idx].mirrored_partial_reasoning.clear();
                     if idx == self.selected_agent {
                         self.status = display;
+                    }
+                    if is_live {
+                        crate::terminal_notify::notify_turn_failed(&session_title, &error);
                     }
                 }
             }
@@ -899,6 +922,13 @@ impl App {
                 permission,
             } => {
                 if let Some(idx) = self.find_daemon_agent_idx(&session_id) {
+                    let session_title = self.agents[idx].title.clone();
+                    if is_live {
+                        crate::terminal_notify::notify_permission_requested(
+                            &session_title,
+                            &permission.options,
+                        );
+                    }
                     self.agents[idx].pending_acp_permission = Some(AcpPermissionPrompt {
                         request_id: permission.request_id,
                         options: permission.options,
@@ -959,8 +989,16 @@ impl App {
                     &self.project.root_dir,
                 ) && let Some(idx) = self.find_daemon_agent_idx(&session_id)
                 {
+                    let session_title = self.agents[idx].title.clone();
                     self.agents[idx].status = AiStatus::AwaitingApproval;
                     self.queue_daemon_file_change(&session_id, idx, &change);
+                    if is_live {
+                        crate::terminal_notify::notify_file_change_requested(
+                            &session_title,
+                            &change.file_path,
+                            &change.description,
+                        );
+                    }
                 }
             }
             DaemonEvent::FileChangeResolved {
@@ -3155,5 +3193,172 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn test_osc777_notifications_fire_on_live_events_and_skip_replays() {
+        let project = tempfile::tempdir().unwrap();
+        let other_project = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        let mut app = test_app_in_dir(project.path(), store.path());
+        app.persist_sidebar_state = false;
+
+        let mut agent =
+            AgentThread::new_with_backend(0, "Notification Test", AgentBackendKind::Native);
+        agent.daemon_session_id = Some("s-osc777".into());
+        app.agents = vec![agent];
+
+        // Replayed events must never emit OSC 777 notifications.
+        let (_, replayed) = crate::terminal_notify::with_captured_notifications(|| {
+            app.handle_daemon_notification(ClientNotification::Replayed {
+                current_seq: 3,
+                events: vec![
+                    SequencedEvent {
+                        seq: 1,
+                        event: DaemonEvent::TurnCompleted {
+                            session_id: "s-osc777".into(),
+                            model: "gpt-5".into(),
+                            input_tokens: None,
+                            output_tokens: None,
+                            finish_reason: Some("stop".into()),
+                            detail: None,
+                            completed_answer_index: Some(0),
+                            last_activity_ms: 1000,
+                        },
+                    },
+                    SequencedEvent {
+                        seq: 2,
+                        event: DaemonEvent::TurnFailed {
+                            session_id: "s-osc777".into(),
+                            error: "stale failure".into(),
+                        },
+                    },
+                    SequencedEvent {
+                        seq: 3,
+                        event: DaemonEvent::PermissionRequested {
+                            session_id: "s-osc777".into(),
+                            permission: teshi_agent_daemon::PendingPermissionView {
+                                request_id: 1,
+                                options: vec![teshi_agent::backend::PermissionChoice {
+                                    id: "allow".into(),
+                                    label: Some("Allow".into()),
+                                    kind: Some("allow_once".into()),
+                                }],
+                            },
+                        },
+                    },
+                ],
+            });
+        });
+        assert!(
+            replayed.is_empty(),
+            "replayed events must not emit OSC 777 notifications: {replayed:?}"
+        );
+
+        // Live events emit notifications except for cancelled turns or unrelated projects.
+        let (_, live) = crate::terminal_notify::with_captured_notifications(|| {
+            app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                seq: 4,
+                event: DaemonEvent::TurnCompleted {
+                    session_id: "s-osc777".into(),
+                    model: "gpt-5".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    finish_reason: Some("cancelled".into()),
+                    detail: None,
+                    completed_answer_index: None,
+                    last_activity_ms: 1100,
+                },
+            }));
+            app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                seq: 5,
+                event: DaemonEvent::TurnCompleted {
+                    session_id: "s-osc777".into(),
+                    model: "gpt-5".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    finish_reason: Some("stop".into()),
+                    detail: None,
+                    completed_answer_index: Some(1),
+                    last_activity_ms: 1200,
+                },
+            }));
+            app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                seq: 6,
+                event: DaemonEvent::TurnFailed {
+                    session_id: "s-osc777".into(),
+                    error: "network reset".into(),
+                },
+            }));
+            app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                seq: 7,
+                event: DaemonEvent::PermissionRequested {
+                    session_id: "s-osc777".into(),
+                    permission: teshi_agent_daemon::PendingPermissionView {
+                        request_id: 2,
+                        options: vec![teshi_agent::backend::PermissionChoice {
+                            id: "allow".into(),
+                            label: Some("Allow once".into()),
+                            kind: Some("allow_once".into()),
+                        }],
+                    },
+                },
+            }));
+            app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                seq: 8,
+                event: DaemonEvent::FileChangeRequested {
+                    session_id: "s-osc777".into(),
+                    change: teshi_agent_daemon::PendingFileChangeView {
+                        call_id: "call-other".into(),
+                        project_root: other_project.path().to_path_buf(),
+                        file_path: "features/other.feature".into(),
+                        absolute_path: other_project.path().join("features/other.feature"),
+                        description: "Unrelated".into(),
+                        is_new_file: false,
+                        old_content: String::new(),
+                        new_content: String::new(),
+                    },
+                },
+            }));
+            app.handle_daemon_notification(ClientNotification::Event(SequencedEvent {
+                seq: 9,
+                event: DaemonEvent::FileChangeRequested {
+                    session_id: "s-osc777".into(),
+                    change: teshi_agent_daemon::PendingFileChangeView {
+                        call_id: "call-match".into(),
+                        project_root: project.path().to_path_buf(),
+                        file_path: "features/login.feature".into(),
+                        absolute_path: project.path().join("features/login.feature"),
+                        description: "Update login".into(),
+                        is_new_file: false,
+                        old_content: String::new(),
+                        new_content: String::new(),
+                    },
+                },
+            }));
+        });
+
+        assert_eq!(
+            live,
+            vec![
+                (
+                    "Teshi - Task completed".to_string(),
+                    "Notification Test (gpt-5)".to_string(),
+                ),
+                (
+                    "Teshi - Task failed".to_string(),
+                    "Notification Test: network reset".to_string(),
+                ),
+                (
+                    "Teshi - Approval required".to_string(),
+                    "Notification Test: Allow once".to_string(),
+                ),
+                (
+                    "Teshi - Approval required".to_string(),
+                    "Notification Test: features/login.feature - Update login".to_string(),
+                ),
+            ]
+        );
     }
 }

@@ -10575,7 +10575,16 @@ impl App {
                         // A cancelled, failed or truncated turn has no settled
                         // topic to name, so only a normal finish refreshes it.
                         if completed_normally {
+                            let session_title = self.agents[i].title.clone();
+                            crate::terminal_notify::notify_turn_completed(&session_title, &model);
                             self.start_title_refresh(i);
+                        } else if interrupted {
+                            let session_title = self.agents[i].title.clone();
+                            let reason = self.agents[i]
+                                .last_finish_reason
+                                .as_deref()
+                                .unwrap_or("interrupted");
+                            crate::terminal_notify::notify_turn_interrupted(&session_title, reason);
                         }
                     }
                     Ok(Some(AgentBackendEvent::ToolActivity {
@@ -10675,6 +10684,21 @@ impl App {
                                 self.send_backend_followup(i, allow_tools);
                             }
                             AgentBackendDecision::WaitForPermission => {
+                                let session_title = self.agents[i].title.clone();
+                                let (file_path, description) = self
+                                    .pending_agent_changes
+                                    .iter()
+                                    .rev()
+                                    .find(|change| change.agent_idx == i)
+                                    .map(|change| {
+                                        (change.file_path.as_str(), change.description.as_str())
+                                    })
+                                    .unwrap_or(("", ""));
+                                crate::terminal_notify::notify_file_change_requested(
+                                    &session_title,
+                                    file_path,
+                                    description,
+                                );
                                 self.agents[i].partial_response_mut().clear();
                                 self.agents[i].status = AiStatus::AwaitingApproval;
                                 self.agents[i].touch_activity();
@@ -10735,6 +10759,7 @@ impl App {
                             crate::i18n::t("status.ai_error_message"),
                             &[("message", &crate::i18n::arg(&message))],
                         );
+                        let session_title = self.agents[i].title.clone();
                         self.agents[i].retain_partial_response();
                         self.agents[i].set_ai_error(display.clone());
                         self.agents[i].touch_activity();
@@ -10742,6 +10767,7 @@ impl App {
                             self.status = display;
                             self.set_status_message(self.status.clone());
                         }
+                        crate::terminal_notify::notify_turn_failed(&session_title, &message);
                     }
                     Ok(Some(AgentBackendEvent::Retrying {
                         attempt,
@@ -10807,6 +10833,11 @@ impl App {
                                 .respond_permission(request_id, Some(option_id));
                             continue;
                         }
+                        let session_title = self.agents[i].title.clone();
+                        crate::terminal_notify::notify_permission_requested(
+                            &session_title,
+                            &options,
+                        );
                         self.agents[i].pending_acp_permission = Some(AcpPermissionPrompt {
                             request_id,
                             options,

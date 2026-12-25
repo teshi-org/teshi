@@ -42,6 +42,7 @@ mod runner;
 pub use runner::{RUN_BLOCKED_EXIT_CODE, RunBlocked};
 mod run_history;
 mod session;
+mod terminal_notify;
 mod terminal_title;
 mod test_frame;
 mod test_points_tab;
@@ -422,10 +423,14 @@ pub fn run() -> Result<()> {
     app.load_inject_prompt_sections();
     if let Some((dir, connected)) = daemon_connect {
         let build_differs = connected.build_differs();
-        match teshi_agent_daemon::DaemonClient::connect_with_state_dir(
+        let options = teshi_agent_daemon::ClientConnectOptions {
+            handles_terminal_notifications: terminal_notify::notifications_enabled(),
+        };
+        match teshi_agent_daemon::DaemonClient::connect_with_options(
             connected.manifest,
             Some(dir.clone()),
             Some(app.project.root_dir.clone()),
+            options,
         ) {
             Ok(client) => app.attach_daemon_client(client, build_differs),
             Err(error) if teshi_agent_daemon::daemon_process_alive(&dir) => {
