@@ -356,10 +356,14 @@ impl GitCliRepository {
         let output = self
             .command()
             .args([
+                "-c",
+                "core.quotepath=false",
                 "diff",
                 "--no-ext-diff",
                 "--no-color",
                 "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--unified=3",
                 "HEAD",
                 "--",
@@ -1156,16 +1160,20 @@ fn parse_cat_file_batch(
             .map(|relative| offset + relative)
             .ok_or_else(|| GitError::new("Git HEAD batch response had no header"))?;
         let header = String::from_utf8_lossy(&output[offset..header_end]);
+        let header = header.trim_end_matches('\r');
         offset = header_end + 1;
-        let mut fields = header.split_whitespace();
-        let _object_id = fields.next();
-        let object_type = fields
-            .next()
-            .ok_or_else(|| GitError::new("Git HEAD batch response had an invalid header"))?;
-        if object_type == "missing" {
+        // Missing entries echo `<input> missing`, where `<input>` can contain
+        // spaces from filenames. Check the suffix before splitting on
+        // whitespace so spaced paths are never misparsed as `<oid> <type> <size>`.
+        if header.ends_with(" missing") {
             contents.insert(path_key(path), None);
             continue;
         }
+        let mut fields = header.split_whitespace();
+        let _object_id = fields.next();
+        let _object_type = fields
+            .next()
+            .ok_or_else(|| GitError::new("Git HEAD batch response had an invalid header"))?;
         let size = fields
             .next()
             .ok_or_else(|| GitError::new("Git HEAD batch response omitted content size"))?
@@ -1178,7 +1186,9 @@ fn parse_cat_file_batch(
         let content = String::from_utf8(output[offset..content_end].to_vec())
             .map_err(|error| GitError::new(format!("Git HEAD content is not UTF-8: {error}")))?;
         offset = content_end;
-        if output.get(offset) == Some(&b'\n') {
+        if output.get(offset) == Some(&b'\r') && output.get(offset + 1) == Some(&b'\n') {
+            offset += 2;
+        } else if output.get(offset) == Some(&b'\n') {
             offset += 1;
         }
         contents.insert(path_key(path), Some(content));
@@ -2187,5 +2197,109 @@ mod tests {
             .expect("renamed target diff");
         assert!(renamed_target.old_content.is_none());
         assert_eq!(renamed_target.new_content.as_deref(), Some(renamed));
+    }
+
+    #[test]
+    fn cat_file_batch_parser_handles_missing_paths_with_spaces_and_unicode() {
+        let missing_path =
+            PathBuf::from("features/云备份仓库/离线恢复/通过标准 ZIP 和 清单 取回快照文件.feature");
+        let existing_path = PathBuf::from("features/应用更新/Mobile 应用自动更新.feature");
+        let body = "Feature: Existing\n";
+        let output = format!(
+            "HEAD:{} missing\n0123456789abcdef0123456789abcdef01234567 blob {}\n{}\n",
+            git_path(&missing_path),
+            body.len(),
+            body
+        );
+
+        let parsed = parse_cat_file_batch(
+            output.as_bytes(),
+            &[missing_path.clone(), existing_path.clone()],
+        )
+        .expect("parse batch with spaced missing path");
+        assert_eq!(parsed.get(&path_key(&missing_path)), Some(&None));
+        assert_eq!(
+            parsed.get(&path_key(&existing_path)),
+            Some(&Some(body.to_string()))
+        );
+    }
+
+    #[test]
+    fn cli_adapter_handles_spaced_unicode_added_and_modified_features() {
+        let probe = git_command("git").arg("--version").output();
+        if probe.as_ref().is_err() || !probe.as_ref().is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        let root = tempfile::tempdir().expect("temp root");
+        let dir = root.path().join("features/云备份仓库/离线恢复");
+        std::fs::create_dir_all(&dir).expect("create nested dir");
+
+        let modified_rel = PathBuf::from("features/云备份仓库/离线恢复/快照 校验.feature");
+        let old_rename_rel =
+            PathBuf::from("features/云备份仓库/离线恢复/repository-archive.feature");
+        let new_rename_rel =
+            PathBuf::from("features/云备份仓库/离线恢复/通过标准 ZIP 和 清单 取回快照文件.feature");
+
+        let modified_v1 = "Feature: 快照校验\n  Scenario: 校验通过\n    Given 旧步骤\n";
+        let modified_v2 = "Feature: 快照校验\n  Scenario: 校验通过\n    Given 新步骤\n";
+        let archive_src = "Feature: 通过标准 ZIP 和 清单 取回快照文件\n  Scenario: 无需客户端即可提取明文快照\n    Given 用户已保存明文快照\n";
+
+        std::fs::write(root.path().join(&modified_rel), modified_v1).expect("write modified v1");
+        std::fs::write(root.path().join(&old_rename_rel), archive_src).expect("write old rename");
+
+        let run = |args: &[&str]| {
+            let output = git_command("git")
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git command failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Teshi Test"]);
+        run(&["config", "user.email", "teshi@example.test"]);
+        // Exercise non-default user Git settings that quote Unicode paths and
+        // replace a/b diff prefixes with mnemonic prefixes.
+        run(&["config", "core.quotePath", "true"]);
+        run(&["config", "diff.mnemonicPrefix", "true"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        std::fs::write(root.path().join(&modified_rel), modified_v2).expect("write modified v2");
+        run(&["mv", &git_path(&old_rename_rel), &git_path(&new_rename_rel)]);
+
+        let project = BddProject {
+            root_dir: root.path().to_path_buf(),
+            features: vec![
+                parse_feature(modified_v2, root.path().join(&modified_rel)),
+                parse_feature(archive_src, root.path().join(&new_rename_rel)),
+            ],
+        };
+        let model = load_feature_git_status(&project);
+        assert_eq!(model.error, None, "unexpected git error: {:?}", model.error);
+
+        let modified_view = model.current_at(0).expect("modified feature view");
+        assert_eq!(modified_view.file_status, FileGitStatus::Modified);
+        let modified_diff = modified_view.diff.as_ref().expect("modified diff");
+        assert!(
+            !modified_diff.used_content_fallback,
+            "diff_patch should match spaced Unicode paths under mnemonicPrefix and quotePath"
+        );
+        assert!(
+            modified_diff
+                .lines
+                .iter()
+                .any(|line| line.status == DiffStatus::Added && line.text.contains("新步骤"))
+        );
+
+        let added_view = model.current_at(1).expect("renamed target view");
+        assert_eq!(added_view.file_status, FileGitStatus::Added);
+        assert!(added_view.diff.is_some());
+        assert_eq!(added_view.scenarios.len(), 1);
+        assert_eq!(added_view.scenarios[0].status, DiffStatus::Added);
     }
 }

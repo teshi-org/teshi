@@ -3838,7 +3838,13 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .scenarios
                 .iter()
                 .any(|item| item.status != teshi_core::git::DiffStatus::Unchanged);
-            if view.file_status != teshi_core::git::FileGitStatus::Unmodified && !has_mapped_change
+            let has_file_diff_lines = view
+                .diff
+                .as_ref()
+                .is_some_and(|diff| !diff.lines.is_empty());
+            if view.file_status != teshi_core::git::FileGitStatus::Unmodified
+                && !has_mapped_change
+                && has_file_diff_lines
             {
                 render_git_file_fallback(frame, app, area, &view);
                 return;
@@ -16661,6 +16667,49 @@ Feature: Rule only
         assert!(screen.contains("Feature (Git diff)"));
         assert!(screen.contains("- Feature: Old title"));
         assert!(screen.contains("+ Feature: New title"));
+    }
+
+    #[test]
+    fn explore_steps_fall_back_to_normal_steps_when_git_diff_is_unavailable() {
+        let source = "Feature: 通过标准 ZIP 和 清单 取回快照文件\n  Scenario: 无需客户端即可提取明文快照\n    Given 用户已将笔记目录中的 \"工作.md\" 保存到明文快照\n    When 用户使用通用 ZIP 工具打开快照\n";
+        let mut app = App::from_args().expect("app init");
+        let path = PathBuf::from("通过标准 ZIP 和 清单 取回快照文件.feature");
+        app.project.features = vec![gherkin::parse_feature(source, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            error: Some("simulated git batch error".into()),
+            current: vec![teshi_core::git::FeatureGitView {
+                path,
+                file_status: teshi_core::git::FileGitStatus::Added,
+                diff: None,
+                scenarios: Vec::new(),
+                background: None,
+                feature_diff_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        app.explore_focus = crate::app::ColumnFocus::Step;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        let mut skip_next = false;
+        for cell in buffer.content() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            let sym = cell.symbol();
+            screen.push_str(sym);
+            if unicode_width::UnicodeWidthStr::width(sym) > 1 {
+                skip_next = true;
+            }
+        }
+        assert!(!screen.contains("Git diff unavailable"), "{screen}");
+        assert!(screen.contains("用户使用通用 ZIP 工具打开快照"), "{screen}");
     }
 
     #[test]
