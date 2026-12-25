@@ -147,15 +147,16 @@ fn workspace_overlay_lifecycle_from_topbar_chip() {
         .unwrap();
     terminal.expect_text("renamed-ws", true, 10000).unwrap();
 
-    // Close overlay (Detail -> Browse -> Closed) and verify top-bar chip displays Workspace: renamed-ws.
+    // Close the overlay and verify the top-bar chip shows the renamed workspace.
     terminal.key("Escape").unwrap();
     terminal.key("Escape").unwrap();
-    terminal
-        .expect_text("Workspace: renamed-ws", true, 10000)
-        .unwrap();
+    terminal.expect_text("Inspect [i]", false, 10000).unwrap();
+    terminal.expect_text("renamed-ws", true, 10000).unwrap();
 
-    // Reopen via top-bar chip (opens Browse list) and unregister workspace cleanly.
-    terminal.click_text("Workspace: renamed-ws", 10000).unwrap();
+    // Alt+W opens the workspace detail directly. Escape returns to Browse.
+    terminal.key("alt+w").unwrap();
+    terminal.expect_text("Ports:", true, 10000).unwrap();
+    terminal.key("Escape").unwrap();
     terminal.expect_text("Inspect [i]", true, 10000).unwrap();
     terminal.expect_text("renamed-ws", true, 10000).unwrap();
     terminal.click_text("Delete [d]", 10000).unwrap();

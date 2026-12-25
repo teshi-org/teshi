@@ -463,7 +463,7 @@ Teshi 终端界面融合了 **GUI 直观点击** 与 **Vim 高效键位**。底�
 | `:` | 打开底部 Ex 命令行（支持 `Tab` 自动补全） |
 | `?` 或 `F1` | 打开 / 关闭本使用指南 |
 | `F10` 或 `Ctrl+Shift+P` | 打开应用设置（语言、AI 提示词开关） |
-| `Alt+W` | 打开工作区管理面板（任意标签页 / 输入中均可；活跃对话框仍优先） |
+| `Alt+W` | 打开工作区面板并定位当前目录（任意标签页 / 输入中均可；活跃对话框仍优先） |
 | `Ctrl+S` / `s` | 保存当前正在编辑的缓冲区 |
 | `Ctrl+G` | 在需求/AI 页折叠左侧栏；在测试点/探索/思维导图页打开需求联动选择弹窗 |
 | `Ctrl+Q` 或 `:q` | 退出界面（后台守护进程与运行中的 Agent 保持运行；使用 `teshi daemon stop` 停止后台） |
@@ -493,7 +493,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `:` | Open Ex command line (supports `Tab` autocomplete) |
 | `?` or `F1` | Open / close this User Guide |
 | `F10` or `Ctrl+Shift+P` | Open App Settings |
-| `Alt+W` | Open the Workspace overlay from any tab or while typing (active modals keep ownership) |
+| `Alt+W` | Open the Workspace overlay at the current directory from any tab or while typing (active modals keep ownership) |
 | `Ctrl+S` / `s` | Save the active editable buffer |
 | `Ctrl+G` | Toggle the left pane in Requirements/AI, or open the requirement-link picker in Test Points/Explore/MindMap |
 | `Ctrl+Q` or `:q` | Exit UI (background daemon and running agents keep running; use `teshi daemon stop` to stop) |
@@ -633,7 +633,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
 | `n` / `Alt+N` | 优先跳转到最近新完成的会话。之后按已完成、待确认、草稿、运行中轮转。`Alt+N` 全局生效。 |
-| `Alt+W` | 打开工作区管理面板（全局生效） |
+| `Alt+W` | 打开工作区面板并定位当前目录（全局生效） |
 | `a` / `x` | 新建会话 / 关闭当前会话 |
 | `s` | 收尾 / 恢复当前会话 |
 | `z` | 展开 / 折叠「已收尾」分组 |
@@ -686,7 +686,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
 | `n` / `Alt+N` | Visit the newest completions first, then cycle through done, awaiting, drafts, and running conversations. `Alt+N` works globally. |
-| `Alt+W` | Open the Workspace overlay (works globally) |
+| `Alt+W` | Open the Workspace overlay at the current directory (works globally) |
 | `a` / `x` | New conversation / close current |
 | `s` | Settle / reopen conversation |
 | `z` | Expand / collapse Settled shelf |

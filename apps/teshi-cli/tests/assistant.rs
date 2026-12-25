@@ -309,6 +309,7 @@ fn diagnostics_identify_acp_startup_image_rejection_and_steer_without_reply() {
 import json
 import pathlib
 import sys
+import time
 
 def send(**payload):
     print(json.dumps(dict(jsonrpc="2.0", **payload)), flush=True)
@@ -334,6 +335,9 @@ for line in sys.stdin:
                 update=dict(sessionUpdate="agent_message_chunk",
                             content=dict(type="text", text="private-response-marker"))))
         else:
+            if "private-steer-marker" in text:
+                # Model a completed turn with no output, past the one-second retry window.
+                time.sleep(1.2)
             send(id=req, result=dict(stopReason="end_turn"))
 "#).unwrap();
     let memory = root.join("sessions/memory");

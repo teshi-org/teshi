@@ -21,6 +21,7 @@ use crate::editor_buffer::EditorBuffer;
 pub use crate::diff::{ChangeKind, DiffLine};
 use crate::keymap::Action;
 use crate::mindmap;
+use crate::project_context::ProjectSwitchOrigin;
 use crate::runner::{self, RunCase, RunEvent};
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
@@ -1285,14 +1286,17 @@ impl AgentThread {
         }
     }
 
-    /// Record a normally completed turn as the latest persisted completion,
-    /// unread until the user consumes it. Supersedes any earlier completion.
-    pub(crate) fn note_normal_completion(&mut self, answer_index: usize) {
+    /// Record a normally completed turn as unread, regardless of UI focus.
+    /// Use the turn's completion time to order priority jumps.
+    pub(crate) fn note_normal_completion(&mut self, answer_index: usize, completed_at_ms: u64) {
+        self.completed_answers.insert(answer_index);
         self.last_completion = Some(crate::session::PersistedCompletion {
             answer_index,
-            completed_at_ms: completion_epoch_ms(),
+            completed_at_ms,
             seen: false,
         });
+        self.unseen_completion = true;
+        self.pending_completion_ms = Some(completed_at_ms);
         self.daemon_completion_acked_ms = None;
         self.mark_session_dirty();
     }
@@ -2137,7 +2141,7 @@ struct CachedSidebarRegistry {
     #[cfg_attr(test, allow(dead_code))]
     checked_at: Instant,
     registry: Option<std::sync::Arc<teshi_engine::workspace::WorkspaceRegistry>>,
-    active_workspace_idx: Option<usize>,
+    active_member: Option<(usize, usize)>,
 }
 
 /// Whether one conversation still owns live work: a turn, a pending approval,
@@ -2884,15 +2888,9 @@ pub struct App {
     pub(crate) workspace_init_rx: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ProjectSwitchOrigin {
-    ProjectPicker,
-    Workspace,
-    ChatDirectory,
-    WorktreeCreate,
-}
-
 struct PreparedProjectContext {
+    feature_discovery_root: PathBuf,
+    feature_locale_follows_ui: bool,
     lazy_features: Option<crate::lazy_features::LazyFeatures>,
     project: BddProject,
     git_status: teshi_core::git::FeatureGitStatusModel,
@@ -3527,22 +3525,21 @@ impl App {
         let dirty = self.project_dirty_objects();
         let busy = self.project_tasks_busy();
         let decision = self.project_switch.begin(target.clone(), dirty, busy);
-        let select_chat_directory = matches!(
-            origin,
-            ProjectSwitchOrigin::ChatDirectory | ProjectSwitchOrigin::WorktreeCreate
-        );
         if let Some(request) = &mut self.project_switch.pending {
-            request.select_chat_directory = select_chat_directory;
+            request.origin = origin;
         }
         match decision {
-            crate::project_context::SwitchDecision::Noop if select_chat_directory => {
-                self.select_chat_directory(target.root());
-            }
-            crate::project_context::SwitchDecision::Noop => {
-                self.status =
-                    crate::i18n::t("status.already_on_that_project_active_work_was_preserved")
-                        .to_string();
-            }
+            crate::project_context::SwitchDecision::Noop => match origin {
+                ProjectSwitchOrigin::ChatDirectory | ProjectSwitchOrigin::WorktreeCreate => {
+                    self.select_chat_directory(target.root());
+                }
+                ProjectSwitchOrigin::ChatView { tab, .. } => self.activate_tab(tab),
+                ProjectSwitchOrigin::ProjectPicker | ProjectSwitchOrigin::Workspace => {
+                    self.status =
+                        crate::i18n::t("status.already_on_that_project_active_work_was_preserved")
+                            .to_string();
+                }
+            },
             crate::project_context::SwitchDecision::NeedsConfirmation
             | crate::project_context::SwitchDecision::Ready
                 if origin == ProjectSwitchOrigin::Workspace =>
@@ -3660,8 +3657,8 @@ impl App {
 
         self.project = prepared.project;
         self.daemon_update_project_context();
-        self.feature_discovery_root = None;
-        self.feature_locale_follows_ui = false;
+        self.feature_discovery_root = Some(prepared.feature_discovery_root);
+        self.feature_locale_follows_ui = prepared.feature_locale_follows_ui;
         self.feature_discovery_worker = None;
         self.lazy_features = prepared.lazy_features;
         self.git_status = prepared.git_status;
@@ -3765,11 +3762,11 @@ impl App {
         self.linked_mindmap_edit_mode = false;
         self.linked_test_points_canvas_rect = None;
         self.agent_registry = prepared.agent_registry;
-        let select_chat_directory = self
+        let origin = self
             .project_switch
             .pending
             .as_ref()
-            .is_some_and(|request| request.select_chat_directory);
+            .map_or(ProjectSwitchOrigin::ProjectPicker, |request| request.origin);
         self.project_switch.mark_committing();
         self.project_switch.mark_committed(target.clone());
         self.session_panel_legacy = false;
@@ -3806,10 +3803,24 @@ impl App {
         }
         self.restore_generation_session_from_disk();
         self.restore_project_ui_flags();
-        if select_chat_directory {
-            self.select_chat_directory(target.root());
-        } else {
-            self.select_first_agent_for_active_workspace();
+        match origin {
+            ProjectSwitchOrigin::ChatDirectory | ProjectSwitchOrigin::WorktreeCreate => {
+                self.select_chat_directory(target.root());
+            }
+            ProjectSwitchOrigin::ChatView { tab, agent_id } => {
+                // Confirmation may outlast a sidebar update, so keep the
+                // initiating conversation by ID rather than list position.
+                if let Some(idx) = self.agents.iter().position(|agent| agent.id == agent_id) {
+                    self.selected_agent = idx;
+                    self.ai_sidebar_follow_selection = true;
+                } else {
+                    self.select_first_agent_for_active_workspace();
+                }
+                self.activate_tab(tab);
+            }
+            ProjectSwitchOrigin::ProjectPicker | ProjectSwitchOrigin::Workspace => {
+                self.select_first_agent_for_active_workspace();
+            }
         }
         self.save_sidebar_workspace(true);
         self.show_selection_warning();
@@ -3825,13 +3836,26 @@ impl App {
         target: &teshi_engine::ProjectIdentity,
     ) -> Result<PreparedProjectContext> {
         let root = target.root();
+        // An explicit -R launch keeps scanning the whole project across switches.
+        let recursive = self.feature_discovery_root.is_some() && !self.feature_locale_follows_ui;
+        let discovery_root = if recursive {
+            root.to_path_buf()
+        } else {
+            let locale = teshi_engine::resolve_feature_discovery_locale(
+                self.ui_locale,
+                sys_locale::get_locale().as_deref(),
+            );
+            crate::feature_discovery::default_feature_directory(root, Some(locale.as_str()))?
+        };
+        let scan_recursively = recursive || discovery_root != root;
         if self.dirty || self.buffer_dirty.iter().any(|dirty| *dirty) {
-            crate::lazy_features::validate_replacement(root).map_err(anyhow::Error::msg)?;
+            crate::lazy_features::validate_replacement(&discovery_root, scan_recursively)
+                .map_err(anyhow::Error::msg)?;
         }
 
         let lazy_features = Some(crate::lazy_features::LazyFeatures::new(
-            root.to_path_buf(),
-            true,
+            discovery_root.clone(),
+            scan_recursively,
         ));
         let project = BddProject {
             root_dir: root.to_path_buf(),
@@ -3839,10 +3863,10 @@ impl App {
         };
         let git_status = teshi_core::git::FeatureGitStatusModel::empty_for_project(
             &project,
-            if lazy_features.is_some() {
-                teshi_core::git::GitProjectScope::CurrentFiles
-            } else {
+            if scan_recursively {
                 teshi_core::git::GitProjectScope::Recursive
+            } else {
+                teshi_core::git::GitProjectScope::CurrentFiles
             },
         );
         let step_index = StepIndex::build(&project);
@@ -3876,6 +3900,8 @@ impl App {
         let run_routes = runner::prepare_project_routes(root)
             .with_context(|| format!("load runner configuration for {}", root.display()))?;
         Ok(PreparedProjectContext {
+            feature_discovery_root: discovery_root,
+            feature_locale_follows_ui: !recursive,
             lazy_features,
             disk_stamps: Self::capture_disk_stamps(&project),
             project,
@@ -5189,9 +5215,36 @@ impl App {
             .as_ref()
             .and_then(|cached| {
                 let registry = cached.registry.as_ref()?;
-                let idx = cached.active_workspace_idx?;
-                registry.workspaces.get(idx).cloned()
+                let (workspace_idx, _) = cached.active_member?;
+                registry.workspaces.get(workspace_idx).cloned()
             })
+    }
+
+    /// Workspace and last two directory components for the current tab's top bar.
+    pub(crate) fn topbar_workspace_location(&mut self) -> Option<(String, Option<String>)> {
+        let (name, dir) = if let Some(agent) = self.active_ai_chat() {
+            if agent.unassigned_dir {
+                return None;
+            }
+            let context = self.workspace_context()?;
+            (context.workspace_name.clone(), context.member_path.clone())
+        } else {
+            self.ensure_sidebar_registry_cached();
+            let cache = self.sidebar_workspace_cache.borrow();
+            let cached = cache.as_ref()?;
+            let (workspace_idx, member_idx) = cached.active_member?;
+            let workspace = cached.registry.as_ref()?.workspaces.get(workspace_idx)?;
+            let member = workspace.members.get(member_idx)?;
+            (workspace.name.clone(), member.path.clone())
+        };
+        let suffix = dir.file_name().map(|leaf| {
+            let leaf = leaf.to_string_lossy();
+            match dir.parent().and_then(Path::file_name) {
+                Some(parent) => format!("{}/{leaf}", parent.to_string_lossy()),
+                None => leaf.into_owned(),
+            }
+        });
+        Some((name, suffix))
     }
 
     fn ensure_sidebar_registry_cached(&self) {
@@ -5225,15 +5278,29 @@ impl App {
         let registry = teshi_engine::workspace::load_registry(&root)
             .ok()
             .map(std::sync::Arc::new);
-        let active_workspace_idx = registry.as_deref().and_then(|reg| {
-            teshi_engine::workspace::workspace_for_path(reg, &self.project.root_dir)
-                .and_then(|ws| reg.workspaces.iter().position(|w| w.id == ws.id))
+        let active_member = registry.as_deref().and_then(|registry| {
+            registry
+                .workspaces
+                .iter()
+                .enumerate()
+                .find_map(|(index, workspace)| {
+                    workspace
+                        .members
+                        .iter()
+                        .position(|member| {
+                            teshi_engine::workspace::path_matches(
+                                &self.project.root_dir,
+                                &member.path,
+                            )
+                        })
+                        .map(|member_index| (index, member_index))
+                })
         });
         *cache = Some(CachedSidebarRegistry {
             key,
             checked_at: now,
             registry,
-            active_workspace_idx,
+            active_member,
         });
     }
 
@@ -10536,9 +10603,9 @@ impl App {
                         if completed_normally
                             && let Some(index) = latest_answer_index(self.agents[i].messages())
                         {
-                            self.agents[i].completed_answers.insert(index);
-                            // Persist the unread ✓ so a restart still shows it.
-                            self.agents[i].note_normal_completion(index);
+                            self.agents[i].note_normal_completion(index, completion_epoch_ms());
+                        } else {
+                            self.agents[i].set_unseen_completion(completed_normally);
                         }
                         let interrupted = matches!(
                             self.agents[i].last_finish_reason.as_deref(),
@@ -10567,9 +10634,6 @@ impl App {
                         }
                         self.agents[i].status = AiStatus::Idle;
                         self.agents[i].touch_activity();
-                        // Only a normal turn leaves an answer to be read; an
-                        // interrupted one is reported as a status message.
-                        self.agents[i].set_unseen_completion(completed_normally);
                         self.agents[i].tool_status = None;
                         // The agent finished without waiting for an answer.
                         self.agents[i].pending_acp_permission = None;
@@ -20434,6 +20498,7 @@ impl App {
             }
             Action::AiOpenAgentSelector => self.execute_slash_command("agent")?,
             Action::WorkspacePanelOpen => self.open_workspace_panel(false)?,
+            Action::WorkspacePanelLocate => self.open_workspace_panel(true)?,
             Action::WorkspaceNextMember => self.bind_agent_to_next_workspace_member()?,
             Action::DirPickerOpen => self.open_dir_picker(),
             Action::DirPickerInputBegin => self.dir_picker.begin_input_path(),
@@ -22139,7 +22204,39 @@ impl App {
         }
     }
 
+    fn active_ai_chat(&self) -> Option<&AgentThread> {
+        if self.active_tab == MainTab::Ai && !self.ai_chat_empty {
+            self.agents.get(self.selected_agent)
+        } else {
+            None
+        }
+    }
+
     fn select_tab(&mut self, tab: MainTab) {
+        if matches!(tab, MainTab::Explore | MainTab::MindMap)
+            && let Some(agent) = self.active_ai_chat()
+            && !agent.unassigned_dir
+            && let Some(dir) = agent.member_dir.as_ref()
+            && !teshi_engine::workspace::path_matches(dir, &self.project.root_dir)
+        {
+            let dir = dir.clone();
+            let origin = ProjectSwitchOrigin::ChatView {
+                tab,
+                agent_id: agent.id,
+            };
+            if let Err(error) = self.request_project_switch_with(&dir, origin) {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.project_switch_could_not_continue"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.set_status_message(self.status.clone());
+            }
+            return;
+        }
+        self.activate_tab(tab);
+    }
+
+    fn activate_tab(&mut self, tab: MainTab) {
         if self.active_tab == tab {
             return;
         }
@@ -28279,8 +28376,9 @@ impl App {
     fn open_workspace_panel(&mut self, prefer_detail: bool) -> Result<()> {
         match self.load_workspace_registry() {
             Ok(registry) => {
+                let current = self.workspace_panel_directory().to_path_buf();
                 self.workspace_panel
-                    .open(&registry, &self.project.root_dir, prefer_detail);
+                    .open(&registry, &current, prefer_detail);
                 let key = if self.workspace_panel.view
                     == crate::workspace_panel::WorkspacePanelView::Detail
                 {
@@ -28298,6 +28396,18 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// Directory shown as current in the workspace panel.
+    pub(crate) fn workspace_panel_directory(&self) -> &Path {
+        match self.active_ai_chat() {
+            Some(agent) if agent.unassigned_dir => Path::new(""),
+            Some(agent) => agent
+                .member_dir
+                .as_deref()
+                .unwrap_or(&self.project.root_dir),
+            None => &self.project.root_dir,
+        }
     }
 
     fn open_dir_picker(&mut self) {
@@ -28471,9 +28581,10 @@ impl App {
             return;
         }
         match self.load_workspace_registry() {
-            Ok(registry) => self
-                .workspace_panel
-                .replace_registry(&registry, &self.project.root_dir),
+            Ok(registry) => {
+                let current = self.workspace_panel_directory().to_path_buf();
+                self.workspace_panel.replace_registry(&registry, &current);
+            }
             Err(error) => {
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.workspace_registry_unavailable"),
@@ -30881,6 +30992,10 @@ pub(crate) mod tests {
             )
             .unwrap();
 
+            let dot_git = project.path().join(".git");
+            fs::create_dir(&dot_git).unwrap();
+            fs::write(dot_git.join("HEAD"), "ref: refs/heads/feature/test-badge\n").unwrap();
+
             let other_dir = tempdir().unwrap();
             teshi_engine::workspace::create_workspace(
                 registry,
@@ -30889,29 +31004,29 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-            // Global top-bar workspace chip works on Explore as well as AI and opens the workspace list.
+            // The top-bar workspace chip opens details at Explore's current directory.
             app.active_tab = MainTab::Explore;
             render_test_app(&mut app, 120);
-            let explore_ws_rect = action_button_rect(&app, &Action::WorkspacePanelOpen, false);
+            let explore_ws_rect = action_button_rect(&app, &Action::WorkspacePanelLocate, false);
             assert_eq!(
                 explore_ws_rect.y, 0,
                 "workspace chip sits on the top tab bar"
             );
-            click_action_button(&mut app, &Action::WorkspacePanelOpen, false);
+            click_action_button(&mut app, &Action::WorkspacePanelLocate, false);
             assert!(app.workspace_panel.is_active());
             assert_eq!(
                 app.workspace_panel.view,
-                crate::workspace_panel::WorkspacePanelView::Browse
+                crate::workspace_panel::WorkspacePanelView::Detail
             );
             assert_eq!(app.workspace_panel.workspaces.len(), 2);
             assert_eq!(
                 app.workspace_panel
-                    .selected_workspace()
+                    .detail_workspace()
                     .map(|ws| ws.id.as_str()),
                 Some(workspace.id.as_str())
             );
 
-            // Opening from Project Picker [W] also opens the workspace list.
+            // Opening from Project Picker [W] opens the workspace list.
             app.workspace_panel.close();
             app.cmd_project(None).unwrap();
             render_test_app(&mut app, 120);
@@ -30925,13 +31040,24 @@ pub(crate) mod tests {
             // the composer toolbar directory badge opens the lightweight directory picker.
             app.workspace_panel.close();
             app.active_tab = MainTab::Ai;
-            render_test_app(&mut app, 120);
-            let ai_ws_rect = action_button_rect(&app, &Action::WorkspacePanelOpen, false);
+            let mut terminal = Terminal::new(TestBackend::new(240, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let ai_ws_rect = action_button_rect(&app, &Action::WorkspacePanelLocate, false);
             assert_eq!(
                 ai_ws_rect.y, 0,
                 "workspace chip stays on the top tab bar in AI"
             );
             let dir_rect = action_button_rect(&app, &Action::DirPickerOpen, false);
+            let badge_text: String = (dir_rect.x..dir_rect.right())
+                .map(|x| terminal.backend().buffer()[(x, dir_rect.y)].symbol())
+                .collect();
+            assert_eq!(
+                badge_text.trim(),
+                app.agent_dir(app.selected_agent).to_string_lossy(),
+                "the directory badge must show only the working directory path"
+            );
             let input_rect = app
                 .clickable_regions
                 .iter()
@@ -31005,12 +31131,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn composer_workspace_badge_displays_full_path_and_branch() {
+    fn composer_workspace_badge_displays_conversation_directory() {
         with_workspaces_dir(|registry| {
             let (mut app, project, _store) = slash_test_app();
-            let git_dir = project.path().join(".git");
-            std::fs::create_dir_all(&git_dir).unwrap();
-            std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix/tui-scroll\n").unwrap();
 
             let workspace = teshi_engine::workspace::create_workspace(
                 registry,
@@ -31018,7 +31141,7 @@ pub(crate) mod tests {
                 &[project.path().to_path_buf()],
             )
             .unwrap();
-            let expected = format!("{}(fix/tui-scroll)", workspace.members[0].path.display());
+            let expected = workspace.members[0].path.display().to_string();
 
             app.active_tab = MainTab::Ai;
             let backend = ratatui::backend::TestBackend::new(160, 40);
@@ -31079,8 +31202,8 @@ pub(crate) mod tests {
             app.active_tab = MainTab::Ai;
             render_test_app(&mut app, 120);
 
-            // Open from the composer border button when no workspaces exist yet.
-            click_action_button(&mut app, &Action::WorkspacePanelOpen, false);
+            // The top-bar control falls back to the list when no workspaces exist yet.
+            click_action_button(&mut app, &Action::WorkspacePanelLocate, false);
             assert_eq!(
                 app.workspace_panel.view,
                 crate::workspace_panel::WorkspacePanelView::Browse
@@ -33412,8 +33535,7 @@ pub(crate) mod tests {
             crate::session::with_temp_session_dir(|_| {
                 let (mut app, project_a, _store) = slash_test_app();
                 app.agents[0].messages_mut().push(user_message("hello"));
-                app.agents[0].note_normal_completion(0);
-                app.agents[0].set_unseen_completion(true);
+                app.agents[0].note_normal_completion(0, 1_000);
                 app.agents[0].input.set_text("half-written draft".into());
                 app.save_sessions(true).unwrap();
                 let id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
@@ -33458,8 +33580,7 @@ pub(crate) mod tests {
             crate::session::with_temp_session_dir(|_| {
                 let (mut app, project_a, _store) = slash_test_app();
                 app.agents[0].messages_mut().push(user_message("hello"));
-                app.agents[0].note_normal_completion(0);
-                app.agents[0].set_unseen_completion(true);
+                app.agents[0].note_normal_completion(0, 1_000);
                 // The user reads the conversation: acknowledging the badge must
                 // persist the read state, not just flip a memory flag.
                 app.agents[0].set_unseen_completion(false);
@@ -33527,8 +33648,7 @@ pub(crate) mod tests {
                 app.agents[0]
                     .messages_mut()
                     .push(user_message("done session"));
-                app.agents[0].note_normal_completion(0);
-                app.agents[0].set_unseen_completion(true);
+                app.agents[0].note_normal_completion(0, 1_000);
                 app.save_sessions(true).unwrap();
                 let done_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
                 // Session B: brand-new conversation carrying only a draft.
@@ -34058,8 +34178,7 @@ pub(crate) mod tests {
         app.ai_input_focused = false;
         app.ai_sidebar_visible = true;
 
-        app.agent_mut().note_normal_completion(0);
-        app.agent_mut().set_unseen_completion(true);
+        app.agent_mut().note_normal_completion(0, 1_000);
         app.handle_action(Action::FocusPrevColumn).unwrap();
         assert!(app.ai_sidebar_focused);
         assert!(!app.ai_input_focused);
@@ -34067,8 +34186,7 @@ pub(crate) mod tests {
         assert!(app.agent().last_completion.as_ref().unwrap().seen);
 
         // Moving left again stops at the edge, like every other pane row.
-        app.agent_mut().note_normal_completion(0);
-        app.agent_mut().set_unseen_completion(true);
+        app.agent_mut().note_normal_completion(0, 1_000);
         app.handle_action(Action::FocusPrevColumn).unwrap();
         assert!(app.ai_sidebar_focused);
         assert!(app.agent().unseen_completion);
@@ -34914,6 +35032,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn workspace_switch_uses_features_as_catalog_and_tree_root() {
+        let (mut app, _project_a, project_b, _store) = project_switch_app();
+        let features = project_b.path().join("features");
+        let nested = features.join("backups");
+        fs::create_dir_all(&nested).unwrap();
+        let feature = nested.join("repository.feature");
+        fs::write(&feature, "Feature: Repository\n").unwrap();
+
+        app.request_workspace_switch(project_b.path()).unwrap();
+        await_catalog(&mut app, 1);
+
+        assert_eq!(app.project.root_dir, project_b.path());
+        assert_eq!(
+            app.feature_discovery_root.as_deref(),
+            Some(features.as_path())
+        );
+        assert_eq!(app.lazy_features.as_ref().unwrap().paths, vec![feature]);
+        assert!(matches!(
+            app.feature_browser_rows().as_slice(),
+            [crate::feature_browser::Row::Directory(path, 0)] if path == "backups"
+        ));
+    }
+
+    #[test]
     fn project_switch_commits_new_project_and_preserves_global_requirement_root() {
         let (mut app, _project_a, project_b, store) = project_switch_app();
         app.active_model_label = Some("Project A session model".into());
@@ -35062,6 +35204,76 @@ pub(crate) mod tests {
         assert_eq!(app.current_project_stamp(), before);
         assert_eq!(app.project.root_dir, project_a.path());
         assert!(app.status.contains("does not exist"));
+    }
+
+    #[test]
+    fn project_views_follow_the_selected_chat_directory() {
+        let (mut app, project_a, project_b, _store) = project_switch_app();
+        let duplicate = project_b.path().join("a.feature");
+        fs::write(&duplicate, "Feature: A in project B\n").unwrap();
+        app.active_tab = MainTab::Ai;
+        app.agents[0].member_dir = Some(project_a.path().to_path_buf());
+        app.start_new_agent(Some(project_b.path().to_path_buf()), false);
+        app.start_new_agent(Some(project_b.path().to_path_buf()), false);
+        app.select_sidebar_agent_from_cursor(1);
+        let chat_b = app.agent().id;
+
+        assert_eq!(app.project.root_dir, project_a.path());
+        app.handle_action(Action::SelectTab(MainTab::Explore))
+            .unwrap();
+        assert_eq!(app.active_tab, MainTab::Explore);
+        assert_eq!(app.project.root_dir, project_b.path());
+        assert_eq!(app.agent().id, chat_b);
+        assert_eq!(app.agents.len(), 3);
+        await_catalog(&mut app, 2);
+        assert_eq!(
+            app.lazy_features.as_ref().unwrap().paths,
+            vec![duplicate, project_b.path().join("b.feature")]
+        );
+
+        app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+        app.select_sidebar_agent_from_cursor(0);
+        app.handle_action(Action::SelectTab(MainTab::MindMap))
+            .unwrap();
+        assert_eq!(app.active_tab, MainTab::MindMap);
+        assert_eq!(app.project.root_dir, project_a.path());
+        assert_eq!(app.selected_agent, 0);
+        assert_eq!(app.agents.len(), 3);
+        await_catalog(&mut app, 1);
+        load_catalog_file(&mut app, 0);
+        assert_eq!(
+            app.project.features[0].file_path,
+            project_a.path().join("a.feature")
+        );
+    }
+
+    #[test]
+    fn project_view_waits_for_unsaved_edits_before_following_chat() {
+        let (mut app, project_a, project_b, _store) = project_switch_app();
+        app.active_tab = MainTab::Ai;
+        app.start_new_agent(Some(project_b.path().to_path_buf()), false);
+        app.select_sidebar_agent_from_cursor(1);
+        let chat_b = app.agent().id;
+        app.set_buffer_dirty(0, true);
+
+        app.handle_action(Action::SelectTab(MainTab::MindMap))
+            .unwrap();
+        assert!(matches!(
+            app.project_switch.overlay,
+            crate::project_context::SwitchOverlay::Dirty { .. }
+        ));
+        app.handle_action(Action::OverlayCancel).unwrap();
+        assert_eq!(app.active_tab, MainTab::Ai);
+        assert_eq!(app.project.root_dir, project_a.path());
+        assert_eq!(app.agent().id, chat_b);
+        assert!(app.buffer_dirty[0]);
+
+        app.handle_action(Action::SelectTab(MainTab::MindMap))
+            .unwrap();
+        app.handle_action(Action::OverlayInsert('d')).unwrap();
+        assert_eq!(app.active_tab, MainTab::MindMap);
+        assert_eq!(app.project.root_dir, project_b.path());
+        assert_eq!(app.agent().id, chat_b);
     }
 
     #[test]
@@ -41393,7 +41605,7 @@ pub(crate) mod tests {
             app.clickable_regions.iter().any(|region| matches!(
                 region,
                 ClickableRegion::ActionButton {
-                    action: Action::WorkspacePanelOpen,
+                    action: Action::WorkspacePanelLocate,
                     modal: false,
                     ..
                 }
@@ -41490,7 +41702,7 @@ pub(crate) mod tests {
                 app.clickable_regions.iter().any(|region| matches!(
                     region,
                     ClickableRegion::ActionButton {
-                        action: Action::WorkspacePanelOpen,
+                        action: Action::WorkspacePanelLocate,
                         ..
                     }
                 )),
@@ -46788,6 +47000,89 @@ Feature: B
             !app.ai_sidebar_collapsed_groups.contains(&project_key),
             "rebinding into a collapsed group must reveal the rebound chat"
         );
+    }
+
+    #[test]
+    fn topbar_workspace_follows_the_selected_chat_and_its_directory() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project_a, project_b, _store) = project_switch_app();
+            let beta_main = project_b.path().join("repos/main");
+            let beta_login = project_b.path().join("worktrees/login");
+            fs::create_dir_all(&beta_main).unwrap();
+            fs::create_dir_all(&beta_login).unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-alpha",
+                &[project_a.path().to_path_buf()],
+            )
+            .unwrap();
+            let beta = teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-beta",
+                &[beta_main.clone(), beta_login.clone()],
+            )
+            .unwrap();
+            app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+            app.active_tab = MainTab::Ai;
+            app.start_new_agent(Some(beta_main), false);
+            app.start_new_agent(Some(beta_login.clone()), false);
+
+            for (idx, label) in [
+                (0, "Workspace: ws-alpha ("),
+                (1, "Workspace: ws-beta (repos/main)"),
+                (2, "Workspace: ws-beta (worktrees/login)"),
+            ] {
+                app.select_sidebar_agent_from_cursor(idx);
+                let rows = render_rows(&mut app, 160);
+                assert!(rows[0].contains(label), "{}", rows[0]);
+                assert_eq!(app.project.root_dir, project_a.path());
+            }
+
+            click_action_button(&mut app, &Action::WorkspacePanelLocate, false);
+            assert_eq!(
+                app.workspace_panel
+                    .detail_workspace()
+                    .map(|ws| ws.id.as_str()),
+                Some(beta.id.as_str())
+            );
+            assert!(matches!(
+                app.workspace_panel.selected_detail_row(),
+                Some(crate::workspace_panel::DetailRow::Member {
+                    index: 1,
+                    missing: false
+                })
+            ));
+            assert_eq!(app.project.root_dir, project_a.path());
+            render_test_app(&mut app, 60);
+            assert!(app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::WorkspacePanelRow { index: 1, .. }
+            )));
+            app.handle_action(Action::OverlayCancel).unwrap();
+            assert_eq!(
+                app.workspace_panel.view,
+                crate::workspace_panel::WorkspacePanelView::Browse
+            );
+            app.workspace_panel.close();
+
+            app.handle_action(Action::SelectTab(MainTab::Explore))
+                .unwrap();
+            let rows = render_rows(&mut app, 160);
+            assert!(rows[0].contains("Workspace: ws-beta (worktrees/login)"));
+            app.set_ui_locale(teshi_engine::UiLocalePreference::ZhCn);
+            let rows = render_rows(&mut app, 160);
+            assert!(
+                rows[0]
+                    .replace(' ', "")
+                    .contains("工作区：ws-beta（worktrees/login）")
+            );
+            let rows = render_rows(&mut app, 60);
+            let topbar = rows[0].replace(' ', "");
+            assert!(topbar.contains("工作区：ws-beta"), "{topbar}");
+            assert!(!topbar.contains("worktrees/login"), "{topbar}");
+            action_button_rect(&app, &Action::WorkspacePanelLocate, false);
+            assert_eq!(app.project.root_dir, beta_login);
+        });
     }
 
     #[test]

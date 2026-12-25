@@ -59,12 +59,16 @@ def run_cancel_mode():
     def read_lines():
         for line in sys.stdin:
             try:
-                inbound.put(json.loads(line))
+                message = json.loads(line)
+                message["_received_at"] = time.monotonic()
+                inbound.put(message)
             except Exception:
                 pass
 
     threading.Thread(target=read_lines, daemon=True).start()
     prompts = 0
+    cancelled_at = None
+    followup_blocks = None
     while True:
         message = inbound.get()
         method = message.get("method")
@@ -81,6 +85,27 @@ def run_cancel_mode():
             if prompts > 1:
                 assert "[Restored conversation history]" not in prompt, (
                     "cancel reconnected instead of reusing the session")
+                rejected_during_settle = mode == "cancel_settle" and (
+                    message["_received_at"] - cancelled_at < 0.15
+                )
+                if rejected_during_settle or mode.startswith("cancel_fast_end_"):
+                    if prompts == 2:
+                        followup_blocks = params["prompt"]
+                    else:
+                        assert params["prompt"] == followup_blocks, "retry changed the prompt"
+                    if rejected_during_settle or mode == "cancel_fast_end_always" or prompts == 2:
+                        if mode == "cancel_fast_end_slow":
+                            time.sleep(1.1)
+                        if mode == "cancel_fast_end_tool":
+                            send_update(session_id, {"sessionUpdate": "tool_call",
+                                                     "toolCallId": "tool-1", "title": "Write file",
+                                                     "status": "completed"})
+                        if mode not in ("cancel_fast_end_empty", "cancel_fast_end_tool"):
+                            for chunk in ("\n[Ses", "sion Error] Request was ", "aborted.\n"):
+                                send_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                                         "content": {"type": "text", "text": chunk}})
+                        send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+                        continue
                 reply = (
                     f"echo:{prompt}"
                     if mode in (
@@ -136,7 +161,14 @@ def run_cancel_mode():
                     "code": -32000, "message": "[Session Error] Request was aborted."}})
                 send_update(session_id, {"sessionUpdate": "agent_message_chunk",
                                          "content": {"type": "text", "text": "late aborted fragment"}})
+            cancelled_at = time.monotonic()
             send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "cancelled"}})
+            if mode == "cancel_settle":
+                time.sleep(0.02)
+                send_update(session_id, {"sessionUpdate": "session_info_update", "title": "Cancel acknowledged"})
+                time.sleep(0.02)
+                send_update(session_id, {"sessionUpdate": "agent_message_chunk",
+                                         "content": {"type": "text", "text": "late after ack"}})
 
 
 if mode in (
@@ -146,6 +178,12 @@ if mode in (
     "cancel_drops_first_early_signal",
     "cancel_emits_error_notification",
     "cancel_never_receives_first_prompt",
+    "cancel_settle",
+    "cancel_fast_end_abort",
+    "cancel_fast_end_empty",
+    "cancel_fast_end_always",
+    "cancel_fast_end_slow",
+    "cancel_fast_end_tool",
 ):
     run_cancel_mode()
     sys.exit(0)

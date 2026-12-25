@@ -194,7 +194,7 @@ impl WorkspacePanelState {
         )
     }
 
-    /// Load `registry` into browse or detail, keeping the current project highlighted.
+    /// Load `registry` and highlight the current workspace or its matching directory.
     pub fn open(&mut self, registry: &WorkspaceRegistry, current: &Path, prefer_detail: bool) {
         self.form_error = None;
         self.clear_action_targets();
@@ -202,7 +202,16 @@ impl WorkspacePanelState {
         if prefer_detail && self.current_id.is_some() {
             self.detail_id = self.current_id.clone();
             self.view = WorkspacePanelView::Detail;
-            self.selection = 0;
+            self.selection = self
+                .detail_workspace()
+                .and_then(|workspace| {
+                    // Member rows precede reference rows in workspace order.
+                    workspace
+                        .members
+                        .iter()
+                        .position(|member| path_matches(current, &member.path))
+                })
+                .unwrap_or(0);
         } else {
             self.detail_id = None;
             self.view = WorkspacePanelView::Browse;
