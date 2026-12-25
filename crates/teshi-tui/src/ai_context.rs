@@ -100,6 +100,8 @@ pub fn capsule_from_explore(
     if let Some(detail) = detail {
         let status_str = match detail.status {
             RunStatus::Idle => "Idle",
+            RunStatus::Queued => "Queued",
+            RunStatus::NotStarted => "Not started",
             RunStatus::Running => "Running",
             RunStatus::Passed => "Passed",
             RunStatus::Failed => "Failed",
@@ -441,6 +443,7 @@ mod tests {
             attachments: Vec::new(),
             logs: vec!["starting export".into(), "timed out".into()],
             exchanges: Vec::new(),
+            metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "s1".into(),
                 text: "user exports CSV".into(),

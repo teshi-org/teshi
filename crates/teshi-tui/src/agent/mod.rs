@@ -1729,7 +1729,7 @@ fn execute_run_tests(app: &mut crate::app::App, args_json: &str) -> Result<Strin
 
     let total = cases.len();
     let (rx, _cancel) =
-        crate::runner::start_routed_run(&app.project.root_dir, &app.run_routes, cases)
+        crate::runner::start_routed_run(&app.project.root_dir, &app.run_routes, &cases)
             .context("failed to start test run")?;
 
     let mut passed = 0u32;

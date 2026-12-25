@@ -450,7 +450,8 @@ pub(crate) fn muted() -> Style {
 /// Semantic run state foreground.
 pub(crate) fn status_style(status: RunStatus) -> Style {
     Style::default().fg(match status {
-        RunStatus::Idle => MUTED,
+        RunStatus::Idle | RunStatus::Queued => MUTED,
+        RunStatus::NotStarted => WARNING,
         RunStatus::Running => WARNING,
         RunStatus::Passed => SUCCESS,
         RunStatus::Failed => ERROR,

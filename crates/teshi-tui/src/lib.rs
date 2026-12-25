@@ -303,6 +303,8 @@ pub fn run() -> Result<()> {
             report,
             explain,
             json,
+            progress,
+            strict,
             feature,
         }) => {
             let mut opts = cli::Command::run_options(
@@ -310,6 +312,8 @@ pub fn run() -> Result<()> {
             );
             opts.explain = explain;
             opts.json = json;
+            opts.progress = progress;
+            opts.strict = strict;
             return runner::run_with_options(opts);
         }
         Some(cli::Command::Steps { action }) => {

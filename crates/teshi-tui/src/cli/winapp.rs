@@ -11,6 +11,7 @@ use teshi_engine::{
 
 use super::browser_endpoint::{read_cdp_endpoint, write_cdp_endpoint_from_rust};
 use super::check::preflight_feature;
+use super::replay_plan::ReplayPlan;
 use super::replay_screenshots::{
     capture_and_save_screenshot, iso_now, load_or_create_index, save_index,
 };
@@ -344,6 +345,18 @@ fn replay(project_root: &Path, args: &WinAppReplayArgs) -> Result<()> {
         return replay_steps(project_root, args, None);
     };
     let emitter = super::replay_protocol::CaseEmitter::new(case_id);
+    let feature = resolve_feature(project_root, args)?;
+    let plan = match load_replay_plan(project_root, args, &feature) {
+        Ok(plan) => plan,
+        Err(error) => {
+            emitter.blocked("replay_plan_unavailable", &format!("{error:#}"));
+            return Ok(());
+        }
+    };
+    if !plan.gaps.is_empty() {
+        emitter.blocked("replay_plan_incomplete", &replay_gap_message(&plan));
+        return Ok(());
+    }
     // Target availability is settled before any step runs: a missing
     // platform, service or window blocks the scenario instead of failing it.
     if !cfg!(windows) {
@@ -353,7 +366,6 @@ fn replay(project_root: &Path, args: &WinAppReplayArgs) -> Result<()> {
         );
         return Ok(());
     }
-    let feature = resolve_feature(project_root, args)?;
     let target = match resolve_winapp_target(project_root, &feature, args.launch.as_deref()) {
         Ok(target) => target,
         Err(error) => {
@@ -369,7 +381,7 @@ fn replay(project_root: &Path, args: &WinAppReplayArgs) -> Result<()> {
         emitter.blocked(TARGET_UNAVAILABLE, &error.message);
         return Ok(());
     }
-    let result = replay_steps_with_feature(project_root, args, Some(&emitter), &feature);
+    let result = replay_steps_with_feature(project_root, args, Some(&emitter), &feature, plan);
     emitter.finish(&result);
     Ok(())
 }
@@ -380,13 +392,55 @@ fn replay_steps(
     emitter: Option<&super::replay_protocol::CaseEmitter>,
 ) -> Result<()> {
     let feature = resolve_feature(project_root, args)?;
-    if !args.dry_run {
+    let plan = load_replay_plan(project_root, args, &feature)?;
+    if !args.dry_run && plan.gaps.is_empty() {
         let target = resolve_winapp_target(project_root, &feature, args.launch.as_deref())
             .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
         prepare_winapp_target(project_root, target.as_ref(), emitter)
             .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))?;
     }
-    replay_steps_with_feature(project_root, args, emitter, &feature)
+    replay_steps_with_feature(project_root, args, emitter, &feature, plan)
+}
+
+fn load_replay_plan(
+    project_root: &Path,
+    args: &WinAppReplayArgs,
+    feature: &str,
+) -> Result<ReplayPlan> {
+    preflight_feature(project_root, feature)?;
+    super::replay_plan::build_selected(
+        project_root,
+        feature,
+        args.until_line,
+        args.scenario.as_deref(),
+    )
+}
+
+fn replay_gap_message(plan: &ReplayPlan) -> String {
+    use std::fmt::Write;
+
+    let mut message = format!(
+        "WinApp cannot start this scenario ({} executable steps, {} coverage gaps)",
+        plan.steps.len(),
+        plan.gaps.len()
+    );
+    for gap in &plan.gaps {
+        let reason = match gap["reason"].as_str() {
+            Some("missing_binding") => "step has no binding",
+            Some("binding_not_confirmed") => "step binding needs confirmation",
+            Some("stale_binding") => "step text changed since it was bound",
+            Some("manual_case") => "step requires manual verification",
+            Some("no_example_rows") => "scenario outline has no example rows",
+            Some("empty_selection") => "no steps selected",
+            _ => "step is unavailable",
+        };
+        if let Some(line) = gap["step_line"].as_u64() {
+            let _ = write!(message, "\nLine {line} · {reason}");
+        } else {
+            let _ = write!(message, "\n{reason}");
+        }
+    }
+    message
 }
 
 fn resolve_feature(project_root: &Path, args: &WinAppReplayArgs) -> Result<String> {
@@ -401,19 +455,13 @@ fn replay_steps_with_feature(
     args: &WinAppReplayArgs,
     emitter: Option<&super::replay_protocol::CaseEmitter>,
     feature: &str,
+    plan: ReplayPlan,
 ) -> Result<()> {
     let protocol = emitter.is_some();
     let print_json_response = |value: serde_json::Value| -> Result<()> {
         super::replay_protocol::progress(protocol, &serde_json::to_string_pretty(&value)?);
         Ok(())
     };
-    preflight_feature(project_root, feature)?;
-    let plan = super::replay_plan::build_selected(
-        project_root,
-        feature,
-        args.until_line,
-        args.scenario.as_deref(),
-    )?;
     let scope = if plan.omitted > 0 { "partial" } else { "full" };
     let coverage = json!({"scope":scope,"until_line":args.until_line,
         "executable_steps":plan.steps.len(),"omitted_steps":plan.omitted,"gaps":plan.gaps});

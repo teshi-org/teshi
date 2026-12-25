@@ -29,6 +29,8 @@ pub enum RunnerCapability {
     Blocked,
     /// `http_exchange`.
     HttpExchange,
+    /// `metric`, structured measurements and threshold assertions.
+    Metrics,
 }
 
 impl RunnerCapability {
@@ -40,6 +42,7 @@ impl RunnerCapability {
             Self::Artifacts => "artifacts",
             Self::Blocked => "blocked",
             Self::HttpExchange => "http_exchange",
+            Self::Metrics => "metrics",
         }
     }
 
@@ -52,6 +55,7 @@ impl RunnerCapability {
             "artifacts" => Some(Self::Artifacts),
             "blocked" => Some(Self::Blocked),
             "http_exchange" => Some(Self::HttpExchange),
+            "metrics" => Some(Self::Metrics),
             _ => None,
         }
     }
@@ -65,6 +69,7 @@ impl RunnerCapability {
             "artifact" => Some(Self::Artifacts),
             "case_blocked" => Some(Self::Blocked),
             "http_exchange" => Some(Self::HttpExchange),
+            "metric" => Some(Self::Metrics),
             _ => None,
         }
     }
@@ -263,5 +268,18 @@ mod tests {
                 capability: RunnerCapability::Blocked,
             })
         );
+        assert_eq!(
+            handshake.check_event(&json!({"type": "metric"})),
+            Err(RunnerProtocolError::UndeclaredCapability {
+                event: "metric".into(),
+                capability: RunnerCapability::Metrics,
+            })
+        );
+        let metrics_handshake =
+            RunnerHandshake::from_first_event(&start_run_event(1, &[RunnerCapability::Metrics]))
+                .expect("metrics handshake");
+        assert!(metrics_handshake
+            .check_event(&json!({"type": "metric", "name": "cards", "value": 36}))
+            .is_ok());
     }
 }

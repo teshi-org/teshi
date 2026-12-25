@@ -193,6 +193,12 @@ pub enum Command {
         /// Print --explain output as JSON
         #[arg(long, requires = "explain")]
         json: bool,
+        /// Print readable progress, outcomes and evidence paths instead of NDJSON
+        #[arg(long, conflicts_with = "explain")]
+        progress: bool,
+        /// Fail before starting if any selected scenario has no matching [[runners]] rule
+        #[arg(long, conflicts_with_all = ["runner_cmd", "explain"])]
+        strict: bool,
         /// Deprecated alias for positional `PATH`
         #[arg(long, hide = true)]
         feature: Option<String>,
