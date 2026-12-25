@@ -4586,10 +4586,16 @@ fn composer_dir_badge_for_area(app: &App, area: Rect) -> Option<(String, u16)> {
     }
     // On narrow phone widths (< 60 cols), cap the directory badge to one third
     // of the toolbar so Agent, Model, and ACP Settings stay clickable on the left.
+    // On wider toolbars, reserve enough left-side width so long paths (such as
+    // Windows temp directories) neither collapse ACP status chips to `⋯`
+    // (requires >= 32 cols) nor push out the native `· Ready` status.
     let max_text = if area.width < 60 {
         (area.width / 3).clamp(6, 14)
     } else {
-        area.width.saturating_sub(10).min(area.width / 2)
+        let min_controls = if area.width >= 84 { 54 } else { 32 };
+        area.width
+            .saturating_sub(min_controls + 3)
+            .min(area.width / 2)
     };
     let label = composer_dir_badge_text(app, max_text)?;
     let width = (label.width() as u16).min(area.width.saturating_sub(8));
@@ -8974,6 +8980,47 @@ mod tests {
             assert_eq!(tight, format!(" {unspecified} "));
         }
         crate::i18n::set_effective_locale(previous);
+    }
+
+    #[test]
+    fn composer_toolbar_preserves_status_with_long_directory_path() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agent_mut().member_dir = Some(std::path::PathBuf::from(
+            r"C:\Users\user\AppData\Local\Temp\tmp-workspace-0123456\project",
+        ));
+
+        // 62-col toolbar (64-col terminal): must keep >= 32 cols for ACP controls
+        // so status chips (`Error ▾`, `Not connected ▾`) do not collapse to `⋯`.
+        let compact_area = Rect::new(0, 0, 62, 1);
+        let (_, compact_dir_width) =
+            composer_dir_badge_for_area(&app, compact_area).expect("compact badge");
+        let compact_controls_width = compact_area.width.saturating_sub(compact_dir_width + 1);
+        assert!(
+            compact_controls_width >= 32,
+            "expected >= 32 cols for ACP controls, got {compact_controls_width}"
+        );
+
+        // 101-col toolbar (150-col terminal with sidebar): connected native controls
+        // must still render `Ready` alongside the long directory path.
+        app.agent_mut().backend_selected = true;
+        app.agent_mut().daemon_session_id = Some("test-session".into());
+        app.agent_mut().mirrored_connected = true;
+        app.agent_mut().status = AiStatus::Idle;
+        app.active_model_label = Some("Fixture (fixture)".into());
+        let wide_area = Rect::new(0, 0, 101, 1);
+        let backend = ratatui::backend::TestBackend::new(wide_area.width, 1);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_chat_toolbar(frame, &mut app, wide_area))
+            .unwrap();
+        let row: String = (0..wide_area.width)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(row.contains("Ready"), "expected `Ready` in toolbar: {row}");
+        assert!(
+            row.contains("project"),
+            "expected directory suffix in toolbar: {row}"
+        );
     }
 
     #[test]
