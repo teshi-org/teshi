@@ -506,6 +506,23 @@ class WorkflowContractTests(unittest.TestCase):
     def test_required_check_name_stays_stable(self):
         self.assertIn("name: Terminal interface tests (${{ matrix.os }})", self.job("tui-tests"))
 
+    def test_required_queue_checks_still_run_when_pr_ci_is_reused(self):
+        for name in ("quality", "tui-tests", "desktop"):
+            with self.subTest(job=name):
+                job = self.job(name)
+                self.assertIn("github.event_name != 'push' || needs.reuse.outputs.reused != 'true'", job)
+                steps = re.split(r"(?m)^      - ", job.split("    steps:\n", 1)[1])[1:]
+                self.assertIn("if: env.REUSED == 'true'", steps[0])
+                for step in steps[1:]:
+                    self.assertIn("if: env.REUSED != 'true'", step)
+
+    def test_queue_reuse_requires_uploaded_evidence_for_nightly(self):
+        job = self.job("reuse")
+        self.assertIn("if: github.event_name == 'push' || github.event_name == 'merge_group'", job)
+        self.assertIn("name: tested-tree-${{ steps.gate.outputs.tree }}", job)
+        self.assertIn("github.event_name == 'push' || steps.queue-marker.outcome == 'success'", job)
+        self.assertIn("reused: ${{ steps.verdict.outputs.reused }}", job)
+
     def test_tui_build_is_compile_and_pack_only(self):
         job = self.job("tui-build")
         self.assertNotIn("run-ci-suite.py backend", job)
