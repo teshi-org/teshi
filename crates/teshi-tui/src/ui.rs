@@ -257,10 +257,11 @@ fn pad_line_to_width(mut line: Line<'static>, target_cols: u16, trail: Style) ->
     if w >= t {
         return line;
     }
-    line.push_span(Span::styled(" ".repeat(t - w), trail));
+    line.push_span(Span::styled(theme::spaces_cow(t - w), trail));
     line
 }
 
+#[cfg(test)]
 fn step_line_display(
     line: &str,
     in_doc_string: bool,
@@ -1214,17 +1215,22 @@ fn render_tree_pointer_feedback(frame: &mut Frame<'_>, app: &mut App) {
     }
 }
 
-/// Clears `area` before new content and repaints it with `bg`.
+/// Clears `area` before new content and repaints it with `bg` in a single pass.
 ///
 /// `Clear` resets every cell to the terminal's own defaults, which would cut a
 /// transparent hole through the screen surface. Any cleared region that does not
 /// immediately draw its own fill must be cleared through here instead.
 pub(crate) fn clear_to(frame: &mut Frame<'_>, area: Rect, bg: Color) {
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Block::default().style(Style::default().fg(theme::FG).bg(bg)),
-        area,
-    );
+    let style = Style::default().fg(theme::FG).bg(bg);
+    let buf = frame.buffer_mut();
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_style(style);
+        }
+    }
 }
 
 /// [`clear_to`] on the screen surface.
@@ -2232,17 +2238,14 @@ fn render_explore_viewport<'a>(
             .explore_horizontal_scroll_grab
             .is_some_and(|(dragged, _)| dragged == column);
         let state = crate::app::scrollbar_state(app.mouse_position, &bar, grabbed);
-        let line = theme::scrollbar_lines(
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
+            scrollbar,
             content_width,
-            viewport_width,
             offset,
             theme::ScrollAxis::Horizontal,
             state,
-        )
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-        frame.render_widget(Paragraph::new(vec![line]), scrollbar);
+        );
         app.clickable_regions
             .push(ClickableRegion::ExploreHorizontalScrollbar {
                 column,
@@ -3855,9 +3858,6 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let highlight_style = explore_select_style(focused);
-    let mut lines: Vec<Line> = Vec::new();
-    let mut line_idx = inner.y;
-
     let feature = app.project.features.get(app.explore_selected_feature);
     let scenario = feature.and_then(|f| f.scenario_at(app.explore_selected_scenario));
     let background_steps = feature
@@ -3865,6 +3865,139 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .map(|bg| bg.steps.as_slice())
         .unwrap_or(&[]);
     let scenario_steps = scenario.map(|s| s.steps.as_slice()).unwrap_or(&[]);
+
+    // Fast virtualized path: when steps have no inline data tables or examples
+    // (the dominant case, including 1,000+ step scenarios), compute row count
+    // and content width without allocating off-screen Lines or ClickableRegions.
+    let has_tables_or_examples = scenario.is_some_and(|s| !s.examples.is_empty())
+        || scenario_steps.iter().any(|s| s.data_table.is_some());
+    if !has_tables_or_examples && !(background_steps.is_empty() && scenario_steps.is_empty()) {
+        let mut prefix_lines: Vec<Line<'static>> = Vec::new();
+        if let Some(feat) = feature {
+            push_background_context_lines(&mut prefix_lines, feat, inner);
+        }
+        if let Some(scenario) = scenario
+            && !scenario.tags.is_empty()
+        {
+            prefix_lines.push(Line::styled(
+                format!(" {}", scenario.tags.join(" ")),
+                Style::default().fg(theme::MUTED),
+            ));
+        }
+        let prefix_len = prefix_lines.len();
+        let row_count = prefix_len + scenario_steps.len();
+        let mut content_width = prefix_lines.iter().map(Line::width).max().unwrap_or(0);
+        for step in scenario_steps {
+            let kw_w = step_keyword_gutter_pad(&step.keyword) + step.keyword.width();
+            let captures = app.explore_step_captures(&step.text);
+            let badge_w = if captures > 0 {
+                // " ●" (2 cols) + decimal digits
+                2 + ((captures.ilog10() as usize) + 1)
+            } else {
+                0
+            };
+            let w = kw_w + 1 + step.text.width() + badge_w;
+            if w > content_width {
+                content_width = w;
+            }
+        }
+        let selected_row = Some(prefix_len + app.explore_selected_step);
+        let mut visible_step_hits: Vec<(usize, usize)> = Vec::new();
+        let content_area = render_explore_viewport(
+            frame,
+            app,
+            ColumnFocus::Step,
+            inner,
+            row_count,
+            content_width,
+            selected_row,
+            |app, range| {
+                let scenario_steps = app
+                    .project
+                    .features
+                    .get(app.explore_selected_feature)
+                    .and_then(|f| f.scenario_at(app.explore_selected_scenario))
+                    .map(|s| s.steps.as_slice())
+                    .unwrap_or(&[]);
+                let mut out = Vec::with_capacity(range.len());
+                let first_step = range.start.saturating_sub(prefix_len);
+                // Resolve inherited major keyword color for And/But by walking
+                // backward to the nearest Given/When/Then (typically 1-3 steps).
+                let mut last_major: Option<Color> = scenario_steps
+                    [..first_step.min(scenario_steps.len())]
+                    .iter()
+                    .rev()
+                    .find_map(|s| match s.keyword_type {
+                        StepKeywordType::Given => Some(theme::PRIMARY),
+                        StepKeywordType::When => Some(theme::WARNING),
+                        StepKeywordType::Then => Some(theme::SUCCESS),
+                        StepKeywordType::And | StepKeywordType::But => None,
+                    });
+                for logical_row in range {
+                    if logical_row < prefix_len {
+                        out.push(prefix_lines[logical_row].clone());
+                        continue;
+                    }
+                    let i = logical_row - prefix_len;
+                    let step = &scenario_steps[i];
+                    let kw_color = match step.keyword_type {
+                        StepKeywordType::Given => {
+                            last_major = Some(theme::PRIMARY);
+                            theme::PRIMARY
+                        }
+                        StepKeywordType::When => {
+                            last_major = Some(theme::WARNING);
+                            theme::WARNING
+                        }
+                        StepKeywordType::Then => {
+                            last_major = Some(theme::SUCCESS);
+                            theme::SUCCESS
+                        }
+                        StepKeywordType::And | StepKeywordType::But => {
+                            last_major.unwrap_or(theme::TAB_INACTIVE)
+                        }
+                    };
+                    let (kw_span, _) = step_keyword_gutter_styled_span(
+                        &step.keyword,
+                        Style::default().fg(kw_color),
+                    );
+                    let body_span = if i == app.explore_selected_step {
+                        Span::styled(format!(" {}", step.text), highlight_style)
+                    } else {
+                        Span::raw(format!(" {}", step.text))
+                    };
+                    let captures = app.explore_step_captures(&step.text);
+                    let mut spans = vec![kw_span, body_span];
+                    if captures > 0 {
+                        spans.push(capture_badge(captures));
+                    }
+                    let trail = if i == app.explore_selected_step {
+                        highlight_style
+                    } else {
+                        Style::default()
+                    };
+                    let line = pad_line_to_width(Line::from(spans), inner.width, trail);
+                    out.push(line);
+                    visible_step_hits.push((i, logical_row));
+                }
+                out
+            },
+        );
+        for (step_idx, logical_row) in visible_step_hits {
+            app.clickable_regions.push(ClickableRegion::ExploreStep {
+                step_idx,
+                row_y: content_area
+                    .y
+                    .saturating_add(logical_row.min(u16::MAX as usize) as u16),
+                col_x: content_area.x,
+                col_right: content_area.right(),
+            });
+        }
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut line_idx = inner.y;
 
     if background_steps.is_empty() && scenario_steps.is_empty() {
         lines.push(Line::styled(
@@ -5063,15 +5196,31 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     } else {
         app.scroll_row
     };
-    let mut visible_rows = if preview {
-        (0..buffer.line_count()).collect::<Vec<_>>()
+    let has_folds = !preview && !app.scenario_fold.is_empty();
+    let folded_rows: Option<Vec<usize>> = has_folds.then(|| app.visible_editor_rows());
+    let total_visible_rows = if let Some(ref rows) = folded_rows {
+        rows.len()
+    } else if preview {
+        buffer.line_count().max(1)
     } else {
-        app.visible_editor_rows()
+        let count = buffer.line_count();
+        let last = count.saturating_sub(1);
+        if count > 1 && buffer.line_cow(last).is_empty() {
+            count - 1
+        } else {
+            count.max(1)
+        }
     };
-    if visible_rows.is_empty() {
-        visible_rows.push(0);
-    }
-    let has_vbar = !preview && visible_rows.len() > visible_lines && editor_source_area.width >= 3;
+    let row_at = |idx: usize| -> Option<usize> {
+        if let Some(ref rows) = folded_rows {
+            rows.get(idx).copied()
+        } else if idx < total_visible_rows {
+            Some(idx)
+        } else {
+            None
+        }
+    };
+    let has_vbar = !preview && total_visible_rows > visible_lines && editor_source_area.width >= 3;
     let editor_area = if has_vbar {
         Rect {
             width: editor_source_area.width - 1,
@@ -5080,16 +5229,18 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     } else {
         editor_source_area
     };
-    let cursor_idx = visible_rows
-        .iter()
-        .position(|&row| row == cursor_row)
-        .or_else(|| visible_rows.iter().rposition(|&row| row <= cursor_row))
-        .unwrap_or(0);
-    let mut scroll_idx = visible_rows
-        .iter()
-        .position(|&row| row == scroll_row)
-        .or_else(|| visible_rows.iter().position(|&row| row >= scroll_row))
-        .unwrap_or(0);
+    let cursor_idx = if let Some(ref rows) = folded_rows {
+        rows.binary_search(&cursor_row)
+            .unwrap_or_else(|ins| ins.saturating_sub(1))
+    } else {
+        cursor_row.min(total_visible_rows.saturating_sub(1))
+    };
+    let mut scroll_idx = if let Some(ref rows) = folded_rows {
+        rows.binary_search(&scroll_row)
+            .unwrap_or_else(|ins| ins.min(rows.len().saturating_sub(1)))
+    } else {
+        scroll_row.min(total_visible_rows.saturating_sub(1))
+    };
     if !preview {
         if cursor_idx < scroll_idx {
             scroll_idx = cursor_idx;
@@ -5102,21 +5253,39 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
 
     let mut lines = Vec::with_capacity(visible_lines);
     let preview_row_style = Style::default().bg(theme::CURRENT_LINE_BG).fg(theme::FG);
-    let mut step_state = StepHighlightState::default();
-    // Resolve the Background block once per frame; the per-row dim check
-    // below used to rescan the whole buffer for every visible row.
+    // Resolve the Background block once per buffer version via EditorBuffer's cache.
     let background_range = (!preview && app.editor_focus_scenario_row.is_some())
-        .then(|| crate::bdd_nav::background_block_range(buffer))
+        .then(|| buffer.cached_background_range())
         .flatten();
-    for &row in visible_rows.iter().take(scroll_idx) {
-        if row >= buffer.line_count() {
-            break;
+    let mut step_state = if let Some(ref rows) = folded_rows {
+        let mut state = StepHighlightState::default();
+        for &row in rows.iter().take(scroll_idx) {
+            if row >= buffer.line_count() {
+                break;
+            }
+            let line = buffer.line_cow(row);
+            crate::highlight::advance_highlight_state(&line, &mut state, buffer.language());
         }
-        let line = buffer.line_cow(row);
-        crate::highlight::advance_highlight_state(&line, &mut step_state, buffer.language());
-    }
+        state
+    } else {
+        buffer.highlight_state_before(scroll_idx)
+    };
+    // Track scenario header incrementally across visible rows instead of scanning
+    // backward from every visible row.
+    let mut tracked_scenario_header = if !preview && app.editor_focus_scenario_row.is_some() {
+        row_at(scroll_idx).and_then(|first_row| {
+            if first_row == 0 {
+                None
+            } else {
+                crate::bdd_nav::scenario_header_for_row(buffer, first_row - 1)
+            }
+        })
+    } else {
+        None
+    };
+    let lang = buffer.language();
     for visible_idx in scroll_idx..scroll_idx.saturating_add(visible_lines) {
-        let Some(&row) = visible_rows.get(visible_idx) else {
+        let Some(row) = row_at(visible_idx) else {
             let empty = pad_line_to_width(
                 Line::raw(String::new()),
                 editor_area.width,
@@ -5125,20 +5294,30 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             lines.push(empty);
             continue;
         };
-        let line = buffer.line(row);
-        let mut display_line = line.clone();
-        if !preview && let Some(step_count) = app.folded_step_count(row) {
-            display_line.push_str(&format!("  [folded: {step_count} steps]"));
-        }
-        let (padded_display, pad_offset, pad_start) =
-            step_line_display(&display_line, step_state.in_doc_string, buffer.language());
-        let display_len = if pad_offset > 0 {
-            padded_display.chars().count()
+        let line_cow = buffer.line_cow(row);
+        let folded_suffix = (!preview).then(|| app.folded_step_count(row)).flatten();
+        let display_line: std::borrow::Cow<'_, str> = if let Some(step_count) = folded_suffix {
+            std::borrow::Cow::Owned(format!("{line_cow}  [folded: {step_count} steps]"))
         } else {
-            display_line.chars().count()
+            line_cow
         };
-        let mut styled =
-            highlight_line_with_state(&display_line, &mut step_state, buffer.language());
+        let (pad_offset, pad_start) = if step_state.in_doc_string {
+            (0, 0)
+        } else {
+            let trimmed = display_line.trim_start();
+            if let Some((keyword, _)) = lang.match_step_prefix(trimmed) {
+                let pad = step_keyword_gutter_pad(keyword);
+                if pad > 0 {
+                    (pad, leading_whitespace_chars(&display_line))
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            }
+        };
+        let display_len = display_line.chars().count() + pad_offset;
+        let mut styled = highlight_line_with_state(&display_line, &mut step_state, lang);
 
         // Mark source rows with errors while preserving the editor's normal
         // highlighting and cursor/selection behavior.
@@ -5158,7 +5337,23 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
 
         // When a scenario is focused, dim steps in non-focused scenarios
         if !preview && let Some(focus_row) = app.editor_focus_scenario_row {
-            let header_row = crate::bdd_nav::scenario_header_for_row(buffer, row);
+            let header_row = if has_folds {
+                crate::bdd_nav::scenario_header_for_row(buffer, row)
+            } else {
+                let trimmed = display_line.trim_start();
+                if let Some((_, st)) = lang.match_structural_prefix(trimmed) {
+                    match st {
+                        StructuralType::Scenario | StructuralType::ScenarioOutline => {
+                            tracked_scenario_header = Some(row);
+                        }
+                        StructuralType::Feature | StructuralType::Background => {
+                            tracked_scenario_header = None;
+                        }
+                        _ => {}
+                    }
+                }
+                tracked_scenario_header
+            };
             // Dim the row if it belongs to a different (non-focused) scenario
             // AND is NOT itself the focused scenario header
             let is_different_scenario =
@@ -5185,8 +5380,9 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             let line_len = display_len;
             if app.is_editor_nav_mode() {
                 let focus_patch = theme::selected_row(true);
-                let hl_range = nav_body_char_range_in_buffer(buffer, row, &line)
-                    .or_else(|| structural_prefix_char_range(&line, buffer.language()));
+                let raw_line = buffer.line_cow(row);
+                let hl_range = nav_body_char_range_in_buffer(buffer, row, &raw_line)
+                    .or_else(|| structural_prefix_char_range(&raw_line, lang));
                 if let Some(mut r) = hl_range
                     && r.start < r.end
                 {
@@ -5222,7 +5418,7 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             styled = if display_line.is_empty() {
                 Line::from(vec![Span::styled(" ", preview_row_style)])
             } else {
-                Line::from(Span::styled(display_line.to_string(), preview_row_style))
+                Line::from(Span::styled(display_line.into_owned(), preview_row_style))
             };
         }
 
@@ -5279,26 +5475,19 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     // space fill first forces every cell in this frame (helps terminal diff + Windows hosts).
     let buf = frame.buffer_mut();
     if preview {
+        let blank_row = " ".repeat(editor_area.width as usize);
         for i in 0..visible_lines {
             let y = editor_area.y.saturating_add(i as u16);
             if y >= editor_area.bottom() {
                 break;
             }
-            let buffer_row = visible_rows
-                .get(scroll_idx.saturating_add(i))
-                .copied()
-                .unwrap_or(usize::MAX);
+            let buffer_row = row_at(scroll_idx.saturating_add(i)).unwrap_or(usize::MAX);
             let row_fill = if buffer_row == cursor_row && buffer_row < buffer.line_count() {
                 preview_row_style
             } else {
                 Style::default()
             };
-            buf.set_string(
-                editor_area.x,
-                y,
-                " ".repeat(editor_area.width as usize),
-                row_fill,
-            );
+            buf.set_string(editor_area.x, y, &blank_row, row_fill);
         }
     }
     for (i, line) in lines.iter().enumerate() {
@@ -5309,9 +5498,9 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         buf.set_line(editor_area.x, y, line, editor_area.width);
     }
     if preview {
-        app.preview_scroll_row = visible_rows.get(scroll_idx).copied().unwrap_or(0);
+        app.preview_scroll_row = row_at(scroll_idx).unwrap_or(0);
     } else {
-        app.scroll_row = visible_rows.get(scroll_idx).copied().unwrap_or(0);
+        app.scroll_row = row_at(scroll_idx).unwrap_or(0);
         app.editor_panel_rect = Some(editor_area);
         if has_vbar {
             let vbar = Rect::new(editor_area.right(), editor_area.y, 1, editor_area.height);
@@ -5320,7 +5509,7 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
                 app,
                 crate::app::VerticalScrollTarget::ExploreEditor,
                 vbar,
-                visible_rows.len(),
+                total_visible_rows,
                 scroll_idx,
             );
         }
@@ -5510,13 +5699,16 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     }
     render_explore_details_toggle_chip(frame, app, area, true, !app.explore_edit_mode);
 
-    let detail = app.current_detail().cloned();
-    let active_step = detail
-        .as_ref()
+    let active_step_text = app
+        .current_detail()
         .filter(|case| case.status == RunStatus::Running)
         .and_then(|case| case.steps.last())
-        .filter(|step| step.status.is_none() && !step.text.is_empty());
-    let status = if active_step.is_some() {
+        .filter(|step| step.status.is_none() && !step.text.is_empty())
+        .map(|step| step.text.clone());
+    let detail_header_meta = app
+        .current_detail()
+        .map(|case| (case.status, case.duration_ms, case.started_at.clone()));
+    let status = if active_step_text.is_some() {
         RunStatus::Running
     } else {
         app.detail_selection_status()
@@ -5527,11 +5719,11 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         .explore_history
         .target_status()
         .map(str::to_string)
-        .or_else(|| active_step.map(|step| step.text.clone()))
+        .or(active_step_text)
         .or_else(|| app.explore_selected_step_text())
         .unwrap_or_else(|| "-".into());
     let tabs = app.detail_tabs();
-    let active_tab = app.active_detail_tab();
+    let active_tab = app.active_detail_tab_from(&tabs);
     // Screenshots own the pane: no bottom hint strip, so the fit preview can
     // use the full remaining height (and reflow when the feature tree hides).
     let (body_area, action_area) =
@@ -5543,7 +5735,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     if body_area.height == 0 {
         return;
     }
-    let item_count = app.detail_item_count();
+    let item_count = app.detail_item_count_for(active_tab);
     if app.explore_details_selection >= item_count {
         app.explore_details_selection = item_count.saturating_sub(1);
     }
@@ -5562,15 +5754,14 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         height: body_area.height - header_height,
     };
     let (mut tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, header_area.width);
-    if let Some(case) = &detail
+    if let Some((case_status, duration_ms, _)) = &detail_header_meta
         && !matches!(
-            case.status,
+            case_status,
             RunStatus::Idle | RunStatus::Queued | RunStatus::NotStarted | RunStatus::Running
         )
     {
-        let (outcome, color) = run_status_label(case.status);
-        let elapsed = case
-            .duration_ms
+        let (outcome, color) = run_status_label(*case_status);
+        let elapsed = duration_ms
             .map(|ms| format!(" · {ms} ms"))
             .unwrap_or_default();
         let text = format!(
@@ -5593,9 +5784,9 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     let run_selected = app.explore_history.selected(run_key).unwrap_or(0);
     let menu_open = app.explore_history.menu().is_some();
     let run_selector = (!app.explore_edit_mode)
-        .then_some(detail.as_ref())
+        .then_some(detail_header_meta.as_ref())
         .flatten()
-        .and_then(|detail| detail.started_at.as_deref())
+        .and_then(|(_, _, started_at)| started_at.as_deref())
         .filter(|_| header_area.width > 30)
         .map(|started| {
             let time = short_run_time(started);
@@ -5659,78 +5850,264 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     }
 
     let pixels = app.inline_images.has_pixels();
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut content = DetailContent::default();
-    if matches!(
-        active_tab,
-        Some(
-            crate::app::RunDetailTab::Screenshots
-                | crate::app::RunDetailTab::Metrics
-                | crate::app::RunDetailTab::Logs
-                | crate::app::RunDetailTab::Files
-        )
-    ) && let Some(detail) = &detail
-    {
-        push_case_message(&mut lines, detail, content_area.width);
-    }
-    match active_tab {
-        Some(crate::app::RunDetailTab::Screenshots) => {
-            let shots = app.detail_screenshots();
-            // Fill the pane so hiding the feature tree reflows the fit preview.
-            content = push_screenshot_rows(
-                &mut lines,
-                app,
-                &shots,
-                selection,
-                content_area.width,
-                pixels,
-                content_area.height.max(1),
-            );
+    let viewport_height = content_area.height as usize;
+
+    // Virtualized fast paths for potentially huge Logs and HTTP Exchanges lists:
+    // never clone CaseDetail or build/truncate off-screen rows.
+    let (visible_lines, total_lines, offset, content, already_sliced) = match active_tab {
+        Some(crate::app::RunDetailTab::Logs) => {
+            let mut prefix_lines = Vec::new();
+            if let Some(detail) = app.current_detail() {
+                push_case_message(&mut prefix_lines, detail, content_area.width);
+            }
+            let prefix_len = prefix_lines.len();
+            let log_count = app.current_detail().map_or(0, |d| d.logs.len());
+            let total_lines = if log_count == 0 {
+                prefix_len + 1
+            } else {
+                prefix_len + log_count
+            };
+            let selected_line = (log_count > 0).then_some(prefix_len + selection);
+            let max_offset = total_lines.saturating_sub(viewport_height);
+            let mut offset = app.explore_details_scroll.min(max_offset);
+            if app.explore_details_reveal {
+                if let Some(line) = selected_line {
+                    if line < offset {
+                        offset = line;
+                    } else if line >= offset + viewport_height {
+                        offset = line + 1 - viewport_height;
+                    }
+                }
+                app.explore_details_reveal = false;
+            }
+            app.explore_details_scroll = offset;
+            let has_vbar = total_lines > viewport_height && content_area.width >= 3;
+            let text_w = if has_vbar {
+                content_area.width - 1
+            } else {
+                content_area.width
+            };
+            let mut visible = Vec::with_capacity(viewport_height);
+            let mut content = DetailContent {
+                selected_line,
+                ..DetailContent::default()
+            };
+            let end_row = offset.saturating_add(viewport_height).min(total_lines);
+            if let Some(detail) = app.current_detail() {
+                for row in offset..end_row {
+                    if let Some(prefix_line) = prefix_lines.get(row) {
+                        visible.push(prefix_line.clone());
+                    } else if log_count == 0 {
+                        visible.push(Line::styled(
+                            "  No log lines for this case",
+                            Style::default().fg(theme::MUTED),
+                        ));
+                    } else {
+                        let log_idx = row - prefix_len;
+                        let selected = log_idx == selection;
+                        let line = select_detail_line(
+                            pad_detail_line(
+                                Line::styled(
+                                    format!(" {}", detail.logs[log_idx]),
+                                    Style::default().fg(theme::FG),
+                                ),
+                                content_area.width,
+                            ),
+                            selected,
+                            content_area.width,
+                        );
+                        visible.push(truncate_line_to_cols(line, text_w));
+                        content.items.push(DetailItemRange {
+                            index: log_idx,
+                            start: row,
+                            end: row + 1,
+                        });
+                    }
+                }
+            }
+            (visible, total_lines, offset, content, true)
         }
         Some(crate::app::RunDetailTab::Api) => {
-            let exchanges = app.detail_exchanges();
-            content = push_exchange_rows(
-                &mut lines,
-                app,
-                &exchanges,
-                selection,
-                detail.as_ref(),
-                content_area.width,
-            );
+            let (visible, total_lines, offset, content, already_sliced) = {
+                let mut prefix_lines = Vec::new();
+                if let Some(detail) = app.current_detail()
+                    && let Some(message) = detail.message.as_deref()
+                    && !message.trim().is_empty()
+                {
+                    let label = if detail.status == RunStatus::Failed {
+                        "assertion failed  "
+                    } else {
+                        ""
+                    };
+                    prefix_lines.push(pad_detail_line(
+                        Line::styled(
+                            format!(" {label}{}", message.lines().next().unwrap_or("")),
+                            theme::status_style(detail.status),
+                        ),
+                        content_area.width,
+                    ));
+                    prefix_lines.push(pad_detail_line(Line::raw(""), content_area.width));
+                }
+                let prefix_len = prefix_lines.len();
+                let exchanges = app.detail_exchange_refs();
+                if exchanges.is_empty() {
+                    prefix_lines.push(Line::styled(
+                        "  No HTTP exchanges for this step",
+                        Style::default().fg(theme::MUTED),
+                    ));
+                    let total_lines = prefix_lines.len();
+                    let max_offset = total_lines.saturating_sub(viewport_height);
+                    let offset = app.explore_details_scroll.min(max_offset);
+                    (
+                        prefix_lines,
+                        total_lines,
+                        offset,
+                        DetailContent::default(),
+                        false,
+                    )
+                } else {
+                    // First pass: exact row offsets per exchange without allocating Lines
+                    // or serializing JSON bodies for collapsed exchanges.
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(exchanges.len());
+                    let mut cursor = prefix_len;
+                    let mut selected_line = None;
+                    for (index, exchange) in exchanges.iter().enumerate() {
+                        let start = cursor;
+                        if index == selection {
+                            selected_line = Some(start);
+                        }
+                        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
+                        cursor += exchange_row_count(exchange, expanded);
+                        ranges.push((start, cursor));
+                    }
+                    let total_lines = cursor;
+                    let max_offset = total_lines.saturating_sub(viewport_height);
+                    let mut offset = app.explore_details_scroll.min(max_offset);
+                    if app.explore_details_reveal
+                        && let Some(line) = selected_line
+                    {
+                        if line < offset {
+                            offset = line;
+                        } else if line >= offset + viewport_height {
+                            offset = line + 1 - viewport_height;
+                        }
+                    }
+                    let has_vbar = total_lines > viewport_height && content_area.width >= 3;
+                    let text_w = if has_vbar {
+                        content_area.width - 1
+                    } else {
+                        content_area.width
+                    };
+                    let view_end = offset.saturating_add(viewport_height).min(total_lines);
+                    let mut visible = Vec::with_capacity(viewport_height);
+                    let mut content = DetailContent {
+                        selected_line,
+                        ..DetailContent::default()
+                    };
+                    if offset < prefix_len {
+                        for line in prefix_lines.iter().skip(offset).take(view_end - offset) {
+                            visible.push(truncate_line_to_cols(line.clone(), text_w));
+                        }
+                    }
+                    // Binary search for the first exchange whose end > offset.
+                    let first_ex = ranges.partition_point(|&(_, end)| end <= offset);
+                    let mut scratch = Vec::with_capacity(16);
+                    for (index, &(ex_start, ex_end)) in ranges.iter().enumerate().skip(first_ex) {
+                        if ex_start >= view_end {
+                            break;
+                        }
+                        scratch.clear();
+                        push_single_exchange_rows(
+                            &mut scratch,
+                            app,
+                            exchanges[index],
+                            index == selection,
+                            content_area.width,
+                        );
+                        let skip = offset.saturating_sub(ex_start);
+                        let take = view_end.min(ex_end).saturating_sub(offset.max(ex_start));
+                        for line in scratch.drain(..).skip(skip).take(take) {
+                            visible.push(truncate_line_to_cols(line, text_w));
+                        }
+                        content.items.push(DetailItemRange {
+                            index,
+                            start: ex_start,
+                            end: ex_end,
+                        });
+                    }
+                    (visible, total_lines, offset, content, true)
+                }
+            };
+            app.explore_details_reveal = false;
+            app.explore_details_scroll = offset;
+            (visible, total_lines, offset, content, already_sliced)
         }
-        Some(crate::app::RunDetailTab::Metrics) => {
-            let metrics = app.detail_metrics();
-            content = push_metric_rows(&mut lines, &metrics, selection, content_area.width);
-        }
-        Some(crate::app::RunDetailTab::Logs) => {
-            if let Some(detail) = detail.as_ref() {
-                content = push_log_rows(&mut lines, &detail.logs, selection, content_area.width);
+        _ => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if matches!(
+                active_tab,
+                Some(
+                    crate::app::RunDetailTab::Screenshots
+                        | crate::app::RunDetailTab::Metrics
+                        | crate::app::RunDetailTab::Files
+                )
+            ) && let Some(detail) = app.current_detail()
+            {
+                push_case_message(&mut lines, detail, content_area.width);
             }
+            let content = match active_tab {
+                Some(crate::app::RunDetailTab::Screenshots) => {
+                    let shots = app.detail_screenshots();
+                    push_screenshot_rows(
+                        &mut lines,
+                        app,
+                        &shots,
+                        selection,
+                        content_area.width,
+                        pixels,
+                        content_area.height.max(1),
+                    )
+                }
+                Some(crate::app::RunDetailTab::Metrics) => {
+                    let metrics = app.detail_metric_refs();
+                    push_metric_rows(&mut lines, &metrics, selection, content_area.width)
+                }
+                Some(crate::app::RunDetailTab::Files) => {
+                    let files = app.detail_files();
+                    push_file_rows(&mut lines, app, &files, selection, content_area.width)
+                }
+                None => {
+                    push_empty_detail_rows(
+                        &mut lines,
+                        app.current_detail(),
+                        status,
+                        content_area.width,
+                    );
+                    DetailContent::default()
+                }
+                Some(crate::app::RunDetailTab::Logs | crate::app::RunDetailTab::Api) => {
+                    unreachable!("handled by virtualized paths above")
+                }
+            };
+            let total_lines = lines.len();
+            let max_offset = total_lines.saturating_sub(viewport_height);
+            let mut offset = app.explore_details_scroll.min(max_offset);
+            if app.explore_details_reveal {
+                if let Some(line) = content.selected_line {
+                    if line < offset {
+                        offset = line;
+                    } else if line >= offset + viewport_height {
+                        offset = line + 1 - viewport_height;
+                    }
+                }
+                app.explore_details_reveal = false;
+            }
+            app.explore_details_scroll = offset;
+            (lines, total_lines, offset, content, false)
         }
-        Some(crate::app::RunDetailTab::Files) => {
-            let files = app.detail_files();
-            content = push_file_rows(&mut lines, app, &files, selection, content_area.width);
-        }
-        None => {
-            push_empty_detail_rows(&mut lines, detail.as_ref(), status, content_area.width);
-        }
-    }
+    };
 
-    let total_lines = lines.len();
-    let max_offset = total_lines.saturating_sub(content_area.height as usize);
-    let mut offset = app.explore_details_scroll.min(max_offset);
-    if app.explore_details_reveal {
-        if let Some(line) = content.selected_line {
-            if line < offset {
-                offset = line;
-            } else if line >= offset + content_area.height as usize {
-                offset = line + 1 - content_area.height as usize;
-            }
-        }
-        app.explore_details_reveal = false;
-    }
-    app.explore_details_scroll = offset;
-    let has_vbar = total_lines > content_area.height as usize && content_area.width >= 3;
+    let has_vbar = total_lines > viewport_height && content_area.width >= 3;
     let detail_text_area = if has_vbar {
         Rect {
             width: content_area.width - 1,
@@ -5745,11 +6122,17 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 .push(ClickableRegion::ExploreDetailItem { index, rect });
         }
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(truncate_lines(lines, detail_text_area.width)))
-            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
-        detail_text_area,
-    );
+    if already_sliced {
+        frame.render_widget(Paragraph::new(Text::from(visible_lines)), detail_text_area);
+    } else {
+        let sliced: Vec<Line<'static>> = visible_lines
+            .into_iter()
+            .skip(offset)
+            .take(viewport_height)
+            .map(|line| truncate_line_to_cols(line, detail_text_area.width))
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(sliced)), detail_text_area);
+    }
     if has_vbar {
         let vbar = Rect::new(
             detail_text_area.right(),
@@ -6051,8 +6434,8 @@ fn detail_tabs_line(
     for tab in tabs {
         let count = match tab {
             crate::app::RunDetailTab::Screenshots => app.detail_screenshots().len(),
-            crate::app::RunDetailTab::Api => app.detail_exchanges().len(),
-            crate::app::RunDetailTab::Metrics => app.detail_metrics().len(),
+            crate::app::RunDetailTab::Api => app.detail_exchange_count(),
+            crate::app::RunDetailTab::Metrics => app.detail_metric_count(),
             crate::app::RunDetailTab::Logs => {
                 app.current_detail().map_or(0, |detail| detail.logs.len())
             }
@@ -6192,7 +6575,7 @@ fn push_screenshot_rows(
 /// Structured measurements and threshold checks emitted by a runner.
 fn push_metric_rows(
     lines: &mut Vec<Line<'static>>,
-    metrics: &[crate::runner::RunMetric],
+    metrics: &[&crate::runner::RunMetric],
     selection: usize,
     width: u16,
 ) -> DetailContent {
@@ -6328,7 +6711,167 @@ fn push_file_rows(
     content
 }
 
-/// HTTP exchanges with folded headers and on-demand bodies.
+fn json_preview_line_count(value: &serde_json::Value) -> usize {
+    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let count = text.lines().count();
+    if count > 12 { 13 } else { count }
+}
+
+/// Exact row count emitted by [`push_single_exchange_rows`] for one HTTP exchange.
+fn exchange_row_count(exchange: &teshi_core::HttpExchange, expanded: bool) -> usize {
+    let failed_asserts = exchange.asserts.iter().filter(|a| !a.passed).count();
+    // Header + meta + failed_asserts + 4 fold rows + hint + divider
+    let mut rows = 2 + failed_asserts + 4 + 2;
+    if expanded {
+        rows += json_preview_line_count(&exchange.request_body);
+        rows += json_preview_line_count(&exchange.response_body);
+        if !exchange.extract.is_null()
+            && exchange
+                .extract
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
+        {
+            rows += 1 + json_preview_line_count(&exchange.extract);
+        }
+    }
+    rows
+}
+
+/// Renders one HTTP exchange into `lines` (called only for exchanges overlapping the viewport).
+fn push_single_exchange_rows(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    exchange: &teshi_core::HttpExchange,
+    selected: bool,
+    width: u16,
+) {
+    let status = exchange.status;
+    let status_style = match status {
+        Some(code) if code >= 400 => Style::default().fg(theme::ERROR),
+        Some(_) => Style::default().fg(theme::SUCCESS),
+        None => Style::default().fg(theme::MUTED),
+    };
+    let mut row = vec![
+        Span::styled(
+            format!("{} ", exchange.method),
+            Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(exchange.url.clone(), Style::default().fg(theme::FG)),
+    ];
+    let status = status.map_or_else(|| "-".to_string(), |code| code.to_string());
+    row.push(Span::raw(" "));
+    let line = select_detail_line(
+        detail_line_with_right(row, Span::styled(status, status_style), width),
+        selected,
+        width,
+    );
+    lines.push(line);
+
+    let mut meta = Vec::new();
+    if let Some(duration) = exchange.duration_ms {
+        meta.push(format!("{duration} ms"));
+    }
+    let request_bytes = json_bytes(&exchange.request_body);
+    let response_bytes = json_bytes(&exchange.response_body);
+    meta.push(format!(
+        "req {} · res {}",
+        human_bytes(request_bytes as u64),
+        human_bytes(response_bytes as u64)
+    ));
+    if let Some(content_type) = content_type(exchange) {
+        meta.push(content_type);
+    }
+    lines.push(pad_detail_line(
+        Line::styled(
+            format!(" {}", meta.join(" · ")),
+            Style::default().fg(theme::MUTED),
+        ),
+        width,
+    ));
+
+    for assertion in exchange
+        .asserts
+        .iter()
+        .filter(|assertion| !assertion.passed)
+    {
+        lines.push(pad_detail_line(
+            Line::styled(
+                format!(" ✗ {}", assertion.name),
+                Style::default().fg(theme::ERROR),
+            ),
+            width,
+        ));
+    }
+
+    let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
+    push_fold_row(
+        lines,
+        expanded,
+        "Request headers",
+        &format!("{}", json_count(&exchange.request_headers)),
+        width,
+    );
+    push_fold_row(
+        lines,
+        expanded,
+        "Request body",
+        &format!("{} · not loaded", human_bytes(request_bytes as u64)),
+        width,
+    );
+    if expanded {
+        push_json_lines(lines, &exchange.request_body, width);
+    }
+    push_fold_row(
+        lines,
+        expanded,
+        "Response headers",
+        &format!("{}", json_count(&exchange.response_headers)),
+        width,
+    );
+    push_fold_row(
+        lines,
+        expanded,
+        "Response body",
+        &format!("{} · not loaded", human_bytes(response_bytes as u64)),
+        width,
+    );
+    if expanded {
+        push_json_lines(lines, &exchange.response_body, width);
+        if !exchange.extract.is_null()
+            && exchange
+                .extract
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
+        {
+            lines.push(pad_detail_line(
+                Line::styled(
+                    " extract",
+                    Style::default()
+                        .fg(theme::MUTED)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                width,
+            ));
+            push_json_lines(lines, &exchange.extract, width);
+        }
+    }
+    lines.push(pad_detail_line(
+        Line::styled(
+            "  Space expands · body renders only on demand",
+            Style::default().fg(theme::MUTED),
+        ),
+        width,
+    ));
+    lines.push(pad_detail_line(
+        Line::styled(" ─────", Style::default().fg(theme::BORDER)),
+        width,
+    ));
+}
+
+/// Test wrapper assembling all exchanges eagerly (production renders strictly within viewport).
+#[cfg(test)]
 fn push_exchange_rows(
     lines: &mut Vec<Line<'static>>,
     app: &App,
@@ -6366,171 +6909,10 @@ fn push_exchange_rows(
     for (index, exchange) in exchanges.iter().enumerate() {
         let start = lines.len();
         let selected = index == selection;
-        let status = exchange.status;
-        let status_style = match status {
-            Some(code) if code >= 400 => Style::default().fg(theme::ERROR),
-            Some(_) => Style::default().fg(theme::SUCCESS),
-            None => Style::default().fg(theme::MUTED),
-        };
-        let mut row = vec![
-            Span::styled(
-                format!("{} ", exchange.method),
-                Style::default()
-                    .fg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(exchange.url.clone(), Style::default().fg(theme::FG)),
-        ];
-        let status = status.map_or_else(|| "-".to_string(), |code| code.to_string());
-        row.push(Span::raw(" "));
-        let line = select_detail_line(
-            detail_line_with_right(row, Span::styled(status, status_style), width),
-            selected,
-            width,
-        );
         if selected {
             content.selected_line = Some(start);
         }
-        lines.push(line);
-
-        let mut meta = Vec::new();
-        if let Some(duration) = exchange.duration_ms {
-            meta.push(format!("{duration} ms"));
-        }
-        let request_bytes = json_bytes(&exchange.request_body);
-        let response_bytes = json_bytes(&exchange.response_body);
-        meta.push(format!(
-            "req {} · res {}",
-            human_bytes(request_bytes as u64),
-            human_bytes(response_bytes as u64)
-        ));
-        if let Some(content_type) = content_type(exchange) {
-            meta.push(content_type);
-        }
-        lines.push(pad_detail_line(
-            Line::styled(
-                format!(" {}", meta.join(" · ")),
-                Style::default().fg(theme::MUTED),
-            ),
-            width,
-        ));
-
-        for assertion in exchange
-            .asserts
-            .iter()
-            .filter(|assertion| !assertion.passed)
-        {
-            lines.push(pad_detail_line(
-                Line::styled(
-                    format!(" ✗ {}", assertion.name),
-                    Style::default().fg(theme::ERROR),
-                ),
-                width,
-            ));
-        }
-
-        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
-        push_fold_row(
-            lines,
-            expanded,
-            "Request headers",
-            &format!("{}", json_count(&exchange.request_headers)),
-            width,
-        );
-        push_fold_row(
-            lines,
-            expanded,
-            "Request body",
-            &format!("{} · not loaded", human_bytes(request_bytes as u64)),
-            width,
-        );
-        if expanded {
-            push_json_lines(lines, &exchange.request_body, width);
-        }
-        push_fold_row(
-            lines,
-            expanded,
-            "Response headers",
-            &format!("{}", json_count(&exchange.response_headers)),
-            width,
-        );
-        push_fold_row(
-            lines,
-            expanded,
-            "Response body",
-            &format!("{} · not loaded", human_bytes(response_bytes as u64)),
-            width,
-        );
-        if expanded {
-            push_json_lines(lines, &exchange.response_body, width);
-            if !exchange.extract.is_null()
-                && exchange
-                    .extract
-                    .as_object()
-                    .is_some_and(|map| !map.is_empty())
-            {
-                lines.push(pad_detail_line(
-                    Line::styled(
-                        " extract",
-                        Style::default()
-                            .fg(theme::MUTED)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    width,
-                ));
-                push_json_lines(lines, &exchange.extract, width);
-            }
-        }
-        lines.push(pad_detail_line(
-            Line::styled(
-                "  Space expands · body renders only on demand",
-                Style::default().fg(theme::MUTED),
-            ),
-            width,
-        ));
-        lines.push(pad_detail_line(
-            Line::styled(" ─────", Style::default().fg(theme::BORDER)),
-            width,
-        ));
-        content.items.push(DetailItemRange {
-            index,
-            start,
-            end: lines.len(),
-        });
-    }
-    content
-}
-
-/// Runner logs are case-level; the selected row can be copied.
-fn push_log_rows(
-    lines: &mut Vec<Line<'static>>,
-    logs: &[String],
-    selection: usize,
-    width: u16,
-) -> DetailContent {
-    let mut content = DetailContent::default();
-    if logs.is_empty() {
-        lines.push(Line::styled(
-            "  No log lines for this case",
-            Style::default().fg(theme::MUTED),
-        ));
-        return content;
-    }
-    for (index, log) in logs.iter().enumerate() {
-        let start = lines.len();
-        let selected = index == selection;
-        let line = select_detail_line(
-            pad_detail_line(
-                Line::styled(format!(" {log}"), Style::default().fg(theme::FG)),
-                width,
-            ),
-            selected,
-            width,
-        );
-        if selected {
-            content.selected_line = Some(start);
-        }
-        lines.push(line);
+        push_single_exchange_rows(lines, app, exchange, selected, width);
         content.items.push(DetailItemRange {
             index,
             start,
@@ -6839,8 +7221,60 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Exact compact JSON serialized byte length without allocating any strings.
+fn json_string_encoded_len(s: &str) -> usize {
+    let mut len = 2; // opening + closing quotes
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6, // \u00XX
+            _ => 1,
+        };
+    }
+    len
+}
+
 fn json_bytes(value: &serde_json::Value) -> usize {
-    serde_json::to_string(value).map_or(0, |text| text.len())
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 { 1 } else { (u.ilog10() as usize) + 1 }
+            } else if let Some(i) = n.as_i64() {
+                let abs = i.unsigned_abs();
+                let digits = if abs == 0 {
+                    1
+                } else {
+                    (abs.ilog10() as usize) + 1
+                };
+                digits + usize::from(i < 0)
+            } else {
+                // Rare float fallback
+                n.to_string().len()
+            }
+        }
+        serde_json::Value::String(s) => json_string_encoded_len(s),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                2
+            } else {
+                2 + items.len().saturating_sub(1) + items.iter().map(json_bytes).sum::<usize>()
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                2
+            } else {
+                2 + map.len().saturating_sub(1)
+                    + map
+                        .iter()
+                        .map(|(k, v)| json_string_encoded_len(k) + 1 + json_bytes(v))
+                        .sum::<usize>()
+            }
+        }
+    }
 }
 
 fn json_count(value: &serde_json::Value) -> usize {
@@ -8771,15 +9205,13 @@ fn render_requirement_scrollbars(
             total: width,
         };
         let state = crate::app::scrollbar_state(ui.pointer, &bar, grabbed(0));
-        frame.render_widget(
-            Paragraph::new(theme::scrollbar_lines(
-                width,
-                viewport.width as usize,
-                offset.0,
-                theme::ScrollAxis::Horizontal,
-                state,
-            )),
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
             rect,
+            width,
+            offset.0,
+            theme::ScrollAxis::Horizontal,
+            state,
         );
         ui.pane_bars[pane][0] = Some(bar);
     }
@@ -8796,15 +9228,13 @@ fn render_requirement_scrollbars(
             total: height,
         };
         let state = crate::app::scrollbar_state(ui.pointer, &bar, grabbed(1));
-        frame.render_widget(
-            Paragraph::new(theme::scrollbar_lines(
-                height,
-                content_height as usize,
-                offset.1,
-                theme::ScrollAxis::Vertical,
-                state,
-            )),
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
             rect,
+            height,
+            offset.1,
+            theme::ScrollAxis::Vertical,
+            state,
         );
         ui.pane_bars[pane][1] = Some(bar);
     }
@@ -10080,7 +10510,17 @@ fn render_requirement_preview(
         .preview_selection_anchor
         .zip(ui.preview_selection_end)
         .filter(|(a, b)| a != b);
-    let lines: Vec<Line<'static>> = preview
+    fn borrow_preview_line<'a>(line: &'a Line<'static>) -> Line<'a> {
+        let spans: Vec<Span<'a>> = line
+            .spans
+            .iter()
+            .map(|s| Span::styled(s.content.as_ref(), s.style))
+            .collect();
+        let mut borrowed = Line::from(spans).style(line.style);
+        borrowed.alignment = line.alignment;
+        borrowed
+    }
+    let lines: Vec<Line<'_>> = preview
         .lines
         .iter()
         .enumerate()
@@ -10090,7 +10530,7 @@ fn render_requirement_preview(
             Some(image) => requirement_image_label(image, viewport.width as usize),
             None => {
                 let Some((anchor, end)) = selection else {
-                    return line.clone();
+                    return borrow_preview_line(line);
                 };
                 let (start, finish) = if anchor <= end {
                     (anchor, end)
@@ -10098,7 +10538,7 @@ fn render_requirement_preview(
                     (end, anchor)
                 };
                 if index < start.0 || index > finish.0 {
-                    return line.clone();
+                    return borrow_preview_line(line);
                 }
                 let line_len: usize = line
                     .spans
@@ -10125,7 +10565,7 @@ fn render_requirement_preview(
                             .fg(theme::FG),
                     )
                 } else {
-                    line.clone()
+                    borrow_preview_line(line)
                 }
             }
         })
@@ -12491,14 +12931,14 @@ fn render_vertical_scrollbar_into(
     };
     let grabbed = grab.is_some_and(|(active, _)| active == target);
     let state = crate::app::scrollbar_state(mouse_position, &bar, grabbed);
-    let lines = theme::scrollbar_lines(
+    theme::paint_scrollbar(
+        frame.buffer_mut(),
+        bar_rect,
         total,
-        bar_rect.height as usize,
         start,
         theme::ScrollAxis::Vertical,
         state,
     );
-    frame.render_widget(Paragraph::new(lines), bar_rect);
     scrollbars.push((target, bar));
 }
 
@@ -13303,6 +13743,31 @@ mod truncate_tests {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
     use teshi_core::gherkin;
+
+    #[test]
+    fn json_bytes_matches_serde_compact_serialization_without_allocating() {
+        let samples = [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(42),
+            serde_json::json!(-987654321),
+            serde_json::json!("plain ascii & 中文"),
+            serde_json::json!("escaped \"quotes\" \\ slash\nnewline\ttab\u{0007}"),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({
+                "items": [1, 2, 3, {"nested": "ok\r\n", "flag": false}],
+                "empty_arr": [],
+                "empty_obj": {}
+            }),
+        ];
+        for val in samples {
+            let expected = serde_json::to_string(&val).unwrap().len();
+            assert_eq!(super::json_bytes(&val), expected, "mismatch for {val}");
+        }
+    }
 
     #[test]
     fn explore_scenarios_take_only_their_rows_while_steps_and_details_share_the_rest() {

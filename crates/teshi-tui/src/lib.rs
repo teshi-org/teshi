@@ -34,6 +34,9 @@ mod llm;
 pub mod markdown;
 mod mindmap;
 mod osc52;
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod perf_bench;
 mod profiles;
 mod project_context;
 mod prompt_history;
@@ -510,6 +513,20 @@ pub fn run() -> Result<()> {
 
         if polled_change {
             needs_redraw = true;
+            // Prioritize ready user input over background daemon/runner bursts:
+            // drain any queued keystrokes/scrolls right before drawing so input
+            // is never starved and paints in the very same frame.
+            drain_terminal_events(
+                &mut app,
+                &mut event_source,
+                Duration::ZERO,
+                diag_file.as_mut(),
+                &mut needs_redraw,
+                &mut hover_dirty,
+            )?;
+            if app.should_quit {
+                break;
+            }
         }
         // Windows ConPTY VT input (ReadConsoleW) does not emit resize escape
         // sequences on buffer resize, so skipping idle redraws would miss a
@@ -578,453 +595,22 @@ pub fn run() -> Result<()> {
         // and idle states avoid spinning the UI loop.
         let streaming_tiles =
             app.screenshot.has_pending_tiles() || app.inline_images.has_pending_tiles();
-        let first_wait = if streaming_tiles {
-            Duration::from_millis(4)
-        } else if hover_dirty {
-            HOVER_THROTTLE
-                .saturating_sub(last_draw.elapsed())
-                .max(Duration::from_millis(1))
-        } else if active_animation || app.has_pending_timers() {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_millis(100)
-        };
-        let mut pending_mouse_move: Option<(u16, u16, KeyModifiers)> = None;
-        for event_index in 0..128 {
-            let timeout = if event_index == 0 {
-                first_wait
-            } else {
-                Duration::ZERO
-            };
-            let Some(terminal_event) = event_source.next(timeout)? else {
-                break;
-            };
-            if let Some(file) = diag_file.as_mut() {
-                let _ = write_diagnostic_event(file, &terminal_event);
-                let _ = file.flush();
-            }
-            if let Event::Mouse(mouse_event) = &terminal_event
-                && matches!(mouse_event.kind, MouseEventKind::Moved)
-            {
-                pending_mouse_move =
-                    Some((mouse_event.column, mouse_event.row, mouse_event.modifiers));
-                continue;
-            }
-            if let Some((col, row, modifiers)) = pending_mouse_move.take() {
-                app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
-            }
-            needs_redraw = true;
-            match terminal_event {
-                Event::Key(key_event) => {
-                    if !matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                        continue;
-                    }
-                    // Ctrl+C copies an active selection; otherwise every Esc path
-                    // (panels, searches, overlays, mode ladder) must stay reachable
-                    // on tablets whose Escape key is unreliable.
-                    let key_event = if key_event.code == KeyCode::Char('c')
-                        && key_event.modifiers == KeyModifiers::CONTROL
-                    {
-                        if app.has_copyable_selection() {
-                            app.handle_action(Action::CopySelection)?;
-                            continue;
-                        }
-                        KeyEvent {
-                            code: KeyCode::Esc,
-                            modifiers: KeyModifiers::NONE,
-                            kind: key_event.kind,
-                            state: key_event.state,
-                        }
-                    } else {
-                        key_event
-                    };
-                    if app.handle_action_overflow_key(key_event)? {
-                        continue;
-                    }
-                    if app.handle_settings_panel_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_help_guide_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_requirement_picker_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_acp_controls_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_screenshot_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_run_menu_key(key_event) {
-                        continue;
-                    }
-                    // The project picker reserves j/k for recent-entry
-                    // navigation. In the Open path field they are ordinary
-                    // path characters, so route them directly before the
-                    // shared picker keymap consumes them as movement.
-                    if app.project_switch.path_input().is_some()
-                        && matches!(
-                            (key_event.code, key_event.modifiers),
-                            (
-                                KeyCode::Char('j' | 'k' | 'J' | 'K'),
-                                KeyModifiers::NONE | KeyModifiers::SHIFT
-                            )
-                        )
-                    {
-                        if let KeyCode::Char(ch) = key_event.code {
-                            app.project_switch.append_path_input(ch);
-                        }
-                        continue;
-                    }
-                    // Rename / create / add-directory / add-ref fields must accept
-                    // j/k as text; the overlay keymap otherwise treats them as
-                    // list movement. Quit and unsaved-requirement confirmations
-                    // always take precedence.
-                    if (app.workspace_panel.is_form() || app.dir_picker.is_form())
-                        && !app.quit_pending_confirm
-                        && !app.has_unsaved_requirement_prompt()
-                    {
-                        match (key_event.code, key_event.modifiers) {
-                            (KeyCode::Char('q' | 'Q'), modifiers)
-                                if modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                app.handle_action(Action::Quit)?;
-                            }
-                            (KeyCode::Esc, _) => {
-                                app.handle_action(Action::OverlayCancel)?;
-                            }
-                            (KeyCode::Enter, _) => {
-                                app.handle_action(Action::OverlayConfirm)?;
-                            }
-                            (KeyCode::Backspace, _) => {
-                                app.handle_action(Action::OverlayBackspace)?;
-                            }
-                            (KeyCode::Delete, _) => {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker.delete_char();
-                                } else {
-                                    app.workspace_panel.delete_char();
-                                }
-                            }
-                            (KeyCode::Char('u' | 'U'), modifiers)
-                                if modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker.clear_input();
-                                } else {
-                                    app.workspace_panel.clear_active_field();
-                                }
-                            }
-                            (KeyCode::Char('w' | 'W'), modifiers)
-                                if modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker.delete_word_back();
-                                } else {
-                                    app.workspace_panel.delete_word_back();
-                                }
-                            }
-                            (KeyCode::Char('a' | 'A'), modifiers)
-                                if modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker
-                                        .move_cursor(authoring_tab::CursorMotion::Home);
-                                } else {
-                                    app.workspace_panel
-                                        .move_cursor(authoring_tab::CursorMotion::Home);
-                                }
-                            }
-                            (KeyCode::Char('e' | 'E'), modifiers)
-                                if modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker.move_cursor(authoring_tab::CursorMotion::End);
-                                } else {
-                                    app.workspace_panel
-                                        .move_cursor(authoring_tab::CursorMotion::End);
-                                }
-                            }
-                            (KeyCode::Left, _) => {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker
-                                        .move_cursor(authoring_tab::CursorMotion::Left);
-                                } else {
-                                    app.workspace_panel
-                                        .move_cursor(authoring_tab::CursorMotion::Left);
-                                }
-                            }
-                            (KeyCode::Right, _) => {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker
-                                        .move_cursor(authoring_tab::CursorMotion::Right);
-                                } else {
-                                    app.workspace_panel
-                                        .move_cursor(authoring_tab::CursorMotion::Right);
-                                }
-                            }
-                            (KeyCode::Home, _) => {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker
-                                        .move_cursor(authoring_tab::CursorMotion::Home);
-                                } else {
-                                    app.workspace_panel
-                                        .move_cursor(authoring_tab::CursorMotion::Home);
-                                }
-                            }
-                            (KeyCode::End, _) => {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker.move_cursor(authoring_tab::CursorMotion::End);
-                                } else {
-                                    app.workspace_panel
-                                        .move_cursor(authoring_tab::CursorMotion::End);
-                                }
-                            }
-                            (KeyCode::Tab | KeyCode::Down, _) => {
-                                if !app.dir_picker.is_form() {
-                                    app.workspace_panel.focus_next_field();
-                                }
-                            }
-                            (KeyCode::BackTab | KeyCode::Up, _) => {
-                                if !app.dir_picker.is_form() {
-                                    app.workspace_panel.focus_prev_field();
-                                }
-                            }
-                            (KeyCode::Char(ch), modifiers)
-                                if !ch.is_control()
-                                    && (modifiers.is_empty()
-                                        || modifiers == KeyModifiers::SHIFT) =>
-                            {
-                                if app.dir_picker.is_form() {
-                                    app.dir_picker.insert_char(ch);
-                                } else {
-                                    app.workspace_panel.insert_char(ch);
-                                }
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    if app.handle_feature_tag_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_requirement_search_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_feature_browser_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_test_points_fe_search_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_agent_title_rename_key(key_event) {
-                        continue;
-                    }
-                    if app.handle_ai_sidebar_search_key(key_event) {
-                        continue;
-                    }
-                    if let Some(action) = Action::from_key_event(
-                        key_event,
-                        KeyContext {
-                            step_keyword_picker_active: app.step_keyword_picker.is_some(),
-                            step_input_active: app.step_input_active,
-                            external_change_prompt_active: app.has_external_change_prompt(),
-                            agent_change_prompt_active: app.has_agent_change_prompt(),
-                            active_tab: app.active_tab,
-                            view_stage: app.view_stage,
-                            explore_edit_mode: app.explore_edit_mode,
-                            pending_char: app.pending_char,
-                            mindmap_focus: app.mindmap_focus,
-                            mindmap_ai_panel_visible: app.mindmap_ai_panel_visible,
-                            ai_input_focused: app.ai_input_focused,
-                            ai_composer_button_focused: app.ai_composer_button_focused,
-                            ai_sidebar_focused: app.ai_sidebar_focused,
-                            ai_sidebar_visible: app.ai_sidebar_visible,
-                            slash_suggestion_active: app.slash_suggestion_active,
-                            mention_popup_active: app.mention_popup_accepts_keyboard(),
-                            auth_panel_active: app.auth_panel_active,
-                            model_panel_active: app.model_panel_active,
-                            model_panel_adding: app.model_panel_mode == app::ModelPanelMode::Adding
-                                || app.model_panel_mode == app::ModelPanelMode::Editing,
-                            session_panel_active: app.session_panel_active,
-                            history_search_active: app.history_search.is_some(),
-                            composer_editor_active: app.composer_editor.is_some(),
-                            change_summary_visible: app.change_summary_visible,
-                            ai_status_waiting: app.agent().status == crate::app::AiStatus::Waiting,
-                            scenario_dropdown_open: app.scenario_dropdown_open,
-                            approval_panel_active: app.approval_panel_active,
-                            agent_profile_panel_active: app.agent_profile_panel_active,
-                            agent_panel_search_active: app.agent_panel_search_active,
-                            requirements_focus: app.authoring_ui.focus,
-                            requirements_editor_mode: app.authoring_ui.editor_mode,
-                            requirements_linked_mode: app.requirements_linked_mode(),
-                            test_points_focus: app.test_points_ui.focus,
-                            test_points_editing: app.test_points_ui.editing,
-                            delete_confirmation_active: app.pending_delete.is_some(),
-                            requirements_overlay_active: app.authoring_ui.overlay_active(),
-                            requirements_text_overlay: app.authoring_ui.overlay_accepts_text(),
-                            requirements_list_overlay: app.authoring_ui.overlay_is_list(),
-                            generation_scope_prompt_active: app.generation_scope_prompt.is_some(),
-                            quit_pending_confirm: app.quit_pending_confirm,
-                            ai_interrupt_confirm: app.ai_interrupt_confirm,
-                            acp_permission_pending: app.has_acp_permission_prompt(),
-                            project_switch_active: !matches!(
-                                app.project_switch.overlay,
-                                crate::project_context::SwitchOverlay::None
-                            ) || ((app.workspace_panel.is_active()
-                                || app.dir_picker.is_active())
-                                && !app.has_unsaved_requirement_prompt()),
-                            command_line_active: app.command_line.is_some(),
-                            // Selection was already handled above for Ctrl+C.
-                            has_copyable_selection: false,
-                        },
-                    ) {
-                        app.handle_action(action)?;
-                    }
-                }
-                Event::Mouse(mouse_event) => {
-                    app.handle_mouse_event(
-                        mouse_event.kind,
-                        mouse_event.column,
-                        mouse_event.row,
-                        mouse_event.modifiers,
-                    )?;
-                }
-                // The full-screen image viewer has no text input, and a paste
-                // must not edit the draft or document beneath it.
-                Event::Paste(_) if app.screenshot.visible => {}
-                Event::Paste(text) if app.agent_title_rename.is_some() => {
-                    app.paste_agent_title(&text);
-                }
-                Event::Paste(text)
-                    if (app.workspace_panel.is_form() || app.dir_picker.is_form())
-                        && !app.quit_pending_confirm
-                        && !app.has_unsaved_requirement_prompt() =>
-                {
-                    for ch in text.chars().filter(|ch| !ch.is_control()) {
-                        if app.dir_picker.is_form() {
-                            app.dir_picker.insert_char(ch);
-                        } else {
-                            app.workspace_panel.insert_char(ch);
-                        }
-                    }
-                }
-                Event::Paste(_)
-                    if (app.workspace_panel.is_active() || app.dir_picker.is_active())
-                        && !app.quit_pending_confirm
-                        && !app.has_unsaved_requirement_prompt() => {}
-                Event::Paste(text)
-                    if app.active_tab == crate::app::MainTab::Explore
-                        && app.feature_browser.searching =>
-                {
-                    app.paste_feature_browser_search(&text);
-                }
-                Event::Paste(_)
-                    if app.pending_delete.is_some()
-                        || app.quit_pending_confirm
-                        || app.ai_interrupt_confirm
-                        || app.command_line.is_some()
-                        || app.auth_panel_active
-                        || app.session_panel_active
-                        || app.agent_profile_panel_active
-                        || app.approval_panel_active
-                        || app.settings_panel_active
-                        || (app.authoring_ui.requirement_picker_open
-                            && !app.authoring_ui.search_active)
-                        || app.help_guide.active
-                        || (app.model_panel_active
-                            && app.model_panel_mode == app::ModelPanelMode::List)
-                        || app.agent().acp_controls_ui.picker_active()
-                        || app.change_summary_visible
-                        || app.generation_scope_prompt.is_some()
-                        || app.step_keyword_picker.is_some()
-                        || app.authoring_ui.overlay_active()
-                        || app.has_acp_permission_prompt()
-                        || app.has_agent_change_prompt()
-                        || app.has_external_change_prompt()
-                        || !matches!(
-                            app.project_switch.overlay,
-                            crate::project_context::SwitchOverlay::None
-                        ) => {}
-                Event::Paste(text)
-                    if app.model_panel_active
-                        && app.model_panel_mode != app::ModelPanelMode::List =>
-                {
-                    for ch in text.chars().filter(|ch| !ch.is_control()) {
-                        app.handle_action(Action::ModelPanelFormInsert(ch))?;
-                    }
-                }
-                Event::Paste(text)
-                    if (app.active_tab == crate::app::MainTab::Requirements
-                        || app.authoring_ui.requirement_picker_open)
-                        && app.authoring_ui.search_active =>
-                {
-                    app.paste_requirement_search(&text);
-                }
-                Event::Paste(text) if app.active_tab == crate::app::MainTab::Requirements => {
-                    if app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Editor
-                        && app.authoring_ui.editor_mode
-                            == crate::authoring_tab::RequirementsEditorMode::Insert
-                        && !app.authoring_ui.overlay_active()
-                    {
-                        for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                            match ch {
-                                '\n' => app.authoring_ui.insert_newline(),
-                                '\t' => app.authoring_ui.insert_char('\t'),
-                                ch if !ch.is_control() => app.authoring_ui.insert_char(ch),
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Event::Paste(text)
-                    if app.active_tab == crate::app::MainTab::TestPoints
-                        && app.test_points_ui.fe_search_active =>
-                {
-                    for ch in text.chars().filter(|ch| !ch.is_control()) {
-                        app.test_points_ui.fe_search.insert(ch);
-                    }
-                }
-                Event::Paste(text)
-                    if app.active_tab == crate::app::MainTab::TestPoints
-                        && app.test_points_ui.editing =>
-                {
-                    for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                        if !ch.is_control() || ch == '\n' || ch == '\t' {
-                            app.handle_action(Action::Insert(ch))?;
-                        }
-                    }
-                }
-                Event::Paste(text) if app.history_search.is_some() => {
-                    for ch in text.chars().filter(|ch| !ch.is_control()) {
-                        app.handle_action(Action::AiHistorySearchInsert(ch))?;
-                    }
-                }
-                Event::Paste(text) if app.composer_editor.is_some() => {
-                    app.handle_action(Action::AiPaste(text))?;
-                }
-                Event::Paste(text)
-                    if app.ai_input_focused
-                        && (app.active_tab == app::MainTab::Ai
-                            || (app.active_tab == app::MainTab::MindMap
-                                && app.mindmap_focus == app::MindMapFocus::AiPanel)) =>
-                {
-                    app.handle_action(Action::AiPaste(text))?;
-                }
-                _ => {}
-            }
-            if app.should_quit {
-                break;
-            }
-        }
-        if let Some((col, row, modifiers)) = pending_mouse_move {
-            let prev_pos = app.mouse_position;
-            app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
-            if prev_pos != app.mouse_position {
-                hover_dirty = true;
-            }
-        }
+        let first_wait = compute_event_wait(
+            &app,
+            streaming_tiles,
+            hover_dirty,
+            active_animation,
+            last_draw,
+            HOVER_THROTTLE,
+        );
+        drain_terminal_events(
+            &mut app,
+            &mut event_source,
+            first_wait,
+            diag_file.as_mut(),
+            &mut needs_redraw,
+            &mut hover_dirty,
+        )?;
     }
 
     // Leave the alternate screen before any teardown work. Saving sessions and
@@ -1051,6 +637,632 @@ pub fn run() -> Result<()> {
     stop_agents(&mut app);
     drop(app);
     saved?;
+    Ok(())
+}
+
+/// Source of terminal input events used by the production TUI loop and headless tests.
+pub(crate) trait TerminalEventSource {
+    fn next_event(&mut self, timeout: Duration) -> Result<Option<Event>>;
+}
+
+impl TerminalEventSource for input::EventSource {
+    fn next_event(&mut self, timeout: Duration) -> Result<Option<Event>> {
+        self.next(timeout)
+    }
+}
+
+/// Computes the next blocking wait duration before polling background sources.
+///
+/// Demand-driven pacing avoids spinning the UI loop when idle while keeping
+/// keyboard/mouse wakeups instantaneous (`event::poll` returns immediately on
+/// input regardless of timeout).
+pub(crate) fn compute_event_wait(
+    app: &App,
+    streaming_tiles: bool,
+    hover_dirty: bool,
+    active_animation: bool,
+    last_draw: Instant,
+    hover_throttle: Duration,
+) -> Duration {
+    if streaming_tiles {
+        Duration::from_millis(4)
+    } else if app.daemon_has_backlog {
+        Duration::ZERO
+    } else if hover_dirty {
+        hover_throttle
+            .saturating_sub(last_draw.elapsed())
+            .max(Duration::from_millis(1))
+    } else if active_animation || app.has_pending_timers() {
+        Duration::from_millis(50)
+    } else if app.is_daemon_mode() {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(500)
+    }
+}
+
+/// Drains a bounded burst of terminal events, coalescing high-frequency
+/// pointer moves, drags, resizes, and identical wheel scrolls while never
+/// dropping keystrokes or forcing redraws on `KeyEventKind::Release`.
+pub(crate) fn drain_terminal_events(
+    app: &mut App,
+    event_source: &mut impl TerminalEventSource,
+    first_wait: Duration,
+    mut diag_file: Option<&mut std::fs::File>,
+    needs_redraw: &mut bool,
+    hover_dirty: &mut bool,
+) -> Result<()> {
+    let mut pending_mouse_move: Option<(u16, u16, KeyModifiers)> = None;
+    let mut pending_mouse_drag: Option<(crossterm::event::MouseButton, u16, u16, KeyModifiers)> =
+        None;
+    let mut pending_scroll: Option<(MouseEventKind, u16, u16, KeyModifiers, usize)> = None;
+    let mut pending_resize: Option<(u16, u16)> = None;
+
+    let flush_coalesced =
+        |app: &mut App,
+         needs_redraw: &mut bool,
+         pending_move: &mut Option<(u16, u16, KeyModifiers)>,
+         pending_drag: &mut Option<(crossterm::event::MouseButton, u16, u16, KeyModifiers)>,
+         pending_scroll: &mut Option<(MouseEventKind, u16, u16, KeyModifiers, usize)>|
+         -> Result<()> {
+            if let Some((col, row, modifiers)) = pending_move.take() {
+                app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
+            }
+            if let Some((btn, col, row, modifiers)) = pending_drag.take() {
+                app.handle_mouse_event(MouseEventKind::Drag(btn), col, row, modifiers)?;
+                *needs_redraw = true;
+            }
+            if let Some((kind, col, row, modifiers, count)) = pending_scroll.take() {
+                app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
+                *needs_redraw = true;
+            }
+            Ok(())
+        };
+
+    for event_index in 0..256 {
+        let timeout = if event_index == 0 {
+            first_wait
+        } else {
+            Duration::ZERO
+        };
+        let Some(terminal_event) = event_source.next_event(timeout)? else {
+            break;
+        };
+        if let Some(file) = diag_file.as_deref_mut() {
+            let _ = write_diagnostic_event(file, &terminal_event);
+            let _ = file.flush();
+        }
+        // Coalesce bursty non-destructive events before mutating app state.
+        match &terminal_event {
+            Event::Mouse(mouse_event) if matches!(mouse_event.kind, MouseEventKind::Moved) => {
+                if pending_mouse_drag.is_some() || pending_scroll.is_some() {
+                    flush_coalesced(
+                        app,
+                        needs_redraw,
+                        &mut pending_mouse_move,
+                        &mut pending_mouse_drag,
+                        &mut pending_scroll,
+                    )?;
+                }
+                pending_mouse_move =
+                    Some((mouse_event.column, mouse_event.row, mouse_event.modifiers));
+                continue;
+            }
+            Event::Mouse(mouse_event) => {
+                if let MouseEventKind::Drag(btn) = mouse_event.kind {
+                    if pending_mouse_move.is_some() || pending_scroll.is_some() {
+                        flush_coalesced(
+                            app,
+                            needs_redraw,
+                            &mut pending_mouse_move,
+                            &mut pending_mouse_drag,
+                            &mut pending_scroll,
+                        )?;
+                    }
+                    if let Some((prev_btn, _, _, prev_mod)) = pending_mouse_drag
+                        && (prev_btn != btn || prev_mod != mouse_event.modifiers)
+                    {
+                        flush_coalesced(
+                            app,
+                            needs_redraw,
+                            &mut pending_mouse_move,
+                            &mut pending_mouse_drag,
+                            &mut pending_scroll,
+                        )?;
+                    }
+                    pending_mouse_drag = Some((
+                        btn,
+                        mouse_event.column,
+                        mouse_event.row,
+                        mouse_event.modifiers,
+                    ));
+                    continue;
+                }
+                if matches!(
+                    mouse_event.kind,
+                    MouseEventKind::ScrollUp
+                        | MouseEventKind::ScrollDown
+                        | MouseEventKind::ScrollLeft
+                        | MouseEventKind::ScrollRight
+                ) {
+                    if pending_mouse_move.is_some() || pending_mouse_drag.is_some() {
+                        flush_coalesced(
+                            app,
+                            needs_redraw,
+                            &mut pending_mouse_move,
+                            &mut pending_mouse_drag,
+                            &mut pending_scroll,
+                        )?;
+                    }
+                    if let Some((kind, col, row, modifiers, count)) = pending_scroll.as_mut()
+                        && *kind == mouse_event.kind
+                        && *col == mouse_event.column
+                        && *row == mouse_event.row
+                        && *modifiers == mouse_event.modifiers
+                    {
+                        *count = count.saturating_add(1);
+                        continue;
+                    }
+                    flush_coalesced(
+                        app,
+                        needs_redraw,
+                        &mut pending_mouse_move,
+                        &mut pending_mouse_drag,
+                        &mut pending_scroll,
+                    )?;
+                    pending_scroll = Some((
+                        mouse_event.kind,
+                        mouse_event.column,
+                        mouse_event.row,
+                        mouse_event.modifiers,
+                        1,
+                    ));
+                    continue;
+                }
+            }
+            Event::Resize(w, h) => {
+                pending_resize = Some((*w, *h));
+                continue;
+            }
+            Event::FocusGained | Event::FocusLost => {
+                // Focus notifications do not alter rendered TUI state.
+                continue;
+            }
+            Event::Key(key_event)
+                if !matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                // Ignore key-release events before marking the frame dirty.
+                continue;
+            }
+            _ => {}
+        }
+
+        flush_coalesced(
+            app,
+            needs_redraw,
+            &mut pending_mouse_move,
+            &mut pending_mouse_drag,
+            &mut pending_scroll,
+        )?;
+        *needs_redraw = true;
+        match terminal_event {
+            Event::Key(key_event) => {
+                // Ctrl+C copies an active selection; otherwise every Esc path
+                // (panels, searches, overlays, mode ladder) must stay reachable
+                // on tablets whose Escape key is unreliable.
+                let key_event = if key_event.code == KeyCode::Char('c')
+                    && key_event.modifiers == KeyModifiers::CONTROL
+                {
+                    if app.has_copyable_selection() {
+                        app.handle_action(Action::CopySelection)?;
+                        continue;
+                    }
+                    KeyEvent {
+                        code: KeyCode::Esc,
+                        modifiers: KeyModifiers::NONE,
+                        kind: key_event.kind,
+                        state: key_event.state,
+                    }
+                } else {
+                    key_event
+                };
+                if app.handle_action_overflow_key(key_event)? {
+                    continue;
+                }
+                if app.handle_settings_panel_key(key_event) {
+                    continue;
+                }
+                if app.handle_help_guide_key(key_event) {
+                    continue;
+                }
+                if app.handle_requirement_picker_key(key_event) {
+                    continue;
+                }
+                if app.handle_acp_controls_key(key_event) {
+                    continue;
+                }
+                if app.handle_screenshot_key(key_event) {
+                    continue;
+                }
+                if app.handle_run_menu_key(key_event) {
+                    continue;
+                }
+                // The project picker reserves j/k for recent-entry
+                // navigation. In the Open path field they are ordinary
+                // path characters, so route them directly before the
+                // shared picker keymap consumes them as movement.
+                if app.project_switch.path_input().is_some()
+                    && matches!(
+                        (key_event.code, key_event.modifiers),
+                        (
+                            KeyCode::Char('j' | 'k' | 'J' | 'K'),
+                            KeyModifiers::NONE | KeyModifiers::SHIFT
+                        )
+                    )
+                {
+                    if let KeyCode::Char(ch) = key_event.code {
+                        app.project_switch.append_path_input(ch);
+                    }
+                    continue;
+                }
+                // Rename / create / add-directory / add-ref fields must accept
+                // j/k as text; the overlay keymap otherwise treats them as
+                // list movement. Quit and unsaved-requirement confirmations
+                // always take precedence.
+                if (app.workspace_panel.is_form() || app.dir_picker.is_form())
+                    && !app.quit_pending_confirm
+                    && !app.has_unsaved_requirement_prompt()
+                {
+                    match (key_event.code, key_event.modifiers) {
+                        (KeyCode::Char('q' | 'Q'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            app.handle_action(Action::Quit)?;
+                        }
+                        (KeyCode::Esc, _) => {
+                            app.handle_action(Action::OverlayCancel)?;
+                        }
+                        (KeyCode::Enter, _) => {
+                            app.handle_action(Action::OverlayConfirm)?;
+                        }
+                        (KeyCode::Backspace, _) => {
+                            app.handle_action(Action::OverlayBackspace)?;
+                        }
+                        (KeyCode::Delete, _) => {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker.delete_char();
+                            } else {
+                                app.workspace_panel.delete_char();
+                            }
+                        }
+                        (KeyCode::Char('u' | 'U'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker.clear_input();
+                            } else {
+                                app.workspace_panel.clear_active_field();
+                            }
+                        }
+                        (KeyCode::Char('w' | 'W'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker.delete_word_back();
+                            } else {
+                                app.workspace_panel.delete_word_back();
+                            }
+                        }
+                        (KeyCode::Char('a' | 'A'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker
+                                    .move_cursor(authoring_tab::CursorMotion::Home);
+                            } else {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Home);
+                            }
+                        }
+                        (KeyCode::Char('e' | 'E'), modifiers)
+                            if modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker.move_cursor(authoring_tab::CursorMotion::End);
+                            } else {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::End);
+                            }
+                        }
+                        (KeyCode::Left, _) => {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker
+                                    .move_cursor(authoring_tab::CursorMotion::Left);
+                            } else {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Left);
+                            }
+                        }
+                        (KeyCode::Right, _) => {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker
+                                    .move_cursor(authoring_tab::CursorMotion::Right);
+                            } else {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Right);
+                            }
+                        }
+                        (KeyCode::Home, _) => {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker
+                                    .move_cursor(authoring_tab::CursorMotion::Home);
+                            } else {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::Home);
+                            }
+                        }
+                        (KeyCode::End, _) => {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker.move_cursor(authoring_tab::CursorMotion::End);
+                            } else {
+                                app.workspace_panel
+                                    .move_cursor(authoring_tab::CursorMotion::End);
+                            }
+                        }
+                        (KeyCode::Tab | KeyCode::Down, _) => {
+                            if !app.dir_picker.is_form() {
+                                app.workspace_panel.focus_next_field();
+                            }
+                        }
+                        (KeyCode::BackTab | KeyCode::Up, _) => {
+                            if !app.dir_picker.is_form() {
+                                app.workspace_panel.focus_prev_field();
+                            }
+                        }
+                        (KeyCode::Char(ch), modifiers)
+                            if !ch.is_control()
+                                && (modifiers.is_empty() || modifiers == KeyModifiers::SHIFT) =>
+                        {
+                            if app.dir_picker.is_form() {
+                                app.dir_picker.insert_char(ch);
+                            } else {
+                                app.workspace_panel.insert_char(ch);
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if app.handle_feature_tag_key(key_event) {
+                    continue;
+                }
+                if app.handle_requirement_search_key(key_event) {
+                    continue;
+                }
+                if app.handle_feature_browser_key(key_event) {
+                    continue;
+                }
+                if app.handle_test_points_fe_search_key(key_event) {
+                    continue;
+                }
+                if app.handle_agent_title_rename_key(key_event) {
+                    continue;
+                }
+                if app.handle_ai_sidebar_search_key(key_event) {
+                    continue;
+                }
+                if let Some(action) = Action::from_key_event(
+                    key_event,
+                    KeyContext {
+                        step_keyword_picker_active: app.step_keyword_picker.is_some(),
+                        step_input_active: app.step_input_active,
+                        external_change_prompt_active: app.has_external_change_prompt(),
+                        agent_change_prompt_active: app.has_agent_change_prompt(),
+                        active_tab: app.active_tab,
+                        view_stage: app.view_stage,
+                        explore_edit_mode: app.explore_edit_mode,
+                        pending_char: app.pending_char,
+                        mindmap_focus: app.mindmap_focus,
+                        mindmap_ai_panel_visible: app.mindmap_ai_panel_visible,
+                        ai_input_focused: app.ai_input_focused,
+                        ai_composer_button_focused: app.ai_composer_button_focused,
+                        ai_sidebar_focused: app.ai_sidebar_focused,
+                        ai_sidebar_visible: app.ai_sidebar_visible,
+                        slash_suggestion_active: app.slash_suggestion_active,
+                        mention_popup_active: app.mention_popup_accepts_keyboard(),
+                        auth_panel_active: app.auth_panel_active,
+                        model_panel_active: app.model_panel_active,
+                        model_panel_adding: app.model_panel_mode == app::ModelPanelMode::Adding
+                            || app.model_panel_mode == app::ModelPanelMode::Editing,
+                        session_panel_active: app.session_panel_active,
+                        history_search_active: app.history_search.is_some(),
+                        composer_editor_active: app.composer_editor.is_some(),
+                        change_summary_visible: app.change_summary_visible,
+                        ai_status_waiting: app.agent().status == crate::app::AiStatus::Waiting,
+                        scenario_dropdown_open: app.scenario_dropdown_open,
+                        approval_panel_active: app.approval_panel_active,
+                        agent_profile_panel_active: app.agent_profile_panel_active,
+                        agent_panel_search_active: app.agent_panel_search_active,
+                        requirements_focus: app.authoring_ui.focus,
+                        requirements_editor_mode: app.authoring_ui.editor_mode,
+                        requirements_linked_mode: app.requirements_linked_mode(),
+                        test_points_focus: app.test_points_ui.focus,
+                        test_points_editing: app.test_points_ui.editing,
+                        delete_confirmation_active: app.pending_delete.is_some(),
+                        requirements_overlay_active: app.authoring_ui.overlay_active(),
+                        requirements_text_overlay: app.authoring_ui.overlay_accepts_text(),
+                        requirements_list_overlay: app.authoring_ui.overlay_is_list(),
+                        generation_scope_prompt_active: app.generation_scope_prompt.is_some(),
+                        quit_pending_confirm: app.quit_pending_confirm,
+                        ai_interrupt_confirm: app.ai_interrupt_confirm,
+                        acp_permission_pending: app.has_acp_permission_prompt(),
+                        project_switch_active: !matches!(
+                            app.project_switch.overlay,
+                            crate::project_context::SwitchOverlay::None
+                        ) || ((app.workspace_panel.is_active()
+                            || app.dir_picker.is_active())
+                            && !app.has_unsaved_requirement_prompt()),
+                        command_line_active: app.command_line.is_some(),
+                        // Selection was already handled above for Ctrl+C.
+                        has_copyable_selection: false,
+                    },
+                ) {
+                    app.handle_action(action)?;
+                }
+            }
+            Event::Mouse(mouse_event) => {
+                app.handle_mouse_event(
+                    mouse_event.kind,
+                    mouse_event.column,
+                    mouse_event.row,
+                    mouse_event.modifiers,
+                )?;
+            }
+            // The full-screen image viewer has no text input, and a paste
+            // must not edit the draft or document beneath it.
+            Event::Paste(_) if app.screenshot.visible => {}
+            Event::Paste(text) if app.agent_title_rename.is_some() => {
+                app.paste_agent_title(&text);
+            }
+            Event::Paste(text)
+                if (app.workspace_panel.is_form() || app.dir_picker.is_form())
+                    && !app.quit_pending_confirm
+                    && !app.has_unsaved_requirement_prompt() =>
+            {
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    if app.dir_picker.is_form() {
+                        app.dir_picker.insert_char(ch);
+                    } else {
+                        app.workspace_panel.insert_char(ch);
+                    }
+                }
+            }
+            Event::Paste(_)
+                if (app.workspace_panel.is_active() || app.dir_picker.is_active())
+                    && !app.quit_pending_confirm
+                    && !app.has_unsaved_requirement_prompt() => {}
+            Event::Paste(text)
+                if app.active_tab == crate::app::MainTab::Explore
+                    && app.feature_browser.searching =>
+            {
+                app.paste_feature_browser_search(&text);
+            }
+            Event::Paste(_)
+                if app.pending_delete.is_some()
+                    || app.quit_pending_confirm
+                    || app.ai_interrupt_confirm
+                    || app.command_line.is_some()
+                    || app.auth_panel_active
+                    || app.session_panel_active
+                    || app.agent_profile_panel_active
+                    || app.approval_panel_active
+                    || app.settings_panel_active
+                    || (app.authoring_ui.requirement_picker_open
+                        && !app.authoring_ui.search_active)
+                    || app.help_guide.active
+                    || (app.model_panel_active
+                        && app.model_panel_mode == app::ModelPanelMode::List)
+                    || app.agent().acp_controls_ui.picker_active()
+                    || app.change_summary_visible
+                    || app.generation_scope_prompt.is_some()
+                    || app.step_keyword_picker.is_some()
+                    || app.authoring_ui.overlay_active()
+                    || app.has_acp_permission_prompt()
+                    || app.has_agent_change_prompt()
+                    || app.has_external_change_prompt()
+                    || !matches!(
+                        app.project_switch.overlay,
+                        crate::project_context::SwitchOverlay::None
+                    ) => {}
+            Event::Paste(text)
+                if app.model_panel_active && app.model_panel_mode != app::ModelPanelMode::List =>
+            {
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    app.handle_action(Action::ModelPanelFormInsert(ch))?;
+                }
+            }
+            Event::Paste(text)
+                if (app.active_tab == crate::app::MainTab::Requirements
+                    || app.authoring_ui.requirement_picker_open)
+                    && app.authoring_ui.search_active =>
+            {
+                app.paste_requirement_search(&text);
+            }
+            Event::Paste(text) if app.active_tab == crate::app::MainTab::Requirements => {
+                if app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Editor
+                    && app.authoring_ui.editor_mode
+                        == crate::authoring_tab::RequirementsEditorMode::Insert
+                    && !app.authoring_ui.overlay_active()
+                {
+                    for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+                        match ch {
+                            '\n' => app.authoring_ui.insert_newline(),
+                            '\t' => app.authoring_ui.insert_char('\t'),
+                            ch if !ch.is_control() => app.authoring_ui.insert_char(ch),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Event::Paste(text)
+                if app.active_tab == crate::app::MainTab::TestPoints
+                    && app.test_points_ui.fe_search_active =>
+            {
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    app.test_points_ui.fe_search.insert(ch);
+                }
+            }
+            Event::Paste(text)
+                if app.active_tab == crate::app::MainTab::TestPoints
+                    && app.test_points_ui.editing =>
+            {
+                for ch in text.replace("\r\n", "\n").replace('\r', "\n").chars() {
+                    if !ch.is_control() || ch == '\n' || ch == '\t' {
+                        app.handle_action(Action::Insert(ch))?;
+                    }
+                }
+            }
+            Event::Paste(text) if app.history_search.is_some() => {
+                for ch in text.chars().filter(|ch| !ch.is_control()) {
+                    app.handle_action(Action::AiHistorySearchInsert(ch))?;
+                }
+            }
+            Event::Paste(text) if app.composer_editor.is_some() => {
+                app.handle_action(Action::AiPaste(text))?;
+            }
+            Event::Paste(text)
+                if app.ai_input_focused
+                    && (app.active_tab == app::MainTab::Ai
+                        || (app.active_tab == app::MainTab::MindMap
+                            && app.mindmap_focus == app::MindMapFocus::AiPanel)) =>
+            {
+                app.handle_action(Action::AiPaste(text))?;
+            }
+            _ => {}
+        }
+        if app.should_quit {
+            break;
+        }
+    }
+
+    if let Some((btn, col, row, modifiers)) = pending_mouse_drag.take() {
+        app.handle_mouse_event(MouseEventKind::Drag(btn), col, row, modifiers)?;
+        *needs_redraw = true;
+    }
+    if let Some((kind, col, row, modifiers, count)) = pending_scroll.take() {
+        app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
+        *needs_redraw = true;
+    }
+    if pending_resize.is_some() {
+        *needs_redraw = true;
+    }
+    if let Some((col, row, modifiers)) = pending_mouse_move {
+        let prev_pos = app.mouse_position;
+        app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
+        if prev_pos != app.mouse_position {
+            *hover_dirty = true;
+        }
+    }
     Ok(())
 }
 
@@ -1126,5 +1338,78 @@ mod tests {
         assert!(output.contains("Char(<redacted>)"));
         assert!(output.contains("Paste(<redacted>)"));
         assert!(!output.contains(secret));
+    }
+
+    #[test]
+    fn event_drain_ignores_key_release_and_coalesces_scroll_without_dropping_keys() {
+        use crossterm::event::{KeyEventKind, KeyEventState, MouseEvent, MouseEventKind};
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        struct VecSource(VecDeque<Event>);
+        impl super::TerminalEventSource for VecSource {
+            fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.pop_front())
+            }
+        }
+
+        let mut app = crate::app::App::from_args().unwrap();
+        app.active_tab = crate::app::MainTab::Ai;
+
+        // 1. KeyRelease and Focus events must NOT trigger a redraw.
+        let mut release_src = VecSource(VecDeque::from([
+            Event::Key(KeyEvent {
+                code: KeyCode::Down,
+                modifiers: KeyModifiers::NONE,
+                kind: KeyEventKind::Release,
+                state: KeyEventState::NONE,
+            }),
+            Event::FocusGained,
+            Event::FocusLost,
+        ]));
+        let mut needs_redraw = false;
+        let mut hover_dirty = false;
+        super::drain_terminal_events(
+            &mut app,
+            &mut release_src,
+            Duration::ZERO,
+            None,
+            &mut needs_redraw,
+            &mut hover_dirty,
+        )
+        .unwrap();
+        assert!(!needs_redraw, "release/focus events must not force redraw");
+        assert!(!hover_dirty);
+
+        // 2. Interleaved mouse moves + typed keys must never drop a single keystroke.
+        app.ai_input_focused = true;
+        let mut mixed_src = VecSource(VecDeque::from([
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE)),
+        ]));
+        super::drain_terminal_events(
+            &mut app,
+            &mut mixed_src,
+            Duration::ZERO,
+            None,
+            &mut needs_redraw,
+            &mut hover_dirty,
+        )
+        .unwrap();
+        assert!(needs_redraw);
+        assert_eq!(app.agent().input.text(), "hi!");
     }
 }

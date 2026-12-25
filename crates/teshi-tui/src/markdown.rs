@@ -228,7 +228,7 @@ fn pad_to_width(line: &mut Line<'static>, width: usize, style: Style) {
     let current = line.width();
     if width > current {
         line.spans
-            .push(Span::styled(" ".repeat(width - current), style));
+            .push(Span::styled(theme::spaces_cow(width - current), style));
     }
 }
 
@@ -1111,6 +1111,18 @@ fn parse_inline(text: &str) -> Line<'static> {
 }
 
 fn parse_inline_with_style(text: &str, base: Style) -> Line<'static> {
+    // Fast path: plain text without any inline Markdown delimiters avoids
+    // char-by-char Peekable scanning and incremental String growth.
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'*' | b'`' | b'_' | b'[' | b'~' | b'\\'))
+    {
+        return if text.is_empty() {
+            Line::default()
+        } else {
+            Line::from(Span::styled(text.to_owned(), base))
+        };
+    }
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut buf = String::new();
     let mut chars = text.chars().peekable();

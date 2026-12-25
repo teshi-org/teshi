@@ -17,12 +17,22 @@ pub(crate) fn step_keyword_gutter_styled_span(
     style: Style,
 ) -> (Span<'static>, usize) {
     let pad = step_keyword_gutter_pad(keyword);
-    let text = if pad == 0 {
-        keyword.to_string()
-    } else {
-        format!("{}{}", " ".repeat(pad), keyword)
+    let cow: std::borrow::Cow<'static, str> = match keyword {
+        "Given" => std::borrow::Cow::Borrowed(" Given"),
+        "When" => std::borrow::Cow::Borrowed("  When"),
+        "Then" => std::borrow::Cow::Borrowed("  Then"),
+        "And" => std::borrow::Cow::Borrowed("   And"),
+        "But" => std::borrow::Cow::Borrowed("   But"),
+        "*" => std::borrow::Cow::Borrowed("     *"),
+        _ if pad == 0 => std::borrow::Cow::Owned(keyword.to_string()),
+        _ => {
+            let mut text = String::with_capacity(pad + keyword.len());
+            text.push_str(&crate::theme::spaces_cow(pad));
+            text.push_str(keyword);
+            std::borrow::Cow::Owned(text)
+        }
     };
-    (Span::styled(text, style), pad)
+    (Span::styled(cow, style), pad)
 }
 
 /// Applies Gherkin-oriented foreground highlighting for one buffer line.

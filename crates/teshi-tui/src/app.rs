@@ -1343,6 +1343,8 @@ impl AgentThread {
     }
     pub fn messages_mut(&mut self) -> &mut Vec<AiChatMessage> {
         self.mark_session_dirty();
+        self.chat.revision = self.chat.revision.wrapping_add(1);
+        self.chat.messages_revision = self.chat.messages_revision.wrapping_add(1);
         self.backend.messages_mut()
     }
     pub fn partial_response(&self) -> &str {
@@ -1350,6 +1352,7 @@ impl AgentThread {
     }
     pub fn partial_response_mut(&mut self) -> &mut String {
         self.mark_session_dirty();
+        self.chat.revision = self.chat.revision.wrapping_add(1);
         self.backend.partial_response_mut()
     }
 }
@@ -2627,6 +2630,8 @@ pub struct App {
     pub(crate) daemon_client: Option<teshi_agent_daemon::DaemonClient>,
     /// Whether the WebSocket link to the user-level daemon is currently healthy.
     pub(crate) daemon_connected: bool,
+    /// True when a bounded daemon poll left queued notifications for the next tick.
+    pub(crate) daemon_has_backlog: bool,
     /// Persistent non-blocking daemon status notice (e.g., build mismatch).
     pub(crate) daemon_notice: Option<String>,
     /// Session IDs created or opened by this client that should be selected on `SessionCreated`.
@@ -5866,6 +5871,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6106,6 +6112,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6419,6 +6426,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -10566,6 +10574,11 @@ impl App {
                     other => {
                         changed = true;
                         self.agents[i].mark_session_dirty();
+                        self.agents[i].chat.revision = self.agents[i].chat.revision.wrapping_add(1);
+                        if !matches!(other, Ok(Some(AgentBackendEvent::MessageChunk { .. }))) {
+                            self.agents[i].chat.messages_revision =
+                                self.agents[i].chat.messages_revision.wrapping_add(1);
+                        }
                         other
                     }
                 };
@@ -15410,7 +15423,8 @@ impl App {
     }
 
     /// Exchange rows for the selected step, case-level rows included.
-    pub(crate) fn detail_exchanges(&self) -> Vec<teshi_core::HttpExchange> {
+    /// Borrows visible HTTP exchanges for the selected step without cloning payloads.
+    pub(crate) fn detail_exchange_refs(&self) -> Vec<&teshi_core::HttpExchange> {
         let Some(detail) = self.current_detail() else {
             return Vec::new();
         };
@@ -15421,8 +15435,38 @@ impl App {
             .exchanges
             .iter()
             .filter(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
-            .cloned()
             .collect()
+    }
+
+    pub(crate) fn has_detail_exchanges(&self) -> bool {
+        let Some(detail) = self.current_detail() else {
+            return false;
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .exchanges
+            .iter()
+            .any(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
+    }
+
+    pub(crate) fn detail_exchange_count(&self) -> usize {
+        let Some(detail) = self.current_detail() else {
+            return 0;
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .exchanges
+            .iter()
+            .filter(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
+            .count()
+    }
+
+    pub(crate) fn detail_exchanges(&self) -> Vec<teshi_core::HttpExchange> {
+        self.detail_exchange_refs().into_iter().cloned().collect()
     }
 
     /// Image artifacts and replay captures for the selected step.
@@ -15516,7 +15560,7 @@ impl App {
     }
 
     /// Structured metrics for the selected step (plus case-level metrics).
-    pub(crate) fn detail_metrics(&self) -> Vec<runner::RunMetric> {
+    pub(crate) fn detail_metric_refs(&self) -> Vec<&runner::RunMetric> {
         let Some(detail) = self.current_detail() else {
             return Vec::new();
         };
@@ -15527,8 +15571,38 @@ impl App {
             .metrics
             .iter()
             .filter(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
-            .cloned()
             .collect()
+    }
+
+    pub(crate) fn has_detail_metrics(&self) -> bool {
+        let Some(detail) = self.current_detail() else {
+            return false;
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .metrics
+            .iter()
+            .any(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
+    }
+
+    pub(crate) fn detail_metric_count(&self) -> usize {
+        let Some(detail) = self.current_detail() else {
+            return 0;
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .metrics
+            .iter()
+            .filter(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
+            .count()
+    }
+
+    pub(crate) fn detail_metrics(&self) -> Vec<runner::RunMetric> {
+        self.detail_metric_refs().into_iter().cloned().collect()
     }
 
     /// Content families that have something to show for this step.
@@ -15537,10 +15611,10 @@ impl App {
         if !self.detail_screenshots().is_empty() {
             tabs.push(RunDetailTab::Screenshots);
         }
-        if !self.detail_exchanges().is_empty() {
+        if self.has_detail_exchanges() {
             tabs.push(RunDetailTab::Api);
         }
-        if !self.detail_metrics().is_empty() {
+        if self.has_detail_metrics() {
             tabs.push(RunDetailTab::Metrics);
         }
         if self
@@ -15561,6 +15635,10 @@ impl App {
     /// pinned another tab for this step.
     pub(crate) fn active_detail_tab(&self) -> Option<RunDetailTab> {
         let tabs = self.detail_tabs();
+        self.active_detail_tab_from(&tabs)
+    }
+
+    pub(crate) fn active_detail_tab_from(&self, tabs: &[RunDetailTab]) -> Option<RunDetailTab> {
         if tabs.is_empty() {
             None
         } else if !self.explore_details_tab_pinned
@@ -15593,10 +15671,14 @@ impl App {
 
     /// Number of selectable rows in the active inner tab.
     pub(crate) fn detail_item_count(&self) -> usize {
-        match self.active_detail_tab() {
+        self.detail_item_count_for(self.active_detail_tab())
+    }
+
+    pub(crate) fn detail_item_count_for(&self, tab: Option<RunDetailTab>) -> usize {
+        match tab {
             Some(RunDetailTab::Screenshots) => self.detail_screenshots().len(),
-            Some(RunDetailTab::Api) => self.detail_exchanges().len(),
-            Some(RunDetailTab::Metrics) => self.detail_metrics().len(),
+            Some(RunDetailTab::Api) => self.detail_exchange_count(),
+            Some(RunDetailTab::Metrics) => self.detail_metric_count(),
             Some(RunDetailTab::Logs) => self.current_detail().map_or(0, |detail| detail.logs.len()),
             Some(RunDetailTab::Files) => self.detail_files().len(),
             None => 0,
@@ -24162,6 +24244,101 @@ impl App {
     ///
     /// Dispatches to clickable UI regions first, then falls back to
     /// editor text-selection and AI-chat scroll behaviour.
+    /// Handles `count` coalesced identical wheel scroll events at `(col, row)`.
+    ///
+    /// Preserves exact total scroll distance while avoiding redundant hit-tests
+    /// and focus bookkeeping during rapid trackpad/wheel bursts.
+    pub fn handle_mouse_scroll_burst(
+        &mut self,
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if count == 1 {
+            return self.handle_mouse_event(kind, col, row, modifiers);
+        }
+        let pos = ratatui::layout::Position::new(col, row);
+        let has_blocking_panel = self.screenshot.visible
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+            || self.authoring_ui.overlay_active()
+            || self.authoring_ui.requirement_picker_open
+            || self.agent().acp_controls_ui.picker_active()
+            || self.pending_delete.is_some()
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+            || self.auth_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.help_guide.active
+            || self.action_overflow_menu.is_some()
+            || self.agent_profile_panel_active
+            || self.change_summary_visible
+            || self.scenario_dropdown_open
+            || self.step_keyword_picker.is_some()
+            || self.history_search.is_some()
+            || self.composer_editor.is_some()
+            || self.clickable_regions.iter().any(|region| {
+                matches!(
+                    region,
+                    ClickableRegion::ModalList { rect, .. } if rect.contains(pos)
+                )
+            });
+        if !has_blocking_panel
+            && matches!(
+                kind,
+                MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight
+            )
+            && (self.active_tab == MainTab::Ai
+                || (self.active_tab == MainTab::MindMap && self.mindmap_ai_panel_visible))
+            && self.chat_history_rect.is_some_and(|r| r.contains(pos))
+            && !self.modal_card_rect.is_some_and(|card| card.contains(pos))
+        {
+            let prev_agent = (self.selected_agent, self.agent().id);
+            let prev_focus = self.ai_focus_snapshot();
+            let horizontal = modifiers.contains(KeyModifiers::SHIFT)
+                || matches!(
+                    kind,
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                );
+            if horizontal {
+                let delta = 4usize.saturating_mul(count);
+                if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft) {
+                    self.agent_mut().horizontal_scroll =
+                        self.agent().horizontal_scroll.saturating_sub(delta);
+                } else {
+                    self.agent_mut().horizontal_scroll =
+                        self.agent().horizontal_scroll.saturating_add(delta);
+                }
+            } else {
+                let step = content_wheel_step(self.chat_viewport_height()).saturating_mul(count);
+                match kind {
+                    MouseEventKind::ScrollUp => self.scroll_chat_up(step),
+                    MouseEventKind::ScrollDown => self.scroll_chat_down(step),
+                    _ => {}
+                }
+            }
+            self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
+            return Ok(());
+        }
+        for _ in 0..count {
+            self.handle_mouse_event(kind, col, row, modifiers)?;
+        }
+        Ok(())
+    }
+
     pub fn handle_mouse_event(
         &mut self,
         kind: MouseEventKind,
@@ -26592,8 +26769,15 @@ impl App {
             return;
         }
         if self.is_editor_nav_mode() {
-            let (rows, body_chain_nav) = self.vertical_nav_rows();
-            if let Some(r) = prev_node_row(&rows, self.cursor_row) {
+            let body_chain_nav = self.focus_slot == BddFocusSlot::Body;
+            let hidden = if self.scenario_fold.is_empty() {
+                HashSet::new()
+            } else {
+                self.hidden_editor_rows()
+            };
+            if let Some(r) =
+                crate::bdd_nav::prev_bdd_editor_nav_row(&self.buffer, self.cursor_row, &hidden)
+            {
                 self.apply_vertical_nav_jump(r, body_chain_nav);
             }
             self.quit_pending_confirm = false;
@@ -26605,8 +26789,15 @@ impl App {
             return;
         }
         if self.is_editor_nav_mode() {
-            let (rows, body_chain_nav) = self.vertical_nav_rows();
-            if let Some(r) = next_node_row(&rows, self.cursor_row) {
+            let body_chain_nav = self.focus_slot == BddFocusSlot::Body;
+            let hidden = if self.scenario_fold.is_empty() {
+                HashSet::new()
+            } else {
+                self.hidden_editor_rows()
+            };
+            if let Some(r) =
+                crate::bdd_nav::next_bdd_editor_nav_row(&self.buffer, self.cursor_row, &hidden)
+            {
                 self.apply_vertical_nav_jump(r, body_chain_nav);
             }
             self.quit_pending_confirm = false;
@@ -43166,6 +43357,7 @@ pub(crate) mod tests {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -43477,6 +43669,7 @@ Feature: B
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -45885,6 +46078,92 @@ Feature: B
         assert_eq!(app.preview_cursor_row, max_row.saturating_sub(step));
 
         fs::remove_file(path).expect("feature fixture should be removed");
+    }
+
+    #[test]
+    fn test_mouse_scroll_burst_respects_overlays_and_matches_single_scroll() {
+        // Case A: requirement picker open over AI tab must consume wheel bursts instead of scrolling chat.
+        let (mut app, project, _store) = requirements_test_app();
+        for idx in 0..25 {
+            app.authoring_ui
+                .create_document(&format!("req_{idx:02}.md"), &format!("Req {idx:02}"))
+                .unwrap();
+            app.authoring_ui
+                .save_current_document(project.path())
+                .unwrap();
+        }
+        app.active_tab = MainTab::Ai;
+        app.authoring_ui.requirement_picker_open = true;
+        render_test_app(&mut app, 120);
+        app.chat_history_rect = Some(Rect::new(0, 2, 80, 20));
+        app.chat_max_scroll = Some((20, 100));
+        app.agent_mut().scroll_offset = 20;
+        app.authoring_ui.set_pane_scroll(0, 1, 0);
+
+        app.handle_mouse_scroll_burst(MouseEventKind::ScrollDown, 10, 10, KeyModifiers::NONE, 3)
+            .unwrap();
+        assert_eq!(
+            app.agent().scroll_offset,
+            20,
+            "chat behind requirement picker must not scroll during wheel burst"
+        );
+        assert!(
+            app.authoring_ui.pane_scroll(0, 1) > 0,
+            "requirement picker should receive the wheel burst"
+        );
+
+        // Case B: ACP controls picker open over AI tab must not be bypassed by wheel burst.
+        app.authoring_ui.requirement_picker_open = false;
+        let acp_id = app.next_agent_id;
+        app.next_agent_id += 1;
+        let mut acp_agent = AgentThread::new_with_backend(
+            acp_id,
+            "ACP",
+            teshi_agent::backend::AgentBackendKind::Acp,
+        );
+        acp_agent.daemon_session_id = Some("test-acp-session".into());
+        acp_agent.mirrored_acp_controls = Some(teshi_agent_runtime::AcpControls {
+            ready: true,
+            ..Default::default()
+        });
+        app.agents[0] = acp_agent;
+        app.selected_agent = 0;
+        app.open_acp_controls(None);
+        assert!(app.agent().acp_controls_ui.picker_active());
+        app.agent_mut().scroll_offset = 20;
+        app.handle_mouse_scroll_burst(MouseEventKind::ScrollUp, 10, 10, KeyModifiers::NONE, 3)
+            .unwrap();
+        assert_eq!(
+            app.agent().scroll_offset,
+            20,
+            "chat behind ACP controls picker must not scroll during wheel burst"
+        );
+
+        // Case C: MindMap AI panel burst scroll must equal calling handle_mouse_event `count` times.
+        let (mut mm_app, _p2, _s2) = requirements_test_app();
+        mm_app.active_tab = MainTab::MindMap;
+        mm_app.mindmap_ai_panel_visible = true;
+        mm_app.mindmap_focus = MindMapFocus::Main;
+        mm_app.chat_history_rect = Some(Rect::new(40, 2, 60, 20));
+        mm_app.chat_max_scroll = Some((20, 100));
+        mm_app.agent_mut().scroll_offset = 20;
+
+        for _ in 0..3 {
+            mm_app
+                .handle_mouse_event(MouseEventKind::ScrollUp, 50, 10, KeyModifiers::NONE)
+                .unwrap();
+        }
+        let after_three_singles = mm_app.agent().scroll_offset;
+
+        mm_app.agent_mut().scroll_offset = 20;
+        mm_app
+            .handle_mouse_scroll_burst(MouseEventKind::ScrollUp, 50, 10, KeyModifiers::NONE, 3)
+            .unwrap();
+        let after_burst = mm_app.agent().scroll_offset;
+        assert_eq!(
+            after_burst, after_three_singles,
+            "3-tick burst scroll on MindMap AI panel must equal 3 single-tick scrolls"
+        );
     }
 
     #[test]

@@ -1,20 +1,49 @@
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ropey::Rope;
 
 use teshi_core::gherkin_lang::GherkinLanguage;
 use teshi_core::gherkin_lang::GherkinLanguages;
+use teshi_core::highlight::{StepHighlightState, advance_highlight_state};
+
+const HIGHLIGHT_CHECKPOINT_STRIDE: usize = 64;
+
+#[derive(Debug, Default)]
+struct EditorRenderCache {
+    version: u64,
+    /// `highlight_checkpoints[k]` stores the `StepHighlightState` right before
+    /// logical row `k * HIGHLIGHT_CHECKPOINT_STRIDE`.
+    highlight_checkpoints: Vec<StepHighlightState>,
+    /// Last queried `(row, state_before_row)` so sequential +/-1 line motion
+    /// advances at most 1 line instead of rescanning from the stride boundary.
+    last_highlight_query: Option<(usize, StepHighlightState)>,
+    /// Cached `background_block_range` (`Some(result)` when computed for `version`).
+    background_range: Option<Option<(usize, Option<usize>)>>,
+}
 
 fn next_buffer_version() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EditorBuffer {
     rope: Rope,
     lang_code: String,
     version: u64,
+    render_cache: RefCell<EditorRenderCache>,
+}
+
+impl Clone for EditorBuffer {
+    fn clone(&self) -> Self {
+        Self {
+            rope: self.rope.clone(),
+            lang_code: self.lang_code.clone(),
+            version: self.version,
+            render_cache: RefCell::new(EditorRenderCache::default()),
+        }
+    }
 }
 
 impl EditorBuffer {
@@ -24,6 +53,7 @@ impl EditorBuffer {
             rope: Rope::from_str(&content),
             lang_code: code,
             version: next_buffer_version(),
+            render_cache: RefCell::new(EditorRenderCache::default()),
         }
     }
 
@@ -37,7 +67,85 @@ impl EditorBuffer {
             rope: Rope::from_str(&content),
             lang_code,
             version: next_buffer_version(),
+            render_cache: RefCell::new(EditorRenderCache::default()),
         }
+    }
+
+    /// Returns the [`StepHighlightState`] immediately before `target_row` in
+    /// amortized O(1) time using stride checkpoints cached per buffer version.
+    pub fn highlight_state_before(&self, target_row: usize) -> StepHighlightState {
+        let target_row = target_row.min(self.line_count());
+        if target_row == 0 {
+            return StepHighlightState::default();
+        }
+        let lang = self.language();
+        let mut cache = self.render_cache.borrow_mut();
+        if cache.version != self.version {
+            cache.version = self.version;
+            cache.highlight_checkpoints.clear();
+            cache.last_highlight_query = None;
+            cache.background_range = None;
+        }
+        if let Some((cached_row, mut cached_state)) = cache.last_highlight_query {
+            if cached_row == target_row {
+                return cached_state;
+            }
+            if target_row > cached_row && target_row - cached_row <= HIGHLIGHT_CHECKPOINT_STRIDE {
+                for r in cached_row..target_row {
+                    let line = self.line_cow(r);
+                    advance_highlight_state(&line, &mut cached_state, lang);
+                }
+                cache.last_highlight_query = Some((target_row, cached_state));
+                return cached_state;
+            }
+        }
+        if cache.highlight_checkpoints.is_empty() {
+            cache
+                .highlight_checkpoints
+                .push(StepHighlightState::default());
+        }
+        let needed_checkpoint = target_row / HIGHLIGHT_CHECKPOINT_STRIDE;
+        while cache.highlight_checkpoints.len() <= needed_checkpoint {
+            let start_idx = cache.highlight_checkpoints.len() - 1;
+            let start_row = start_idx * HIGHLIGHT_CHECKPOINT_STRIDE;
+            let end_row = (start_row + HIGHLIGHT_CHECKPOINT_STRIDE).min(self.line_count());
+            let mut state = cache.highlight_checkpoints[start_idx];
+            for r in start_row..end_row {
+                let line = self.line_cow(r);
+                advance_highlight_state(&line, &mut state, lang);
+            }
+            cache.highlight_checkpoints.push(state);
+        }
+        let cp_row = needed_checkpoint * HIGHLIGHT_CHECKPOINT_STRIDE;
+        let mut state = cache.highlight_checkpoints[needed_checkpoint];
+        for r in cp_row..target_row {
+            let line = self.line_cow(r);
+            advance_highlight_state(&line, &mut state, lang);
+        }
+        cache.last_highlight_query = Some((target_row, state));
+        state
+    }
+
+    /// Cached lookup for [`crate::bdd_nav::background_block_range`], invalidated
+    /// automatically when `self.version` changes.
+    pub fn cached_background_range(&self) -> Option<(usize, Option<usize>)> {
+        let mut cache = self.render_cache.borrow_mut();
+        if cache.version != self.version {
+            cache.version = self.version;
+            cache.highlight_checkpoints.clear();
+            cache.last_highlight_query = None;
+            cache.background_range = None;
+        }
+        if let Some(cached) = cache.background_range {
+            return cached;
+        }
+        drop(cache);
+        let computed = crate::bdd_nav::background_block_range(self);
+        let mut cache = self.render_cache.borrow_mut();
+        if cache.version == self.version {
+            cache.background_range = Some(computed);
+        }
+        computed
     }
 
     /// Monotonically increasing version that changes on every buffer creation or mutation.
@@ -297,6 +405,45 @@ impl EditorBuffer {
 #[cfg(test)]
 mod tests {
     use super::EditorBuffer;
+
+    #[test]
+    fn test_highlight_state_checkpoints_match_linear_scan_and_invalidate_on_edit() {
+        let mut src = String::from("Feature: Checkpoints\n  Background:\n    Given seed\n\n");
+        for i in 0..180 {
+            src.push_str(&format!("  Scenario: S{i}\n"));
+            src.push_str("    Given alpha\n");
+            src.push_str("    And beta\n");
+            src.push_str("    \"\"\"\n");
+            src.push_str("    When inside docstring\n");
+            src.push_str("    \"\"\"\n");
+            src.push_str("    Then done\n");
+        }
+        let mut buf = EditorBuffer::from_string(src);
+        let lang = buf.language();
+        let mut expected = teshi_core::highlight::StepHighlightState::default();
+        for row in 0..buf.line_count() {
+            assert_eq!(
+                buf.highlight_state_before(row),
+                expected,
+                "checkpoint mismatch at row {row}"
+            );
+            let line = buf.line_cow(row);
+            teshi_core::highlight::advance_highlight_state(&line, &mut expected, lang);
+        }
+        // Mutate an early line to toggle a docstring and verify cache invalidation.
+        buf.replace_line(4, "    \"\"\"");
+        let lang_after = buf.language();
+        let mut expected_after = teshi_core::highlight::StepHighlightState::default();
+        for row in 0..20 {
+            assert_eq!(
+                buf.highlight_state_before(row),
+                expected_after,
+                "post-mutation mismatch at row {row}"
+            );
+            let line = buf.line_cow(row);
+            teshi_core::highlight::advance_highlight_state(&line, &mut expected_after, lang_after);
+        }
+    }
 
     #[test]
     fn test_insert_delete_and_newline() {
