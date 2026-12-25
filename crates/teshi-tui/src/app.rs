@@ -31029,12 +31029,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn composer_workspace_badge_displays_full_path_and_branch() {
+    fn composer_workspace_badge_displays_conversation_directory() {
         with_workspaces_dir(|registry| {
             let (mut app, project, _store) = slash_test_app();
-            let git_dir = project.path().join(".git");
-            std::fs::create_dir_all(&git_dir).unwrap();
-            std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/fix/tui-scroll\n").unwrap();
 
             let workspace = teshi_engine::workspace::create_workspace(
                 registry,
@@ -31042,7 +31039,7 @@ pub(crate) mod tests {
                 &[project.path().to_path_buf()],
             )
             .unwrap();
-            let expected = format!("{}(fix/tui-scroll)", workspace.members[0].path.display());
+            let expected = workspace.members[0].path.display().to_string();
 
             app.active_tab = MainTab::Ai;
             let backend = ratatui::backend::TestBackend::new(160, 40);
