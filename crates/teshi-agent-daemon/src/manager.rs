@@ -187,6 +187,12 @@ struct ManagedSession {
     generation: HeadlessGenerationState,
     title_job: Option<TitleJob>,
     last_completed_seq: u64,
+    /// Latest normal turn completion and its read state, persisted with the
+    /// session so the unread ✓ badge survives client restarts.
+    last_completion: Option<teshi_agent_runtime::session::PersistedCompletion>,
+    /// Unsent composer draft body, persisted with the session. Never enters
+    /// the transcript or the pending-prompt queue.
+    draft: String,
     selection_warning: Option<String>,
     dirty: bool,
     last_saved: Option<Instant>,
@@ -283,6 +289,8 @@ impl ManagedSession {
             generation: HeadlessGenerationState::default(),
             title_job: None,
             last_completed_seq: 0,
+            last_completion: session.last_completion,
+            draft: session.draft,
             selection_warning: None,
             dirty: false,
             last_saved: Some(Instant::now()),
@@ -359,6 +367,8 @@ impl ManagedSession {
             generation: HeadlessGenerationState::default(),
             title_job: None,
             last_completed_seq: 0,
+            last_completion: None,
+            draft: String::new(),
             selection_warning: None,
             dirty: false,
             last_saved: None,
@@ -495,6 +505,8 @@ impl ManagedSession {
             pending_host_tool: self.pending_host_tool.as_ref().map(|p| p.view.clone()),
             pending_file_change: self.pending_file_change.as_ref().map(|p| p.view.clone()),
             last_completed_seq: self.last_completed_seq,
+            last_completion: self.last_completion.clone(),
+            draft: self.draft.clone(),
             selection_warning: self.selection_warning.clone(),
         }
     }
@@ -526,7 +538,9 @@ impl ManagedSession {
         let has_messages = !self.backend.messages().is_empty()
             || !self.backend.partial_response().is_empty()
             || !self.backend.partial_reasoning().is_empty();
-        if !(has_messages || self.persisted_once && acp_session_id.is_some()) {
+        // Once a draft creates a checkpoint, keep writing it even when the
+        // draft is cleared so the saved text cannot return on restart.
+        if !has_messages && self.draft.is_empty() && !self.persisted_once {
             return None;
         }
         let mut messages = self.backend.messages().to_vec();
@@ -576,6 +590,8 @@ impl ManagedSession {
             workspace_id,
             pending_messages: self.queue.iter().map(|(text, _)| text.clone()).collect(),
             completed_answers: self.completed_answers.iter().copied().collect(),
+            last_completion: self.last_completion.clone(),
+            draft: self.draft.clone(),
             generated_title: self.generated_title.clone(),
             agent_title: self.agent_title.clone(),
             custom_title: self.custom_title.clone(),
@@ -1166,6 +1182,8 @@ impl SessionManager {
                     generation: HeadlessGenerationState::default(),
                     title_job: None,
                     last_completed_seq: 0,
+                    last_completion: None,
+                    draft: String::new(),
                     selection_warning: None,
                     dirty: false,
                     last_saved: None,
@@ -1281,6 +1299,39 @@ impl SessionManager {
                     session: Box::new(snap),
                 });
                 Ok(serde_json::json!({ "session_id": session_id, "settled": settled }))
+            }
+            DaemonCommand::SetDraft { session_id, text } => {
+                let idx = self.find_session_idx(&session_id)?;
+                let draft_len = text.len();
+                // No-op when unchanged: clients throttle per keystroke burst,
+                // but a redundant command must not touch the disk.
+                if self.sessions[idx].draft != text {
+                    self.sessions[idx].draft = text;
+                    self.sessions[idx].touch_runtime();
+                    self.sessions[idx].dirty = true;
+                    self.flush_session(idx, true);
+                }
+                Ok(serde_json::json!({ "session_id": session_id, "draft_len": draft_len }))
+            }
+            DaemonCommand::MarkCompletionSeen {
+                session_id,
+                completed_at_ms,
+            } => {
+                let idx = self.find_session_idx(&session_id)?;
+                let mut marked = false;
+                if let Some(completion) = self.sessions[idx].last_completion.as_mut()
+                    && completion.completed_at_ms == completed_at_ms
+                    && !completion.seen
+                {
+                    completion.seen = true;
+                    marked = true;
+                }
+                if marked {
+                    self.sessions[idx].touch_runtime();
+                    self.sessions[idx].dirty = true;
+                    self.flush_session(idx, true);
+                }
+                Ok(serde_json::json!({ "session_id": session_id, "marked": marked }))
             }
             DaemonCommand::SetSidebarPrefs {
                 settled_expanded,
@@ -3250,6 +3301,17 @@ impl SessionManager {
                     });
                     if completed_normally {
                         self.sessions[idx].last_completed_seq = seq;
+                        // Record the completion so the unread ✓ survives every
+                        // client disconnecting; clients acknowledge it later
+                        // through MarkCompletionSeen.
+                        if let Some(answer_idx) = completed_answer_index {
+                            self.sessions[idx].last_completion =
+                                Some(teshi_agent_runtime::session::PersistedCompletion {
+                                    answer_index: answer_idx,
+                                    completed_at_ms: now_ms,
+                                    seen: false,
+                                });
+                        }
                         self.maybe_start_title_refresh(idx);
                     }
                     self.emit_status(idx);
@@ -3488,6 +3550,122 @@ fn session_bound_project_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn persisted_session_with(state: Session) -> Session {
+        state
+    }
+
+    #[test]
+    fn persisted_completion_and_draft_round_trip() {
+        let mut session = Session::from_messages(
+            vec![teshi_agent_runtime::AiChatMessage {
+                role: teshi_agent_runtime::AiRole::User,
+                content: "hello".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                source: None,
+                activity: None,
+                timestamp_ms: Some(1),
+            }],
+            Some("test-model".into()),
+        );
+        session.last_completion = Some(teshi_agent_runtime::session::PersistedCompletion {
+            answer_index: 1,
+            completed_at_ms: 1735000000000,
+            seen: false,
+        });
+        session.draft = "unsent composer body".into();
+        let managed = ManagedSession::from_persisted(persisted_session_with(session));
+        let snapshot = managed.snapshot();
+        assert_eq!(snapshot.draft, "unsent composer body");
+        let completion = snapshot.last_completion.expect("completion record");
+        assert_eq!(completion.answer_index, 1);
+        assert_eq!(completion.completed_at_ms, 1735000000000);
+        assert!(!completion.seen);
+        let repersisted = managed.to_persisted_session().expect("session persists");
+        assert_eq!(repersisted.draft, "unsent composer body");
+        assert_eq!(
+            repersisted.last_completion,
+            Some(teshi_agent_runtime::session::PersistedCompletion {
+                answer_index: 1,
+                completed_at_ms: 1735000000000,
+                seen: false,
+            })
+        );
+    }
+
+    #[test]
+    fn draft_only_session_stays_cleared_after_daemon_restart() {
+        let storage = tempfile::tempdir().unwrap();
+        teshi_agent_runtime::session::with_session_dir_override(storage.path().into(), |_| {
+            let mut manager = SessionManager::new(0);
+            let session_id = "draft-only".to_string();
+            manager
+                .handle_command(
+                    "test",
+                    DaemonCommand::CreateSession {
+                        session_id: Some(session_id.clone()),
+                        project_root: None,
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: true,
+                        backend_kind: AgentBackendKind::Native,
+                        backend_selected: true,
+                        acp_agent_id: None,
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            assert!(Session::load_by_id(&session_id).is_none());
+
+            for draft in ["just a draft", ""] {
+                manager
+                    .handle_command(
+                        "test",
+                        DaemonCommand::SetDraft {
+                            session_id: session_id.clone(),
+                            text: draft.into(),
+                        },
+                    )
+                    .unwrap();
+                let saved = Session::load_by_id(&session_id).expect("draft checkpoint");
+                assert_eq!(saved.draft, draft);
+                assert!(saved.messages.is_empty());
+                assert!(saved.pending_messages.is_empty());
+            }
+            manager.poll_tick();
+            let reopened = SessionManager::new(0);
+            let idx = reopened.find_session_idx(&session_id).unwrap();
+            assert!(reopened.sessions[idx].draft.is_empty());
+        });
+    }
+
+    #[test]
+    fn read_completion_survives_reload_without_resurrecting() {
+        let mut session = Session::from_messages(
+            vec![teshi_agent_runtime::AiChatMessage {
+                role: teshi_agent_runtime::AiRole::User,
+                content: "hello".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                source: None,
+                activity: None,
+                timestamp_ms: Some(1),
+            }],
+            None,
+        );
+        session.completed_answers = vec![0];
+        session.last_completion = Some(teshi_agent_runtime::session::PersistedCompletion {
+            answer_index: 0,
+            completed_at_ms: 42,
+            seen: true,
+        });
+        let managed = ManagedSession::from_persisted(session);
+        let repersisted = managed.to_persisted_session().expect("messages exist");
+        assert!(repersisted.last_completion.expect("record").seen);
+    }
 
     #[test]
     fn tool_roots_refuse_unbound_and_unassigned_sessions() {

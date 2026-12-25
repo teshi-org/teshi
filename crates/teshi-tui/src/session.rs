@@ -1,8 +1,8 @@
 //! Re-exported persistent session and sidebar models from `teshi-agent-runtime`.
 
 pub use teshi_agent_runtime::session::{
-    GlobalSidebarState, PendingAcpWorkspaceTab, Session, SidebarUnassignedState,
-    SidebarWorkspaceState,
+    GlobalSidebarState, PendingAcpWorkspaceTab, PersistedCompletion, Session,
+    SidebarUnassignedState, SidebarWorkspaceState,
 };
 
 /// Whether a session directory override is active.

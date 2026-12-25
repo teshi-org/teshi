@@ -572,11 +572,14 @@ impl ChatCase {
             .expect_screen("chat tab welcome or restored workspace", 15000, |screen| {
                 screen.contains("Welcome to AI Chat!")
                     || screen.contains("╭ Chats")
+                    || screen.contains("‹ Chat")
                     || restored_card.is_some_and(|title| screen.contains(title))
             })
             .unwrap();
         if let Some(title) = restored_card.filter(|title| chat_screen.contains(title)) {
             terminal.click_text(title, 5000).unwrap();
+        } else if chat_screen.contains("‹ Chat") {
+            terminal.click_text("‹ Chat", 5000).unwrap();
         }
         terminal.key("Enter").unwrap();
         terminal

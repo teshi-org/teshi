@@ -386,8 +386,21 @@ pub struct AgentThread {
     pub completed_answers: std::collections::BTreeSet<usize>,
     /// Whether a finished turn still has a completion badge in the sidebar and terminal title.
     pub unseen_completion: bool,
-    /// When this completion became eligible for a one-time priority jump.
-    pending_completion_jump: Option<Instant>,
+    /// Unix epoch milliseconds of the current unseen completion. Persisted as
+    /// part of [`Self::last_completion`], so a restored completion keeps its
+    /// real completion time for priority-jump ordering without any in-process
+    /// clock.
+    pub(crate) pending_completion_ms: Option<u64>,
+    /// Latest normal turn completion and its read state. Persisted with the
+    /// session so the unread ✓ badge survives restarts; read completions never
+    /// resurrect.
+    pub last_completion: Option<crate::session::PersistedCompletion>,
+    /// Composer draft text last synced to the daemon (daemon mode only).
+    pub(crate) daemon_draft_synced: String,
+    /// When the daemon draft sync last ran, throttling per-keystroke writes.
+    daemon_draft_sync_at: Option<std::time::Instant>,
+    /// `completed_at_ms` of the completion last acknowledged to the daemon.
+    pub(crate) daemon_completion_acked_ms: Option<u64>,
     /// Title the model generated after a finished turn. Replaced on later
     /// turns and outranked by an agent-published or custom title.
     pub generated_title: Option<String>,
@@ -722,7 +735,11 @@ impl AgentThread {
             unassigned_dir: false,
             completed_answers: Default::default(),
             unseen_completion: false,
-            pending_completion_jump: None,
+            pending_completion_ms: None,
+            last_completion: None,
+            daemon_draft_synced: String::new(),
+            daemon_draft_sync_at: None,
+            daemon_completion_acked_ms: None,
             generated_title: None,
             agent_title: None,
             custom_title: None,
@@ -799,6 +816,20 @@ impl AgentThread {
             ..Default::default()
         };
         agent.completed_answers = session.completed_answers.iter().copied().collect();
+        // Restore the unread completion badge from the persisted record; a
+        // completion already marked seen stays read and never resurrects.
+        agent.last_completion = session.last_completion.clone();
+        if let Some(completion) = agent.last_completion.as_ref()
+            && !completion.seen
+        {
+            agent.unseen_completion = true;
+            agent.pending_completion_ms = Some(completion.completed_at_ms);
+        }
+        // Restore the unsent composer draft for display only; restoring never
+        // enqueues or sends it.
+        if !session.draft.is_empty() {
+            agent.input.set_text(session.draft.clone());
+        }
         agent.generated_title = session.generated_title.clone();
         agent.agent_title = session.agent_title.clone();
         agent.custom_title = session.custom_title.clone();
@@ -813,6 +844,11 @@ impl AgentThread {
         agent.saved_session = Some(session);
         agent
     }
+}
+
+/// Current Unix epoch milliseconds as `u64`, clamped to non-negative.
+fn completion_epoch_ms() -> u64 {
+    teshi_agent_runtime::current_timestamp_ms().max(0) as u64
 }
 
 impl AgentThread {
@@ -867,8 +903,12 @@ impl AgentThread {
         // on the id surviving the next restart.
         let acp_session_id = self.current_acp_session_id();
         let acp_model = self.current_acp_model();
-        let persist_empty_remote = self.saved_session.is_some() && acp_session_id.is_some();
-        if self.messages().is_empty() && !persist_empty_remote {
+        // After a draft-only session has been saved, clearing its draft also
+        // needs a checkpoint to replace the previous text on disk.
+        if self.messages().is_empty()
+            && self.saved_session.is_none()
+            && self.input.text().is_empty()
+        {
             return Ok(());
         }
         let resolved_workspace = match active_workspace {
@@ -974,7 +1014,11 @@ impl AgentThread {
             &self.generated_title,
             &self.agent_title,
             &self.custom_title,
-            &self.settled,
+            // The settled flag, the unread badge, and the composer draft change
+            // without touching the transcript, so they must participate in the
+            // snapshot or a fresh mark/draft would be skipped. Grouped because
+            // serde tuples stop at 16 elements.
+            (&self.settled, (&self.last_completion, self.input.text())),
         ))?;
         if snapshot == self.last_session_snapshot {
             self.last_session_hash = Some(quick_hash);
@@ -1008,6 +1052,8 @@ impl AgentThread {
         session.agent_title = self.agent_title.clone();
         session.custom_title = self.custom_title.clone();
         session.settled = self.settled;
+        session.last_completion = self.last_completion.clone();
+        session.draft = self.input.text().to_string();
         session.updated_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()
@@ -1067,6 +1113,8 @@ impl AgentThread {
         self.agent_title.hash(&mut hasher);
         self.custom_title.hash(&mut hasher);
         self.settled.hash(&mut hasher);
+        self.last_completion.hash(&mut hasher);
+        self.input.text().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1179,6 +1227,8 @@ impl AgentThread {
         self.agent_title.hash(&mut hasher);
         self.custom_title.hash(&mut hasher);
         self.settled.hash(&mut hasher);
+        self.last_completion.hash(&mut hasher);
+        self.input.text().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -1220,9 +1270,38 @@ impl AgentThread {
     }
 
     /// Update the completion badge and its eligibility for a priority jump.
+    ///
+    /// Clearing the badge acknowledges the persisted completion record too, so
+    /// a completion the user already saw never resurrects on reopen.
     pub(crate) fn set_unseen_completion(&mut self, unseen: bool) {
         self.unseen_completion = unseen;
-        self.pending_completion_jump = unseen.then(Instant::now);
+        self.pending_completion_ms = unseen.then(completion_epoch_ms);
+        if !unseen
+            && let Some(completion) = self.last_completion.as_mut()
+            && !completion.seen
+        {
+            completion.seen = true;
+            self.mark_session_dirty();
+        }
+    }
+
+    /// Record a normally completed turn as the latest persisted completion,
+    /// unread until the user consumes it. Supersedes any earlier completion.
+    pub(crate) fn note_normal_completion(&mut self, answer_index: usize) {
+        self.last_completion = Some(crate::session::PersistedCompletion {
+            answer_index,
+            completed_at_ms: completion_epoch_ms(),
+            seen: false,
+        });
+        self.daemon_completion_acked_ms = None;
+        self.mark_session_dirty();
+    }
+
+    /// Whether the composer holds an unsent draft (text that stays non-empty
+    /// after trimming). Shared by the sidebar draft marker and the `Alt+N`
+    /// attention-jump candidate tiers so both agree on what counts as a draft.
+    pub(crate) fn has_unsent_draft(&self) -> bool {
+        !self.input.text().trim().is_empty()
     }
 
     /// Record recent activity for Active/Settled ordering and relative timestamps.
@@ -2168,7 +2247,8 @@ pub(crate) enum AiSidebarSection {
 /// Focused row in the AI sidebar tree when keyboard-browsing (`h/j/k/l` + `Space`).
 ///
 /// Navigation is hierarchical: `j`/`k` move only among siblings at the cursor's
-/// level, `h` climbs to the parent row, `l` drills into the first child, and
+/// level. `h` collapses an open workspace before climbing to the parent row,
+/// and `l` opens a collapsed workspace before entering its first child.
 /// `Space` expands or collapses children without changing level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AiSidebarCursor {
@@ -2184,12 +2264,26 @@ pub(crate) enum AiSidebarCursor {
     },
     /// A conversation card (`App::agents` index).
     Agent(usize),
-    /// The `+N more` / `Show less` toggle row for a group exceeding the per-group card limit.
+    /// The `还有 N 条` row revealing more conversations past the per-group cap.
     GroupMore {
         section: AiSidebarSection,
         key: String,
     },
+    /// The `收起` row resetting the group to [`AI_SIDEBAR_GROUP_COLLAPSE_TARGET`]
+    /// visible conversations in one step.
+    GroupLess {
+        section: AiSidebarSection,
+        key: String,
+    },
 }
+
+/// Conversations revealed per activation of a sidebar group's `还有 N 条`
+/// overflow row (clamped to what is left to reveal).
+pub(crate) const AI_SIDEBAR_GROUP_MORE_STEP: usize = 3;
+
+/// Visible conversations a sidebar group collapses to when its `收起` row is
+/// activated; a group holding fewer cards collapses to its actual count.
+pub(crate) const AI_SIDEBAR_GROUP_COLLAPSE_TARGET: usize = 3;
 
 /// Hit item returned by sidebar session search.
 #[derive(Clone)]
@@ -2226,8 +2320,7 @@ struct PendingRemoteSessionDelete {
     rx: Receiver<Result<String, String>>,
 }
 
-/// Snapshot of AI-relevant keyboard focus used to detect focus changes after
-/// `Alt+N` (`jump_to_next_attention_agent`) lands on an unread completion.
+/// Snapshot of AI-relevant keyboard focus used to acknowledge completions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AiFocusSnapshot {
     active_tab: MainTab,
@@ -2239,6 +2332,16 @@ struct AiFocusSnapshot {
     history_search_active: bool,
     composer_editor_active: bool,
     overlay_active: bool,
+}
+
+impl AiFocusSnapshot {
+    fn changed_chat_focus(self, next: Self) -> bool {
+        self.active_tab == MainTab::Ai
+            && next.active_tab == MainTab::Ai
+            && (self.ai_sidebar_focused != next.ai_sidebar_focused
+                || self.ai_input_focused != next.ai_input_focused
+                || self.ai_composer_button_focused != next.ai_composer_button_focused)
+    }
 }
 
 /// Tracks a conversation jumped to via `Alt+N` while its `unseen_completion`
@@ -2610,8 +2713,12 @@ pub struct App {
     /// Keys match [`crate::workspace_panel::SidebarGroup::key`]. A collapsed
     /// group keeps its header so it can be expanded or given a new chat.
     pub(crate) ai_sidebar_collapsed_groups: HashSet<String>,
-    /// Workspace-group keys explicitly expanded past the default 5-card cap.
-    pub(crate) ai_sidebar_expanded_groups: HashSet<String>,
+    /// Per workspace-group key, the absolute number of conversation cards
+    /// shown in that group. Keys the user never touched are absent and fall
+    /// back to the configured per-group cap; `还有 N 条` reveals up to
+    /// [`AI_SIDEBAR_GROUP_MORE_STEP`] more and `收起` resets the group to
+    /// [`AI_SIDEBAR_GROUP_COLLAPSE_TARGET`] cards in one step.
+    pub(crate) ai_sidebar_group_visible_limits: HashMap<String, usize>,
     /// Focused row inside the AI sidebar tree while `ai_sidebar_focused` is true.
     pub(crate) ai_sidebar_cursor: Option<AiSidebarCursor>,
     /// Whether the AI sidebar search input currently captures typing.
@@ -5728,7 +5835,7 @@ impl App {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_group_visible_limits: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -5968,7 +6075,7 @@ impl App {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_group_visible_limits: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -6281,7 +6388,7 @@ impl App {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_group_visible_limits: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -7435,23 +7542,25 @@ impl App {
         }
     }
 
-    fn sync_attention_jump_watch(&mut self, prev_agent: (usize, usize), allow_clear: bool) {
-        if !allow_clear {
-            return;
-        }
-        let Some(watch) = self.attention_jump_watch else {
-            return;
-        };
+    fn acknowledge_completion_on_focus_change(
+        &mut self,
+        prev_agent: (usize, usize),
+        prev_focus: AiFocusSnapshot,
+    ) {
         let current_agent = (self.selected_agent, self.agent().id);
-        if current_agent != (watch.agent_idx, watch.agent_id) || prev_agent != current_agent {
+        if prev_agent != current_agent || !self.agent().unseen_completion {
             self.attention_jump_watch = None;
             return;
         }
-        if !self.agent().unseen_completion {
-            self.attention_jump_watch = None;
-            return;
-        }
-        if self.ai_focus_snapshot() != watch.landing_focus {
+        self.attention_jump_watch = self
+            .attention_jump_watch
+            .filter(|watch| current_agent == (watch.agent_idx, watch.agent_id));
+        let focus = self.ai_focus_snapshot();
+        if prev_focus.changed_chat_focus(focus)
+            || self
+                .attention_jump_watch
+                .is_some_and(|watch| focus != watch.landing_focus)
+        {
             self.agent_mut().set_unseen_completion(false);
             self.attention_jump_watch = None;
         }
@@ -7726,7 +7835,8 @@ impl App {
         if self.ai_sidebar_focused
             && let Some(
                 AiSidebarCursor::GroupHeader { section, key }
-                | AiSidebarCursor::GroupMore { section, key },
+                | AiSidebarCursor::GroupMore { section, key }
+                | AiSidebarCursor::GroupLess { section, key },
             ) = self.ai_sidebar_cursor.as_ref()
         {
             let sections = self.agent_sidebar_sections();
@@ -7905,7 +8015,6 @@ impl App {
     /// new chat, so the card is not created inside a collapsed header or hidden
     /// behind the per-group visible card cap.
     fn expand_sidebar_group_for_agent(&mut self, idx: usize) {
-        let cap = self.ai_sidebar_group_limit();
         let sections = self.agent_sidebar_sections();
         let section_indices = if sections.working.contains(&idx) {
             &sections.working
@@ -7920,13 +8029,18 @@ impl App {
             .find(|group| group.indices.contains(&idx))
         {
             self.ai_sidebar_collapsed_groups.remove(&group.key);
-            if group
-                .indices
-                .iter()
-                .position(|&agent_idx| agent_idx == idx)
-                .is_some_and(|pos| pos >= cap)
-            {
-                self.ai_sidebar_expanded_groups.insert(group.key);
+            if let Some(pos) = group.indices.iter().position(|&agent_idx| agent_idx == idx) {
+                let total = group.indices.len();
+                let current = self.sidebar_group_visible_limit(&group.key, total);
+                if pos + 1 > current {
+                    // Reveal just enough cards so `idx` becomes visible.
+                    let cap = self.ai_sidebar_group_limit();
+                    let entry = self
+                        .ai_sidebar_group_visible_limits
+                        .entry(group.key.clone())
+                        .or_insert(cap);
+                    *entry = (*entry).max(pos + 1);
+                }
             }
         }
     }
@@ -8125,13 +8239,67 @@ impl App {
         self.ai_sidebar_group_limit = teshi_engine::normalize_ai_sidebar_group_limit(limit);
     }
 
-    /// Maximum conversation cards shown in `key`'s group before `+N more`.
+    /// Maximum conversation cards shown in `key`'s group before its overflow
+    /// rows: the group's stored visible limit, or the configured per-group cap
+    /// for groups the user never collapsed or revealed.
     pub(crate) fn sidebar_group_visible_limit(&self, key: &str, total: usize) -> usize {
         let cap = self.ai_sidebar_group_limit();
-        if total <= cap || self.ai_sidebar_expanded_groups.contains(key) {
-            total
+        total.min(
+            self.ai_sidebar_group_visible_limits
+                .get(key)
+                .copied()
+                .unwrap_or(cap),
+        )
+    }
+
+    /// Conversation count of `key`'s group in `section`, if the group exists.
+    fn sidebar_group_total(&self, section: AiSidebarSection, key: &str) -> Option<usize> {
+        let sections = self.agent_sidebar_sections();
+        self.sidebar_groups_for_section(&sections, section)
+            .into_iter()
+            .find(|group| group.key == key)
+            .map(|group| group.indices.len())
+    }
+
+    /// Cards still hidden behind `key`'s `还有 N 条` row, if the group exists.
+    fn sidebar_group_hidden_count(&self, section: AiSidebarSection, key: &str) -> Option<usize> {
+        let total = self.sidebar_group_total(section, key)?;
+        Some(total.saturating_sub(self.sidebar_group_visible_limit(key, total)))
+    }
+
+    /// Reveals up to [`AI_SIDEBAR_GROUP_MORE_STEP`] more conversations in
+    /// `key`'s group, shrinking its `还有 N 条` row.
+    fn reveal_ai_sidebar_group_more(&mut self, section: AiSidebarSection, key: &str) {
+        let Some(total) = self.sidebar_group_total(section, key) else {
+            return;
+        };
+        let current = self.sidebar_group_visible_limit(key, total);
+        let target = (current + AI_SIDEBAR_GROUP_MORE_STEP).min(total);
+        if target > current {
+            self.ai_sidebar_group_visible_limits
+                .insert(key.to_string(), target);
+        }
+    }
+
+    /// Resets `key`'s group to [`AI_SIDEBAR_GROUP_COLLAPSE_TARGET`] visible
+    /// conversations in one step (fewer only when the group holds fewer
+    /// cards), growing its `还有 N 条` row back when anything stays hidden.
+    /// The collapse target is fixed at 3 regardless of the configured 3/5
+    /// cap and only affects this group; reaching the cap drops the stored
+    /// limit so an untouched group keeps falling back to the cap.
+    fn collapse_ai_sidebar_group_more(&mut self, section: AiSidebarSection, key: &str) {
+        let Some(total) = self.sidebar_group_total(section, key) else {
+            return;
+        };
+        let target = AI_SIDEBAR_GROUP_COLLAPSE_TARGET.min(total);
+        if target >= self.sidebar_group_visible_limit(key, total) {
+            return;
+        }
+        if target >= self.ai_sidebar_group_limit() {
+            self.ai_sidebar_group_visible_limits.remove(key);
         } else {
-            cap
+            self.ai_sidebar_group_visible_limits
+                .insert(key.to_string(), target);
         }
     }
 
@@ -8197,7 +8365,7 @@ impl App {
     /// Visible non-settled session cards (and their `+N more` rows) for session-level `j`/`k`.
     ///
     /// Settled (`已收尾`) sessions are excluded. Cards under collapsed workspaces or
-    /// collapsed shelves are omitted until the user expands them with `Space`.
+    /// collapsed shelves are omitted until their headers are expanded.
     fn ai_sidebar_session_items(&self) -> Vec<AiSidebarCursor> {
         let sections = self.agent_sidebar_sections();
         let mut items = Vec::new();
@@ -8212,8 +8380,14 @@ impl App {
                 for &agent_idx in &group.indices[..limit] {
                     items.push(AiSidebarCursor::Agent(agent_idx));
                 }
-                if group.indices.len() > self.ai_sidebar_group_limit() {
+                if group.indices.len() > limit {
                     items.push(AiSidebarCursor::GroupMore {
+                        section,
+                        key: group.key.clone(),
+                    });
+                }
+                if limit > AI_SIDEBAR_GROUP_COLLAPSE_TARGET {
+                    items.push(AiSidebarCursor::GroupLess {
                         section,
                         key: group.key.clone(),
                     });
@@ -8248,8 +8422,14 @@ impl App {
                 for &agent_idx in &group.indices[..limit] {
                     items.push(AiSidebarCursor::Agent(agent_idx));
                 }
-                if group.indices.len() > self.ai_sidebar_group_limit() {
+                if group.indices.len() > limit {
                     items.push(AiSidebarCursor::GroupMore {
+                        section,
+                        key: group.key.clone(),
+                    });
+                }
+                if limit > AI_SIDEBAR_GROUP_COLLAPSE_TARGET {
+                    items.push(AiSidebarCursor::GroupLess {
                         section,
                         key: group.key.clone(),
                     });
@@ -8264,9 +8444,9 @@ impl App {
         match cursor {
             AiSidebarCursor::Shelf(_) => self.ai_sidebar_shelf_items(),
             AiSidebarCursor::GroupHeader { .. } => self.ai_sidebar_group_header_items(),
-            AiSidebarCursor::Agent(_) | AiSidebarCursor::GroupMore { .. } => {
-                self.ai_sidebar_session_items()
-            }
+            AiSidebarCursor::Agent(_)
+            | AiSidebarCursor::GroupMore { .. }
+            | AiSidebarCursor::GroupLess { .. } => self.ai_sidebar_session_items(),
         }
     }
 
@@ -8333,6 +8513,24 @@ impl App {
         self.default_ai_sidebar_cursor()
     }
 
+    /// True while the AI sidebar holds focus on a non-conversation row (a
+    /// workspace group header, the Working/Settled shelf, or a
+    /// `还有 N 条`/`收起` overflow row). The AI tab answers with the
+    /// pick-a-session hint instead of the chat panel; landing on a
+    /// conversation card restores it with draft and scroll intact.
+    pub(crate) fn ai_sidebar_pick_session_focused(&self) -> bool {
+        self.ai_sidebar_focused
+            && matches!(
+                self.effective_ai_sidebar_cursor(),
+                Some(
+                    AiSidebarCursor::Shelf(_)
+                        | AiSidebarCursor::GroupHeader { .. }
+                        | AiSidebarCursor::GroupMore { .. }
+                        | AiSidebarCursor::GroupLess { .. }
+                )
+            )
+    }
+
     fn select_sidebar_agent_from_cursor(&mut self, idx: usize) {
         if idx >= self.agents.len() {
             return;
@@ -8380,14 +8578,21 @@ impl App {
         self.apply_ai_sidebar_cursor(items[next_pos].clone());
     }
 
-    fn climb_ai_sidebar_cursor(&mut self) {
+    fn collapse_or_climb_ai_sidebar(&mut self) {
         self.clear_ai_sidebar_hover();
         let parent = match self.effective_ai_sidebar_cursor() {
             Some(AiSidebarCursor::Agent(idx)) => self
                 .sidebar_group_of_agent(idx)
                 .map(|(section, key)| AiSidebarCursor::GroupHeader { section, key }),
-            Some(AiSidebarCursor::GroupMore { section, key }) => {
+            Some(AiSidebarCursor::GroupMore { section, key })
+            | Some(AiSidebarCursor::GroupLess { section, key }) => {
                 Some(AiSidebarCursor::GroupHeader { section, key })
+            }
+            Some(AiSidebarCursor::GroupHeader { section, key })
+                if !self.ai_sidebar_collapsed_groups.contains(&key) =>
+            {
+                self.toggle_ai_sidebar_workspace(section, key);
+                return;
             }
             Some(AiSidebarCursor::GroupHeader { section, .. })
                 if matches!(
@@ -8406,7 +8611,7 @@ impl App {
         }
     }
 
-    fn drill_ai_sidebar_cursor(&mut self) {
+    fn expand_or_drill_ai_sidebar(&mut self) {
         self.clear_ai_sidebar_hover();
         match self.effective_ai_sidebar_cursor() {
             Some(AiSidebarCursor::Shelf(section)) => {
@@ -8438,6 +8643,7 @@ impl App {
             }
             Some(AiSidebarCursor::GroupHeader { section, key }) => {
                 if self.ai_sidebar_collapsed_groups.contains(&key) {
+                    self.toggle_ai_sidebar_workspace(section, key);
                     return;
                 }
                 let sections = self.agent_sidebar_sections();
@@ -8451,26 +8657,40 @@ impl App {
                 }
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
-                if !self.ai_sidebar_expanded_groups.contains(&key) {
-                    let cap = self.ai_sidebar_group_limit();
-                    self.ai_sidebar_expanded_groups.insert(key.clone());
-                    let sections = self.agent_sidebar_sections();
-                    let revealed = self
-                        .sidebar_groups_for_section(&sections, section)
+                let sections = self.agent_sidebar_sections();
+                let limit_before = self
+                    .sidebar_groups_for_section(&sections, section)
+                    .into_iter()
+                    .find(|group| group.key == key)
+                    .map(|group| self.sidebar_group_visible_limit(&group.key, group.indices.len()));
+                self.reveal_ai_sidebar_group_more(section, &key);
+                let revealed = limit_before.and_then(|limit| {
+                    self.sidebar_groups_for_section(&sections, section)
                         .into_iter()
                         .find(|group| group.key == key)
-                        .and_then(|group| group.indices.get(cap).copied());
-                    if let Some(agent_idx) = revealed {
-                        self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(agent_idx));
-                        return;
-                    }
+                        .and_then(|group| group.indices.get(limit).copied())
+                });
+                if let Some(agent_idx) = revealed {
+                    self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(agent_idx));
+                    return;
                 }
+                self.focus_visible_pane(true);
+            }
+            Some(AiSidebarCursor::GroupLess { .. }) => {
                 self.focus_visible_pane(true);
             }
             Some(AiSidebarCursor::Agent(_)) | None => {
                 self.focus_visible_pane(true);
             }
         }
+    }
+
+    fn toggle_ai_sidebar_workspace(&mut self, section: AiSidebarSection, key: String) {
+        if !self.ai_sidebar_collapsed_groups.remove(&key) {
+            self.ai_sidebar_collapsed_groups.insert(key.clone());
+        }
+        self.apply_ai_sidebar_cursor(AiSidebarCursor::GroupHeader { section, key });
+        self.save_sidebar_workspace(false);
     }
 
     fn toggle_ai_sidebar_focused_item(&mut self) {
@@ -8489,18 +8709,30 @@ impl App {
             }
             Some(AiSidebarCursor::Shelf(AiSidebarSection::Active)) => {}
             Some(AiSidebarCursor::GroupHeader { section, key }) => {
-                if !self.ai_sidebar_collapsed_groups.remove(&key) {
-                    self.ai_sidebar_collapsed_groups.insert(key.clone());
-                }
-                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader { section, key });
-                self.ai_sidebar_follow_selection = true;
-                self.save_sidebar_workspace(false);
+                self.toggle_ai_sidebar_workspace(section, key);
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
-                if !self.ai_sidebar_expanded_groups.remove(&key) {
-                    self.ai_sidebar_expanded_groups.insert(key.clone());
-                }
-                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
+                self.reveal_ai_sidebar_group_more(section, &key);
+                let still_hidden = self.sidebar_group_hidden_count(section, &key).unwrap_or(0) > 0;
+                self.ai_sidebar_cursor = Some(if still_hidden {
+                    AiSidebarCursor::GroupMore { section, key }
+                } else {
+                    AiSidebarCursor::GroupLess { section, key }
+                });
+                self.ai_sidebar_follow_selection = true;
+            }
+            Some(AiSidebarCursor::GroupLess { section, key }) => {
+                self.collapse_ai_sidebar_group_more(section, &key);
+                // Collapsing always hides cards back to the target count, so
+                // the restored `还有 N 条` row takes the focus (it always
+                // exists: `收起` is only rendered while more than the target
+                // is visible).
+                let still_hidden = self.sidebar_group_hidden_count(section, &key).unwrap_or(0) > 0;
+                self.ai_sidebar_cursor = Some(if still_hidden {
+                    AiSidebarCursor::GroupMore { section, key }
+                } else {
+                    AiSidebarCursor::GroupLess { section, key }
+                });
                 self.ai_sidebar_follow_selection = true;
             }
             // Session cards are leaves: Space does not collapse their parent.
@@ -8550,29 +8782,39 @@ impl App {
     }
 
     /// Visit new completions once in newest-first order, then cycle through
-    /// unread completions, approvals, and running sessions in sidebar order.
+    /// unread completions, approvals, unsent drafts, and running sessions in
+    /// full sidebar order (collapsed groups and beyond-cap cards included).
     /// A jump skips the conversation on screen and preserves completion badges.
     fn jump_to_next_attention_agent(&mut self) {
-        let mut order = self.agent_sidebar_visible_order();
+        // Full sidebar order: every card in `Active -> Working -> Settled`
+        // display order, whether its group is collapsed or past the card cap.
+        let mut order = self.agent_sidebar_visual_order();
         for idx in 0..self.agents.len() {
             if !order.contains(&idx) {
                 order.push(idx);
             }
         }
         // Priority tiers, each kept in sidebar display order: ✓ completions,
-        // awaiting approval, running. Idle sessions without a mark are not
-        // targets; settled sessions with a mark still are.
+        // awaiting approval, unsent drafts, running. Each conversation joins
+        // the queue once at its highest tier. Idle sessions without a mark are
+        // not targets; settled sessions with a mark still are.
         let mut sequence: Vec<usize> = Vec::new();
-        for tier in 0..3 {
+        for tier in 0..4 {
             sequence.extend(order.iter().copied().filter(|&idx| {
                 let agent = &self.agents[idx];
                 match tier {
                     0 => agent.unseen_completion,
                     1 => !agent.unseen_completion && agent.is_awaiting_approval(),
+                    2 => {
+                        !agent.unseen_completion
+                            && !agent.is_awaiting_approval()
+                            && agent.has_unsent_draft()
+                    }
                     _ => {
                         agent.is_working()
                             && !agent.unseen_completion
                             && !agent.is_awaiting_approval()
+                            && !agent.has_unsent_draft()
                     }
                 }
             }));
@@ -8585,7 +8827,7 @@ impl App {
         let transcript_visible = self.active_tab == MainTab::Ai
             || (self.active_tab == MainTab::MindMap && self.mindmap_focus == MindMapFocus::AiPanel);
         if transcript_visible {
-            self.agent_mut().pending_completion_jump = None;
+            self.agent_mut().pending_completion_ms = None;
         }
         let can_jump_to = |idx| !transcript_visible || idx != self.selected_agent;
         let new_completion = sequence
@@ -8594,10 +8836,10 @@ impl App {
             .filter(|&idx| can_jump_to(idx) && self.agents[idx].unseen_completion)
             .filter_map(|idx| {
                 self.agents[idx]
-                    .pending_completion_jump
+                    .pending_completion_ms
                     .map(|time| (idx, time))
             })
-            .max_by_key(|&(_, time)| time)
+            .max_by_key(|&(idx, time)| (time, idx))
             .map(|(idx, _)| idx);
         let target = new_completion.or_else(|| {
             let start = sequence
@@ -8619,7 +8861,7 @@ impl App {
         self.clear_chat_selection();
         self.reset_mention_popup();
         self.selected_agent = target;
-        self.agents[target].pending_completion_jump = None;
+        self.agents[target].pending_completion_ms = None;
         self.expand_sidebar_group_for_agent(target);
         // The completion mark survives the jump itself; it clears on the next
         // focus change, new turn, or close (doc-158).
@@ -8639,17 +8881,8 @@ impl App {
         } else {
             None
         };
-        let remaining = self
-            .agents
-            .iter()
-            .enumerate()
-            .filter(|(idx, agent)| {
-                *idx != target
-                    && (agent.unseen_completion
-                        || agent.is_awaiting_approval()
-                        || agent.is_working())
-            })
-            .count();
+        // The status bar counts the same candidate queue the cycle walks.
+        let remaining = sequence.iter().filter(|&&idx| idx != target).count();
         let title = self.agent().title.clone();
         self.status = if remaining > 0 {
             crate::i18n::fill(
@@ -10290,6 +10523,8 @@ impl App {
                             && let Some(index) = latest_answer_index(self.agents[i].messages())
                         {
                             self.agents[i].completed_answers.insert(index);
+                            // Persist the unread ✓ so a restart still shows it.
+                            self.agents[i].note_normal_completion(index);
                         }
                         let interrupted = matches!(
                             self.agents[i].last_finish_reason.as_deref(),
@@ -10760,6 +10995,51 @@ impl App {
         changed
     }
 
+    /// Push window-local composer drafts and completion acknowledgements to the
+    /// daemon, which is the sole writer for `sessions/*.json`. Both are state
+    /// transitions rather than keystrokes: drafts are throttled to one command
+    /// per second per session and acknowledgements fire once per completion, so
+    /// typing never rewrites the session file and multiple clients keep the
+    /// daemon as the single point of persistence.
+    fn sync_daemon_session_state(&mut self, force: bool) {
+        let Some(client) = self.daemon_client.as_ref() else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        for agent in &mut self.agents {
+            let Some(session_id) = agent.daemon_session_id.clone() else {
+                continue;
+            };
+            let draft = agent.input.text().to_string();
+            let draft_changed = draft != agent.daemon_draft_synced;
+            let draft_due = force
+                || (draft_changed
+                    && agent.daemon_draft_sync_at.is_none_or(|at| {
+                        now.duration_since(at) >= std::time::Duration::from_secs(1)
+                    }));
+            if draft_due && draft_changed {
+                client.send_command(teshi_agent_daemon::DaemonCommand::SetDraft {
+                    session_id: session_id.clone(),
+                    text: draft.clone(),
+                });
+                agent.daemon_draft_synced = draft;
+                agent.daemon_draft_sync_at = Some(now);
+            }
+            // Acknowledge a completion the user already consumed locally so the
+            // daemon persists it as read and a reopen never re-badges it.
+            if let Some(completion) = agent.last_completion.as_ref()
+                && completion.seen
+                && agent.daemon_completion_acked_ms != Some(completion.completed_at_ms)
+            {
+                client.send_command(teshi_agent_daemon::DaemonCommand::MarkCompletionSeen {
+                    session_id: session_id.clone(),
+                    completed_at_ms: completion.completed_at_ms,
+                });
+                agent.daemon_completion_acked_ms = Some(completion.completed_at_ms);
+            }
+        }
+    }
+
     /// Persist all conversations periodically, or immediately before leaving one.
     ///
     /// # Errors
@@ -10767,7 +11047,9 @@ impl App {
     pub fn save_sessions(&mut self, force: bool) -> Result<()> {
         if self.is_daemon_mode() {
             // The persistent user-level daemon is the sole writer for
-            // sessions/*.json and global-sidebar.json.
+            // sessions/*.json and global-sidebar.json. Window-local drafts and
+            // completion acknowledgements travel to it as commands instead.
+            self.sync_daemon_session_state(force);
             return Ok(());
         }
         let now = std::time::Instant::now();
@@ -16783,9 +17065,12 @@ impl App {
 
     pub fn handle_action(&mut self, action: Action) -> Result<()> {
         let prev_agent = (self.selected_agent, self.agent().id);
+        let prev_focus = self.ai_focus_snapshot();
         let allow_clear = !matches!(action, Action::AgentNextCompleted);
         let result = self.handle_action_inner(action);
-        self.sync_attention_jump_watch(prev_agent, allow_clear);
+        if allow_clear {
+            self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
+        }
         result
     }
 
@@ -16812,6 +17097,13 @@ impl App {
             action
         };
         if !confirmed_delete {
+            if action == Action::AgentClose
+                && (self.ai_chat_empty
+                    || self.active_tab == MainTab::Ai && self.ai_sidebar_pick_session_focused())
+            {
+                self.quit_pending_confirm = false;
+                return Ok(());
+            }
             let target = match &action {
                 Action::ModelPanelDelete => self
                     .model_profiles
@@ -18160,6 +18452,8 @@ impl App {
                                     custom_title: None,
                                     settled: false,
                                     unassigned_dir: session.unassigned_dir,
+                                    last_completion: session.last_completion.clone(),
+                                    draft: session.draft.clone(),
                                 })
                             };
                             self.remote_session_deletes.push(PendingRemoteSessionDelete {
@@ -20319,26 +20613,40 @@ impl App {
                 self.open_or_reuse_blank_agent(member_dir, unassigned);
             }
             Action::AiSidebarToggleGroup { section, key } => {
-                if !self.ai_sidebar_collapsed_groups.remove(&key) {
-                    self.ai_sidebar_collapsed_groups.insert(key.clone());
-                }
                 // Clicking a workspace header focuses that row so j/k stay at workspace level.
                 self.ai_input_focused = false;
                 self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
-                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader { section, key });
-                self.ai_sidebar_follow_selection = true;
-                self.save_sidebar_workspace(false);
+                self.toggle_ai_sidebar_workspace(section, key);
                 self.quit_pending_confirm = false;
             }
-            Action::AiSidebarToggleGroupMore { section, key } => {
-                if !self.ai_sidebar_expanded_groups.remove(&key) {
-                    self.ai_sidebar_expanded_groups.insert(key.clone());
-                }
+            Action::AiSidebarRevealGroupMore { section, key } => {
+                self.reveal_ai_sidebar_group_more(section, &key);
                 self.ai_input_focused = false;
                 self.ai_composer_button_focused = false;
                 self.ai_sidebar_focused = true;
-                self.ai_sidebar_cursor = Some(AiSidebarCursor::GroupMore { section, key });
+                let still_hidden = self.sidebar_group_hidden_count(section, &key).unwrap_or(0) > 0;
+                self.ai_sidebar_cursor = Some(if still_hidden {
+                    AiSidebarCursor::GroupMore { section, key }
+                } else {
+                    AiSidebarCursor::GroupLess { section, key }
+                });
+                self.ai_sidebar_follow_selection = true;
+                self.quit_pending_confirm = false;
+            }
+            Action::AiSidebarCollapseGroupMore { section, key } => {
+                self.collapse_ai_sidebar_group_more(section, &key);
+                self.ai_input_focused = false;
+                self.ai_composer_button_focused = false;
+                self.ai_sidebar_focused = true;
+                // Same cursor rule as the keyboard `收起` row: focus lands on
+                // the restored `还有 N 条` row whenever anything stays hidden.
+                let still_hidden = self.sidebar_group_hidden_count(section, &key).unwrap_or(0) > 0;
+                self.ai_sidebar_cursor = Some(if still_hidden {
+                    AiSidebarCursor::GroupMore { section, key }
+                } else {
+                    AiSidebarCursor::GroupLess { section, key }
+                });
                 self.ai_sidebar_follow_selection = true;
                 self.quit_pending_confirm = false;
             }
@@ -20355,11 +20663,11 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarCollapse => {
-                self.climb_ai_sidebar_cursor();
+                self.collapse_or_climb_ai_sidebar();
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarExpand => {
-                self.drill_ai_sidebar_cursor();
+                self.expand_or_drill_ai_sidebar();
                 self.quit_pending_confirm = false;
             }
             Action::AiSidebarActivate => {
@@ -20367,12 +20675,15 @@ impl App {
                     Some(
                         AiSidebarCursor::Shelf(_)
                         | AiSidebarCursor::GroupHeader { .. }
-                        | AiSidebarCursor::GroupMore { .. },
+                        | AiSidebarCursor::GroupMore { .. }
+                        | AiSidebarCursor::GroupLess { .. },
                     ) => {
                         self.toggle_ai_sidebar_focused_item();
                     }
                     Some(AiSidebarCursor::Agent(idx)) => {
-                        if idx < self.agents.len() && self.selected_agent != idx {
+                        if self.ai_narrow_sidebar_open {
+                            self.handle_action(Action::AgentSelect(idx))?;
+                        } else if idx < self.agents.len() && self.selected_agent != idx {
                             self.select_sidebar_agent_from_cursor(idx);
                         }
                         self.focus_ai_input();
@@ -20394,6 +20705,7 @@ impl App {
                     self.status = crate::i18n::t("status.cannot_close_the_last_agent").to_string();
                 } else if self.is_daemon_mode() {
                     let name = self.agents[self.selected_agent].title.clone();
+                    self.sync_daemon_session_state(true);
                     self.daemon_close_session(self.selected_agent, true);
                     self.status = crate::i18n::fill(
                         crate::i18n::t("status.closed"),
@@ -20530,7 +20842,7 @@ impl App {
                     self.selected_agent = index;
                     self.expand_sidebar_group_for_agent(index);
                     self.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(index));
-                    // Selecting never clears the ✓ completion mark (doc-5).
+                    // Keep the ✓ mark when moving to another conversation.
                     if self.agents[index].settled {
                         self.ai_sidebar_settled_expanded = true;
                     }
@@ -23659,8 +23971,9 @@ impl App {
         modifiers: KeyModifiers,
     ) -> Result<()> {
         let prev_agent = (self.selected_agent, self.agent().id);
+        let prev_focus = self.ai_focus_snapshot();
         let result = self.handle_mouse_event_inner(kind, col, row, modifiers);
-        self.sync_attention_jump_watch(prev_agent, true);
+        self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
         result
     }
 
@@ -28453,6 +28766,8 @@ impl App {
                                     custom_title: None,
                                     settled: false,
                                     unassigned_dir: false,
+                                    last_completion: None,
+                                    draft: String::new(),
                                 })
                                 .collect();
                             let _ = tx.send(mapped);
@@ -31944,8 +32259,7 @@ pub(crate) mod tests {
             assert!(app.ai_sidebar_focused);
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(6)));
 
-            // `h` climbs from card to its workspace header; second `h` on Active is a no-op
-            // (Active has no Working/Settled shelf parent). Collapse uses Space.
+            // `h` first climbs from the card to its header, then collapses it.
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             let header_key = match app.ai_sidebar_cursor.clone() {
                 Some(AiSidebarCursor::GroupHeader {
@@ -31963,10 +32277,6 @@ pub(crate) mod tests {
                     key: header_key.clone(),
                 })
             );
-            assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
-
-            // `Space` on the header collapses it; collapsed state persists.
-            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
             assert_eq!(
                 app.agent_sidebar_visible_order(),
@@ -31976,9 +32286,14 @@ pub(crate) mod tests {
             let saved = crate::session::GlobalSidebarState::load().expect("global sidebar saved");
             assert!(saved.collapsed_groups.contains(&header_key));
 
-            // `Space` on the collapsed header expands it again.
-            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            // `l` expands the workspace and keeps its header selected.
+            let header = app.ai_sidebar_cursor.clone();
+            app.handle_action(Action::AiSidebarExpand).unwrap();
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
+            assert_eq!(app.ai_sidebar_cursor, header);
+            assert_eq!(app.agent_sidebar_visible_order(), visible);
+            let saved = crate::session::GlobalSidebarState::load().expect("global sidebar saved");
+            assert!(!saved.collapsed_groups.contains(&header_key));
 
             // `l` on expanded header steps into its first card; `l` on card returns focus to chat.
             app.handle_action(Action::AiSidebarExpand).unwrap();
@@ -32000,12 +32315,20 @@ pub(crate) mod tests {
                 })
             );
 
-            // `l` on `+4 more` expands all 7 items and lands on the 4th card (index 3).
+            // `l` on `+4 more` reveals 3 more cards and lands on the 4th card (index 3).
             app.handle_action(Action::AiSidebarExpand).unwrap();
-            assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
+            assert_eq!(
+                app.ai_sidebar_group_visible_limits.get(&header_key),
+                Some(&6),
+                "one reveal step uncovers 3 cards (cap 3 + 3), not the whole group"
+            );
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(3)));
             assert_eq!(app.selected_agent, 3);
-            assert_eq!(app.agent_sidebar_visible_order().len(), 8);
+            assert_eq!(
+                app.agent_sidebar_visible_order().len(),
+                7,
+                "6 active cards plus the unassigned chat after revealing 3"
+            );
 
             // `Space` on a session card is a no-op; climb with `h` then Space to collapse.
             app.handle_action(Action::AiSidebarToggleFocus).unwrap();
@@ -32022,15 +32345,20 @@ pub(crate) mod tests {
             app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
 
-            // Selecting an older hidden card (index 0) auto-expands both the group and `+more`.
-            app.ai_sidebar_expanded_groups.remove(&header_key);
+            // Selecting an older hidden card (index 0) auto-expands the group and
+            // reveals exactly enough overflow steps for the oldest card.
+            app.ai_sidebar_group_visible_limits.remove(&header_key);
             app.handle_action(Action::AgentSelect(0)).unwrap();
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
-            assert!(app.ai_sidebar_expanded_groups.contains(&header_key));
+            assert_eq!(
+                app.ai_sidebar_group_visible_limits.get(&header_key),
+                Some(&7),
+                "oldest card sits at position 6, so 7 cards must be visible"
+            );
             assert_eq!(app.selected_agent, 0);
 
             // Raising the configured limit to 5 shows 5 cards before `+2 more`.
-            app.ai_sidebar_expanded_groups.remove(&header_key);
+            app.ai_sidebar_group_visible_limits.remove(&header_key);
             app.set_ai_sidebar_group_limit(5);
             let visible_five = app.agent_sidebar_visible_order();
             assert_eq!(visible_five.len(), 6);
@@ -32058,6 +32386,349 @@ pub(crate) mod tests {
             app.handle_action(Action::AiSidebarExpand).unwrap();
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
             assert_eq!(app.selected_agent, 1);
+        });
+    }
+
+    #[test]
+    fn sidebar_group_collapse_resets_to_three_after_shrink() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            let now = SystemTime::now();
+            for i in 1..9 {
+                let mut thread = AgentThread::new(i, &format!("Chat {}", i + 1));
+                thread.last_activity_at = now - Duration::from_secs(600 - (i as u64) * 10);
+                app.agents.push(thread);
+            }
+
+            // The project group holds 9 cards, capped at 3 by default. Two
+            // reveal steps expose all 9 (stored visible limit is 9).
+            let indices: Vec<usize> = (0..app.agents.len()).collect();
+            let key = app
+                .sidebar_agent_groups(&indices, false)
+                .into_iter()
+                .find(|group| !group.is_unspecified)
+                .expect("project group")
+                .key;
+            for _ in 0..2 {
+                app.handle_action(Action::AiSidebarRevealGroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+                .unwrap();
+            }
+            assert_eq!(app.ai_sidebar_group_visible_limits.get(&key), Some(&9));
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(0)
+            );
+
+            // Settling the 3 oldest cards shrinks the Active group to 6; the
+            // stored limit clamps to the group size so all 6 stay visible and
+            // one collapse still resets the group to 3 instead of doing nothing.
+            app.agents[0].settled = true;
+            app.agents[1].settled = true;
+            app.agents[2].settled = true;
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(0),
+                "all 6 remaining cards stay visible after the shrink"
+            );
+
+            // Keyboard: Space on the `收起` row resets the group to 3 visible
+            // cards and the restored `还有 3 条` row takes the cursor back.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupLess {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            });
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert_eq!(
+                app.ai_sidebar_group_visible_limits.get(&key),
+                None,
+                "collapse at the 3-card cap drops back to the cap fallback"
+            );
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(3),
+                "one collapse step resets the group to 3 visible cards"
+            );
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+            );
+
+            // Mouse action path: reveal back to 6, then collapse via the
+            // clickable row's action with the same one-step result.
+            app.handle_action(Action::AiSidebarRevealGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+            assert_eq!(app.ai_sidebar_group_visible_limits.get(&key), Some(&6));
+            app.handle_action(Action::AiSidebarCollapseGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+            assert_eq!(app.ai_sidebar_group_visible_limits.get(&key), None);
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(3)
+            );
+        });
+    }
+
+    #[test]
+    fn sidebar_group_collapse_resets_to_three_in_one_step() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            let now = SystemTime::now();
+            for i in 1..9 {
+                let mut thread = AgentThread::new(i, &format!("Chat {}", i + 1));
+                thread.last_activity_at = now - Duration::from_secs(600 - (i as u64) * 10);
+                app.agents.push(thread);
+            }
+            // A second workspace group so the scope assertions below can prove
+            // a manual collapse never touches other groups.
+            let mut unassigned = AgentThread::new(9, "Scratch");
+            unassigned.unassigned_dir = true;
+            unassigned.last_activity_at = now - Duration::from_secs(5);
+            app.agents.push(unassigned);
+
+            let indices: Vec<usize> = (0..app.agents.len()).collect();
+            let groups = app.sidebar_agent_groups(&indices, false);
+            let key = groups
+                .iter()
+                .find(|group| !group.is_unspecified)
+                .expect("project group")
+                .key
+                .clone();
+            let other_key = groups
+                .iter()
+                .find(|group| group.is_unspecified)
+                .expect("unassigned group")
+                .key
+                .clone();
+
+            // Default cap 3: two reveal steps expose all 9 cards.
+            for _ in 0..2 {
+                app.handle_action(Action::AiSidebarRevealGroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+                .unwrap();
+            }
+            assert_eq!(app.ai_sidebar_group_visible_limits.get(&key), Some(&9));
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(0)
+            );
+
+            // One click on the `收起` row jumps 9 -> 3 directly (never
+            // 9 -> 6 -> 3), restores the `还有 6 条` row, and focuses it.
+            app.handle_action(Action::AiSidebarCollapseGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                app.ai_sidebar_group_visible_limits.get(&key),
+                None,
+                "collapse at the 3-card cap drops back to the cap fallback"
+            );
+            assert_eq!(app.sidebar_group_visible_limit(&key, 9), 3);
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(6),
+                "the `还有 6 条` row shows everything the collapse hid"
+            );
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+            );
+
+            // Under the 5-card cap the group (back at the cap fallback after
+            // the phase-1 collapse) shows 5 cards again; one manual collapse
+            // then resets only this group to 3 and leaves the global setting
+            // and other groups alone.
+            app.set_ai_sidebar_group_limit(5);
+            assert_eq!(app.ai_sidebar_group_limit(), 5);
+            assert_eq!(
+                app.sidebar_group_visible_limit(&key, 9),
+                5,
+                "collapsing at the 3-card cap returned the group to the cap fallback"
+            );
+            app.handle_action(Action::AiSidebarCollapseGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                app.ai_sidebar_group_visible_limits.get(&key),
+                Some(&3),
+                "collapse below the 5-card cap stores the explicit 3-card limit"
+            );
+            assert_eq!(app.sidebar_group_visible_limit(&key, 9), 3);
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(6)
+            );
+            assert_eq!(
+                app.ai_sidebar_group_limit(),
+                5,
+                "the global cap setting stays untouched"
+            );
+            assert!(
+                !app.ai_sidebar_group_visible_limits.contains_key(&other_key),
+                "other groups keep falling back to the cap"
+            );
+
+            // Keyboard/mouse parity: Space on the `收起` row produces the same
+            // state and cursor as the clickable row from the same start.
+            for _ in 0..2 {
+                app.handle_action(Action::AiSidebarRevealGroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+                .unwrap();
+            }
+            assert_eq!(app.ai_sidebar_group_visible_limits.get(&key), Some(&9));
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupLess {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            });
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert_eq!(app.ai_sidebar_group_visible_limits.get(&key), Some(&3));
+            assert_eq!(
+                app.sidebar_group_hidden_count(AiSidebarSection::Active, &key),
+                Some(6)
+            );
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                })
+            );
+        });
+    }
+
+    #[test]
+    fn ai_sidebar_pick_session_focus_preserves_thread_state() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            let now = SystemTime::now();
+            app.agents[0].input.set_text("keep my draft".to_string());
+            app.agents[0].scroll_offset = 4;
+            app.agents[0].scroll_anchor_top = Some(9);
+            app.agents[0].last_activity_at = now - Duration::from_secs(600);
+            for i in 1..7 {
+                let mut thread = AgentThread::new(i, &format!("Chat {}", i + 1));
+                thread.last_activity_at = now - Duration::from_secs(600 - (i as u64) * 10);
+                app.agents.push(thread);
+            }
+            let indices: Vec<usize> = (0..app.agents.len()).collect();
+            let key = app
+                .sidebar_agent_groups(&indices, false)
+                .into_iter()
+                .find(|group| !group.is_unspecified)
+                .expect("project group")
+                .key;
+            // One reveal makes both overflow rows valid cursor targets.
+            app.handle_action(Action::AiSidebarRevealGroupMore {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            })
+            .unwrap();
+
+            // Every non-session row triggers the pick-a-session empty state.
+            app.ai_sidebar_focused = true;
+            for cursor in [
+                AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                },
+                AiSidebarCursor::Shelf(AiSidebarSection::Settled),
+                AiSidebarCursor::GroupMore {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                },
+                AiSidebarCursor::GroupLess {
+                    section: AiSidebarSection::Active,
+                    key: key.clone(),
+                },
+            ] {
+                app.ai_sidebar_cursor = Some(cursor);
+                assert!(
+                    app.ai_sidebar_pick_session_focused(),
+                    "{:?} should show the pick-a-session hint",
+                    app.ai_sidebar_cursor
+                );
+            }
+
+            // Conversation cards and an unfocused sidebar keep the chat.
+            // (Agent 6 is the newest card, hence visible; the oldest card
+            // hides behind the cap and its cursor would validate to the
+            // group header instead.)
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::Agent(6));
+            assert!(!app.ai_sidebar_pick_session_focused());
+            app.ai_sidebar_focused = false;
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
+                section: AiSidebarSection::Active,
+                key: key.clone(),
+            });
+            assert!(!app.ai_sidebar_pick_session_focused());
+
+            // Selecting a conversation never touches its draft or scroll
+            // state, so the restored chat shows exactly what it had.
+            app.ai_sidebar_focused = true;
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
+                section: AiSidebarSection::Active,
+                key,
+            });
+            app.handle_action(Action::AgentSelect(0)).unwrap();
+            assert_eq!(app.agents[0].input.text(), "keep my draft");
+            assert_eq!(app.agents[0].scroll_offset, 4);
+            assert_eq!(app.agents[0].scroll_anchor_top, Some(9));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(0)));
+            assert!(!app.ai_sidebar_pick_session_focused());
+        });
+    }
+
+    #[test]
+    fn closing_from_a_sidebar_header_does_not_target_the_hidden_session() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            app.ai_chat_empty = false;
+            app.agents[0].status = AiStatus::Waiting;
+            app.agents.push(AgentThread::new(1, "Other session"));
+
+            for section in [AiSidebarSection::Working, AiSidebarSection::Settled] {
+                app.ai_sidebar_focused = true;
+                app.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(section));
+                assert!(app.ai_sidebar_pick_session_focused());
+                app.handle_action(Action::AgentClose).unwrap();
+                assert!(app.pending_delete.is_none());
+                assert_eq!(app.agents.len(), 2);
+                assert_eq!(app.agents[0].status, AiStatus::Waiting);
+            }
+
+            app.handle_action(Action::AgentSelect(0)).unwrap();
+            app.handle_action(Action::AgentClose).unwrap();
+            assert!(app.pending_delete.is_some());
         });
     }
 
@@ -32122,7 +32793,7 @@ pub(crate) mod tests {
                 Some(AiSidebarCursor::GroupHeader { .. })
             ));
 
-            // From a Working/Settled workspace header, h climbs to the shelf; Space toggles it.
+            // h collapses a Settled workspace before climbing to its shelf.
             app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
                 section: AiSidebarSection::Settled,
                 key: app
@@ -32137,6 +32808,10 @@ pub(crate) mod tests {
                     })
                     .expect("settled workspace header"),
             });
+            let header = app.ai_sidebar_cursor.clone();
+            app.handle_action(Action::AiSidebarCollapse).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, header);
+            assert!(!app.agent_sidebar_visible_order().contains(&2));
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
@@ -32164,15 +32839,12 @@ pub(crate) mod tests {
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
             );
-            // l drills into the first child workspace of the expanded shelf.
+            // l enters the first workspace of the expanded shelf, then expands it.
             app.handle_action(Action::AiSidebarExpand).unwrap();
-            assert!(matches!(
-                app.ai_sidebar_cursor,
-                Some(AiSidebarCursor::GroupHeader {
-                    section: AiSidebarSection::Settled,
-                    ..
-                })
-            ));
+            assert_eq!(app.ai_sidebar_cursor, header);
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, header);
+            assert!(app.agent_sidebar_visible_order().contains(&2));
         });
     }
 
@@ -32474,6 +33146,347 @@ pub(crate) mod tests {
         assert_eq!(app.selected_agent, 1);
         app.handle_action(Action::AgentNextCompleted).unwrap();
         assert_eq!(app.selected_agent, 0, "the usual cycle resumes");
+    }
+
+    #[test]
+    fn alt_n_cycles_unsent_drafts_in_full_sidebar_order() {
+        let (mut app, _project, _store) = slash_test_app();
+        let now = SystemTime::now();
+        app.agents[0].last_activity_at = now - Duration::from_secs(600);
+        for i in 1..7 {
+            let mut thread = AgentThread::new(i, &format!("Chat {}", i + 1));
+            thread.last_activity_at = now - Duration::from_secs(600 - (i as u64) * 10);
+            app.agents.push(thread);
+        }
+        // Drafts on the three newest cards plus one card hidden past the cap.
+        app.agents[6].input.set_text("draft six".into());
+        app.agents[5].input.set_text("draft five".into());
+        app.agents[4].input.set_text("draft four".into());
+        app.agents[3].input.set_text("draft three".into());
+        // Whitespace-only composer text is not a draft; the two oldest cards
+        // stay out of the queue entirely.
+        app.agents[2].input.set_text("   \n ".into());
+
+        // The group is capped at 3, so card 3 hides behind `+3 more`; the jump
+        // queue still covers the whole group in sidebar order.
+        let visible = app.agent_sidebar_visible_order();
+        assert!(!visible.contains(&3), "card 3 hides behind the cap");
+
+        app.active_tab = MainTab::Explore;
+        app.selected_agent = 0;
+
+        // Newest draft first; the status bar counts the same queue (3 more).
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 6);
+        assert!(app.ai_input_focused, "the jump focuses the composer");
+        assert_eq!(app.agents[6].input.text(), "draft six", "draft preserved");
+        assert!(
+            app.status.contains('3'),
+            "the queue holds 3 other drafts: {}",
+            app.status
+        );
+
+        // Then the remaining drafts in sidebar order, reaching the hidden card.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 5);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 4);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(
+            app.selected_agent, 3,
+            "the beyond-cap draft joins the cycle"
+        );
+        assert!(
+            app.agent_sidebar_visible_order().contains(&3),
+            "landing on the hidden card expands its group"
+        );
+        assert_eq!(app.agents[3].input.text(), "draft three");
+
+        // The whitespace-only and idle cards never enter the queue: the cycle
+        // wraps straight back to the newest draft.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 6);
+    }
+
+    #[test]
+    fn alt_n_orders_attention_tiers_completions_approvals_drafts_running() {
+        let (mut app, _project, _store) = slash_test_app();
+        let now = SystemTime::now();
+        let mut anchor = AgentThread::new(0, "Anchor");
+        anchor.last_activity_at = now - Duration::from_secs(100);
+        let mut done = AgentThread::new(1, "Done");
+        done.last_activity_at = now - Duration::from_secs(90);
+        done.set_unseen_completion(true);
+        let mut awaiting = AgentThread::new(2, "Awaiting");
+        awaiting.status = AiStatus::AwaitingApproval;
+        awaiting.last_activity_at = now - Duration::from_secs(80);
+        // Draft AND running: joins the queue once, at the draft tier.
+        let mut draft_running = AgentThread::new(3, "Draft running");
+        draft_running.status = AiStatus::Waiting;
+        draft_running.input.set_text("busy draft".into());
+        draft_running.last_activity_at = now - Duration::from_secs(10);
+        let mut running = AgentThread::new(4, "Running");
+        running.status = AiStatus::Waiting;
+        running.last_activity_at = now - Duration::from_secs(20);
+        // Whitespace-only composer text is not a draft.
+        let mut blank = AgentThread::new(5, "Blank");
+        blank.input.set_text("  ".into());
+        blank.last_activity_at = now - Duration::from_secs(5);
+        app.agents = vec![anchor, done, awaiting, draft_running, running, blank];
+        app.active_tab = MainTab::Explore;
+        app.selected_agent = 0;
+
+        // ✓ completion first (newest-first priority), mark and count intact.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+        assert!(app.agents[1].unseen_completion);
+        assert!(app.status.contains('3'), "{}", app.status);
+
+        // Then awaiting approval, the draft (even while running, exactly
+        // once), and the plain running session — one entry per cycle.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 2, "awaiting outranks drafts");
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 3, "draft outranks running");
+        assert_eq!(app.agents[3].input.text(), "busy draft", "draft preserved");
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 4);
+
+        // The cycle wraps back to the ✓ tier; the blank-draft card never lands.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+    }
+
+    #[test]
+    fn alt_n_new_completion_takes_priority_over_remaining_drafts() {
+        let (mut app, _project, _store) = slash_test_app();
+        let now = SystemTime::now();
+        let mut older = AgentThread::new(0, "Older draft");
+        older.input.set_text("older draft".into());
+        older.last_activity_at = now - Duration::from_secs(20);
+        let mut newer = AgentThread::new(1, "Newer draft");
+        newer.input.set_text("newer draft".into());
+        newer.last_activity_at = now - Duration::from_secs(10);
+        let mut idle = AgentThread::new(2, "Idle");
+        idle.last_activity_at = now - Duration::from_secs(5);
+        app.agents = vec![older, newer, idle];
+        app.active_tab = MainTab::Explore;
+        app.selected_agent = 2;
+
+        // The draft cycle starts with the newest draft.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+
+        // A completion lands mid-cycle: it overtakes the remaining drafts.
+        app.agents[0].set_unseen_completion(true);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 0, "the new completion takes priority");
+        assert!(app.agents[0].unseen_completion, "mark survives the jump");
+        assert_eq!(app.agents[0].input.text(), "older draft", "draft survives");
+
+        // The cycle resumes with the remaining draft, then wraps.
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 1);
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.selected_agent, 0);
+    }
+
+    fn user_message(content: &str) -> AiChatMessage {
+        AiChatMessage {
+            role: AiRole::User,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        }
+    }
+
+    #[test]
+    fn reopen_restores_unread_completion_and_draft() {
+        with_workspaces_dir(|_registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                app.agents[0].messages_mut().push(user_message("hello"));
+                app.agents[0].note_normal_completion(0);
+                app.agents[0].set_unseen_completion(true);
+                app.agents[0].input.set_text("half-written draft".into());
+                app.save_sessions(true).unwrap();
+                let id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                let on_disk = crate::session::Session::load_by_id(&id).expect("checkpoint file");
+                let completion = on_disk
+                    .last_completion
+                    .as_ref()
+                    .expect("persisted completion");
+                assert_eq!(completion.answer_index, 0);
+                assert!(
+                    !completion.seen,
+                    "an unread completion stays unread on disk"
+                );
+                assert_eq!(on_disk.draft, "half-written draft");
+                assert!(
+                    on_disk.pending_messages.is_empty(),
+                    "the draft never enters the send queue"
+                );
+
+                let restored = AgentThread::from_saved_session(0, on_disk, None, project_a.path());
+                assert!(restored.unseen_completion);
+                assert_eq!(
+                    restored.pending_completion_ms,
+                    restored.last_completion.as_ref().map(|c| c.completed_at_ms),
+                    "the restored badge keeps its real completion time"
+                );
+                assert_eq!(restored.input.text(), "half-written draft");
+                assert!(restored.has_unsent_draft());
+                assert!(
+                    restored.chat.queue.is_empty(),
+                    "restoring a draft never queues it"
+                );
+                assert_eq!(restored.messages().len(), 1);
+            });
+        });
+    }
+
+    #[test]
+    fn read_completion_never_resurrects_after_reopen() {
+        with_workspaces_dir(|_registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                app.agents[0].messages_mut().push(user_message("hello"));
+                app.agents[0].note_normal_completion(0);
+                app.agents[0].set_unseen_completion(true);
+                // The user reads the conversation: acknowledging the badge must
+                // persist the read state, not just flip a memory flag.
+                app.agents[0].set_unseen_completion(false);
+                app.save_sessions(true).unwrap();
+                let id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                let on_disk = crate::session::Session::load_by_id(&id).expect("checkpoint file");
+                assert!(
+                    on_disk.last_completion.as_ref().expect("record").seen,
+                    "a read completion is stored as read"
+                );
+
+                let restored = AgentThread::from_saved_session(0, on_disk, None, project_a.path());
+                assert!(
+                    !restored.unseen_completion,
+                    "a completion the user already read never resurrects"
+                );
+                assert_eq!(restored.pending_completion_ms, None);
+            });
+        });
+    }
+
+    #[test]
+    fn draft_only_new_session_restores_without_sending() {
+        with_workspaces_dir(|_registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                // A brand-new conversation has no messages at all: only an
+                // unsent composer body.
+                app.agents[0]
+                    .input
+                    .set_text("first words, never sent".into());
+                app.save_sessions(true).unwrap();
+                let id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+
+                let on_disk = crate::session::Session::load_by_id(&id).expect("checkpoint file");
+                assert!(on_disk.messages.is_empty());
+                assert_eq!(on_disk.draft, "first words, never sent");
+                assert!(on_disk.pending_messages.is_empty());
+
+                let mut restored =
+                    AgentThread::from_saved_session(0, on_disk, None, project_a.path());
+                assert_eq!(restored.input.text(), "first words, never sent");
+                assert!(restored.has_unsent_draft());
+                assert!(restored.chat.queue.is_empty());
+                assert!(restored.messages().is_empty());
+
+                restored.input.set_text(String::new());
+                app.agents[0] = restored;
+                app.save_sessions(true).unwrap();
+                let on_disk = crate::session::Session::load_by_id(&id).expect("checkpoint file");
+                assert!(on_disk.draft.is_empty());
+                let reopened = AgentThread::from_saved_session(0, on_disk, None, project_a.path());
+                assert!(reopened.input.text().is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn restored_attention_state_jumps_with_alt_n() {
+        with_workspaces_dir(|_registry| {
+            crate::session::with_temp_session_dir(|_| {
+                let (mut app, project_a, _store) = slash_test_app();
+                // Session A: finished normally with an unread completion.
+                app.agents[0]
+                    .messages_mut()
+                    .push(user_message("done session"));
+                app.agents[0].note_normal_completion(0);
+                app.agents[0].set_unseen_completion(true);
+                app.save_sessions(true).unwrap();
+                let done_id = app.agents[0].saved_session.as_ref().unwrap().id.clone();
+                // Session B: brand-new conversation carrying only a draft.
+                let mut draft_thread = AgentThread::new(5, "Draft only");
+                draft_thread.input.set_text("restore me".into());
+                draft_thread
+                    .save_session_to(
+                        &crate::session::Session::storage_dir(),
+                        project_a.path(),
+                        None,
+                    )
+                    .unwrap();
+                let draft_id = draft_thread.saved_session.as_ref().unwrap().id.clone();
+
+                // Reopen: rebuild both conversations purely from their files.
+                let done_restored = AgentThread::from_saved_session(
+                    0,
+                    crate::session::Session::load_by_id(&done_id).unwrap(),
+                    None,
+                    project_a.path(),
+                );
+                let draft_restored = AgentThread::from_saved_session(
+                    1,
+                    crate::session::Session::load_by_id(&draft_id).unwrap(),
+                    None,
+                    project_a.path(),
+                );
+                app.agents = vec![done_restored, draft_restored];
+                app.active_tab = MainTab::Explore;
+                app.selected_agent = 1;
+
+                // Alt+N jumps to the restored unread completion instead of the
+                // plain next-in-order draft session.
+                app.handle_action(Action::AgentNextCompleted).unwrap();
+                assert_eq!(
+                    app.selected_agent, 0,
+                    "the restored unread completion outranks the cycle"
+                );
+                assert!(app.agents[0].unseen_completion);
+                assert_eq!(app.agents[1].input.text(), "restore me");
+
+                // Consuming it acknowledges the record, so the next reopen of
+                // the same session reports no badge.
+                app.agents[0].set_unseen_completion(false);
+                app.agents[0]
+                    .save_session_to(
+                        &crate::session::Session::storage_dir(),
+                        project_a.path(),
+                        None,
+                    )
+                    .unwrap();
+                let reopened = AgentThread::from_saved_session(
+                    0,
+                    crate::session::Session::load_by_id(&done_id).unwrap(),
+                    None,
+                    project_a.path(),
+                );
+                assert!(!reopened.unseen_completion);
+            });
+        });
     }
 
     #[test]
@@ -32943,16 +33956,24 @@ pub(crate) mod tests {
         app.ai_input_focused = false;
         app.ai_sidebar_visible = true;
 
+        app.agent_mut().note_normal_completion(0);
+        app.agent_mut().set_unseen_completion(true);
         app.handle_action(Action::FocusPrevColumn).unwrap();
         assert!(app.ai_sidebar_focused);
         assert!(!app.ai_input_focused);
+        assert!(!app.agent().unseen_completion);
+        assert!(app.agent().last_completion.as_ref().unwrap().seen);
 
         // Moving left again stops at the edge, like every other pane row.
+        app.agent_mut().note_normal_completion(0);
+        app.agent_mut().set_unseen_completion(true);
         app.handle_action(Action::FocusPrevColumn).unwrap();
         assert!(app.ai_sidebar_focused);
+        assert!(app.agent().unseen_completion);
 
         app.handle_action(Action::FocusNextColumn).unwrap();
         assert!(!app.ai_sidebar_focused);
+        assert!(!app.agent().unseen_completion);
         app.handle_action(Action::FocusNextColumn).unwrap();
         assert!(!app.ai_sidebar_focused);
 
@@ -32960,6 +33981,11 @@ pub(crate) mod tests {
         app.handle_action(Action::FocusPrevColumn).unwrap();
         app.handle_action(Action::AiFocusInput).unwrap();
         assert!(!app.ai_sidebar_focused);
+        app.agent_mut().set_unseen_completion(true);
+        app.handle_action(Action::AiBlurInput).unwrap();
+        assert!(!app.ai_input_focused);
+        assert!(!app.agent().unseen_completion);
+
         app.ai_sidebar_focused = true;
         app.handle_action(Action::AiToggleSidebar).unwrap();
         assert!(app.ai_sidebar_collapsed);
@@ -36596,7 +37622,12 @@ pub(crate) mod tests {
             [(120, true, true), (64, false, true), (40, false, true)]
         {
             let (mut app, _project, _store) = session_id_title_app();
-            let rows = render_rows(&mut app, width);
+            let mut rows = render_rows(&mut app, width);
+            if app.ai_narrow_sidebar_open {
+                app.handle_action(Action::AgentSelect(app.selected_agent))
+                    .unwrap();
+                rows = render_rows(&mut app, width);
+            }
             let rect = session_id_rect(&app)
                 .unwrap_or_else(|| panic!("width {width}: session ID should be clickable"));
             let row = &rows[rect.y as usize];
@@ -41871,7 +42902,7 @@ pub(crate) mod tests {
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_group_visible_limits: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -42182,7 +43213,7 @@ Feature: B
             ai_sidebar_working_expanded: true,
             ai_sidebar_settled_expanded: false,
             ai_sidebar_collapsed_groups: HashSet::new(),
-            ai_sidebar_expanded_groups: HashSet::new(),
+            ai_sidebar_group_visible_limits: HashMap::new(),
             ai_sidebar_cursor: None,
             ai_sidebar_searching: false,
             agent_title_rename: None,
@@ -44036,16 +45067,23 @@ Feature: B
         let agent = app.selected_agent;
         let left = MouseEventKind::Down(MouseButton::Left);
 
+        app.agent_mut().set_unseen_completion(true);
         app.handle_mouse_event(left, blank.0, blank.1, KeyModifiers::NONE)
             .unwrap();
         assert!(!app.ai_sidebar_focused);
         assert!(!app.ai_sidebar_searching);
         assert!(!app.ai_input_focused);
         assert!(app.chat_selection.is_none());
+        assert!(!app.agent().unseen_completion);
 
+        app.agent_mut().set_unseen_completion(true);
+        app.handle_mouse_event(left, blank.0, blank.1, KeyModifiers::NONE)
+            .unwrap();
+        assert!(app.agent().unseen_completion);
         app.handle_mouse_event(left, sidebar.x, sidebar.bottom() - 1, KeyModifiers::NONE)
             .unwrap();
         assert!(app.ai_sidebar_focused);
+        assert!(!app.agent().unseen_completion);
 
         // Closing a modal by clicking the chat must leave the sidebar focused.
         app.settings_panel_active = true;
@@ -44923,6 +45961,8 @@ Feature: B
             agent_title: Some(format!("Title {sid}")),
             custom_title: None,
             settled: false,
+            last_completion: None,
+            draft: String::new(),
         };
         let s1 = make_remote("s1");
         let s2 = make_remote("s2");

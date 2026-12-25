@@ -17,8 +17,7 @@ use crate::sidecar::send_sidecar_command_with_timeout;
 pub const BROWSER_AGENT_SCHEMA_VERSION: u16 = 1;
 /// Current extension-to-broker protocol version.
 pub const BROWSER_BROKER_PROTOCOL_VERSION: u16 = 1;
-/// Default exclusive lease lifetime in seconds.
-pub const DEFAULT_BROWSER_LEASE_TTL_SECS: u64 = 60;
+pub use teshi_browser_broker::DEFAULT_BROWSER_LEASE_TTL_SECS;
 /// Default privileged browser capability grant lifetime in seconds.
 pub const DEFAULT_BROWSER_CAPABILITY_GRANT_TTL_SECS: u64 = 300;
 
