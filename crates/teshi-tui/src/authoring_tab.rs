@@ -383,6 +383,9 @@ pub struct AuthoringUiState {
     pub editor_display_rows: Vec<(usize, usize, usize)>,
     /// Buffer version used to build `editor_display_rows`.
     editor_wrap_buffer_version: u64,
+    /// When `Some((version, row))`, `editor_display_rows` is valid for every
+    /// logical line except `row`, and `version` equals the current `buffer.version()`.
+    editor_wrap_pending_row: Option<(u64, usize)>,
     /// First visible row of the rendered preview.
     pub preview_scroll: usize,
     preview: RequirementPreview,
@@ -676,6 +679,63 @@ impl AuthoringUiState {
         }
     }
 
+    /// Finds the wrapped display row covering `(row, col)` in O(log N) time.
+    pub fn display_row_for_cursor(&self, row: usize, col: usize) -> Option<usize> {
+        if self.editor_display_rows.is_empty() {
+            return None;
+        }
+        let idx = self
+            .editor_display_rows
+            .partition_point(|&(r, _, end)| r < row || (r == row && end <= col));
+        let &(r, start, end) = self.editor_display_rows.get(idx)?;
+        (r == row && start <= col && col < end).then_some(idx)
+    }
+
+    /// Appends the soft-wrapped segments for one logical line into `out`.
+    fn wrap_single_line(
+        text: &str,
+        row: usize,
+        width: usize,
+        out: &mut Vec<(usize, usize, usize)>,
+    ) {
+        if text.is_ascii() {
+            // Every ASCII char has display width 1, plus 1 reserved trailing cursor cell.
+            let total_cols = text.len() + 1;
+            let mut start = 0;
+            while start < total_cols {
+                let end = (start + width).min(total_cols);
+                out.push((row, start, end));
+                start = end;
+            }
+            return;
+        }
+        let mut start = 0;
+        let mut cells = 0;
+        let mut end = 0;
+        // Reserve a trailing cell so the insertion cursor remains visible at line end.
+        for (col, ch) in text.chars().chain(std::iter::once(' ')).enumerate() {
+            let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cells + size > width && col > start {
+                out.push((row, start, col));
+                start = col;
+                cells = 0;
+            }
+            cells += size;
+            end = col + 1;
+        }
+        out.push((row, start, end));
+    }
+
+    /// Records a single-line in-place edit so the next `wrap_editor_rows` can
+    /// update only `row` instead of re-wrapping the entire document.
+    fn note_single_line_wrap_edit(&mut self, prev_version: u64, row: usize) {
+        let new_version = self.buffer.version();
+        let can_patch = !self.editor_display_rows.is_empty()
+            && (self.editor_wrap_buffer_version == prev_version
+                || self.editor_wrap_pending_row == Some((prev_version, row)));
+        self.editor_wrap_pending_row = can_patch.then_some((new_version, row));
+    }
+
     /// Rebuilds soft-wrap coordinates without changing the document or its source ranges.
     pub fn wrap_editor_rows(&mut self, width: usize) {
         let width = width.max(1);
@@ -686,26 +746,36 @@ impl AuthoringUiState {
         {
             return;
         }
+        if self.editor_wrap_width == width
+            && !self.editor_display_rows.is_empty()
+            && let Some((pending_ver, dirty_row)) = self.editor_wrap_pending_row.take()
+            && pending_ver == version
+            && dirty_row < self.buffer.line_count()
+        {
+            let lo = self
+                .editor_display_rows
+                .partition_point(|&(r, _, _)| r < dirty_row);
+            let hi = self
+                .editor_display_rows
+                .partition_point(|&(r, _, _)| r <= dirty_row);
+            let text = self.buffer.line_cow(dirty_row);
+            let mut replacement = Vec::with_capacity((hi - lo).max(1));
+            Self::wrap_single_line(&text, dirty_row, width, &mut replacement);
+            if replacement.len() == hi - lo {
+                self.editor_display_rows[lo..hi].copy_from_slice(&replacement);
+            } else {
+                self.editor_display_rows.splice(lo..hi, replacement);
+            }
+            self.editor_wrap_buffer_version = version;
+            return;
+        }
+        self.editor_wrap_pending_row = None;
         self.editor_display_rows.clear();
         self.editor_wrap_width = width;
         self.editor_wrap_buffer_version = version;
         for row in 0..self.buffer.line_count() {
-            let text = self.buffer.line(row);
-            let mut start = 0;
-            let mut cells = 0;
-            let mut end = 0;
-            // Reserve a trailing cell so the insertion cursor remains visible at line end.
-            for (col, ch) in text.chars().chain(std::iter::once(' ')).enumerate() {
-                let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if cells + size > width && col > start {
-                    self.editor_display_rows.push((row, start, col));
-                    start = col;
-                    cells = 0;
-                }
-                cells += size;
-                end = col + 1;
-            }
-            self.editor_display_rows.push((row, start, end));
+            let text = self.buffer.line_cow(row);
+            Self::wrap_single_line(&text, row, width, &mut self.editor_display_rows);
         }
     }
 
@@ -1284,6 +1354,7 @@ impl AuthoringUiState {
             scroll_row: 0,
             editor_display_rows: Vec::new(),
             editor_wrap_buffer_version: 0,
+            editor_wrap_pending_row: None,
             preview_scroll: 0,
             preview: RequirementPreview::default(),
             frontmatter_cache: std::cell::RefCell::new(HashMap::new()),
@@ -2861,8 +2932,15 @@ impl AuthoringUiState {
         if !self.insert_session_undo {
             self.push_edit_undo();
         }
+        let prev_ver = self.buffer.version();
+        let row = self.cursor_row;
         self.buffer
             .insert_char(self.cursor_row, self.cursor_col, ch);
+        if ch != '\n' && ch != '\r' {
+            self.note_single_line_wrap_edit(prev_ver, row);
+        } else {
+            self.editor_wrap_pending_row = None;
+        }
         self.cursor_col += 1;
         self.desired_col = self.cursor_col;
         self.buffer_dirty = true;
@@ -2874,6 +2952,7 @@ impl AuthoringUiState {
         }
         self.buffer
             .insert_char(self.cursor_row, self.cursor_col, '\n');
+        self.editor_wrap_pending_row = None;
         self.cursor_row += 1;
         self.cursor_col = 0;
         self.desired_col = 0;
@@ -2884,8 +2963,16 @@ impl AuthoringUiState {
         if !self.insert_session_undo {
             self.push_edit_undo();
         }
+        let prev_ver = self.buffer.version();
+        let same_line = self.cursor_col > 0;
+        let orig_row = self.cursor_row;
         let (row, col, changed) = self.buffer.backspace(self.cursor_row, self.cursor_col);
         if changed {
+            if same_line && row == orig_row {
+                self.note_single_line_wrap_edit(prev_ver, row);
+            } else {
+                self.editor_wrap_pending_row = None;
+            }
             self.cursor_row = row;
             self.cursor_col = col;
             self.desired_col = col;
@@ -2897,7 +2984,15 @@ impl AuthoringUiState {
         if !self.insert_session_undo {
             self.push_edit_undo();
         }
+        let prev_ver = self.buffer.version();
+        let same_line = self.cursor_col < self.buffer.line_len_chars(self.cursor_row);
+        let orig_row = self.cursor_row;
         if self.buffer.delete(self.cursor_row, self.cursor_col) {
+            if same_line {
+                self.note_single_line_wrap_edit(prev_ver, orig_row);
+            } else {
+                self.editor_wrap_pending_row = None;
+            }
             self.buffer_dirty = true;
         }
     }
@@ -2924,13 +3019,7 @@ impl AuthoringUiState {
     }
 
     pub fn move_cursor_vertical(&mut self, delta: isize) {
-        if let Some(current) = self
-            .editor_display_rows
-            .iter()
-            .position(|&(row, start, end)| {
-                row == self.cursor_row && self.cursor_col >= start && self.cursor_col < end
-            })
-        {
+        if let Some(current) = self.display_row_for_cursor(self.cursor_row, self.cursor_col) {
             let (_, start, _) = self.editor_display_rows[current];
             let cells = self
                 .vertical_motion

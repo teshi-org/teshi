@@ -319,10 +319,25 @@ struct CachedHistory {
     active_header_emitted: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PartialStreamMode {
+    /// `stable_bytes` ends at a top-level Markdown block boundary.
+    #[default]
+    TopLevel,
+    /// `stable_bytes` sits immediately after a `\n`-terminated line inside an
+    /// open fenced code block `(fence_byte, fence_len)`.
+    OpenFence(u8, usize),
+    /// `stable_bytes` sits at a word-wrap boundary inside a plain-text single
+    /// paragraph containing no Markdown formatting delimiters.
+    PlainParagraph,
+}
+
 struct CachedPartial {
     agent_id: usize,
     width: usize,
-    /// Byte offset in `partial` up to the last finalized safe top-level block boundary.
+    /// Streaming boundary mode at `stable_bytes`.
+    mode: PartialStreamMode,
+    /// Byte offset in `partial` up to the last finalized boundary.
     stable_bytes: usize,
     /// Fingerprint of `&partial[..stable_bytes]` to verify append-only growth.
     stable_sample_hash: u64,
@@ -532,6 +547,112 @@ fn find_safe_markdown_split(text: &str, from: usize) -> usize {
         offset += raw_line.len();
     }
     best_split
+}
+
+/// Returns true if `line` opens or closes a box-drawing diagram that requires
+/// full-block width alignment in `markdown.rs`.
+fn is_box_diagram_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let Some(last) = chars.next_back() else {
+        return false;
+    };
+    matches!(first, '┌' | '├' | '└' | '│' | '╭' | '╰')
+        && matches!(last, '┐' | '┤' | '┘' | '│' | '╮' | '╯')
+}
+
+/// Builds one styled code-block surface line matching `markdown::try_fenced_code_block`.
+fn markdown_code_surface_line(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let surface = Style::default().bg(theme::BLOCK_BG);
+    let mut line = Line::from(spans).style(surface);
+    let current = line.width();
+    if width > current {
+        line.spans
+            .push(Span::styled(theme::spaces_cow(width - current), surface));
+    }
+    line
+}
+
+/// Returns true when `s` is plain single-line text with no Markdown inline or
+/// block formatting characters, so greedy word-wrap prefixes are immutable.
+fn is_plain_streaming_paragraph(s: &str, at_block_start: bool) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes().any(|b| {
+        matches!(
+            b,
+            b'\n' | b'\r' | b'*' | b'_' | b'`' | b'[' | b']' | b'~' | b'<' | b'>' | b'\\' | b'|'
+        )
+    }) {
+        return false;
+    }
+    if at_block_start {
+        let trimmed = s.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('-')
+            || trimmed.starts_with('+')
+            || trimmed.starts_with('=')
+            || trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Splits plain single-line ASCII/Unicode text into finalized wrapped prefix
+/// rows (leaving at least the final live wrapped row in the suffix) using the
+/// same greedy word-wrap rule as `wrap_line_to_width`.
+fn split_plain_wrapped_prefix(text: &str, width: usize) -> Option<(usize, Vec<String>)> {
+    if width == 0 || !text.is_ascii() || text.len() <= width.saturating_mul(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut rows: Vec<String> = Vec::new();
+    let mut row_start = 0usize;
+    let mut pos = 0usize;
+    let mut row_width = 0usize;
+    let mut break_at: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        let is_ws = b.is_ascii_whitespace();
+        if is_ws && row_width + 1 > width {
+            rows.push(text[row_start..=pos].to_owned());
+            pos += 1;
+            row_start = pos;
+            row_width = 0;
+            break_at = None;
+            continue;
+        }
+        if row_width + 1 > width && row_width > 0 {
+            if let Some(split) = break_at {
+                rows.push(text[row_start..split].to_owned());
+                row_start = split;
+                row_width = pos - split;
+                break_at = None;
+            } else {
+                rows.push(text[row_start..pos].to_owned());
+                row_start = pos;
+                row_width = 0;
+                break_at = None;
+            }
+        }
+        row_width += 1;
+        pos += 1;
+        if is_ws {
+            break_at = Some(pos);
+        }
+    }
+    if rows.is_empty() || row_start == 0 {
+        return None;
+    }
+    Some((row_start, rows))
 }
 
 fn find_char_slice(haystack: &[char], needle: &[char], from: usize) -> Option<(usize, usize)> {
@@ -2286,90 +2407,87 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         agent.scroll_offset = clamped_offset;
         agent.scroll_anchor_top = (clamped_offset > 0).then_some(start);
     }
-    let mut visible: Vec<Line<'_>> = (start..start.saturating_add(height).min(total))
-        .map(|index| projection.highlighted_line_borrowed(index, selection))
-        .collect();
     let copy_width = (crate::markdown::CODE_COPY_LABEL.width() as u16).min(body.width);
     let end = start.saturating_add(height).min(total);
+    let mouse_pos = app.mouse_position;
+    let buf = frame.buffer_mut();
     for (row, index) in (start..end).enumerate() {
+        let y = body.y + row as u16;
         let projected = &projection.lines[index];
+        // Fast path: when no text selection and no interactive action overlays
+        // this row, render the cached `Line<'static>` straight into `buf` with
+        // zero intermediate `Vec<Span>` or `Vec<Line>` allocations.
+        if selection.is_none() && projected.action.is_none() {
+            buf.set_line(body.x, y, &projected.line, body.width);
+            continue;
+        }
+        let mut owned_override: Option<Line<'static>> = None;
+        let mut borrowed_selection: Option<Line<'_>> = None;
+        if selection.is_some() {
+            borrowed_selection = Some(projection.highlighted_line_borrowed(index, selection));
+        }
         if let Some(action) = &projected.action {
+            let active_line: &Line<'_> = borrowed_selection.as_ref().unwrap_or(&projected.line);
             let copy_block = matches!(action, crate::keymap::Action::AiCopyCodeBlock { .. });
             let copy_message = matches!(action, crate::keymap::Action::AiCopyMessage(_));
             let continue_button = matches!(action, crate::keymap::Action::AiContinueTask);
             let mut inline_copy_x = None;
             let rect = if copy_block {
-                Rect::new(
-                    body.right().saturating_sub(copy_width),
-                    body.y + row as u16,
-                    copy_width,
-                    1,
-                )
+                Rect::new(body.right().saturating_sub(copy_width), y, copy_width, 1)
             } else if copy_message {
-                let (x_offset, label_w) = visible
-                    .get(row)
-                    .map_or((0, copy_width), |line| inline_copy_layout(line, body.width));
+                let (x_offset, label_w) = inline_copy_layout(active_line, body.width);
                 inline_copy_x = Some(x_offset);
-                Rect::new(
-                    body.x.saturating_add(x_offset),
-                    body.y + row as u16,
-                    label_w,
-                    1,
-                )
+                Rect::new(body.x.saturating_add(x_offset), y, label_w, 1)
             } else if continue_button {
                 let label = crate::i18n::t("chat.continue_button");
                 let rail_w = QUIET_RAIL.width() as u16;
                 let btn_w = (label.width() as u16).min(body.width.saturating_sub(rail_w));
-                Rect::new(body.x + rail_w, body.y + row as u16, btn_w, 1)
+                Rect::new(body.x + rail_w, y, btn_w, 1)
             } else if matches!(action, crate::keymap::Action::OpenImageViewer(_)) {
                 let rail_w = RAIL.width() as u16;
                 if projected.image.is_none() {
-                    let label_w = visible
-                        .get(row)
-                        .map_or(0, |line| {
-                            let full = line_text(line);
-                            let content = full
-                                .strip_prefix(RAIL)
-                                .or_else(|| full.strip_prefix(QUIET_RAIL))
-                                .unwrap_or(full.as_str())
-                                .trim_end_matches(' ');
-                            content.width() as u16
-                        })
-                        .min(body.width.saturating_sub(rail_w));
-                    Rect::new(body.x + rail_w, body.y + row as u16, label_w, 1)
+                    let full = line_text(active_line);
+                    let content = full
+                        .strip_prefix(RAIL)
+                        .or_else(|| full.strip_prefix(QUIET_RAIL))
+                        .unwrap_or(full.as_str())
+                        .trim_end_matches(' ');
+                    let label_w = (content.width() as u16).min(body.width.saturating_sub(rail_w));
+                    Rect::new(body.x + rail_w, y, label_w, 1)
                 } else {
-                    Rect::new(
-                        body.x + rail_w,
-                        body.y + row as u16,
-                        body.width.saturating_sub(rail_w),
-                        1,
-                    )
+                    Rect::new(body.x + rail_w, y, body.width.saturating_sub(rail_w), 1)
                 }
             } else {
-                Rect::new(body.x, body.y + row as u16, body.width, 1)
+                Rect::new(body.x, y, body.width, 1)
             };
-            let hovered = app
-                .mouse_position
-                .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
-            if copy_block && let Some(line) = visible.get_mut(row) {
-                let mut owned = to_static_line(std::mem::take(line));
+            let hovered = mouse_pos
+                .is_some_and(|(x, my)| rect.contains(ratatui::layout::Position::new(x, my)));
+            if copy_block {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
                 overlay_copy_label(&mut owned, body.width, hovered);
-                *line = owned;
-            } else if let Some(x_offset) = inline_copy_x
-                && let Some(line) = visible.get_mut(row)
-            {
-                let mut owned = to_static_line(std::mem::take(line));
+                owned_override = Some(owned);
+            } else if let Some(x_offset) = inline_copy_x {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
                 overlay_inline_copy_label(&mut owned, body.width, x_offset, hovered);
-                *line = owned;
-            } else if continue_button
-                && hovered
-                && let Some(line) = visible.get_mut(row)
-                && let Some(span) = line.spans.last_mut()
-            {
-                span.style = Style::default()
-                    .fg(theme::CHIP_FG)
-                    .bg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD);
+                owned_override = Some(owned);
+            } else if continue_button && hovered {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
+                if let Some(span) = owned.spans.last_mut() {
+                    span.style = Style::default()
+                        .fg(theme::CHIP_FG)
+                        .bg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD);
+                }
+                owned_override = Some(owned);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
@@ -2377,8 +2495,14 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                 modal: false,
             });
         }
+        if let Some(owned) = owned_override.as_ref() {
+            buf.set_line(body.x, y, owned, body.width);
+        } else if let Some(selected_line) = borrowed_selection.as_ref() {
+            buf.set_line(body.x, y, selected_line, body.width);
+        } else {
+            buf.set_line(body.x, y, &projected.line, body.width);
+        }
     }
-    frame.render_widget(Paragraph::new(Text::from(visible)), body);
     place_history_images(frame, app, &projection.lines, body, start);
     if clamped_offset > 0 {
         render_jump_to_bottom_pill(frame, app, body);
@@ -3416,9 +3540,29 @@ fn build_chat_projection(
             tail_post.extend(cached.suffix_lines.iter().cloned());
             tail_blocks.push(cached.block.clone());
         } else {
+            // Drop any stale full-projection `Rc` before mutating `cache.partial`
+            // so `Rc::make_mut(&mut state.stable_lines)` stays O(1) in-place.
+            cache.full = None;
             let body_w = rail_body_width(width);
-            // Reuse previously finalized top-level markdown blocks when the
-            // prefix up to `cached.stable_bytes` is unchanged.
+            let fresh_partial = || CachedPartial {
+                agent_id: agent.id,
+                width,
+                mode: PartialStreamMode::TopLevel,
+                stable_bytes: 0,
+                stable_sample_hash: 0,
+                stable_lines: std::rc::Rc::new(Vec::new()),
+                stable_plain: String::new(),
+                stable_plain_chars: 0,
+                full_len: 0,
+                full_hash: 0,
+                waiting: is_waiting,
+                suffix_lines: Vec::new(),
+                block: ChatBlock {
+                    key: usize::MAX,
+                    text: std::rc::Rc::new(String::new()),
+                },
+            };
+            // Reuse previously finalized prefix when `&partial[..stable_bytes]` is unchanged.
             let mut state = cache
                 .partial
                 .take()
@@ -3435,52 +3579,74 @@ fn build_chat_projection(
                     hash_str_sample(&partial[..cached.stable_bytes], &mut h);
                     std::hash::Hasher::finish(&h) == cached.stable_sample_hash
                 })
-                .unwrap_or_else(|| CachedPartial {
-                    agent_id: agent.id,
-                    width,
-                    stable_bytes: 0,
-                    stable_sample_hash: 0,
-                    stable_lines: std::rc::Rc::new(Vec::new()),
-                    stable_plain: String::new(),
-                    stable_plain_chars: 0,
-                    full_len: 0,
-                    full_hash: 0,
-                    waiting: is_waiting,
-                    suffix_lines: Vec::new(),
-                    block: ChatBlock {
-                        key: usize::MAX,
-                        text: std::rc::Rc::new(String::new()),
-                    },
-                });
+                .unwrap_or_else(fresh_partial);
 
-            let safe_split = find_safe_markdown_split(partial, state.stable_bytes);
-            if safe_split > state.stable_bytes {
-                let newly_stable = &partial[state.stable_bytes..safe_split];
-                let md_lines = render_markdown_width(newly_stable, body_w);
-                if !md_lines.is_empty() {
-                    let new_plain = rendered_markdown_plain_text(&md_lines);
-                    let mut body = Vec::with_capacity(md_lines.len() + 1);
-                    let had_stable_lines = !state.stable_lines.is_empty();
-                    if !had_stable_lines {
-                        body.push(role_header(
-                            AiRole::Assistant,
-                            Some("agent_progress"),
-                            false,
-                            None,
-                        ));
-                    } else {
-                        // Blank separator between finalized top-level markdown blocks.
-                        body.push(Line::default());
+            // If a plain-paragraph prefix suddenly encounters Markdown syntax
+            // or a newline, fall back cleanly to full Markdown rendering.
+            if state.mode == PartialStreamMode::PlainParagraph
+                && !is_plain_streaming_paragraph(&partial[state.stable_bytes..], false)
+            {
+                state = fresh_partial();
+            }
+
+            // 1. Inside an open fenced code block: stream finalized `\n`-terminated
+            // code lines incrementally in O(delta) time.
+            if let PartialStreamMode::OpenFence(fence_byte, fence_len) = state.mode {
+                let slice = &partial[state.stable_bytes..];
+                let surface = Style::default().bg(theme::BLOCK_BG);
+                let code_style = surface.fg(theme::FG);
+                let mut offset = state.stable_bytes;
+                let mut closed = false;
+                let mut box_abort = false;
+                let mut new_code_lines: Vec<Line<'static>> = Vec::new();
+                let mut new_plain = String::new();
+                for raw_line in slice.split_inclusive('\n') {
+                    if !raw_line.ends_with('\n') {
+                        break;
                     }
-                    body.extend(md_lines);
+                    let line = raw_line
+                        .strip_suffix('\n')
+                        .unwrap_or(raw_line)
+                        .strip_suffix('\r')
+                        .unwrap_or(raw_line);
+                    let trimmed = line.trim_start();
+                    let count = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+                    if count >= fence_len {
+                        offset += raw_line.len();
+                        closed = true;
+                        break;
+                    }
+                    if is_box_diagram_line(line) {
+                        box_abort = true;
+                        break;
+                    }
+                    new_code_lines.push(markdown_code_surface_line(
+                        vec![
+                            Span::styled("  ", surface),
+                            Span::styled(line.to_owned(), code_style),
+                        ],
+                        body_w as usize,
+                    ));
+                    if !new_plain.is_empty() {
+                        new_plain.push('\n');
+                    }
+                    new_plain.push_str(line);
+                    offset += raw_line.len();
+                }
+                if box_abort {
+                    state = fresh_partial();
+                } else if offset > state.stable_bytes {
+                    if closed {
+                        new_code_lines.push(markdown_code_surface_line(
+                            vec![Span::styled("  ", surface)],
+                            body_w as usize,
+                        ));
+                    }
                     let mut chunk = Vec::new();
-                    push_railed(&mut chunk, body, RailKind::Guide, width);
-
-                    // Match `plain_markdown_text`: a blank separator row between
-                    // consecutive top-level blocks serializes as "\n\n".
+                    push_railed(&mut chunk, new_code_lines, RailKind::Guide, width);
                     let base_offset = if !state.stable_plain.is_empty() && !new_plain.is_empty() {
-                        state.stable_plain.push_str("\n\n");
-                        state.stable_plain_chars += 2;
+                        state.stable_plain.push('\n');
+                        state.stable_plain_chars += 1;
                         state.stable_plain_chars
                     } else {
                         state.stable_plain_chars
@@ -3495,30 +3661,309 @@ fn build_chat_projection(
                     );
                     state.stable_plain_chars += new_plain.chars().count();
                     state.stable_plain.push_str(&new_plain);
+                    state.stable_bytes = offset;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..offset], &mut h);
+                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                    if closed {
+                        state.mode = PartialStreamMode::TopLevel;
+                    }
                 }
-                state.stable_bytes = safe_split;
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                hash_str_sample(&partial[..safe_split], &mut h);
-                state.stable_sample_hash = std::hash::Hasher::finish(&h);
+            }
+
+            // 2. Top-level Markdown block boundary advancement + entering open code fences.
+            if state.mode == PartialStreamMode::TopLevel {
+                let safe_split = find_safe_markdown_split(partial, state.stable_bytes);
+                if safe_split > state.stable_bytes {
+                    let newly_stable = &partial[state.stable_bytes..safe_split];
+                    let md_lines = render_markdown_width(newly_stable, body_w);
+                    if !md_lines.is_empty() {
+                        let new_plain = rendered_markdown_plain_text(&md_lines);
+                        let mut body = Vec::with_capacity(md_lines.len() + 1);
+                        let had_stable_lines = !state.stable_lines.is_empty();
+                        if !had_stable_lines {
+                            body.push(role_header(
+                                AiRole::Assistant,
+                                Some("agent_progress"),
+                                false,
+                                None,
+                            ));
+                        } else {
+                            body.push(Line::default());
+                        }
+                        body.extend(md_lines);
+                        let mut chunk = Vec::new();
+                        push_railed(&mut chunk, body, RailKind::Guide, width);
+
+                        let base_offset = if !state.stable_plain.is_empty() && !new_plain.is_empty()
+                        {
+                            state.stable_plain.push_str("\n\n");
+                            state.stable_plain_chars += 2;
+                            state.stable_plain_chars
+                        } else {
+                            state.stable_plain_chars
+                        };
+                        let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                        append_selectable_lines_with_offset(
+                            stable_vec,
+                            chunk,
+                            usize::MAX,
+                            &new_plain,
+                            base_offset,
+                        );
+                        state.stable_plain_chars += new_plain.chars().count();
+                        state.stable_plain.push_str(&new_plain);
+                    }
+                    state.stable_bytes = safe_split;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..safe_split], &mut h);
+                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                }
+
+                // Check if the remaining suffix opens an unclosed fenced code block
+                // with no box-drawing diagrams; if so, switch into O(delta) OpenFence mode.
+                let rem = &partial[state.stable_bytes..];
+                if !partial.contains("<think>") && !partial.contains("</think>") {
+                    let mut skip = 0usize;
+                    for raw in rem.split_inclusive('\n') {
+                        if raw.trim().is_empty() && raw.ends_with('\n') {
+                            skip += raw.len();
+                        } else {
+                            break;
+                        }
+                    }
+                    let after_blank = &rem[skip..];
+                    if let Some(nl_idx) = after_blank.find('\n') {
+                        let first = after_blank[..nl_idx].trim_end_matches('\r');
+                        let trimmed = first.trim_start();
+                        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                            let fence_byte = trimmed.as_bytes()[0];
+                            let fence_len =
+                                trimmed.bytes().take_while(|&b| b == fence_byte).count();
+                            let body_after_open = &after_blank[nl_idx + 1..];
+                            let has_closing_or_box = body_after_open.lines().any(|l| {
+                                let t = l.trim_start();
+                                t.bytes().take_while(|&b| b == fence_byte).count() >= fence_len
+                                    || is_box_diagram_line(l)
+                            });
+                            if fence_len >= 3 && !has_closing_or_box {
+                                let lang = trimmed[fence_len..].trim();
+                                let surface = Style::default().bg(theme::BLOCK_BG);
+                                let mut top = vec![Span::styled("  ", surface)];
+                                if !lang.is_empty() {
+                                    top.push(Span::styled(
+                                        lang.to_owned(),
+                                        surface.fg(theme::MUTED),
+                                    ));
+                                }
+                                let mut body = Vec::with_capacity(2);
+                                if state.stable_lines.is_empty() {
+                                    body.push(role_header(
+                                        AiRole::Assistant,
+                                        Some("agent_progress"),
+                                        false,
+                                        None,
+                                    ));
+                                } else {
+                                    body.push(Line::default());
+                                }
+                                body.push(markdown_code_surface_line(top, body_w as usize));
+                                let mut chunk = Vec::new();
+                                push_railed(&mut chunk, body, RailKind::Guide, width);
+                                let mut open_plain = String::new();
+                                if !lang.is_empty() {
+                                    open_plain.push_str(lang);
+                                }
+                                let base_offset =
+                                    if !state.stable_plain.is_empty() && !open_plain.is_empty() {
+                                        state.stable_plain.push_str("\n\n");
+                                        state.stable_plain_chars += 2;
+                                        state.stable_plain_chars
+                                    } else {
+                                        state.stable_plain_chars
+                                    };
+                                let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                                append_selectable_lines_with_offset(
+                                    stable_vec,
+                                    chunk,
+                                    usize::MAX,
+                                    &open_plain,
+                                    base_offset,
+                                );
+                                state.stable_plain_chars += open_plain.chars().count();
+                                state.stable_plain.push_str(&open_plain);
+                                let new_offset = state.stable_bytes + skip + nl_idx + 1;
+                                state.stable_bytes = new_offset;
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                hash_str_sample(&partial[..new_offset], &mut h);
+                                state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                                state.mode = PartialStreamMode::OpenFence(fence_byte, fence_len);
+                                // Immediately finalize any complete lines already present in the open fence.
+                                let slice = &partial[state.stable_bytes..];
+                                let code_style = surface.fg(theme::FG);
+                                let mut offset = state.stable_bytes;
+                                let mut new_code_lines: Vec<Line<'static>> = Vec::new();
+                                let mut new_plain = String::new();
+                                for raw_line in slice.split_inclusive('\n') {
+                                    if !raw_line.ends_with('\n') {
+                                        break;
+                                    }
+                                    let line = raw_line
+                                        .strip_suffix('\n')
+                                        .unwrap_or(raw_line)
+                                        .strip_suffix('\r')
+                                        .unwrap_or(raw_line);
+                                    new_code_lines.push(markdown_code_surface_line(
+                                        vec![
+                                            Span::styled("  ", surface),
+                                            Span::styled(line.to_owned(), code_style),
+                                        ],
+                                        body_w as usize,
+                                    ));
+                                    if !new_plain.is_empty() {
+                                        new_plain.push('\n');
+                                    }
+                                    new_plain.push_str(line);
+                                    offset += raw_line.len();
+                                }
+                                if offset > state.stable_bytes {
+                                    let mut chunk = Vec::new();
+                                    push_railed(&mut chunk, new_code_lines, RailKind::Guide, width);
+                                    let base_offset = if !state.stable_plain.is_empty()
+                                        && !new_plain.is_empty()
+                                    {
+                                        state.stable_plain.push('\n');
+                                        state.stable_plain_chars += 1;
+                                        state.stable_plain_chars
+                                    } else {
+                                        state.stable_plain_chars
+                                    };
+                                    let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                                    append_selectable_lines_with_offset(
+                                        stable_vec,
+                                        chunk,
+                                        usize::MAX,
+                                        &new_plain,
+                                        base_offset,
+                                    );
+                                    state.stable_plain_chars += new_plain.chars().count();
+                                    state.stable_plain.push_str(&new_plain);
+                                    state.stable_bytes = offset;
+                                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                                    hash_str_sample(&partial[..offset], &mut h);
+                                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Long plain single paragraph without `\n\n`: finalize completed
+            // wrapped prefix rows so continuous token streams stay O(delta).
+            if matches!(
+                state.mode,
+                PartialStreamMode::TopLevel | PartialStreamMode::PlainParagraph
+            ) {
+                let at_start = state.mode == PartialStreamMode::TopLevel;
+                let rem = &partial[state.stable_bytes..];
+                if is_plain_streaming_paragraph(rem, at_start)
+                    && let Some((consumed, wrapped_rows)) =
+                        split_plain_wrapped_prefix(rem, body_w as usize)
+                {
+                    let mut body = Vec::with_capacity(wrapped_rows.len() + 1);
+                    let had_stable_lines = !state.stable_lines.is_empty();
+                    if !had_stable_lines {
+                        body.push(role_header(
+                            AiRole::Assistant,
+                            Some("agent_progress"),
+                            false,
+                            None,
+                        ));
+                    } else if at_start {
+                        body.push(Line::default());
+                    }
+                    for row_text in wrapped_rows {
+                        body.push(Line::raw(row_text));
+                    }
+                    let mut chunk = Vec::new();
+                    push_railed(&mut chunk, body, RailKind::Guide, width);
+                    let new_plain = &rem[..consumed];
+                    let base_offset = if at_start && !state.stable_plain.is_empty() {
+                        state.stable_plain.push_str("\n\n");
+                        state.stable_plain_chars += 2;
+                        state.stable_plain_chars
+                    } else {
+                        state.stable_plain_chars
+                    };
+                    let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                    append_selectable_lines_with_offset(
+                        stable_vec,
+                        chunk,
+                        usize::MAX,
+                        new_plain,
+                        base_offset,
+                    );
+                    state.stable_plain_chars += new_plain.chars().count();
+                    state.stable_plain.push_str(new_plain);
+                    state.stable_bytes += consumed;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..state.stable_bytes], &mut h);
+                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                    state.mode = PartialStreamMode::PlainParagraph;
+                }
             }
 
             // Render ONLY the live streaming suffix after `state.stable_bytes`.
             let suffix = &partial[state.stable_bytes..];
-            let md_suffix = render_markdown_width(suffix, body_w);
-            let suffix_plain = rendered_markdown_plain_text(&md_suffix);
-            let mut body = Vec::with_capacity(md_suffix.len() + 1);
-            let had_stable_lines = !state.stable_lines.is_empty();
-            if !had_stable_lines {
-                body.push(role_header(
-                    AiRole::Assistant,
-                    Some("agent_progress"),
-                    false,
-                    None,
-                ));
-            } else if !md_suffix.is_empty() {
-                body.push(Line::default());
-            }
-            body.extend(md_suffix);
+            let (body, suffix_plain, plain_sep) = match state.mode {
+                PartialStreamMode::OpenFence(_, _) => {
+                    let surface = Style::default().bg(theme::BLOCK_BG);
+                    let code_style = surface.fg(theme::FG);
+                    let mut body = Vec::with_capacity(2);
+                    if !suffix.is_empty() {
+                        body.push(markdown_code_surface_line(
+                            vec![
+                                Span::styled("  ", surface),
+                                Span::styled(suffix.to_owned(), code_style),
+                            ],
+                            body_w as usize,
+                        ));
+                    }
+                    body.push(markdown_code_surface_line(
+                        vec![Span::styled("  ", surface)],
+                        body_w as usize,
+                    ));
+                    (body, suffix.to_owned(), "\n")
+                }
+                PartialStreamMode::PlainParagraph => {
+                    let body = if suffix.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Line::raw(suffix.to_owned())]
+                    };
+                    (body, suffix.to_owned(), "")
+                }
+                PartialStreamMode::TopLevel => {
+                    let md_suffix = render_markdown_width(suffix, body_w);
+                    let suffix_plain = rendered_markdown_plain_text(&md_suffix);
+                    let mut body = Vec::with_capacity(md_suffix.len() + 1);
+                    let had_stable_lines = !state.stable_lines.is_empty();
+                    if !had_stable_lines {
+                        body.push(role_header(
+                            AiRole::Assistant,
+                            Some("agent_progress"),
+                            false,
+                            None,
+                        ));
+                    } else if !md_suffix.is_empty() {
+                        body.push(Line::default());
+                    }
+                    body.extend(md_suffix);
+                    (body, suffix_plain, "\n\n")
+                }
+            };
+            let mut body = body;
             if is_waiting {
                 let cursor = Span::styled(
                     STREAM_CURSOR,
@@ -3534,7 +3979,7 @@ fn build_chat_projection(
             let mut suffix_lines = Vec::with_capacity(chunk.len() + 1);
             let has_stable_plain = !state.stable_plain.is_empty();
             let suffix_offset = if has_stable_plain && !suffix_plain.is_empty() {
-                state.stable_plain_chars + 2
+                state.stable_plain_chars + plain_sep.len()
             } else {
                 state.stable_plain_chars
             };
@@ -3552,10 +3997,11 @@ fn build_chat_projection(
             } else if suffix_plain.is_empty() {
                 state.stable_plain.clone()
             } else {
-                let mut combined =
-                    String::with_capacity(state.stable_plain.len() + 2 + suffix_plain.len());
+                let mut combined = String::with_capacity(
+                    state.stable_plain.len() + plain_sep.len() + suffix_plain.len(),
+                );
                 combined.push_str(&state.stable_plain);
-                combined.push_str("\n\n");
+                combined.push_str(plain_sep);
                 combined.push_str(&suffix_plain);
                 combined
             };

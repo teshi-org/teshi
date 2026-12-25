@@ -2130,6 +2130,9 @@ pub(crate) struct ExploreColumnViewport {
     pub(crate) max_horizontal: usize,
     pub(crate) last_selected: Option<usize>,
     pub(crate) last_owner: Option<(usize, Option<usize>, Option<usize>)>,
+    /// Cached `(key_hash, content_width)` to avoid O(N) scans across large
+    /// scenario/step lists on every navigation frame.
+    pub(crate) cached_content_width: Option<(u64, usize)>,
 }
 
 /// Inputs that decide whether the cached workspace context is still valid.
@@ -2425,7 +2428,7 @@ pub struct App {
     /// Earliest time at which a refresh requested by an editor mutation may run.
     git_status_refresh_deadline: Option<Instant>,
     /// Revision of the in-memory project/buffer snapshot represented by Git.
-    git_status_revision: u64,
+    pub(crate) git_status_revision: u64,
     pub step_index: StepIndex,
     pub mindmap_index: mindmap::MindMapIndex,
     pub mindmap_location_selection: HashMap<String, usize>,
@@ -2436,7 +2439,7 @@ pub struct App {
     /// Which buffer is shown in the editor panel (`None` when no file is loaded).
     pub active_buffer_idx: Option<usize>,
     pub view_stage: ViewStage,
-    pub tree_state: tui_tree_widget::TreeState<String>,
+    pub tree_state: mindmap::TreeState<String>,
 
     // ── Active editor state (operates on `buffer`) ──────────────────
     /// The editor buffer currently displayed in the editor panel.
@@ -2448,6 +2451,10 @@ pub struct App {
     pub buffer_diagnostics: Vec<teshi_core::ValidationDiagnostic>,
     /// `(buffer_version, file_path)` for which `buffer_diagnostics` was computed.
     buffer_diagnostics_key: Option<(u64, PathBuf)>,
+    /// Debounce deadline for large-file buffer diagnostics while typing.
+    buffer_diagnostics_dirty_since: Option<Instant>,
+    /// Background worker channel for non-blocking large-file diagnostics.
+    buffer_diagnostics_rx: Option<Receiver<(u64, PathBuf, Vec<teshi_core::ValidationDiagnostic>)>>,
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub desired_col: usize,
@@ -2530,12 +2537,14 @@ pub struct App {
     /// list.
     pub capture_index: crate::image_view::CaptureIndex,
     /// Newest capture of each parsed scenario, for Explore capture markers.
-    explore_captures: HashMap<(usize, usize), crate::image_view::CaptureEntry>,
+    pub(crate) explore_captures: HashMap<(usize, usize), crate::image_view::CaptureEntry>,
     undo_stack: Vec<(EditorBuffer, usize, usize)>,
     redo_stack: Vec<(EditorBuffer, usize, usize)>,
     /// Project `[[runners]]` routing, or the configuration error shown on run.
     pub run_routes: Result<teshi_engine::run_routing::RunRoutes, String>,
     runner_rx: Option<Receiver<RunEvent>>,
+    /// True when a bounded `poll_runner_events` cycle left more runner events queued.
+    pub(crate) runner_has_backlog: bool,
     runner_cancel: Option<Sender<()>>,
     last_external_check: Instant,
     pub(crate) feature_discovery_root: Option<PathBuf>,
@@ -2905,7 +2914,7 @@ struct PreparedProjectContext {
     buffer_dirty: Vec<bool>,
     disk_stamps: Vec<Option<FileStamp>>,
     active_buffer_idx: Option<usize>,
-    tree_state: tui_tree_widget::TreeState<String>,
+    tree_state: mindmap::TreeState<String>,
     buffer: EditorBuffer,
     file_path: Option<PathBuf>,
     authoring_ui: crate::authoring_tab::AuthoringUiState,
@@ -5455,10 +5464,17 @@ impl App {
     ///
     /// A newly created, file-less buffer has no source location yet, so it is
     /// left without diagnostics until it is associated with a Feature file.
+    /// Maximum line count for synchronous in-render buffer diagnostics.
+    /// Larger buffers run validation off the UI thread after a short typing debounce.
+    const SYNC_DIAGNOSTICS_MAX_LINES: usize = 400;
+    const DIAGNOSTICS_DEBOUNCE: Duration = Duration::from_millis(200);
+
     pub fn refresh_buffer_diagnostics(&mut self) {
         let Some(path) = self.file_path.as_ref() else {
             self.buffer_diagnostics.clear();
             self.buffer_diagnostics_key = None;
+            self.buffer_diagnostics_dirty_since = None;
+            self.buffer_diagnostics_rx = None;
             return;
         };
         let version = self.buffer.version();
@@ -5467,12 +5483,192 @@ impl App {
             .as_ref()
             .is_some_and(|(cached_ver, cached_path)| *cached_ver == version && cached_path == path)
         {
+            self.buffer_diagnostics_dirty_since = None;
             return;
         }
         let path = path.clone();
         self.buffer_diagnostics =
             teshi_core::validate_feature_source(&self.buffer.as_string(), &path).diagnostics;
         self.buffer_diagnostics_key = Some((version, path));
+        self.buffer_diagnostics_dirty_since = None;
+        self.buffer_diagnostics_rx = None;
+    }
+
+    /// Render-path diagnostics refresh: synchronous for small/medium files,
+    /// debounced & off-thread for large buffers so typing never stalls paint.
+    pub(crate) fn refresh_buffer_diagnostics_for_render(&mut self) {
+        if !self.explore_edit_mode {
+            return;
+        }
+        let Some(path) = self.file_path.as_ref() else {
+            self.buffer_diagnostics.clear();
+            self.buffer_diagnostics_key = None;
+            self.buffer_diagnostics_dirty_since = None;
+            self.buffer_diagnostics_rx = None;
+            return;
+        };
+        let version = self.buffer.version();
+        if self
+            .buffer_diagnostics_key
+            .as_ref()
+            .is_some_and(|(cached_ver, cached_path)| *cached_ver == version && cached_path == path)
+        {
+            self.buffer_diagnostics_dirty_since = None;
+            return;
+        }
+        if self.buffer.line_count() <= Self::SYNC_DIAGNOSTICS_MAX_LINES {
+            self.refresh_buffer_diagnostics();
+            return;
+        }
+        if self.step_input_active {
+            // Defer heavy full-file validation while actively typing; the
+            // event loop spawns a background parse once typing pauses.
+            self.buffer_diagnostics_dirty_since = Some(Instant::now());
+        } else if self.buffer_diagnostics_rx.is_none() {
+            self.spawn_buffer_diagnostics(version, path.clone());
+        }
+    }
+
+    fn spawn_buffer_diagnostics(&mut self, version: u64, path: PathBuf) {
+        let source = self.buffer.as_string();
+        let (tx, rx) = mpsc::channel();
+        self.buffer_diagnostics_rx = Some(rx);
+        self.buffer_diagnostics_dirty_since = None;
+        std::thread::spawn(move || {
+            let diagnostics = teshi_core::validate_feature_source(&source, &path).diagnostics;
+            let _ = tx.send((version, path, diagnostics));
+        });
+    }
+
+    /// Polls debounced/background buffer diagnostics without blocking the UI thread.
+    pub fn poll_buffer_diagnostics(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.buffer_diagnostics_rx.take() {
+            match rx.try_recv() {
+                Ok((ver, path, diagnostics)) => {
+                    if self.buffer.version() == ver && self.file_path.as_ref() == Some(&path) {
+                        self.buffer_diagnostics = diagnostics;
+                        self.buffer_diagnostics_key = Some((ver, path));
+                        changed = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.buffer_diagnostics_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(since) = self.buffer_diagnostics_dirty_since
+            && since.elapsed() >= Self::DIAGNOSTICS_DEBOUNCE
+            && self.buffer_diagnostics_rx.is_none()
+            && let Some(path) = self.file_path.clone()
+        {
+            let version = self.buffer.version();
+            if !self
+                .buffer_diagnostics_key
+                .as_ref()
+                .is_some_and(|(v, p)| *v == version && p == &path)
+            {
+                self.spawn_buffer_diagnostics(version, path);
+            } else {
+                self.buffer_diagnostics_dirty_since = None;
+            }
+        }
+        changed
+    }
+
+    /// Lightweight fingerprint of all hover-sensitive visual targets at the
+    /// current `mouse_position`. Moving the pointer across empty or passive
+    /// space keeps the fingerprint unchanged so the UI skips redundant redraws.
+    pub(crate) fn hover_visual_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        // Modals/overlays may track per-row hover without registering every row
+        // in `clickable_regions`; fall back to exact coordinates while open.
+        if self.help_guide.active
+            || self.settings_panel_active
+            || self.approval_panel_active
+            || self.authoring_ui.requirement_picker_open
+            || self.authoring_ui.overlay_active()
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+            || self.action_overflow_menu.is_some()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+        {
+            2u8.hash(&mut h);
+            self.mouse_position.hash(&mut h);
+            return h.finish();
+        }
+        0u8.hash(&mut h);
+        let pos = self
+            .mouse_position
+            .map(|(col, row)| ratatui::layout::Position::new(col, row));
+        // Find topmost interactive clickable region (ignoring passive pane boxes).
+        let hit = pos.and_then(|pos| {
+            self.hit_test(&pos).map(|region| {
+                let ptr = region as *const ClickableRegion as usize;
+                match region {
+                    ClickableRegion::Tree { rows, .. } => {
+                        (ptr, rows.contains(pos).then_some(pos.y))
+                    }
+                    _ => (ptr, None),
+                }
+            })
+        });
+        hit.hash(&mut h);
+        if let Some(bar) = self.chat_scrollbar.as_ref() {
+            let s = scrollbar_state(self.mouse_position, bar, self.chat_scrollbar_grab.is_some());
+            std::mem::discriminant(&s).hash(&mut h);
+        }
+        if let Some(pos) = pos {
+            for (idx, (_, bar)) in self.vertical_scrollbars.iter().enumerate() {
+                if bar.rect.contains(pos) {
+                    idx.hash(&mut h);
+                    let s = scrollbar_state(
+                        self.mouse_position,
+                        bar,
+                        self.vertical_scrollbar_grab.is_some(),
+                    );
+                    std::mem::discriminant(&s).hash(&mut h);
+                }
+            }
+        }
+        self.ai_sidebar_hover.hovered_card_key.hash(&mut h);
+        self.ai_sidebar_hover.hovering_archive_btn.hash(&mut h);
+        self.test_points_ui.hovered_node_id.hash(&mut h);
+        if let Some(clear_rect) = self.feature_tags.clear_hit {
+            pos.is_some_and(|p| clear_rect.contains(p)).hash(&mut h);
+        }
+        if self.active_tab == MainTab::Requirements {
+            let req_row = pos.and_then(|p| {
+                self.req_tree_row_spans
+                    .iter()
+                    .position(|&(y_start, height)| {
+                        p.y >= y_start && p.y < y_start.saturating_add(height)
+                    })
+            });
+            req_row.hash(&mut h);
+        }
+        if self.active_tab == MainTab::Explore
+            && let Some(pos) = pos
+        {
+            for (idx, vp) in self.explore_viewports.iter().enumerate() {
+                if vp.max_horizontal > 0
+                    && pos.y == vp.rect.bottom()
+                    && pos.x >= vp.rect.x
+                    && pos.x < vp.rect.right()
+                {
+                    idx.hash(&mut h);
+                    pos.x.hash(&mut h);
+                }
+            }
+        }
+        h.finish()
     }
 
     /// Whether any visible spinner or live timer animation requires periodic redraws.
@@ -5500,6 +5696,8 @@ impl App {
         self.feature_browser.has_pending_search()
             || self.authoring_ui.has_pending_search()
             || self.status_message_deadline.is_some()
+            || self.buffer_diagnostics_dirty_since.is_some()
+            || self.buffer_diagnostics_rx.is_some()
             || self.git_status_rx.is_some()
             || self.git_status_refresh_requested
             || self.agents.iter().any(|agent| agent.title_job.is_some())
@@ -5760,6 +5958,8 @@ impl App {
             file_path,
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -5814,6 +6014,7 @@ impl App {
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -6087,6 +6288,8 @@ impl App {
             file_path: Some(path.clone()),
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -6214,6 +6417,7 @@ impl App {
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -6401,6 +6605,8 @@ impl App {
             file_path: None,
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -6528,6 +6734,7 @@ impl App {
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -7010,16 +7217,29 @@ impl App {
         })
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_bench_runner_rx(&mut self, rx: Receiver<RunEvent>) {
+        self.runner_rx = Some(rx);
+    }
+
+    /// Maximum runner events drained per UI poll cycle so rapid log or
+    /// exchange bursts never starve keyboard input.
+    pub(crate) const MAX_RUNNER_EVENTS_PER_POLL: usize = 128;
+
     pub fn poll_runner_events(&mut self) -> bool {
         let Some(rx) = self.runner_rx.take() else {
+            self.runner_has_backlog = false;
             return self.poll_project_switch();
         };
         let mut changed = false;
         let mut keep_rx = true;
-        loop {
+        let mut processed = 0usize;
+        let mut hit_cap = false;
+        while processed < Self::MAX_RUNNER_EVENTS_PER_POLL {
             match rx.try_recv() {
                 Ok(event) => {
                     changed = true;
+                    processed += 1;
                     let end = matches!(
                         event,
                         RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
@@ -7027,6 +7247,7 @@ impl App {
                     self.apply_run_event(event);
                     if end {
                         keep_rx = false;
+                        break;
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -7037,6 +7258,29 @@ impl App {
                 }
             }
         }
+        if keep_rx && processed >= Self::MAX_RUNNER_EVENTS_PER_POLL {
+            match rx.try_recv() {
+                Ok(event) => {
+                    changed = true;
+                    let end = matches!(
+                        event,
+                        RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
+                    );
+                    self.apply_run_event(event);
+                    if end {
+                        keep_rx = false;
+                    } else {
+                        hit_cap = true;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    changed = true;
+                    keep_rx = false;
+                }
+            }
+        }
+        self.runner_has_backlog = keep_rx && hit_cap;
         if keep_rx {
             self.runner_rx = Some(rx);
         } else {
@@ -17174,6 +17418,7 @@ impl App {
         if self.tree_state.selected().len() <= 1 {
             return;
         }
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.key_up();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17183,6 +17428,7 @@ impl App {
     }
 
     fn tree_move_down(&mut self) {
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.key_down();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17216,6 +17462,7 @@ impl App {
     }
 
     fn tree_home(&mut self) {
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.select_first();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17225,6 +17472,7 @@ impl App {
     }
 
     fn tree_end(&mut self) {
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.select_last();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17256,6 +17504,7 @@ impl App {
             if let Some(current_id) = mindmap::selected_node_id(&self.tree_state)
                 && self.mindmap_index.has_children(current_id)
             {
+                self.tree_state.sync_visible_rows(&self.mindmap_index);
                 self.tree_state.key_down();
                 if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
                     self.mindmap_index.apply_highlight_categories(id);
@@ -17264,6 +17513,7 @@ impl App {
         } else {
             // Collapsed: expand the node to reveal children
             self.tree_state.key_right();
+            self.tree_state.sync_visible_rows(&self.mindmap_index);
             if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
                 self.mindmap_index.apply_highlight_categories(id);
             }
@@ -43252,6 +43502,8 @@ pub(crate) mod tests {
             file_path: Some(PathBuf::from("test.feature")),
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -43305,6 +43557,7 @@ pub(crate) mod tests {
             redo_stack: Vec::new(),
             run_routes: Ok(Default::default()),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -43564,6 +43817,8 @@ Feature: B
             file_path: None,
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -43617,6 +43872,7 @@ Feature: B
             redo_stack: Vec::new(),
             run_routes: Ok(Default::default()),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,

@@ -499,6 +499,7 @@ pub fn run() -> Result<()> {
         polled_change |= app.poll_requirement_search();
         polled_change |= app.poll_external_feature_changes();
         polled_change |= app.poll_external_requirement_changes();
+        polled_change |= app.poll_buffer_diagnostics();
         polled_change |= app.poll_workspace_init();
         polled_change |= app.poll_status_message_expiry();
         if let Some(watcher) = update_exit.as_mut()
@@ -531,12 +532,15 @@ pub fn run() -> Result<()> {
         // Windows ConPTY VT input (ReadConsoleW) does not emit resize escape
         // sequences on buffer resize, so skipping idle redraws would miss a
         // window resize until the next input event unless we check terminal size.
+        #[cfg(windows)]
         if let Ok(current_size) = terminal.size()
             && last_terminal_size != Some(current_size)
         {
             last_terminal_size = Some(current_size);
             needs_redraw = true;
         }
+        #[cfg(not(windows))]
+        let _ = &mut last_terminal_size;
         let streaming_tiles =
             app.screenshot.has_pending_tiles() || app.inline_images.has_pending_tiles();
         if streaming_tiles {
@@ -554,7 +558,9 @@ pub fn run() -> Result<()> {
             needs_redraw = true;
         }
 
-        terminal_title.sync(&app);
+        if needs_redraw || polled_change || active_animation {
+            terminal_title.sync(&app);
+        }
         if needs_redraw {
             if app.screenshot.prepare_frame(&mut terminal)? {
                 app.inline_images.forget_painted();
@@ -666,7 +672,7 @@ pub(crate) fn compute_event_wait(
 ) -> Duration {
     if streaming_tiles {
         Duration::from_millis(4)
-    } else if app.daemon_has_backlog {
+    } else if app.daemon_has_backlog || app.runner_has_backlog {
         Duration::ZERO
     } else if hover_dirty {
         hover_throttle
@@ -1257,9 +1263,9 @@ pub(crate) fn drain_terminal_events(
         *needs_redraw = true;
     }
     if let Some((col, row, modifiers)) = pending_mouse_move {
-        let prev_pos = app.mouse_position;
+        let prev_hover = app.hover_visual_fingerprint();
         app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
-        if prev_pos != app.mouse_position {
+        if prev_hover != app.hover_visual_fingerprint() {
             *hover_dirty = true;
         }
     }
@@ -1411,5 +1417,72 @@ mod tests {
         .unwrap();
         assert!(needs_redraw);
         assert_eq!(app.agent().input.text(), "hi!");
+    }
+
+    #[test]
+    fn idle_mouse_move_over_empty_space_does_not_mark_hover_dirty() {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        struct VecSource(VecDeque<Event>);
+        impl super::TerminalEventSource for VecSource {
+            fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.pop_front())
+            }
+        }
+
+        let mut app = crate::app::App::from_args().unwrap();
+        app.active_tab = crate::app::MainTab::Ai;
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let rect = app.chat_history_rect.expect("chat history rect");
+
+        // Moving across non-interactive cells inside chat history must not dirty hover.
+        let mut empty_src = VecSource(VecDeque::from([Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: rect.x + 5,
+            row: rect.y + 5,
+            modifiers: KeyModifiers::NONE,
+        })]));
+        let mut needs_redraw = false;
+        let mut hover_dirty = false;
+        super::drain_terminal_events(
+            &mut app,
+            &mut empty_src,
+            Duration::ZERO,
+            None,
+            &mut needs_redraw,
+            &mut hover_dirty,
+        )
+        .unwrap();
+        assert!(!needs_redraw);
+        assert!(
+            !hover_dirty,
+            "moving over empty chat area must not trigger hover redraw"
+        );
+
+        // Moving onto a top-bar tab MUST mark hover_dirty.
+        let mut tab_src = VecSource(VecDeque::from([Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 2,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        })]));
+        super::drain_terminal_events(
+            &mut app,
+            &mut tab_src,
+            Duration::ZERO,
+            None,
+            &mut needs_redraw,
+            &mut hover_dirty,
+        )
+        .unwrap();
+        assert!(
+            hover_dirty,
+            "entering an interactive tab must trigger hover redraw"
+        );
     }
 }

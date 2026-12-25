@@ -3,12 +3,14 @@
 //! Wraps `teshi_core::mindmap::MindMapIndex` (domain data) with TUI-specific
 //! `TreeItem` construction, highlight/filter application, and `TreeState` helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{highlight, theme};
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Span, Text as TuiText};
-use tui_tree_widget::TreeItem;
+use tui_tree_widget::{Flattened, TreeItem};
 
 // ── Re-exports from core ──────────────────────────────────────────────
 pub use teshi_core::mindmap::{
@@ -16,8 +18,6 @@ pub use teshi_core::mindmap::{
     MindMapFilter, NodeLocation, evaluate_condition, find_closest_node, matches_filter,
     node_id_to_path, parse_color,
 };
-
-pub use tui_tree_widget::TreeState;
 
 /// Build a TUI [`MindMapIndex`] from a parsed project.
 /// Wraps the core `build_index` with TreeItem construction.
@@ -102,6 +102,20 @@ pub struct MindMapIndex {
     base_styles: HashMap<String, Style>,
     /// Captures per `(feature index, scenario index)` for the tree marker.
     captured_scenarios: HashMap<(usize, usize), usize>,
+    /// Cached label-rule highlight colors, rebuilt only when rules/structure change.
+    label_colors: HashMap<String, Color>,
+    /// Cached per-node capture counts, rebuilt only when captures/structure change.
+    node_captures: HashMap<String, usize>,
+    /// True when the active filter matched zero nodes and a synthetic root placeholder is shown.
+    empty_filter_fallback: bool,
+    /// Monotonic version incremented whenever `items` or filter/captures change.
+    structure_version: u64,
+    /// Currently selected node ID for O(depth) semantic category styling.
+    selected_highlight_id: Option<String>,
+    /// Ancestor chain (including self) of `selected_highlight_id`.
+    selected_highlight_path: Vec<String>,
+    /// Direct parent of `selected_highlight_id` for O(1) sibling detection.
+    selected_highlight_parent: Option<String>,
 }
 
 impl std::ops::Deref for MindMapIndex {
@@ -125,6 +139,13 @@ impl MindMapIndex {
             items: Vec::new(),
             base_styles: HashMap::new(),
             captured_scenarios: HashMap::new(),
+            label_colors: HashMap::new(),
+            node_captures: HashMap::new(),
+            empty_filter_fallback: false,
+            structure_version: 0,
+            selected_highlight_id: None,
+            selected_highlight_path: Vec::new(),
+            selected_highlight_parent: None,
         }
     }
 
@@ -180,10 +201,51 @@ impl MindMapIndex {
 
     // ── Highlight category methods ─────────────────────────────────
 
-    /// Computes node categories from the current selection and rebuilds tree items.
+    /// Updates the active selection used for O(depth) semantic node styling
+    /// during viewport rendering, without rebuilding the tree or its maps.
     pub fn apply_highlight_categories(&mut self, selected_id: &str) {
-        self.node_categories = self.compute_node_categories(selected_id);
-        self.rebuild_items();
+        if self.selected_highlight_id.as_deref() == Some(selected_id) {
+            return;
+        }
+        self.selected_highlight_id = Some(selected_id.to_owned());
+        self.selected_highlight_path = self
+            .inner
+            .node_paths
+            .get(selected_id)
+            .cloned()
+            .unwrap_or_default();
+        self.selected_highlight_parent = self.inner.parent_map.get(selected_id).cloned();
+    }
+
+    /// Computes the semantic style for one visible node in O(depth) time.
+    pub(crate) fn node_style(&self, id: &str, path: &[String]) -> Style {
+        if let Some(&color) = self.label_colors.get(id) {
+            return Style::default().fg(color);
+        }
+        let Some(selected_id) = self.selected_highlight_id.as_deref() else {
+            return self.base_styles.get(id).copied().unwrap_or_default();
+        };
+        if id == selected_id {
+            return self.base_styles.get(id).copied().unwrap_or_default();
+        }
+        if self
+            .selected_highlight_path
+            .iter()
+            .any(|ancestor| ancestor == id)
+        {
+            return Style::default().fg(theme::PRIMARY);
+        }
+        if let Some(sel_parent) = self.selected_highlight_parent.as_deref()
+            && self.inner.parent_map.get(id).map(String::as_str) == Some(sel_parent)
+        {
+            return self.base_styles.get(id).copied().unwrap_or_default();
+        }
+        if path.iter().any(|ancestor| ancestor == selected_id) {
+            return Style::default().fg(theme::SUCCESS);
+        }
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::DIM)
     }
 
     // ── Internal rebuild ───────────────────────────────────────────
@@ -195,6 +257,7 @@ impl MindMapIndex {
         let mut next_id = 0usize;
         inner.parent_map.clear();
         inner.children_map.clear();
+        self.node_captures.clear();
         let mut ctx = BuildItemsCtx {
             arena: &inner.arena,
             root_label: &root_label,
@@ -206,13 +269,28 @@ impl MindMapIndex {
             node_categories: &inner.node_categories,
             base_styles: &self.base_styles,
             captured: &self.captured_scenarios,
+            node_captures: &mut self.node_captures,
             filter: &inner.filter,
             parent_map: &mut inner.parent_map,
             children_map: &mut inner.children_map,
         };
-        let root_item = build_items(0, &mut ctx, &[])
-            .unwrap_or_else(|| TreeItem::new_leaf("root".to_string(), "(no matching nodes)"));
+        let built = build_items(0, &mut ctx, &[]);
+        self.empty_filter_fallback = built.is_none();
+        let root_item =
+            built.unwrap_or_else(|| TreeItem::new_leaf("root".to_string(), "(no matching nodes)"));
         self.items = vec![root_item];
+        self.label_colors = label_colors;
+        self.structure_version = self.structure_version.wrapping_add(1);
+        // Refresh cached selection path/parent if the structure changed.
+        if let Some(sel_id) = self.selected_highlight_id.clone() {
+            self.selected_highlight_path = self
+                .inner
+                .node_paths
+                .get(&sel_id)
+                .cloned()
+                .unwrap_or_default();
+            self.selected_highlight_parent = self.inner.parent_map.get(&sel_id).cloned();
+        }
     }
 }
 
@@ -246,6 +324,7 @@ struct BuildItemsCtx<'a> {
     node_categories: &'a HashMap<String, HighlightCategory>,
     base_styles: &'a HashMap<String, Style>,
     captured: &'a HashMap<(usize, usize), usize>,
+    node_captures: &'a mut HashMap<String, usize>,
     filter: &'a Option<MindMapFilter>,
     parent_map: &'a mut HashMap<String, String>,
     children_map: &'a mut HashMap<String, Vec<String>>,
@@ -294,6 +373,9 @@ fn build_items(
         })
         .max()
         .unwrap_or(0);
+    if captures > 0 {
+        ctx.node_captures.insert(id.clone(), captures);
+    }
 
     let mut children: Vec<TreeItem<'static, String>> = Vec::new();
     for &child_idx in &ctx.arena[node_idx].children {
@@ -343,6 +425,453 @@ fn build_items(
     TreeItem::new(id, label_text, children).ok()
 }
 
+// ── Cached virtualized MindMap TreeState ──────────────────────────────
+
+/// Cached flattened row for O(1) navigation and viewport-only rendering.
+#[derive(Debug, Clone)]
+struct VisibleTreeRow {
+    id: String,
+    path: Vec<String>,
+    depth: usize,
+    has_children: bool,
+    is_opened: bool,
+    captures: usize,
+}
+
+/// Drop-in cached tree state for the MindMap panel that avoids cloning every
+/// visible identifier path on every render or navigation keypress.
+#[derive(Debug, Default)]
+pub struct TreeState<Identifier = String> {
+    offset: usize,
+    opened: HashSet<Vec<Identifier>>,
+    opened_version: u64,
+    selected: Vec<Identifier>,
+    ensure_selected_in_view_on_next_render: bool,
+    last_area: Rect,
+    visible_rows: Vec<VisibleTreeRow>,
+    cached_versions: Option<(u64, u64)>,
+    selected_idx_cache: Option<usize>,
+    last_rendered_rows: Vec<(u16, usize)>,
+}
+
+impl TreeState<String> {
+    /// Current vertical scroll offset (first visible row index).
+    #[must_use]
+    pub const fn get_offset(&self) -> usize {
+        self.offset
+    }
+
+    /// Set of currently expanded node identifier paths.
+    #[must_use]
+    pub const fn opened(&self) -> &HashSet<Vec<String>> {
+        &self.opened
+    }
+
+    /// Identifier path of the currently selected node.
+    #[must_use]
+    pub fn selected(&self) -> &[String] {
+        &self.selected
+    }
+
+    /// Compatibility wrapper returning flattened `tui-tree-widget` rows.
+    #[must_use]
+    pub fn flatten<'a>(&self, items: &'a [TreeItem<'a, String>]) -> Vec<Flattened<'a, String>> {
+        let mut temp = tui_tree_widget::TreeState::default();
+        for path in &self.opened {
+            temp.open(path.clone());
+        }
+        temp.flatten(items)
+    }
+
+    /// Total number of flattened visible rows currently cached.
+    #[must_use]
+    pub const fn visible_row_count(&self) -> usize {
+        self.visible_rows.len()
+    }
+
+    /// Rebuilds the cached flattened visible row vector only when the tree
+    /// structure or expanded set changed.
+    pub(crate) fn sync_visible_rows(&mut self, index: &MindMapIndex) {
+        let target = (index.structure_version, self.opened_version);
+        if self.cached_versions == Some(target) {
+            return;
+        }
+        self.visible_rows.clear();
+        let mut path_buf: Vec<String> = Vec::new();
+        collect_visible_rows(
+            &index.items,
+            &self.opened,
+            &index.node_captures,
+            0,
+            &mut path_buf,
+            &mut self.visible_rows,
+        );
+        self.cached_versions = Some(target);
+        self.selected_idx_cache = if self.selected.is_empty() {
+            None
+        } else {
+            self.visible_rows
+                .iter()
+                .position(|row| row.path == self.selected)
+        };
+    }
+
+    fn selected_index(&mut self) -> Option<usize> {
+        if self.selected.is_empty() {
+            self.selected_idx_cache = None;
+            return None;
+        }
+        if let Some(idx) = self.selected_idx_cache
+            && self
+                .visible_rows
+                .get(idx)
+                .is_some_and(|row| row.path == self.selected)
+        {
+            return Some(idx);
+        }
+        let found = self
+            .visible_rows
+            .iter()
+            .position(|row| row.path == self.selected);
+        self.selected_idx_cache = found;
+        found
+    }
+
+    /// Selects `identifier` and schedules scrolling it into view on next render.
+    pub fn select(&mut self, identifier: Vec<String>) -> bool {
+        self.ensure_selected_in_view_on_next_render = true;
+        let changed = self.selected != identifier;
+        self.selected = identifier;
+        if changed {
+            self.selected_idx_cache = None;
+        }
+        changed
+    }
+
+    fn select_row_index(&mut self, idx: usize) -> bool {
+        self.ensure_selected_in_view_on_next_render = true;
+        let Some(row) = self.visible_rows.get(idx) else {
+            let changed = !self.selected.is_empty();
+            self.selected.clear();
+            self.selected_idx_cache = None;
+            return changed;
+        };
+        let changed = self.selected != row.path;
+        if changed {
+            self.selected.clone_from(&row.path);
+        }
+        self.selected_idx_cache = Some(idx);
+        changed
+    }
+
+    /// Opens a tree node path.
+    pub fn open(&mut self, identifier: Vec<String>) -> bool {
+        if identifier.is_empty() {
+            false
+        } else if self.opened.insert(identifier) {
+            self.opened_version = self.opened_version.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes a tree node path.
+    #[allow(dead_code)]
+    pub fn close(&mut self, identifier: &[String]) -> bool {
+        if self.opened.remove(identifier) {
+            self.opened_version = self.opened_version.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles the open/closed state of the currently selected node.
+    pub fn toggle_selected(&mut self) -> bool {
+        if self.selected.is_empty() {
+            return false;
+        }
+        self.ensure_selected_in_view_on_next_render = true;
+        if self.opened.remove(&self.selected) {
+            self.opened_version = self.opened_version.wrapping_add(1);
+            return true;
+        }
+        self.open(self.selected.clone())
+    }
+
+    /// Selects the first visible row.
+    pub fn select_first(&mut self) -> bool {
+        if self.visible_rows.is_empty() {
+            return self.select(Vec::new());
+        }
+        self.select_row_index(0)
+    }
+
+    /// Selects the last visible row.
+    pub fn select_last(&mut self) -> bool {
+        let last = self.visible_rows.len().saturating_sub(1);
+        if self.visible_rows.is_empty() {
+            return self.select(Vec::new());
+        }
+        self.select_row_index(last)
+    }
+
+    /// Moves selection up by one visible row in O(1) amortized time.
+    pub fn key_up(&mut self) -> bool {
+        if self.visible_rows.is_empty() {
+            return false;
+        }
+        let max_idx = self.visible_rows.len().saturating_sub(1);
+        let next = self
+            .selected_index()
+            .map_or(max_idx, |current| current.saturating_sub(1))
+            .min(max_idx);
+        self.select_row_index(next)
+    }
+
+    /// Moves selection down by one visible row in O(1) amortized time.
+    pub fn key_down(&mut self) -> bool {
+        if self.visible_rows.is_empty() {
+            return false;
+        }
+        let max_idx = self.visible_rows.len().saturating_sub(1);
+        let next = self
+            .selected_index()
+            .map_or(0, |current| current.saturating_add(1))
+            .min(max_idx);
+        self.select_row_index(next)
+    }
+
+    /// Closes the selected node if open, otherwise moves to its parent.
+    pub fn key_left(&mut self) -> bool {
+        self.ensure_selected_in_view_on_next_render = true;
+        if self.opened.remove(&self.selected) {
+            self.opened_version = self.opened_version.wrapping_add(1);
+            return true;
+        }
+        let popped = self.selected.pop();
+        if popped.is_some() {
+            self.selected_idx_cache = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Opens the currently selected node.
+    pub fn key_right(&mut self) -> bool {
+        if self.selected.is_empty() {
+            false
+        } else {
+            self.ensure_selected_in_view_on_next_render = true;
+            self.open(self.selected.clone())
+        }
+    }
+
+    /// Scrolls the viewport up by `lines`.
+    pub fn scroll_up(&mut self, lines: usize) -> bool {
+        let before = self.offset;
+        self.offset = self.offset.saturating_sub(lines);
+        before != self.offset
+    }
+
+    /// Scrolls the viewport down by `lines`.
+    pub fn scroll_down(&mut self, lines: usize) -> bool {
+        let before = self.offset;
+        let max_idx = self.visible_rows.len().saturating_sub(1);
+        self.offset = self.offset.saturating_add(lines).min(max_idx);
+        before != self.offset
+    }
+
+    /// Handles a mouse click at `position`, selecting or toggling the clicked row.
+    pub fn click_at(&mut self, position: Position) -> bool {
+        if !self.last_area.contains(position) {
+            return false;
+        }
+        let Some(&(_, row_idx)) = self
+            .last_rendered_rows
+            .iter()
+            .rev()
+            .find(|(y, _)| position.y >= *y)
+        else {
+            return false;
+        };
+        let Some(row) = self.visible_rows.get(row_idx) else {
+            return false;
+        };
+        if row.path == self.selected {
+            self.toggle_selected()
+        } else {
+            self.select_row_index(row_idx)
+        }
+    }
+
+    /// Renders only the rows overlapping `area` directly into `buf` and returns
+    /// the total number of flattened visible rows.
+    pub(crate) fn render(
+        &mut self,
+        index: &MindMapIndex,
+        area: Rect,
+        buf: &mut Buffer,
+        highlight_style: Style,
+    ) -> usize {
+        self.sync_visible_rows(index);
+        self.last_area = area;
+        self.last_rendered_rows.clear();
+        let total = self.visible_rows.len();
+        if area.width == 0 || area.height == 0 || total == 0 {
+            return total;
+        }
+        let max_idx = total - 1;
+        let available_height = area.height as usize;
+        let ensure_index_in_view =
+            if self.ensure_selected_in_view_on_next_render && !self.selected.is_empty() {
+                self.selected_index()
+            } else {
+                None
+            };
+        let mut start = self.offset.min(max_idx);
+        if let Some(sel) = ensure_index_in_view {
+            if sel < start {
+                start = sel;
+            } else if sel >= start.saturating_add(available_height) {
+                start = sel + 1 - available_height;
+            }
+        }
+        self.offset = start;
+        self.ensure_selected_in_view_on_next_render = false;
+
+        let end = start.saturating_add(available_height).min(total);
+        let default_style = Style::default();
+        let capture_style = Style::default()
+            .fg(theme::SUCCESS)
+            .add_modifier(Modifier::DIM);
+        for (rel_y, row_idx) in (start..end).enumerate() {
+            let row = &self.visible_rows[row_idx];
+            let y = area.y + rel_y as u16;
+            let row_area = Rect::new(area.x, y, area.width, 1);
+            let indent_cols = row.depth.saturating_mul(2);
+            let indent_max = (area.width as usize).min(indent_cols);
+            let (after_indent_x, _) = if indent_max > 0 {
+                buf.set_stringn(
+                    area.x,
+                    y,
+                    theme::spaces_cow(indent_max),
+                    indent_max,
+                    default_style,
+                )
+            } else {
+                (area.x, y)
+            };
+            let symbol = if !row.has_children {
+                "  "
+            } else if row.is_opened {
+                "\u{25bc} "
+            } else {
+                "\u{25b6} "
+            };
+            let rem = area.right().saturating_sub(after_indent_x) as usize;
+            let (after_sym_x, _) = if rem > 0 {
+                buf.set_stringn(after_indent_x, y, symbol, rem, default_style)
+            } else {
+                (after_indent_x, y)
+            };
+            let label = if index.empty_filter_fallback && row.id == "root" {
+                "(no matching nodes)"
+            } else {
+                index
+                    .inner
+                    .node_labels
+                    .get(&row.id)
+                    .map(String::as_str)
+                    .unwrap_or("")
+            };
+            let style = index.node_style(&row.id, &row.path);
+            let label_rem = area.right().saturating_sub(after_sym_x) as usize;
+            let (after_label_x, _) = if label_rem > 0 {
+                buf.set_stringn(after_sym_x, y, label, label_rem, style)
+            } else {
+                (after_sym_x, y)
+            };
+            if row.captures > 0 {
+                let cap_rem = area.right().saturating_sub(after_label_x) as usize;
+                if cap_rem > 0 {
+                    let mut badge = [0u8; 24];
+                    let badge_str = format_capture_badge(row.captures, &mut badge);
+                    buf.set_stringn(after_label_x, y, badge_str, cap_rem, capture_style);
+                }
+            }
+            if row.path == self.selected {
+                buf.set_style(row_area, highlight_style);
+            }
+            self.last_rendered_rows.push((y, row_idx));
+        }
+        total
+    }
+}
+
+fn format_capture_badge(captures: usize, buf: &mut [u8; 24]) -> &str {
+    // " ●" is 4 UTF-8 bytes (0x20, 0xE2, 0x97, 0x8F) followed by up to 20 decimal digits.
+    let prefix = " ●".as_bytes();
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    let mut digits = [0u8; 20];
+    let mut n = captures;
+    let mut dlen = 0;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    while dlen > 0 {
+        dlen -= 1;
+        buf[pos] = digits[dlen];
+        pos += 1;
+    }
+    std::str::from_utf8(&buf[..pos]).unwrap_or(" ●")
+}
+
+fn collect_visible_rows(
+    items: &[TreeItem<'static, String>],
+    opened: &HashSet<Vec<String>>,
+    node_captures: &HashMap<String, usize>,
+    depth: usize,
+    path_buf: &mut Vec<String>,
+    out: &mut Vec<VisibleTreeRow>,
+) {
+    for item in items {
+        let id = item.identifier();
+        path_buf.push(id.clone());
+        let has_children = !item.children().is_empty();
+        let is_opened = has_children && opened.contains(path_buf.as_slice());
+        out.push(VisibleTreeRow {
+            id: id.clone(),
+            path: path_buf.clone(),
+            depth,
+            has_children,
+            is_opened,
+            captures: node_captures.get(id).copied().unwrap_or(0),
+        });
+        if is_opened {
+            collect_visible_rows(
+                item.children(),
+                opened,
+                node_captures,
+                depth + 1,
+                path_buf,
+                out,
+            );
+        }
+        path_buf.pop();
+    }
+}
+
 // ── TreeState helpers ─────────────────────────────────────────────────
 
 /// Creates a [`TreeState`] with all nodes collapsed; only root is selected.
@@ -351,6 +880,7 @@ pub fn init_tree_state(index: &mut MindMapIndex) -> TreeState<String> {
     index.rebuild_items();
     let mut state = TreeState::default();
     state.select(vec!["root".to_string()]);
+    state.sync_visible_rows(index);
     state
 }
 
@@ -517,5 +1047,40 @@ Feature: F
         index.set_captured_scenarios(HashMap::new());
 
         assert!(!format!("{:?}", index.items).contains('●'));
+    }
+
+    #[test]
+    fn test_node_style_matches_compute_node_categories() {
+        use super::{HighlightCategory, Modifier, Style, theme};
+        let project = sample_project();
+        let mut index = build_tui_index(&project);
+        let _ = init_tree_state(&mut index);
+
+        let all_ids: Vec<String> = index.node_labels.keys().cloned().collect();
+        for selected_id in &all_ids {
+            let expected_cats = index.compute_node_categories(selected_id);
+            index.apply_highlight_categories(selected_id);
+            for id in &all_ids {
+                let path = index.node_paths.get(id).expect("node path");
+                let actual_style = index.node_style(id, path);
+                let expected_style = match expected_cats.get(id) {
+                    Some(HighlightCategory::Selected) => {
+                        index.base_styles.get(id).copied().unwrap_or_default()
+                    }
+                    Some(HighlightCategory::Ancestor) => Style::default().fg(theme::PRIMARY),
+                    Some(HighlightCategory::Descendant) => Style::default().fg(theme::SUCCESS),
+                    Some(HighlightCategory::Sibling) | None => {
+                        index.base_styles.get(id).copied().unwrap_or_default()
+                    }
+                    Some(HighlightCategory::GrayedOut) => Style::default()
+                        .fg(theme::MUTED)
+                        .add_modifier(Modifier::DIM),
+                };
+                assert_eq!(
+                    actual_style, expected_style,
+                    "style mismatch for {id} when {selected_id} is selected"
+                );
+            }
+        }
     }
 }

@@ -545,7 +545,8 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         // StreamDelta coalescing + immediate non-blocking terminal input drain
         // BEFORE drawing, so user keystrokes paint in ONE single frame.
         let mut latencies = Vec::with_capacity(50);
-        let a0 = sample_alloc();
+        let mut measured_allocs = 0u64;
+        let mut measured_bytes = 0u64;
         for trial in 0..50 {
             let mut daemon_q: VecDeque<teshi_agent_daemon::ClientNotification> = (0..500)
                 .map(|k| {
@@ -569,6 +570,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
                     KeyModifiers::NONE,
                 ))]),
             };
+            let a0 = sample_alloc();
             let key_enqueued_at = Instant::now();
             // Bounded daemon batch (matches App::poll_daemon_events).
             let mut batch = Vec::with_capacity(App::MAX_DAEMON_EVENTS_PER_POLL);
@@ -596,16 +598,18 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
                 terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
             }
             latencies.push(key_enqueued_at.elapsed().as_nanos() as u64);
+            let a1 = sample_alloc();
+            measured_allocs += a1.allocs.saturating_sub(a0.allocs);
+            measured_bytes += a1.bytes.saturating_sub(a0.bytes);
             if trial % 10 == 9 {
                 app.agent_mut().partial_response_mut().clear();
             }
         }
-        let a1 = sample_alloc();
         results.push(summarize(
             "B1-lat: Key-to-paint under 500-delta daemon burst",
             latencies,
-            a1.allocs.saturating_sub(a0.allocs),
-            a1.bytes.saturating_sub(a0.bytes),
+            measured_allocs,
+            measured_bytes,
             "bounded+coalesced daemon + input-first single draw",
         ));
     }
@@ -643,7 +647,354 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             samples,
             a1.allocs.saturating_sub(a0.allocs),
             a1.bytes.saturating_sub(a0.bytes),
-            "150 exchanges x ~8KB JSON",
+            "150 exchanges x ~8KB JSON (collapsed)",
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // B2-exp: Run Details API with 30 expanded exchanges (8KB JSON each)
+    // ------------------------------------------------------------------
+    {
+        let (mut app, _p, _s) =
+            make_app_with_feature("Feature: ApiExp\n  Scenario: Net\n    Given a\n");
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Details;
+        app.explore_details_tab = RunDetailTab::Api;
+        app.explore_details_tab_pinned = true;
+        populate_large_run_details(&mut app, 2000, 150);
+        for i in 0..30 {
+            app.explore_details_expanded.insert(format!("ex-{i:04}"));
+        }
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut samples = Vec::with_capacity(120);
+        let a0 = sample_alloc();
+        for i in 0..120 {
+            let action = if i < 60 {
+                Action::MoveDown
+            } else {
+                Action::MoveUp
+            };
+            let t0 = Instant::now();
+            app.handle_action(action).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "B2-exp: Run Details API (30 expanded x 8KB JSON)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            "150 exchanges, 30 expanded",
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // B3: Streaming long continuous paragraph / code block (no \n\n)
+    // ------------------------------------------------------------------
+    {
+        let (mut app, _p, _s) =
+            make_app_with_feature("Feature: LongStream\n  Scenario: S\n    Given a\n");
+        populate_large_chat(&mut app, 100);
+        let sid = "bench-session-long".to_string();
+        app.agent_mut().daemon_session_id = Some(sid.clone());
+        app.agent_mut().status = AiStatus::Waiting;
+        app.agent_mut().task_started = Some(Instant::now());
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        app.apply_daemon_event(SequencedEvent {
+            seq: 1,
+            event: DaemonEvent::StreamDelta {
+                session_id: sid.clone(),
+                is_reasoning: false,
+                delta: "```rust\n".to_string(),
+            },
+        });
+        let mut samples = Vec::with_capacity(200);
+        let a0 = sample_alloc();
+        for i in 0..200 {
+            let t0 = Instant::now();
+            app.apply_daemon_event(SequencedEvent {
+                seq: i as u64 + 2,
+                event: DaemonEvent::StreamDelta {
+                    session_id: sid.clone(),
+                    is_reasoning: false,
+                    delta: format!(
+                        "    let metric_{i:03} = compute_latency_percentile(samples, {i});\n"
+                    ),
+                },
+            });
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        let partial_bytes = app.agent().partial_response().len();
+        results.push(summarize(
+            "B3: Stream long code block (200 deltas, no \\n\\n)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            format!("partial={partial_bytes}B"),
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // B4-lat: Key-to-paint under 5,000 runner log flood
+    // ------------------------------------------------------------------
+    {
+        struct SliceSource(VecDeque<Event>);
+        impl crate::TerminalEventSource for SliceSource {
+            fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.pop_front())
+            }
+        }
+        let (mut app, _p, _s) =
+            make_app_with_feature("Feature: RunnerFlood\n  Scenario: Big\n    Given a step\n");
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Details;
+        app.explore_details_tab = RunDetailTab::Logs;
+        app.explore_details_tab_pinned = true;
+        populate_large_run_details(&mut app, 100, 0);
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut latencies = Vec::with_capacity(25);
+        let mut measured_allocs = 0u64;
+        let mut measured_bytes = 0u64;
+        for trial in 0..25 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for k in 0..5_000 {
+                let _ = tx.send(crate::runner::RunEvent::Log {
+                    case_id: Some("case-01".to_string()),
+                    message: format!(
+                        "2026-12-25T14:00:00Z INFO runner::flood trial={trial} line={k:05}"
+                    ),
+                });
+            }
+            app.set_bench_runner_rx(rx);
+            let mut input = SliceSource(VecDeque::from([Event::Key(KeyEvent::new(
+                KeyCode::Down,
+                KeyModifiers::NONE,
+            ))]));
+            let a0 = sample_alloc();
+            let t0 = Instant::now();
+            let polled = app.poll_runner_events();
+            let mut needs_redraw = polled;
+            let mut hover_dirty = false;
+            crate::drain_terminal_events(
+                &mut app,
+                &mut input,
+                Duration::ZERO,
+                None,
+                &mut needs_redraw,
+                &mut hover_dirty,
+            )
+            .unwrap();
+            if needs_redraw {
+                terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            }
+            latencies.push(t0.elapsed().as_nanos() as u64);
+            let a1 = sample_alloc();
+            measured_allocs += a1.allocs.saturating_sub(a0.allocs);
+            measured_bytes += a1.bytes.saturating_sub(a0.bytes);
+            drop(tx);
+            // Reset logs to keep each trial comparable.
+            if let Some(d) = app.explore_case_details.get_mut(&(0, 0)) {
+                d.logs.truncate(100);
+            }
+        }
+        results.push(summarize(
+            "B4-lat: Key-to-paint under 5k runner log flood",
+            latencies,
+            measured_allocs,
+            measured_bytes,
+            "5,000 queued RunEvent::Log + 1 key",
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // A6: MindMap Expanded Tree nav (300 keys, ~2,000 visible nodes)
+    // ------------------------------------------------------------------
+    {
+        let src = build_large_feature_source(400, 4); // 400 scenarios x 4 steps = ~2000 nodes
+        let (mut app, _p, _s) = make_app_with_feature(&src);
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_ai_panel_visible = false;
+        // Expand root and all top-level/intermediate nodes so ~2,000 nodes are visible!
+        let paths: Vec<Vec<String>> = app.mindmap_index.node_paths.values().cloned().collect();
+        for p in paths {
+            app.tree_state.open(p);
+        }
+        let visible_nodes = app.tree_state.flatten(&app.mindmap_index.items).len();
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut samples = Vec::with_capacity(200);
+        let a0 = sample_alloc();
+        for i in 0..200 {
+            let action = if i < 100 {
+                Action::MoveDown
+            } else {
+                Action::MoveUp
+            };
+            let t0 = Instant::now();
+            app.handle_action(action).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "A6: MindMap EXPANDED tree nav (200 keys, 2k rows)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            format!("visible_nodes={visible_nodes}"),
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // A7: Gherkin Editor Insert typing (50 chars in 10k-line file)
+    // ------------------------------------------------------------------
+    {
+        let src = build_large_feature_source(400, 22); // ~10,000 lines
+        let line_count = src.lines().count();
+        let (mut app, _p, _s) = make_app_with_feature(&src);
+        app.active_tab = MainTab::Explore;
+        app.explore_edit_mode = true;
+        app.step_input_active = true;
+        app.explore_focus = ColumnFocus::Step;
+        app.cursor_row = line_count.saturating_sub(1500);
+        app.scroll_row = app.cursor_row.saturating_sub(10);
+        app.cursor_col = 10;
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut samples = Vec::with_capacity(50);
+        let a0 = sample_alloc();
+        for i in 0..50 {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            let t0 = Instant::now();
+            app.handle_action(Action::Insert(ch)).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "A7: Gherkin Editor Insert typing (50 chars, 10k ln)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            format!("lines={line_count}"),
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // A8: Requirements Editor Insert typing (50 chars in 10k-line doc)
+    // ------------------------------------------------------------------
+    {
+        let (mut app, _p, _s) = make_app_with_feature("Feature: Req\n  Scenario: S\n    Given a\n");
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+        app.authoring_ui.editor_mode = crate::authoring_tab::RequirementsEditorMode::Insert;
+        let doc = build_large_markdown_doc(850); // ~10,000+ lines
+        let line_count = doc.lines().count();
+        app.authoring_ui.buffer = crate::editor_buffer::EditorBuffer::from_string(doc);
+        app.authoring_ui.cursor_row = line_count / 2;
+        app.authoring_ui.cursor_col = 4;
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut samples = Vec::with_capacity(50);
+        let a0 = sample_alloc();
+        for i in 0..50 {
+            let ch = (b'a' + (i % 26) as u8) as char;
+            let t0 = Instant::now();
+            app.handle_action(Action::Insert(ch)).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "A8: Requirements Editor Insert typing (50ch, 10k)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            format!("lines={line_count}"),
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // A9: Requirements Editor Browse scroll (500 keys, 10k-line doc)
+    // ------------------------------------------------------------------
+    {
+        let (mut app, _p, _s) = make_app_with_feature("Feature: Req\n  Scenario: S\n    Given a\n");
+        app.active_tab = MainTab::Requirements;
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::Editor;
+        app.authoring_ui.editor_mode = crate::authoring_tab::RequirementsEditorMode::Browse;
+        let doc = build_large_markdown_doc(850);
+        let line_count = doc.lines().count();
+        app.authoring_ui.buffer = crate::editor_buffer::EditorBuffer::from_string(doc);
+        app.authoring_ui.cursor_row = line_count.saturating_sub(1500);
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut samples = Vec::with_capacity(500);
+        let a0 = sample_alloc();
+        for i in 0..500 {
+            let action = if i < 250 {
+                Action::MoveDown
+            } else {
+                Action::MoveUp
+            };
+            let t0 = Instant::now();
+            app.handle_action(action).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "A9: Requirements Editor Browse scroll (500k, 10k)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            format!("lines={line_count}"),
+        ));
+    }
+
+    // ------------------------------------------------------------------
+    // A10: Explore Scenarios rapid nav (500 keys, 500 scenarios)
+    // ------------------------------------------------------------------
+    {
+        let src = build_large_feature_source(500, 3);
+        let (mut app, _p, _s) = make_app_with_feature(&src);
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Scenario;
+        let mut terminal = new_terminal();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let mut samples = Vec::with_capacity(500);
+        let a0 = sample_alloc();
+        for i in 0..500 {
+            let action = if i < 250 {
+                Action::MoveDown
+            } else {
+                Action::MoveUp
+            };
+            let t0 = Instant::now();
+            app.handle_action(action).unwrap();
+            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "A10: Explore Scenarios nav (500 keys, 500 scens)",
+            samples,
+            a1.allocs.saturating_sub(a0.allocs),
+            a1.bytes.saturating_sub(a0.bytes),
+            "500 scenarios",
         ));
     }
 
@@ -783,6 +1134,46 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             format!(
                 "wasted_release_redraws={release_redraws}/200, idle_wakeups_10s={idle_wakeups_per_10s}, 200-scroll-burst={scroll_burst_us:.1}us"
             ),
+        ));
+
+        // D2: Mouse hover over non-interactive chat space (200 Moved events)
+        let mut hover_redraws = 0usize;
+        let mut d2_samples = Vec::with_capacity(200);
+        let d2_a0 = sample_alloc();
+        for i in 0..200u16 {
+            let col = rect.x + 4 + (i % 20);
+            let row = rect.y + 4 + ((i / 20) % 10);
+            let mut src = QueueSource(VecDeque::from([Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })]));
+            let mut needs_redraw = false;
+            let mut hover_dirty = false;
+            let t0 = Instant::now();
+            crate::drain_terminal_events(
+                &mut app,
+                &mut src,
+                Duration::ZERO,
+                None,
+                &mut needs_redraw,
+                &mut hover_dirty,
+            )
+            .unwrap();
+            if needs_redraw || hover_dirty {
+                terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+                hover_redraws += 1;
+            }
+            d2_samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let d2_a1 = sample_alloc();
+        results.push(summarize(
+            "D2: Idle mouse hover over non-interactive space",
+            d2_samples,
+            d2_a1.allocs.saturating_sub(d2_a0.allocs),
+            d2_a1.bytes.saturating_sub(d2_a0.bytes),
+            format!("hover_redraws={hover_redraws}/200"),
         ));
     }
 

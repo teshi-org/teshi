@@ -218,31 +218,36 @@ fn truncate_line_to_cols(line: Line<'static>, max_cols: u16) -> Line<'static> {
     let line_style = line.style;
     let alignment = line.alignment;
     let mut budget = max;
-    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    let mut out_spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len());
     for span in line.spans {
         if budget == 0 {
             break;
         }
-        let s = span.content.to_string();
-        let mut acc = String::new();
-        for ch in s.chars() {
-            let w = ch.width().unwrap_or(0);
-            if w == 0 {
-                acc.push(ch);
-                continue;
+        let s = span.content.as_ref();
+        let sw = if s.is_ascii() { s.len() } else { s.width() };
+        if sw <= budget {
+            budget -= sw;
+            out_spans.push(span);
+            continue;
+        }
+        // Only slice the single span that crosses `budget`, avoiding cloning full text.
+        let mut cut = 0usize;
+        if s.is_ascii() {
+            cut = budget.min(s.len());
+        } else {
+            for (byte_idx, ch) in s.char_indices() {
+                let w = ch.width().unwrap_or(0);
+                if w > budget {
+                    break;
+                }
+                budget -= w;
+                cut = byte_idx + ch.len_utf8();
             }
-            if w > budget {
-                break;
-            }
-            acc.push(ch);
-            budget -= w;
         }
-        if !acc.is_empty() {
-            out_spans.push(Span::styled(acc, span.style));
+        if cut > 0 {
+            out_spans.push(Span::styled(s[..cut].to_owned(), span.style));
         }
-        if budget == 0 {
-            break;
-        }
+        break;
     }
     let mut out = Line::from(out_spans);
     out.style = line_style;
@@ -618,10 +623,9 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Block::default().style(Style::default().fg(theme::FG).bg(theme::SCREEN_BG)),
         frame.area(),
     );
-    // Validate the raw editor buffer on every redraw.  The parser-backed
-    // project remains permissive; these diagnostics are only an editor aid
-    // and never prevent Browse/Insert rendering or input handling.
-    app.refresh_buffer_diagnostics();
+    // Refresh editor buffer diagnostics (synchronous for small/medium files,
+    // debounced off-thread for large buffers so typing never stalls paint).
+    app.refresh_buffer_diagnostics_for_render();
     app.terminal_rows = frame.area().height;
     app.clickable_regions.clear();
     app.vertical_scrollbars.clear();
@@ -2798,19 +2802,20 @@ fn explore_scenario_row_line(
 /// the viewport can resolve its scrollbars before any row is rendered.
 fn explore_scenario_content_width(
     app: &App,
-    visible: &[usize],
-    scenarios: Option<&Vec<&BddScenario>>,
+    visible: Option<&[usize]>,
+    feature: Option<&BddFeature>,
     deleted_scenarios: &[teshi_core::git::ScenarioGitStatus],
 ) -> usize {
     let mut content_width = 0usize;
-    if let Some(scenarios) = scenarios {
-        for &i in visible {
-            let Some(scenario) = scenarios.get(i) else {
+    if let Some(feature) = feature {
+        let count = visible.map_or_else(|| feature.scenario_count(), |v| v.len());
+        let git_view = app.git_status.current_at(app.explore_selected_feature);
+        for pos in 0..count {
+            let i = visible.map_or(pos, |v| v[pos]);
+            let Some(scenario) = feature.scenario_at(i) else {
                 continue;
             };
-            let git_status = app
-                .git_status
-                .current_at(app.explore_selected_feature)
+            let git_status = git_view
                 .map(|view| view.scenario_status(scenario))
                 .unwrap_or_default();
             let captures = app.explore_scenario_captures(i);
@@ -2971,18 +2976,28 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
-    let visible = app.explore_visible_scenario_indices();
-    let deleted_scenarios: Vec<_> =
-        if app.filter_active() || app.authoring_ui.requirement_filter.is_some() {
-            Vec::new()
-        } else {
-            app.git_status
-                .current_at(app.explore_selected_feature)
-                .map(|view| view.deleted_scenarios().cloned().collect())
-                .unwrap_or_default()
-        };
+    let filtered = app.filter_active() || app.authoring_ui.requirement_filter.is_some();
+    let visible: Option<Vec<usize>> = filtered.then(|| app.explore_visible_scenario_indices());
+    let deleted_scenarios: Vec<_> = if filtered {
+        Vec::new()
+    } else {
+        app.git_status
+            .current_at(app.explore_selected_feature)
+            .map(|view| view.deleted_scenarios().cloned().collect())
+            .unwrap_or_default()
+    };
 
-    if visible.is_empty() && deleted_scenarios.is_empty() {
+    let current_scenario_count = visible.as_ref().map_or_else(
+        || {
+            app.project
+                .features
+                .get(app.explore_selected_feature)
+                .map_or(0, BddFeature::scenario_count)
+        },
+        Vec::len,
+    );
+
+    if current_scenario_count == 0 && deleted_scenarios.is_empty() {
         let content_area = render_explore_lines(
             frame,
             app,
@@ -3010,20 +3025,51 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Build styled lines only after the viewport is known: a large Feature can
     // hold hundreds of scenarios, and row dressing (test-point badges, Git
     // markers, capture badges) is pointless for rows the viewport never shows.
-    let current_scenario_count = visible.len();
     let row_count = current_scenario_count + deleted_scenarios.len();
-    let content_width = {
-        let scenarios = app
-            .project
-            .features
+    let width_key = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        app.explore_selected_feature.hash(&mut h);
+        app.buffers
             .get(app.explore_selected_feature)
-            .map(|f| f.all_scenarios());
-        explore_scenario_content_width(app, &visible, scenarios.as_ref(), &deleted_scenarios)
+            .map(crate::editor_buffer::EditorBuffer::version)
+            .hash(&mut h);
+        app.git_status_revision.hash(&mut h);
+        current_scenario_count.hash(&mut h);
+        deleted_scenarios.len().hash(&mut h);
+        filtered.hash(&mut h);
+        if let Some(ref v) = visible {
+            v.hash(&mut h);
+        }
+        app.explore_captures.len().hash(&mut h);
+        app.authoring_ui
+            .artifacts
+            .as_ref()
+            .map(|a| a.test_points.test_points.len())
+            .hash(&mut h);
+        h.finish()
     };
-    let selected_position = visible
-        .iter()
-        .position(|&index| index == app.explore_selected_scenario)
-        .unwrap_or(0);
+    let content_width = if let Some((k, w)) = app.explore_viewports[1].cached_content_width
+        && k == width_key
+    {
+        w
+    } else {
+        let feature = app.project.features.get(app.explore_selected_feature);
+        let w =
+            explore_scenario_content_width(app, visible.as_deref(), feature, &deleted_scenarios);
+        app.explore_viewports[1].cached_content_width = Some((width_key, w));
+        w
+    };
+    let selected_position = match visible.as_deref() {
+        Some(vis) => vis
+            .iter()
+            .position(|&index| index == app.explore_selected_scenario)
+            .unwrap_or(0),
+        None => app
+            .explore_selected_scenario
+            .min(current_scenario_count.saturating_sub(1)),
+    };
     let content_area = render_explore_viewport(
         frame,
         app,
@@ -3033,20 +3079,20 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         content_width,
         Some(selected_position),
         |app, range| {
-            // Re-derive the flat scenario list from the borrowed App so the
-            // closure does not keep an immutable borrow of `app` alive.
-            let scenarios = app
-                .project
-                .features
-                .get(app.explore_selected_feature)
-                .map(|f| f.all_scenarios());
-            let mut lines: Vec<Line> = Vec::new();
+            let feature = app.project.features.get(app.explore_selected_feature);
+            let mut lines: Vec<Line> = Vec::with_capacity(range.len());
             for row in range {
                 if row < current_scenario_count {
-                    let Some(i) = visible.get(row).copied() else {
-                        continue;
+                    let i = match visible.as_deref() {
+                        Some(vis) => {
+                            let Some(&idx) = vis.get(row) else {
+                                continue;
+                            };
+                            idx
+                        }
+                        None => row,
                     };
-                    let Some(scenario) = scenarios.as_ref().and_then(|list| list.get(i)) else {
+                    let Some(scenario) = feature.and_then(|f| f.scenario_at(i)) else {
                         continue;
                     };
                     lines.push(explore_scenario_row_line(app, i, scenario, focused));
@@ -3092,7 +3138,11 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .get(app.explore_selected_feature)
         .is_some()
     {
-        for (row, &i) in visible.iter().enumerate().skip(offset).take(visible_height) {
+        let end = offset
+            .saturating_add(visible_height)
+            .min(current_scenario_count);
+        for row in offset..end {
+            let i = visible.as_deref().map_or(row, |vis| vis[row]);
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx: i,
@@ -3892,21 +3942,45 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         let prefix_len = prefix_lines.len();
         let row_count = prefix_len + scenario_steps.len();
-        let mut content_width = prefix_lines.iter().map(Line::width).max().unwrap_or(0);
-        for step in scenario_steps {
-            let kw_w = step_keyword_gutter_pad(&step.keyword) + step.keyword.width();
-            let captures = app.explore_step_captures(&step.text);
-            let badge_w = if captures > 0 {
-                // " ●" (2 cols) + decimal digits
-                2 + ((captures.ilog10() as usize) + 1)
-            } else {
-                0
-            };
-            let w = kw_w + 1 + step.text.width() + badge_w;
-            if w > content_width {
-                content_width = w;
+        let prefix_max_w = prefix_lines.iter().map(Line::width).max().unwrap_or(0);
+        let steps_width_key = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            app.explore_selected_feature.hash(&mut h);
+            app.explore_selected_scenario.hash(&mut h);
+            app.buffers
+                .get(app.explore_selected_feature)
+                .map(crate::editor_buffer::EditorBuffer::version)
+                .hash(&mut h);
+            scenario_steps.len().hash(&mut h);
+            app.explore_captures.len().hash(&mut h);
+            h.finish()
+        };
+        let steps_max_w = if let Some((k, w)) = app.explore_viewports[2].cached_content_width
+            && k == steps_width_key
+        {
+            w
+        } else {
+            let mut max_w = 0usize;
+            for step in scenario_steps {
+                let kw_w = step_keyword_gutter_pad(&step.keyword) + step.keyword.width();
+                let captures = app.explore_step_captures(&step.text);
+                let badge_w = if captures > 0 {
+                    // " ●" (2 cols) + decimal digits
+                    2 + ((captures.ilog10() as usize) + 1)
+                } else {
+                    0
+                };
+                let w = kw_w + 1 + step.text.width() + badge_w;
+                if w > max_w {
+                    max_w = w;
+                }
             }
-        }
+            app.explore_viewports[2].cached_content_width = Some((steps_width_key, max_w));
+            max_w
+        };
+        let content_width = prefix_max_w.max(steps_max_w);
         let selected_row = Some(prefix_len + app.explore_selected_step);
         let mut visible_step_hits: Vec<(usize, usize)> = Vec::new();
         let content_area = render_explore_viewport(
@@ -4391,8 +4465,6 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         );
         return;
     }
-    let items = &app.mindmap_index.items;
-
     let highlight_style = theme::selected_row(focused);
 
     // Build title with indicators when highlights/filter are active
@@ -4447,7 +4519,8 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         ),
     ];
     let (content_inner, action_area) = split_pane_action_rows(block_inner, &mindmap_actions);
-    let total_rows = app.tree_state.flatten(items).len();
+    app.tree_state.sync_visible_rows(&app.mindmap_index);
+    let total_rows = app.tree_state.visible_row_count();
     let has_vbar = total_rows > content_inner.height as usize && content_inner.width >= 3;
     let tree_inner = if has_vbar {
         Rect {
@@ -4457,13 +4530,15 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
     } else {
         content_inner
     };
-    let tree = Tree::new(items)
-        .expect("tree construction should succeed")
-        .highlight_style(highlight_style);
 
     app.tree_panel_rect = Some(tree_inner);
 
-    frame.render_stateful_widget(tree, tree_inner, &mut app.tree_state);
+    app.tree_state.render(
+        &app.mindmap_index,
+        tree_inner,
+        frame.buffer_mut(),
+        highlight_style,
+    );
     let offset = app.tree_state.get_offset();
     let visible_rows = total_rows
         .saturating_sub(offset)
@@ -5257,7 +5332,6 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         scroll_idx = cursor_idx.saturating_sub(visible_lines / 2);
     }
 
-    let mut lines = Vec::with_capacity(visible_lines);
     let preview_row_style = Style::default().bg(theme::CURRENT_LINE_BG).fg(theme::FG);
     // Resolve the Background block once per buffer version via EditorBuffer's cache.
     let background_range = (!preview && app.editor_focus_scenario_row.is_some())
@@ -5290,18 +5364,81 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         None
     };
     let lang = buffer.language();
-    for visible_idx in scroll_idx..scroll_idx.saturating_add(visible_lines) {
+    let sel_bounds = (!preview)
+        .then(|| app.selection_anchor.zip(app.selection_end))
+        .flatten()
+        .map(|(a, b)| (a.0.min(b.0), a.0.max(b.0)));
+    let buf = frame.buffer_mut();
+    if preview {
+        let blank_row = theme::spaces_cow(editor_area.width as usize);
+        for i in 0..visible_lines {
+            let y = editor_area.y.saturating_add(i as u16);
+            if y >= editor_area.bottom() {
+                break;
+            }
+            let buffer_row = row_at(scroll_idx.saturating_add(i)).unwrap_or(usize::MAX);
+            let row_fill = if buffer_row == cursor_row && buffer_row < buffer.line_count() {
+                preview_row_style
+            } else {
+                Style::default()
+            };
+            buf.set_string(editor_area.x, y, &blank_row, row_fill);
+        }
+    }
+    for (i, visible_idx) in (scroll_idx..scroll_idx.saturating_add(visible_lines)).enumerate() {
+        let y = editor_area.y.saturating_add(i as u16);
+        if y >= editor_area.bottom() {
+            break;
+        }
         let Some(row) = row_at(visible_idx) else {
-            let empty = pad_line_to_width(
-                Line::raw(String::new()),
-                editor_area.width,
-                Style::default(),
-            );
-            lines.push(empty);
             continue;
         };
-        let line_cow = buffer.line_cow(row);
         let folded_suffix = (!preview).then(|| app.folded_step_count(row)).flatten();
+        let has_error_diag = !preview
+            && app.buffer_diagnostics.iter().any(|diagnostic| {
+                diagnostic.line == row.saturating_add(1)
+                    && diagnostic.severity == teshi_core::DiagnosticSeverity::Error
+            });
+        let has_sel = sel_bounds.is_some_and(|(lo, hi)| row >= lo && row <= hi);
+        let is_cursor_row = row == cursor_row;
+        let is_dimmed = if !preview && let Some(focus_row) = app.editor_focus_scenario_row {
+            let header_row = if has_folds {
+                crate::bdd_nav::scenario_header_for_row(buffer, row)
+            } else {
+                let raw = buffer.line_cow(row);
+                let trimmed = raw.trim_start();
+                if let Some((_, st)) = lang.match_structural_prefix(trimmed) {
+                    match st {
+                        StructuralType::Scenario | StructuralType::ScenarioOutline => {
+                            tracked_scenario_header = Some(row);
+                        }
+                        StructuralType::Feature | StructuralType::Background => {
+                            tracked_scenario_header = None;
+                        }
+                        _ => {}
+                    }
+                }
+                tracked_scenario_header
+            };
+            let is_different_scenario =
+                header_row.is_some() && header_row != Some(focus_row) && header_row != Some(row);
+            let is_not_focused_header = row != focus_row;
+            let in_background = background_range
+                .is_some_and(|(start, end)| row >= start && end.is_none_or(|e| row < e));
+            is_different_scenario && is_not_focused_header && !in_background
+        } else {
+            false
+        };
+
+        // Zero-allocation fast path for ordinary visible rows: reuse the buffer's
+        // cached highlighted `Rc<Line<'static>>` and write directly into `buf`.
+        if folded_suffix.is_none() && !has_error_diag && !is_dimmed && !is_cursor_row && !has_sel {
+            let cached_line = buffer.cached_highlight_line(row, &mut step_state);
+            buf.set_line(editor_area.x, y, &cached_line, editor_area.width);
+            continue;
+        }
+
+        let line_cow = buffer.line_cow(row);
         let display_line: std::borrow::Cow<'_, str> = if let Some(step_count) = folded_suffix {
             std::borrow::Cow::Owned(format!("{line_cow}  [folded: {step_count} steps]"))
         } else {
@@ -5323,16 +5460,15 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             }
         };
         let display_len = display_line.chars().count() + pad_offset;
-        let mut styled = highlight_line_with_state(&display_line, &mut step_state, lang);
+        let mut styled = if folded_suffix.is_none() {
+            (*buffer.cached_highlight_line(row, &mut step_state)).clone()
+        } else {
+            highlight_line_with_state(&display_line, &mut step_state, lang)
+        };
 
         // Mark source rows with errors while preserving the editor's normal
         // highlighting and cursor/selection behavior.
-        if !preview
-            && app.buffer_diagnostics.iter().any(|diagnostic| {
-                diagnostic.line == row.saturating_add(1)
-                    && diagnostic.severity == teshi_core::DiagnosticSeverity::Error
-            })
-        {
+        if has_error_diag {
             styled = apply_line_background(
                 styled,
                 Style::default()
@@ -5341,43 +5477,16 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             );
         }
 
-        // When a scenario is focused, dim steps in non-focused scenarios
-        if !preview && let Some(focus_row) = app.editor_focus_scenario_row {
-            let header_row = if has_folds {
-                crate::bdd_nav::scenario_header_for_row(buffer, row)
-            } else {
-                let trimmed = display_line.trim_start();
-                if let Some((_, st)) = lang.match_structural_prefix(trimmed) {
-                    match st {
-                        StructuralType::Scenario | StructuralType::ScenarioOutline => {
-                            tracked_scenario_header = Some(row);
-                        }
-                        StructuralType::Feature | StructuralType::Background => {
-                            tracked_scenario_header = None;
-                        }
-                        _ => {}
-                    }
-                }
-                tracked_scenario_header
-            };
-            // Dim the row if it belongs to a different (non-focused) scenario
-            // AND is NOT itself the focused scenario header
-            let is_different_scenario =
-                header_row.is_some() && header_row != Some(focus_row) && header_row != Some(row);
-            let is_not_focused_header = row != focus_row;
-            let in_background = background_range
-                .is_some_and(|(start, end)| row >= start && end.is_none_or(|e| row < e));
-            if is_different_scenario && is_not_focused_header && !in_background {
-                styled = apply_line_background(
-                    styled,
-                    Style::default()
-                        .fg(theme::MUTED)
-                        .add_modifier(Modifier::DIM),
-                );
-            }
+        if is_dimmed {
+            styled = apply_line_background(
+                styled,
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::DIM),
+            );
         }
 
-        if row == cursor_row && !preview {
+        if is_cursor_row && !preview {
             // Use a block-cursor background for edit mode so the cursor is visible
             // even when positioned at the end of the line (on a space character).
             let edit_cursor_style = Style::default()
@@ -5418,7 +5527,7 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
                     styled = Line::from(spans);
                 }
             }
-        } else if row == cursor_row && preview {
+        } else if is_cursor_row && preview {
             // Do not patch syntax-highlight spans: patching by char range can leave columns with
             // default colors between spans, which terminals show as a bright "hole" or bar.
             styled = if display_line.is_empty() {
@@ -5429,79 +5538,44 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         }
 
         // Apply mouse-drag selection highlight (column-accurate).
-        if let (Some(anchor), Some(end)) = (app.selection_anchor, app.selection_end) {
+        if has_sel && let (Some(anchor), Some(end)) = (app.selection_anchor, app.selection_end) {
             let sel_lo = anchor.0.min(end.0);
             let sel_hi = anchor.0.max(end.0);
-            if !preview && row >= sel_lo && row <= sel_hi {
-                let sel_style = Style::default()
-                    .bg(theme::EDITOR_SELECTION_BG)
-                    .fg(theme::FG);
-                let mut range = if sel_lo == sel_hi {
-                    // Single row: highlight the exact column range
-                    let lo_col = anchor.1.min(end.1);
-                    let hi_col = anchor.1.max(end.1).min(display_len);
-                    lo_col..hi_col
-                } else if row == sel_lo {
-                    // First row: from the earlier column to end of line
-                    let col = if anchor.0 < end.0 { anchor.1 } else { end.1 };
-                    col..display_len
-                } else if row == sel_hi {
-                    // Last row: from start of line to the later column
-                    let col = if anchor.0 > end.0 { anchor.1 } else { end.1 }.min(display_len);
-                    0..col
-                } else {
-                    // Middle rows: full row
-                    0..display_len
-                };
-                // Adjust for step-keyword padding, matching the cursor-row logic
-                if pad_offset > 0 && range.start >= pad_start {
-                    range.start = range.start.saturating_add(pad_offset);
-                }
-                if pad_offset > 0 && range.end > pad_start {
-                    range.end = range.end.saturating_add(pad_offset);
-                }
-                if range.start < range.end {
-                    styled = apply_patch_to_char_range(styled, range, sel_style);
-                }
+            let sel_style = Style::default()
+                .bg(theme::EDITOR_SELECTION_BG)
+                .fg(theme::FG);
+            let mut range = if sel_lo == sel_hi {
+                let lo_col = anchor.1.min(end.1);
+                let hi_col = anchor.1.max(end.1).min(display_len);
+                lo_col..hi_col
+            } else if row == sel_lo {
+                let col = if anchor.0 < end.0 { anchor.1 } else { end.1 };
+                col..display_len
+            } else if row == sel_hi {
+                let col = if anchor.0 > end.0 { anchor.1 } else { end.1 }.min(display_len);
+                0..col
+            } else {
+                0..display_len
+            };
+            if pad_offset > 0 && range.start >= pad_start {
+                range.start = range.start.saturating_add(pad_offset);
+            }
+            if pad_offset > 0 && range.end > pad_start {
+                range.end = range.end.saturating_add(pad_offset);
+            }
+            if range.start < range.end {
+                styled = apply_patch_to_char_range(styled, range, sel_style);
             }
         }
 
-        let pad_trail = if preview && row == cursor_row && row < buffer.line_count() {
+        let pad_trail = if preview && is_cursor_row && row < buffer.line_count() {
             preview_row_style
         } else {
             Style::default()
         };
         styled = truncate_line_to_cols(styled, editor_area.width);
         styled = pad_line_to_width(styled, editor_area.width, pad_trail);
-        lines.push(styled);
-    }
-
-    // Stage-2 feature preview (right pane): paint each inner row in two passes. `set_line` alone
-    // can leave columns past a truncated long line unchanged in edge cases; an explicit full-width
-    // space fill first forces every cell in this frame (helps terminal diff + Windows hosts).
-    let buf = frame.buffer_mut();
-    if preview {
-        let blank_row = " ".repeat(editor_area.width as usize);
-        for i in 0..visible_lines {
-            let y = editor_area.y.saturating_add(i as u16);
-            if y >= editor_area.bottom() {
-                break;
-            }
-            let buffer_row = row_at(scroll_idx.saturating_add(i)).unwrap_or(usize::MAX);
-            let row_fill = if buffer_row == cursor_row && buffer_row < buffer.line_count() {
-                preview_row_style
-            } else {
-                Style::default()
-            };
-            buf.set_string(editor_area.x, y, &blank_row, row_fill);
-        }
-    }
-    for (i, line) in lines.iter().enumerate() {
-        let y = editor_area.y.saturating_add(i as u16);
-        if y >= editor_area.bottom() {
-            break;
-        }
-        buf.set_line(editor_area.x, y, line, editor_area.width);
+        buf.set_line(editor_area.x, y, &styled, editor_area.width);
     }
     if preview {
         app.preview_scroll_row = row_at(scroll_idx).unwrap_or(0);
@@ -5893,36 +5967,56 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
             } else {
                 content_area.width
             };
-            let mut visible = Vec::with_capacity(viewport_height);
             let mut content = DetailContent {
                 selected_line,
                 ..DetailContent::default()
             };
             let end_row = offset.saturating_add(viewport_height).min(total_lines);
+            let buf = frame.buffer_mut();
+            let normal_style = Style::default().fg(theme::FG).bg(theme::SCREEN_BG);
+            let sel_style = theme::selected_row(true);
+            let muted_style = Style::default().fg(theme::MUTED);
             if let Some(detail) = app.current_detail() {
-                for row in offset..end_row {
+                for (rel_y, row) in (offset..end_row).enumerate() {
+                    let y = content_area.y + rel_y as u16;
                     if let Some(prefix_line) = prefix_lines.get(row) {
-                        visible.push(prefix_line.clone());
+                        buf.set_line(content_area.x, y, prefix_line, text_w);
                     } else if log_count == 0 {
-                        visible.push(Line::styled(
+                        buf.set_stringn(
+                            content_area.x,
+                            y,
                             "  No log lines for this case",
-                            Style::default().fg(theme::MUTED),
-                        ));
+                            text_w as usize,
+                            muted_style,
+                        );
                     } else {
                         let log_idx = row - prefix_len;
                         let selected = log_idx == selection;
-                        let line = select_detail_line(
-                            pad_detail_line(
-                                Line::styled(
-                                    format!(" {}", detail.logs[log_idx]),
-                                    Style::default().fg(theme::FG),
-                                ),
-                                content_area.width,
-                            ),
-                            selected,
-                            content_area.width,
-                        );
-                        visible.push(truncate_line_to_cols(line, text_w));
+                        let row_style = if selected { sel_style } else { normal_style };
+                        if text_w > 0 {
+                            buf.set_stringn(content_area.x, y, " ", 1, row_style);
+                            let (end_x, _) = if text_w > 1 {
+                                buf.set_stringn(
+                                    content_area.x + 1,
+                                    y,
+                                    &detail.logs[log_idx],
+                                    (text_w - 1) as usize,
+                                    row_style,
+                                )
+                            } else {
+                                (content_area.x + 1, y)
+                            };
+                            let right = content_area.x + text_w;
+                            if end_x < right {
+                                buf.set_stringn(
+                                    end_x,
+                                    y,
+                                    theme::spaces_cow((right - end_x) as usize),
+                                    (right - end_x) as usize,
+                                    row_style,
+                                );
+                            }
+                        }
                         content.items.push(DetailItemRange {
                             index: log_idx,
                             start: row,
@@ -5931,7 +6025,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                     }
                 }
             }
-            (visible, total_lines, offset, content, true)
+            (Vec::new(), total_lines, offset, content, true)
         }
         Some(crate::app::RunDetailTab::Api) => {
             let (visible, total_lines, offset, content, already_sliced) = {
@@ -6028,7 +6122,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                             app,
                             exchanges[index],
                             index == selection,
-                            content_area.width,
+                            text_w,
                         );
                         let skip = offset.saturating_sub(ex_start);
                         let take = view_end.min(ex_end).saturating_sub(offset.max(ex_start));
@@ -6129,7 +6223,16 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         }
     }
     if already_sliced {
-        frame.render_widget(Paragraph::new(Text::from(visible_lines)), detail_text_area);
+        if !visible_lines.is_empty() {
+            let buf = frame.buffer_mut();
+            for (rel_y, line) in visible_lines.iter().enumerate() {
+                let y = detail_text_area.y + rel_y as u16;
+                if y >= detail_text_area.bottom() {
+                    break;
+                }
+                buf.set_line(detail_text_area.x, y, line, detail_text_area.width);
+            }
+        }
     } else {
         let sliced: Vec<Line<'static>> = visible_lines
             .into_iter()
@@ -6717,10 +6820,79 @@ fn push_file_rows(
     content
 }
 
+/// Zero-allocation bounded writer that counts pretty-printed JSON lines up to
+/// `max_lines` and aborts serialization immediately once the cap is exceeded.
+struct BoundedLineCounter {
+    newlines: usize,
+    has_bytes: bool,
+    max_lines: usize,
+}
+
+impl std::io::Write for BoundedLineCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.has_bytes = true;
+        for &b in buf {
+            if b == b'\n' {
+                self.newlines += 1;
+                if self.newlines >= self.max_lines {
+                    return Err(std::io::Error::other("line limit"));
+                }
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bounded writer that captures at most `max_lines` pretty-printed JSON lines
+/// and aborts serialization as soon as a `(max_lines + 1)`-th line begins.
+struct BoundedJsonLines {
+    buf: Vec<u8>,
+    newlines: usize,
+    max_lines: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedJsonLines {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        for &b in data {
+            if self.newlines >= self.max_lines {
+                self.truncated = true;
+                return Err(std::io::Error::other("line limit"));
+            }
+            if b == b'\n' {
+                self.newlines += 1;
+            }
+            self.buf.push(b);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn json_preview_line_count(value: &serde_json::Value) -> usize {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    let count = text.lines().count();
-    if count > 12 { 13 } else { count }
+    let mut counter = BoundedLineCounter {
+        newlines: 0,
+        has_bytes: false,
+        max_lines: 12,
+    };
+    let _ = serde_json::to_writer_pretty(&mut counter, value);
+    if !counter.has_bytes {
+        0
+    } else if counter.newlines >= 12 {
+        13
+    } else {
+        counter.newlines + 1
+    }
 }
 
 /// Exact row count emitted by [`push_single_exchange_rows`] for one HTTP exchange.
@@ -7174,14 +7346,21 @@ fn push_fold_row(
 }
 
 fn push_json_lines(lines: &mut Vec<Line<'static>>, value: &serde_json::Value, width: u16) {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let mut writer = BoundedJsonLines {
+        buf: Vec::with_capacity(512),
+        newlines: 0,
+        max_lines: 12,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, value);
+    let text = String::from_utf8(writer.buf).unwrap_or_else(|_| value.to_string());
     for line in text.lines().take(12) {
         lines.push(pad_detail_line(
             Line::styled(format!("   {line}"), Style::default().fg(theme::MUTED)),
             width,
         ));
     }
-    if text.lines().count() > 12 {
+    if writer.truncated {
         lines.push(pad_detail_line(
             Line::styled("   …", Style::default().fg(theme::MUTED)),
             width,
@@ -10323,11 +10502,7 @@ fn render_requirements_editor_with_overflow(
     ui.wrap_editor_rows(viewport.width as usize);
     let cursor = (ui.cursor_row, ui.cursor_col);
     let cursor_display_row = ui
-        .editor_display_rows
-        .iter()
-        .position(|&(row, start, end)| {
-            row == ui.cursor_row && start <= ui.cursor_col && ui.cursor_col < end
-        })
+        .display_row_for_cursor(ui.cursor_row, ui.cursor_col)
         .unwrap_or(0);
     let visible_lines = content_inner.height as usize;
     let line_count = ui.editor_display_rows.len();
@@ -10371,17 +10546,54 @@ fn render_requirements_editor_with_overflow(
     };
 
     let mut lines = Vec::with_capacity(visible_lines);
+    let selection_range = ui
+        .selection_anchor
+        .zip(ui.selection_end)
+        .map(|(a, b)| (a.0.min(b.0), a.0.max(b.0)));
     for &(row, start, end) in ui
         .editor_display_rows
         .iter()
         .skip(scroll_row)
         .take(visible_lines)
     {
-        let line_text = buffer.line(row);
-        let mut styled = Line::from(line_text.clone());
+        let line_cow = buffer.line_cow(row);
+        let row_has_highlight = !resolved_highlights.is_empty()
+            && resolved_highlights
+                .iter()
+                .any(|&((sl, _), (el, _))| row >= sl && row <= el);
+        let row_has_selection =
+            selection_range.is_some_and(|(sel_lo, sel_hi)| row >= sel_lo && row <= sel_hi);
+        let row_has_cursor = focused && row == cursor_row;
+        if !row_has_highlight && !row_has_selection && !row_has_cursor {
+            // Fast path: slice only `[start..end]` directly from the borrowed line
+            // without allocating the full logical line or rebuilding spans.
+            let slice_owned = if line_cow.is_ascii() {
+                let s = start.min(line_cow.len());
+                let e = end.min(line_cow.len());
+                if s < e {
+                    line_cow[s..e].to_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                line_cow
+                    .chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect()
+            };
+            lines.push(if slice_owned.is_empty() {
+                Line::default()
+            } else {
+                Line::from(slice_owned)
+            });
+            continue;
+        }
 
-        if !resolved_highlights.is_empty() {
-            let line_len = line_text.chars().count();
+        let line_len = line_cow.chars().count();
+        let mut styled = Line::from(line_cow.into_owned());
+
+        if row_has_highlight {
             for &((start_line, start_col), (end_line, end_col)) in &resolved_highlights {
                 if row < start_line || row > end_line {
                     continue;
@@ -10399,40 +10611,50 @@ fn render_requirements_editor_with_overflow(
             }
         }
 
-        if let (Some(anchor), Some(end)) = (ui.selection_anchor, ui.selection_end) {
-            let sel_lo = anchor.0.min(end.0);
-            let sel_hi = anchor.0.max(end.0);
-            if row >= sel_lo && row <= sel_hi {
-                let line_len = line_text.chars().count();
-                let (lo_col, hi_col) =
-                    if ui.editor_mode == crate::authoring_tab::RequirementsEditorMode::VisualLine {
-                        (0, line_len)
-                    } else if sel_lo == sel_hi {
-                        (anchor.1.min(end.1), anchor.1.max(end.1).min(line_len))
-                    } else if row == sel_lo {
-                        let col = if anchor.0 < end.0 { anchor.1 } else { end.1 };
-                        (col, line_len)
-                    } else if row == sel_hi {
-                        let col = if anchor.0 > end.0 { anchor.1 } else { end.1 }.min(line_len);
-                        (0, col)
+        if row_has_selection
+            && let (Some(anchor), Some(sel_end)) = (ui.selection_anchor, ui.selection_end)
+        {
+            let sel_lo = anchor.0.min(sel_end.0);
+            let sel_hi = anchor.0.max(sel_end.0);
+            let (lo_col, hi_col) =
+                if ui.editor_mode == crate::authoring_tab::RequirementsEditorMode::VisualLine {
+                    (0, line_len)
+                } else if sel_lo == sel_hi {
+                    (
+                        anchor.1.min(sel_end.1),
+                        anchor.1.max(sel_end.1).min(line_len),
+                    )
+                } else if row == sel_lo {
+                    let col = if anchor.0 < sel_end.0 {
+                        anchor.1
                     } else {
-                        (0, line_len)
+                        sel_end.1
                     };
-                if lo_col < hi_col {
-                    styled = apply_col_range_highlight(
-                        styled,
-                        lo_col,
-                        hi_col,
-                        Style::default()
-                            .bg(theme::EDITOR_SELECTION_BG)
-                            .fg(theme::FG),
-                    );
-                }
+                    (col, line_len)
+                } else if row == sel_hi {
+                    let col = if anchor.0 > sel_end.0 {
+                        anchor.1
+                    } else {
+                        sel_end.1
+                    }
+                    .min(line_len);
+                    (0, col)
+                } else {
+                    (0, line_len)
+                };
+            if lo_col < hi_col {
+                styled = apply_col_range_highlight(
+                    styled,
+                    lo_col,
+                    hi_col,
+                    Style::default()
+                        .bg(theme::EDITOR_SELECTION_BG)
+                        .fg(theme::FG),
+                );
             }
         }
 
-        if focused && row == cursor_row {
-            let line_len = line_text.chars().count();
+        if row_has_cursor {
             let cursor_col = ui.cursor_col.min(line_len);
             let cursor_style = Style::default()
                 .fg(theme::FG)
@@ -10516,67 +10738,61 @@ fn render_requirement_preview(
         .preview_selection_anchor
         .zip(ui.preview_selection_end)
         .filter(|(a, b)| a != b);
-    fn borrow_preview_line<'a>(line: &'a Line<'static>) -> Line<'a> {
-        let spans: Vec<Span<'a>> = line
+    let end = scroll.saturating_add(visible).min(total);
+    let buf = frame.buffer_mut();
+    for (rel_y, index) in (scroll..end).enumerate() {
+        let y = viewport.y + rel_y as u16;
+        if y >= viewport.bottom() {
+            break;
+        }
+        if let Some(image) = preview.images.get(&index) {
+            let label = requirement_image_label(image, viewport.width as usize);
+            buf.set_line(viewport.x, y, &label, viewport.width);
+            continue;
+        }
+        let line = &preview.lines[index];
+        let Some((anchor, sel_end)) = selection else {
+            buf.set_line(viewport.x, y, line, viewport.width);
+            continue;
+        };
+        let (start, finish) = if anchor <= sel_end {
+            (anchor, sel_end)
+        } else {
+            (sel_end, anchor)
+        };
+        if index < start.0 || index > finish.0 {
+            buf.set_line(viewport.x, y, line, viewport.width);
+            continue;
+        }
+        let line_len: usize = line
             .spans
             .iter()
-            .map(|s| Span::styled(s.content.as_ref(), s.style))
-            .collect();
-        let mut borrowed = Line::from(spans).style(line.style);
-        borrowed.alignment = line.alignment;
-        borrowed
+            .map(|span| span.content.chars().count())
+            .sum();
+        let lo_col = if index == start.0 {
+            start.1.min(line_len)
+        } else {
+            0
+        };
+        let hi_col = if index == finish.0 {
+            finish.1.min(line_len)
+        } else {
+            line_len
+        };
+        if lo_col < hi_col {
+            let highlighted = apply_col_range_highlight(
+                line.clone(),
+                lo_col,
+                hi_col,
+                Style::default()
+                    .bg(theme::EDITOR_SELECTION_BG)
+                    .fg(theme::FG),
+            );
+            buf.set_line(viewport.x, y, &highlighted, viewport.width);
+        } else {
+            buf.set_line(viewport.x, y, line, viewport.width);
+        }
     }
-    let lines: Vec<Line<'_>> = preview
-        .lines
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible)
-        .map(|(index, line)| match preview.images.get(&index) {
-            Some(image) => requirement_image_label(image, viewport.width as usize),
-            None => {
-                let Some((anchor, end)) = selection else {
-                    return borrow_preview_line(line);
-                };
-                let (start, finish) = if anchor <= end {
-                    (anchor, end)
-                } else {
-                    (end, anchor)
-                };
-                if index < start.0 || index > finish.0 {
-                    return borrow_preview_line(line);
-                }
-                let line_len: usize = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.chars().count())
-                    .sum();
-                let lo_col = if index == start.0 {
-                    start.1.min(line_len)
-                } else {
-                    0
-                };
-                let hi_col = if index == finish.0 {
-                    finish.1.min(line_len)
-                } else {
-                    line_len
-                };
-                if lo_col < hi_col {
-                    apply_col_range_highlight(
-                        line.clone(),
-                        lo_col,
-                        hi_col,
-                        Style::default()
-                            .bg(theme::EDITOR_SELECTION_BG)
-                            .fg(theme::FG),
-                    )
-                } else {
-                    borrow_preview_line(line)
-                }
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(Text::from(lines)), viewport);
     if let Some(images) = images {
         place_requirement_images(frame, &preview.images, total, images, viewport, scroll);
     }
@@ -13772,6 +13988,41 @@ mod truncate_tests {
         for val in samples {
             let expected = serde_json::to_string(&val).unwrap().len();
             assert_eq!(super::json_bytes(&val), expected, "mismatch for {val}");
+        }
+    }
+
+    #[test]
+    fn bounded_json_preview_matches_pretty_serialization_and_caps_at_12_lines() {
+        let small = serde_json::json!({"a": 1, "b": "ok"});
+        let exact_12 = serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let large = serde_json::json!({
+            "items": (0..50).map(|i| serde_json::json!({"id": i, "name": format!("item-{i}")})).collect::<Vec<_>>()
+        });
+        for val in [&small, &exact_12, &large] {
+            let full = serde_json::to_string_pretty(val).unwrap();
+            let full_count = full.lines().count();
+            let expected_rows = if full_count > 12 { 13 } else { full_count };
+            assert_eq!(super::json_preview_line_count(val), expected_rows);
+            let mut rendered = Vec::new();
+            super::push_json_lines(&mut rendered, val, 80);
+            assert_eq!(rendered.len(), expected_rows);
+            for (got, want) in rendered.iter().take(12).zip(full.lines().take(12)) {
+                let text: String = got.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(
+                    text.trim_end().ends_with(want),
+                    "got={text:?} want={want:?}"
+                );
+            }
+            if full_count > 12 {
+                let last: String = rendered
+                    .last()
+                    .unwrap()
+                    .spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect();
+                assert!(last.contains('…'), "expected ellipsis row, got {last:?}");
+            }
         }
     }
 
