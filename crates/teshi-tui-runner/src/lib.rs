@@ -27,6 +27,20 @@ const EXPECT_TIMEOUT_ENV: &str = "CI_EXPECT_TIMEOUT";
 const MIN_SCALED_TIMEOUT_MS: u64 = 500;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 
+#[derive(Debug)]
+struct ViewportTimeout {
+    summary: String,
+    screen: String,
+}
+
+impl std::fmt::Display for ViewportTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}\n{}", self.summary, self.screen)
+    }
+}
+
+impl std::error::Error for ViewportTimeout {}
+
 /// Executable configuration; arguments are passed directly without a shell.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -273,9 +287,13 @@ impl Terminal {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                bail!(
-                    "timed out after {timeout_ms}ms waiting for {text:?} visible={visible}\n{screen}"
-                );
+                return Err(ViewportTimeout {
+                    summary: format!(
+                        "timed out after {timeout_ms}ms waiting for {text:?} visible={visible}"
+                    ),
+                    screen,
+                }
+                .into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -330,10 +348,13 @@ impl Terminal {
             if condition(&screen) {
                 return Ok(screen);
             }
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "timed out after {timeout_ms}ms waiting for {description}\n{screen}"
-            );
+            if Instant::now() >= deadline {
+                return Err(ViewportTimeout {
+                    summary: format!("timed out after {timeout_ms}ms waiting for {description}"),
+                    screen,
+                }
+                .into());
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -420,9 +441,13 @@ impl Terminal {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                bail!(
-                    "timed out after {timeout_ms}ms waiting for {description} to click\n{screen}"
-                );
+                return Err(ViewportTimeout {
+                    summary: format!(
+                        "timed out after {timeout_ms}ms waiting for {description} to click"
+                    ),
+                    screen,
+                }
+                .into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -510,7 +535,11 @@ impl Terminal {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                bail!("timed out after {timeout_ms}ms waiting for {text:?} to drag\n{screen}");
+                return Err(ViewportTimeout {
+                    summary: format!("timed out after {timeout_ms}ms waiting for {text:?} to drag"),
+                    screen,
+                }
+                .into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -546,9 +575,13 @@ impl Terminal {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                bail!(
-                    "timed out after {timeout_ms}ms waiting for {text:?} to right-click\n{screen}"
-                );
+                return Err(ViewportTimeout {
+                    summary: format!(
+                        "timed out after {timeout_ms}ms waiting for {text:?} to right-click"
+                    ),
+                    screen,
+                }
+                .into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }

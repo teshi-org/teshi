@@ -83,6 +83,18 @@ fn english_and_chinese_rows_continue_after_failure_and_filter_by_source_line() {
         assert_eq!(rows[0]["acceptance_status"], "passed");
         assert_eq!(rows[1]["acceptance_status"], "failed");
         let failure = events.iter().find(|e| e["type"] == "case_failed").unwrap();
+        assert_eq!(
+            failure["error"]["message"],
+            "Examples row 11: TUI step at line 7: timed out after 200ms waiting for \"missing-answer\" visible=true"
+        );
+        let failed_step = events
+            .iter()
+            .find(|e| e["type"] == "end_step" && e["status"] == "failed")
+            .unwrap();
+        assert_eq!(
+            failed_step["message"],
+            "timed out after 200ms waiting for \"missing-answer\" visible=true"
+        );
         let path = failure["error"]["attachments"][0]["path"].as_str().unwrap();
         assert!(
             std::fs::read_to_string(path)
