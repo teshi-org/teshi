@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use teshi_core::gherkin::{ScenarioKind, parse_feature};
 
-use crate::{Launch, Terminal};
+use crate::{Launch, Terminal, ViewportTimeout};
 
 /// One explicitly recorded terminal operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -640,6 +640,11 @@ fn execute(
             }
             Ok(())
         })();
+        // The step capture and case attachment already carry the viewport.
+        let result = result.map_err(|error| match error.downcast::<ViewportTimeout>() {
+            Ok(timeout) => anyhow::Error::msg(timeout.summary),
+            Err(error) => error,
+        });
         let mut capture = before.unwrap_or_else(|| {
             capture_terminal(terminal, run_directory, case, &step, "after_step")
         });

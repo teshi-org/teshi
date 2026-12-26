@@ -269,6 +269,22 @@ pub(crate) fn backdrop_color(color: Color, foreground: bool) -> Option<Color> {
 }
 
 /// Extends a selected option's fill across its row, including styled metadata.
+/// Static buffer of 256 ASCII spaces used by [`spaces_cow`] to avoid per-row
+/// heap allocations when padding terminal lines.
+const SPACES_256: &str = "                                                                \
+                                                                \
+                                                                \
+                                                                ";
+
+/// Returns `n` ASCII spaces without heap allocation for all widths `<= 256`.
+pub(crate) fn spaces_cow(n: usize) -> std::borrow::Cow<'static, str> {
+    if n <= SPACES_256.len() {
+        std::borrow::Cow::Borrowed(&SPACES_256[..n])
+    } else {
+        std::borrow::Cow::Owned(" ".repeat(n))
+    }
+}
+
 pub(crate) fn popup_rows<'a>(lines: Vec<Line<'a>>, width: u16) -> Vec<Line<'a>> {
     lines
         .into_iter()
@@ -283,7 +299,9 @@ pub(crate) fn popup_rows<'a>(lines: Vec<Line<'a>>, width: u16) -> Vec<Line<'a>> 
                     span.style = span.style.patch(selection);
                 }
                 let padding = (width as usize).saturating_sub(line.width());
-                line.push_span(Span::styled(" ".repeat(padding), selection));
+                if padding > 0 {
+                    line.push_span(Span::styled(spaces_cow(padding), selection));
+                }
                 line.style = selection;
             }
             line
@@ -514,6 +532,67 @@ pub(crate) enum ThumbState {
 /// pointer target. Vertical thumb and track use a background fill; the
 /// horizontal bar uses a foreground half block so the row's upper half stays
 /// quiet. `state` lifts the thumb colour only.
+/// Paints a solid scrollbar directly into `buf` with zero heap allocations.
+pub(crate) fn paint_scrollbar(
+    buf: &mut ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    total: usize,
+    start: usize,
+    axis: ScrollAxis,
+    state: ThumbState,
+) {
+    let extent = match axis {
+        ScrollAxis::Vertical => area.height as usize,
+        ScrollAxis::Horizontal => area.width as usize,
+    };
+    let Some((thumb_pos, thumb_len)) = scrollbar_thumb(total, extent, start, axis) else {
+        return;
+    };
+    let thumb_color = match state {
+        ThumbState::Idle => SCROLL_THUMB,
+        ThumbState::Hovered => SCROLL_THUMB_HOVER,
+        ThumbState::Grabbed => SCROLL_THUMB_ACTIVE,
+    };
+    let thumb_range = thumb_pos..thumb_pos + thumb_len;
+    match axis {
+        ScrollAxis::Vertical => {
+            if area.width == 0 {
+                return;
+            }
+            let x = area.x;
+            for index in 0..extent {
+                let bg = if thumb_range.contains(&index) {
+                    thumb_color
+                } else {
+                    SCROLL_TRACK_BG
+                };
+                if let Some(cell) = buf.cell_mut((x, area.y + index as u16)) {
+                    cell.set_symbol(" ");
+                    cell.set_style(Style::default().bg(bg));
+                }
+            }
+        }
+        ScrollAxis::Horizontal => {
+            if area.height == 0 {
+                return;
+            }
+            let y = area.y;
+            for index in 0..extent {
+                let fg = if thumb_range.contains(&index) {
+                    thumb_color
+                } else {
+                    SCROLL_TRACK_BG
+                };
+                if let Some(cell) = buf.cell_mut((area.x + index as u16, y)) {
+                    cell.set_symbol("▄");
+                    cell.set_style(Style::default().fg(fg));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn scrollbar_lines(
     total: usize,
     extent: usize,

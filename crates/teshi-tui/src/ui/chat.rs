@@ -108,11 +108,167 @@ struct UserMessageAnchor {
     timestamp: Option<String>,
 }
 
+/// Owned chunk of projected lines and selectable blocks for a single cached
+/// message or activity group.
 #[derive(Clone)]
-struct ChatProjection {
+struct ChatChunkProjection {
     lines: Vec<std::rc::Rc<ChatProjectedLine>>,
     blocks: Vec<ChatBlock>,
-    user_anchors: Vec<UserMessageAnchor>,
+}
+
+/// Zero-copy segmented view over historical + streaming projected lines.
+///
+/// Reuses `history` and finalized `partial_stable` vectors via `Rc::clone`
+/// so streaming tokens never clone thousands of historical `Rc<ChatProjectedLine>`
+/// entries or re-scan them for rail bridging.
+#[derive(Clone)]
+struct ProjectedLineVec {
+    history: std::rc::Rc<Vec<std::rc::Rc<ChatProjectedLine>>>,
+    bridged_history_blanks: usize,
+    bridge_line: std::rc::Rc<ChatProjectedLine>,
+    tail_pre: Vec<std::rc::Rc<ChatProjectedLine>>,
+    partial_stable: Option<std::rc::Rc<Vec<std::rc::Rc<ChatProjectedLine>>>>,
+    tail_post: Vec<std::rc::Rc<ChatProjectedLine>>,
+}
+
+impl ProjectedLineVec {
+    fn len(&self) -> usize {
+        self.history.len()
+            + self.tail_pre.len()
+            + self.partial_stable.as_ref().map_or(0, |v| v.len())
+            + self.tail_post.len()
+    }
+
+    #[allow(dead_code)]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Option<&std::rc::Rc<ChatProjectedLine>> {
+        let h_len = self.history.len();
+        if index < h_len {
+            if self.bridged_history_blanks > 0
+                && index >= h_len.saturating_sub(self.bridged_history_blanks)
+            {
+                return Some(&self.bridge_line);
+            }
+            return self.history.get(index);
+        }
+        let idx = index - h_len;
+        let pre_len = self.tail_pre.len();
+        if idx < pre_len {
+            return self.tail_pre.get(idx);
+        }
+        let idx = idx - pre_len;
+        let stable_len = self.partial_stable.as_ref().map_or(0, |v| v.len());
+        if idx < stable_len {
+            return self.partial_stable.as_ref().and_then(|v| v.get(idx));
+        }
+        self.tail_post.get(idx - stable_len)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> ProjectedLineIter<'_> {
+        ProjectedLineIter {
+            vec: self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ProjectedLineVec {
+    type Output = std::rc::Rc<ChatProjectedLine>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("projected line index out of bounds")
+    }
+}
+
+#[cfg(test)]
+struct ProjectedLineIter<'a> {
+    vec: &'a ProjectedLineVec,
+    front: usize,
+    back: usize,
+}
+
+#[cfg(test)]
+impl<'a> Iterator for ProjectedLineIter<'a> {
+    type Item = &'a std::rc::Rc<ChatProjectedLine>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let item = self.vec.get(self.front);
+        self.front += 1;
+        item
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back.saturating_sub(self.front);
+        (rem, Some(rem))
+    }
+}
+
+#[cfg(test)]
+impl DoubleEndedIterator for ProjectedLineIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.vec.get(self.back)
+    }
+}
+
+#[cfg(test)]
+impl ExactSizeIterator for ProjectedLineIter<'_> {}
+
+#[derive(Clone)]
+struct ChatBlockList {
+    history: std::rc::Rc<Vec<ChatBlock>>,
+    tail: Vec<ChatBlock>,
+}
+
+impl ChatBlockList {
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &ChatBlock> {
+        self.history.iter().chain(self.tail.iter())
+    }
+
+    fn get(&self, index: usize) -> Option<&ChatBlock> {
+        let h_len = self.history.len();
+        if index < h_len {
+            self.history.get(index)
+        } else {
+            self.tail.get(index - h_len)
+        }
+    }
+
+    fn find(&self, key: usize) -> Option<&ChatBlock> {
+        self.tail
+            .iter()
+            .find(|b| b.key == key)
+            .or_else(|| self.history.iter().find(|b| b.key == key))
+    }
+
+    fn position(&self, key: usize) -> Option<usize> {
+        if let Some(pos) = self.history.iter().position(|b| b.key == key) {
+            return Some(pos);
+        }
+        self.tail
+            .iter()
+            .position(|b| b.key == key)
+            .map(|pos| self.history.len() + pos)
+    }
+}
+
+#[derive(Clone)]
+struct ChatProjection {
+    lines: ProjectedLineVec,
+    blocks: ChatBlockList,
+    user_anchors: std::rc::Rc<Vec<UserMessageAnchor>>,
 }
 
 type CachedActivity = (
@@ -124,7 +280,7 @@ type CachedActivity = (
     bool,
     bool,
     String,
-    ChatProjection,
+    ChatChunkProjection,
 );
 
 struct CachedMessageEntry {
@@ -133,7 +289,7 @@ struct CachedMessageEntry {
     show_reasoning: bool,
     completed: bool,
     tool_outcomes: Vec<bool>,
-    projection: ChatProjection,
+    projection: ChatChunkProjection,
 }
 
 fn tool_calls_equal(left: Option<&Vec<ToolCall>>, right: Option<&Vec<ToolCall>>) -> bool {
@@ -152,18 +308,57 @@ fn tool_calls_equal(left: Option<&Vec<ToolCall>>, right: Option<&Vec<ToolCall>>)
     }
 }
 
+struct CachedHistory {
+    key: u64,
+    lines: std::rc::Rc<Vec<std::rc::Rc<ChatProjectedLine>>>,
+    blocks: std::rc::Rc<Vec<ChatBlock>>,
+    user_anchors: std::rc::Rc<Vec<UserMessageAnchor>>,
+    active_turn_start: Option<usize>,
+    active_turn_folded: bool,
+    latest_turn_folded: bool,
+    active_header_emitted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PartialStreamMode {
+    /// `stable_bytes` ends at a top-level Markdown block boundary.
+    #[default]
+    TopLevel,
+    /// `stable_bytes` sits immediately after a `\n`-terminated line inside an
+    /// open fenced code block `(fence_byte, fence_len)`.
+    OpenFence(u8, usize),
+    /// `stable_bytes` sits at a word-wrap boundary inside a plain-text single
+    /// paragraph containing no Markdown formatting delimiters.
+    PlainParagraph,
+}
+
 struct CachedPartial {
-    selected_agent: usize,
+    agent_id: usize,
     width: usize,
-    len: usize,
-    hash: u64,
+    /// Streaming boundary mode at `stable_bytes`.
+    mode: PartialStreamMode,
+    /// Byte offset in `partial` up to the last finalized boundary.
+    stable_bytes: usize,
+    /// Fingerprint of `&partial[..stable_bytes]` to verify append-only growth.
+    stable_sample_hash: u64,
+    /// Finalized railed/source-mapped rows for `&partial[..stable_bytes]` (including role header).
+    stable_lines: std::rc::Rc<Vec<std::rc::Rc<ChatProjectedLine>>>,
+    /// Accumulated plain text for `&partial[..stable_bytes]`.
+    stable_plain: String,
+    /// Character count of `stable_plain`.
+    stable_plain_chars: usize,
+    /// Full cached length & sample hash for exact-hit fast path.
+    full_len: usize,
+    full_hash: u64,
     waiting: bool,
-    projection: ChatProjection,
+    /// Live suffix rows (after `stable_lines`) + trailing blank line.
+    suffix_lines: Vec<std::rc::Rc<ChatProjectedLine>>,
+    block: ChatBlock,
 }
 
 #[derive(Default, PartialEq, Eq)]
 struct ChatLayoutContext {
-    selected_agent: usize,
+    agent_id: usize,
     width: usize,
     activity_details_expanded: bool,
     has_pixels: bool,
@@ -178,8 +373,41 @@ pub(crate) struct ChatLayoutCache {
     context: ChatLayoutContext,
     activities: std::collections::HashMap<usize, CachedActivity>,
     entries: std::collections::HashMap<usize, CachedMessageEntry>,
+    history: Option<CachedHistory>,
     partial: Option<CachedPartial>,
     full: Option<(u64, std::rc::Rc<ChatProjection>)>,
+}
+
+/// Returns today's local date, cached per thread for 30 seconds to avoid
+/// per-frame `localtime_r` / timezone syscalls in hot scroll paths.
+fn cached_today() -> chrono::NaiveDate {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static TODAY_CACHE: Cell<Option<(Instant, chrono::NaiveDate)>> = const { Cell::new(None) };
+    }
+    let now = Instant::now();
+    TODAY_CACHE.with(|cell| {
+        if let Some((at, date)) = cell.get()
+            && now.duration_since(at) < Duration::from_secs(30)
+        {
+            return date;
+        }
+        let date = chrono::Local::now().date_naive();
+        cell.set(Some((now, date)));
+        date
+    })
+}
+
+/// A transcript timestamp can change from a time to a date at local midnight.
+pub(crate) fn transcript_date_changed(app: &App) -> bool {
+    app.chat_history_rect.is_some()
+        && app
+            .chat_layout_cache
+            .borrow()
+            .context
+            .today
+            .is_some_and(|date| date != cached_today())
 }
 
 fn line_text(line: &Line<'_>) -> String {
@@ -187,6 +415,28 @@ fn line_text(line: &Line<'_>) -> String {
         .iter()
         .map(|span| span.content.as_ref())
         .collect()
+}
+
+fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
+    let spans: Vec<Span<'a>> = line
+        .spans
+        .iter()
+        .map(|s| Span::styled(s.content.as_ref(), s.style))
+        .collect();
+    let mut out = Line::from(spans).style(line.style);
+    out.alignment = line.alignment;
+    out
+}
+
+fn to_static_line(line: Line<'_>) -> Line<'static> {
+    let spans: Vec<Span<'static>> = line
+        .spans
+        .into_iter()
+        .map(|s| Span::styled(s.content.into_owned(), s.style))
+        .collect();
+    let mut out = Line::from(spans).style(line.style);
+    out.alignment = line.alignment;
+    out
 }
 
 fn fingerprint(text: &str) -> u64 {
@@ -202,6 +452,218 @@ fn plain_markdown_text(text: &str) -> String {
         .map(line_text)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Extracts plain text directly from already-rendered markdown lines (with
+/// width padding stripped from right-padded code/quote rows) to avoid parsing
+/// the same markdown buffer twice during streaming.
+fn rendered_markdown_plain_text(lines: &[Line<'_>]) -> String {
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let raw = line_text(line);
+        let trimmed =
+            if line.style.bg.is_some() || line.spans.last().is_some_and(|s| s.style.bg.is_some()) {
+                raw.trim_end_matches(' ')
+            } else {
+                raw.as_str()
+            };
+        out.push_str(trimmed);
+    }
+    out
+}
+
+fn starts_with_list_marker_raw(line: &str) -> bool {
+    if line.starts_with("- ")
+        || line.starts_with("* ")
+        || line.starts_with("+ ")
+        || line == "-"
+        || line == "*"
+        || line == "+"
+    {
+        return true;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && i + 1 < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')') && bytes[i + 1] == b' '
+}
+
+/// Finds the largest byte offset `>= from` in `text` that sits at a safe
+/// top-level Markdown block boundary where everything in `&text[..split]` is
+/// guaranteed immutable regardless of subsequent appended tokens.
+///
+/// Assumes `from` itself is outside any fenced code block or `<think>` tag.
+fn find_safe_markdown_split(text: &str, from: usize) -> usize {
+    if from >= text.len() || text.contains("<think>") || text.contains("</think>") {
+        return from;
+    }
+    let slice = &text[from..];
+    let mut offset = from;
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut saw_content = false;
+    let mut saw_blank = false;
+    let mut best_split = from;
+
+    for raw_line in slice.split_inclusive('\n') {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim_start();
+
+        if let Some((fence_byte, fence_len)) = in_fence {
+            let count = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                in_fence = None;
+            }
+            saw_content = true;
+            saw_blank = false;
+            offset += raw_line.len();
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            if saw_content {
+                saw_blank = true;
+            }
+            offset += raw_line.len();
+            continue;
+        }
+
+        // If a blank line preceded this line and this line starts a brand-new
+        // unindented non-continuation top-level block, everything before this
+        // line is a finalized Markdown block sequence.
+        if saw_blank
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.starts_with('>')
+            && !line.starts_with('|')
+            && !starts_with_list_marker_raw(line)
+        {
+            best_split = offset;
+        }
+        saw_content = true;
+        saw_blank = false;
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let fence_byte = trimmed.as_bytes()[0];
+            let fence_len = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+            if fence_len >= 3 {
+                in_fence = Some((fence_byte, fence_len));
+            }
+        }
+        offset += raw_line.len();
+    }
+    best_split
+}
+
+/// Returns true if `line` opens or closes a box-drawing diagram that requires
+/// full-block width alignment in `markdown.rs`.
+fn is_box_diagram_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let Some(last) = chars.next_back() else {
+        return false;
+    };
+    matches!(first, '┌' | '├' | '└' | '│' | '╭' | '╰')
+        && matches!(last, '┐' | '┤' | '┘' | '│' | '╮' | '╯')
+}
+
+/// Builds one styled code-block surface line matching `markdown::try_fenced_code_block`.
+fn markdown_code_surface_line(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let surface = Style::default().bg(theme::BLOCK_BG);
+    let mut line = Line::from(spans).style(surface);
+    let current = line.width();
+    if width > current {
+        line.spans
+            .push(Span::styled(theme::spaces_cow(width - current), surface));
+    }
+    line
+}
+
+/// Returns true when `s` is plain single-line text with no Markdown inline or
+/// block formatting characters, so greedy word-wrap prefixes are immutable.
+fn is_plain_streaming_paragraph(s: &str, at_block_start: bool) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes().any(|b| {
+        matches!(
+            b,
+            b'\n' | b'\r' | b'*' | b'_' | b'`' | b'[' | b']' | b'~' | b'<' | b'>' | b'\\' | b'|'
+        )
+    }) {
+        return false;
+    }
+    if at_block_start {
+        let trimmed = s.trim_start();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('-')
+            || trimmed.starts_with('+')
+            || trimmed.starts_with('=')
+            || trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Splits plain single-line ASCII/Unicode text into finalized wrapped prefix
+/// rows (leaving at least the final live wrapped row in the suffix) using the
+/// same greedy word-wrap rule as `wrap_line_to_width`.
+fn split_plain_wrapped_prefix(text: &str, width: usize) -> Option<(usize, Vec<String>)> {
+    if width == 0 || !text.is_ascii() || text.len() <= width.saturating_mul(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut rows: Vec<String> = Vec::new();
+    let mut row_start = 0usize;
+    let mut pos = 0usize;
+    let mut row_width = 0usize;
+    let mut break_at: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        let is_ws = b.is_ascii_whitespace();
+        if is_ws && row_width + 1 > width {
+            rows.push(text[row_start..=pos].to_owned());
+            pos += 1;
+            row_start = pos;
+            row_width = 0;
+            break_at = None;
+            continue;
+        }
+        if row_width + 1 > width && row_width > 0 {
+            if let Some(split) = break_at {
+                rows.push(text[row_start..split].to_owned());
+                row_start = split;
+                row_width = pos - split;
+                break_at = None;
+            } else {
+                rows.push(text[row_start..pos].to_owned());
+                row_start = pos;
+                row_width = 0;
+                break_at = None;
+            }
+        }
+        row_width += 1;
+        pos += 1;
+        if is_ws {
+            break_at = Some(pos);
+        }
+    }
+    if rows.is_empty() || row_start == 0 {
+        return None;
+    }
+    Some((row_start, rows))
 }
 
 fn find_char_slice(haystack: &[char], needle: &[char], from: usize) -> Option<(usize, usize)> {
@@ -543,26 +1005,20 @@ fn starts_with_agent_rail(row: &ChatProjectedLine) -> bool {
         .is_some_and(|span| span.content == QUIET_RAIL)
 }
 
-/// Add rendered rows and map visible body text to a width-independent block.
-///
-/// The block is the rendered plain-text projection of a message. Markdown
-/// syntax is intentionally omitted from this projection, so selection copies
-/// what the user can read rather than hidden formatting markers.
-fn append_selectable_chunk(
+/// Add rendered rows and map visible body text to a width-independent block,
+/// applying `base_char_offset` to source ranges (used by incremental streaming).
+fn append_selectable_lines_with_offset(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
-    blocks: &mut Vec<ChatBlock>,
     lines: Vec<Line<'static>>,
     block_key: usize,
-    block_text: String,
+    block_text: &str,
+    base_char_offset: usize,
 ) {
-    // Each message/group is appended once, and the streaming block has its own key.
-    // Searching earlier blocks here makes cold layout quadratic in message count.
-    blocks.push(ChatBlock {
-        key: block_key,
-        text: std::rc::Rc::new(block_text.clone()),
-    });
-    let source_chars: Vec<char> = block_text.chars().collect();
-    let mut source_cursor = 0;
+    // Fast byte-slice path avoids allocating `Vec<char>` for the entire block
+    // and every line when wrapped rows match verbatim slices of `block_text`.
+    let mut byte_cursor = 0usize;
+    let mut char_cursor = 0usize;
+    let mut source_chars_lazy: Option<Vec<char>> = None;
     for line in lines {
         let full_text = line_text(&line);
         let (display_start, selectable) = if let Some(body) = full_text
@@ -577,17 +1033,45 @@ fn append_selectable_chunk(
             .trim_end_matches(' ')
             .trim_end_matches(STREAM_CURSOR)
             .trim_end_matches(' ');
-        let source = find_display_source(&source_chars, candidate, source_cursor, display_start)
-            .map(|(start, end, display_start)| ChatSourceRange {
+        let source = if candidate.is_empty() {
+            None
+        } else if let Some(rel_byte) = block_text[byte_cursor..].find(candidate) {
+            let match_byte = byte_cursor + rel_byte;
+            let start_chars = char_cursor + block_text[byte_cursor..match_byte].chars().count();
+            let match_chars = candidate.chars().count();
+            let end_chars = start_chars + match_chars;
+            byte_cursor = match_byte + candidate.len();
+            char_cursor = end_chars;
+            Some(ChatSourceRange {
                 block: block_key,
-                start,
-                end,
+                start: base_char_offset + start_chars,
+                end: base_char_offset + end_chars,
                 display_start,
-                display_end: display_start + end.saturating_sub(start),
-            });
-        if let Some(source) = &source {
-            source_cursor = source.end;
-        }
+                display_end: display_start + match_chars,
+            })
+        } else {
+            let source_chars =
+                source_chars_lazy.get_or_insert_with(|| block_text.chars().collect());
+            find_display_source(source_chars, candidate, char_cursor, display_start).map(
+                |(start, end, display_start)| {
+                    if end > char_cursor {
+                        let advance_bytes: usize = source_chars[char_cursor..end]
+                            .iter()
+                            .map(|c| c.len_utf8())
+                            .sum();
+                        byte_cursor = (byte_cursor + advance_bytes).min(block_text.len());
+                        char_cursor = end;
+                    }
+                    ChatSourceRange {
+                        block: block_key,
+                        start: base_char_offset + start,
+                        end: base_char_offset + end,
+                        display_start,
+                        display_end: display_start + end.saturating_sub(start),
+                    }
+                },
+            )
+        };
         out.push(std::rc::Rc::new(ChatProjectedLine {
             line,
             source,
@@ -595,6 +1079,27 @@ fn append_selectable_chunk(
             image: None,
         }));
     }
+}
+
+/// Add rendered rows and map visible body text to a width-independent block.
+///
+/// The block is the rendered plain-text projection of a message. Markdown
+/// syntax is intentionally omitted from this projection, so selection copies
+/// what the user can read rather than hidden formatting markers.
+fn append_selectable_chunk(
+    out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
+    blocks: &mut Vec<ChatBlock>,
+    lines: Vec<Line<'static>>,
+    block_key: usize,
+    block_text: String,
+) {
+    // Each message/group is appended once, and the streaming block has its own key.
+    // Searching earlier blocks here makes cold layout quadratic in message count.
+    append_selectable_lines_with_offset(out, lines, block_key, &block_text, 0);
+    blocks.push(ChatBlock {
+        key: block_key,
+        text: std::rc::Rc::new(block_text),
+    });
 }
 
 fn block_text_for_message(msg: &AiChatMessage, base: &std::path::Path) -> String {
@@ -628,14 +1133,8 @@ fn selected_interval(
     selection: ChatSelection,
     source: &ChatSourceRange,
 ) -> Option<(usize, usize)> {
-    let anchor_block = projection
-        .blocks
-        .iter()
-        .position(|block| block.key == selection.anchor.block)?;
-    let focus_block = projection
-        .blocks
-        .iter()
-        .position(|block| block.key == selection.focus.block)?;
+    let anchor_block = projection.blocks.position(selection.anchor.block)?;
+    let focus_block = projection.blocks.position(selection.focus.block)?;
     let (first_block, first_offset, last_block, last_offset) = if anchor_block < focus_block
         || (anchor_block == focus_block && selection.anchor.offset <= selection.focus.offset)
     {
@@ -653,10 +1152,7 @@ fn selected_interval(
             selection.anchor.offset,
         )
     };
-    let source_block = projection
-        .blocks
-        .iter()
-        .position(|block| block.key == source.block)?;
+    let source_block = projection.blocks.position(source.block)?;
     if source_block < first_block || source_block > last_block {
         return None;
     }
@@ -668,7 +1164,7 @@ fn selected_interval(
     let end = if source_block == last_block {
         last_offset
     } else {
-        projection.blocks[source_block].text.chars().count()
+        projection.blocks.get(source_block)?.text.chars().count()
     };
     let start = start.max(source.start).min(source.end);
     let end = end.max(start).min(source.end);
@@ -719,10 +1215,10 @@ fn apply_selection(line: Line<'static>, range: std::ops::Range<usize>) -> Line<'
 
 impl ChatProjection {
     fn selection_valid(&self, selection: ChatSelection) -> bool {
-        let Some(anchor) = self.blocks.iter().find(|b| b.key == selection.anchor.block) else {
+        let Some(anchor) = self.blocks.find(selection.anchor.block) else {
             return false;
         };
-        let Some(focus) = self.blocks.iter().find(|b| b.key == selection.focus.block) else {
+        let Some(focus) = self.blocks.find(selection.focus.block) else {
             return false;
         };
         anchor.text.chars().count() >= selection.anchor.offset
@@ -758,8 +1254,7 @@ impl ChatProjection {
             offset: (source.start + char_column).min(source.end),
             fingerprint: self
                 .blocks
-                .iter()
-                .find(|block| block.key == source.block)
+                .find(source.block)
                 .map_or(0, |block| fingerprint(&block.text)),
         })
     }
@@ -768,14 +1263,8 @@ impl ChatProjection {
         if !self.selection_valid(selection) {
             return None;
         }
-        let anchor_index = self
-            .blocks
-            .iter()
-            .position(|block| block.key == selection.anchor.block)?;
-        let focus_index = self
-            .blocks
-            .iter()
-            .position(|block| block.key == selection.focus.block)?;
+        let anchor_index = self.blocks.position(selection.anchor.block)?;
+        let focus_index = self.blocks.position(selection.focus.block)?;
         let (first_index, first_offset, last_index, last_offset) = if anchor_index < focus_index
             || (anchor_index == focus_index && selection.anchor.offset <= selection.focus.offset)
         {
@@ -801,35 +1290,49 @@ impl ChatProjection {
         };
         if first_index == last_index {
             return Some(slice(
-                &self.blocks[first_index].text,
+                &self.blocks.get(first_index)?.text,
                 first_offset,
                 last_offset,
             ));
         }
+        let first_block = self.blocks.get(first_index)?;
         let mut result = slice(
-            &self.blocks[first_index].text,
+            &first_block.text,
             first_offset,
-            self.blocks[first_index].text.chars().count(),
+            first_block.text.chars().count(),
         );
-        for block in &self.blocks[first_index + 1..last_index] {
-            result.push_str("\n\n");
-            result.push_str(&block.text);
+        for idx in (first_index + 1)..last_index {
+            if let Some(block) = self.blocks.get(idx) {
+                result.push_str("\n\n");
+                result.push_str(&block.text);
+            }
         }
         result.push_str("\n\n");
-        result.push_str(&slice(&self.blocks[last_index].text, 0, last_offset));
+        result.push_str(&slice(&self.blocks.get(last_index)?.text, 0, last_offset));
         Some(result)
     }
 
+    #[cfg(test)]
     fn highlighted_line(&self, index: usize, selection: Option<ChatSelection>) -> Line<'static> {
+        to_static_line(self.highlighted_line_borrowed(index, selection))
+    }
+
+    /// Borrows spans from the cached line without cloning `String`s when no
+    /// selection highlight touches `index`.
+    fn highlighted_line_borrowed(
+        &self,
+        index: usize,
+        selection: Option<ChatSelection>,
+    ) -> Line<'_> {
         let line = &self.lines[index];
         let Some(selection) = selection else {
-            return line.line.clone();
+            return borrow_line(&line.line);
         };
         let Some(source) = line.source.as_ref() else {
-            return line.line.clone();
+            return borrow_line(&line.line);
         };
         let Some((start, end)) = selected_interval(self, selection, source) else {
-            return line.line.clone();
+            return borrow_line(&line.line);
         };
         apply_selection(
             line.line.clone(),
@@ -963,17 +1466,21 @@ pub(super) fn render_chat_panel(
     // header read and compression while the user is editing, without a
     // second filename row between the toolbar and the composer.
     let draft_attachments: Vec<(crate::chat_images::ImageMention, bool)> =
-        crate::chat_images::draft_attachments(
-            &app.agent().input,
-            &app.agent().input_images,
-            &app.project.root_dir,
-        )
-        .into_iter()
-        .map(|mention| {
-            let exists = app.chat_attachments.info(&mention.path).is_ok();
-            (mention, exists)
-        })
-        .collect();
+        if app.agent().input.is_empty() && app.agent().input_images.is_empty() {
+            Vec::new()
+        } else {
+            crate::chat_images::draft_attachments(
+                &app.agent().input,
+                &app.agent().input_images,
+                &app.project.root_dir,
+            )
+            .into_iter()
+            .map(|mention| {
+                let exists = app.chat_attachments.info(&mention.path).is_ok();
+                (mention, exists)
+            })
+            .collect()
+        };
     let dock_height = status_above_height + queue_height + meta_height + toolbar_height;
     let busy_with_payload = matches!(
         app.agent().status,
@@ -1787,11 +2294,11 @@ fn sticky_user_message_anchor(
     projection: &ChatProjection,
     start: usize,
 ) -> Option<&UserMessageAnchor> {
-    projection
+    let idx = projection
         .user_anchors
-        .iter()
-        .rev()
-        .find(|anchor| anchor.line_index < start)
+        .partition_point(|anchor| anchor.line_index < start);
+    idx.checked_sub(1)
+        .and_then(|i| projection.user_anchors.get(i))
 }
 
 /// Renders the Codex-style top sticky bar showing the scrolled-off user prompt;
@@ -1841,7 +2348,10 @@ fn render_sticky_user_message_bar(
     spans.push(Span::styled(preview, preview_style));
     let tail_pad = (rect.width as usize).saturating_sub(used + preview_width);
     if tail_pad > 0 {
-        spans.push(Span::styled(" ".repeat(tail_pad), Style::default().bg(bg)));
+        spans.push(Span::styled(
+            theme::spaces_cow(tail_pad),
+            Style::default().bg(bg),
+        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), rect);
     app.clickable_regions.push(ClickableRegion::ActionButton {
@@ -1908,84 +2418,87 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         agent.scroll_offset = clamped_offset;
         agent.scroll_anchor_top = (clamped_offset > 0).then_some(start);
     }
-    let mut visible: Vec<Line<'static>> = (start..start.saturating_add(height).min(total))
-        .map(|index| projection.highlighted_line(index, selection))
-        .collect();
     let copy_width = (crate::markdown::CODE_COPY_LABEL.width() as u16).min(body.width);
-    for (row, projected) in projection.lines.iter().skip(start).take(height).enumerate() {
+    let end = start.saturating_add(height).min(total);
+    let mouse_pos = app.mouse_position;
+    let buf = frame.buffer_mut();
+    for (row, index) in (start..end).enumerate() {
+        let y = body.y + row as u16;
+        let projected = &projection.lines[index];
+        // Fast path: when no text selection and no interactive action overlays
+        // this row, render the cached `Line<'static>` straight into `buf` with
+        // zero intermediate `Vec<Span>` or `Vec<Line>` allocations.
+        if selection.is_none() && projected.action.is_none() {
+            super::paint_line(buf, body.x, y, &projected.line, body.width);
+            continue;
+        }
+        let mut owned_override: Option<Line<'static>> = None;
+        let mut borrowed_selection: Option<Line<'_>> = None;
+        if selection.is_some() {
+            borrowed_selection = Some(projection.highlighted_line_borrowed(index, selection));
+        }
         if let Some(action) = &projected.action {
+            let active_line: &Line<'_> = borrowed_selection.as_ref().unwrap_or(&projected.line);
             let copy_block = matches!(action, crate::keymap::Action::AiCopyCodeBlock { .. });
             let copy_message = matches!(action, crate::keymap::Action::AiCopyMessage(_));
             let continue_button = matches!(action, crate::keymap::Action::AiContinueTask);
             let mut inline_copy_x = None;
             let rect = if copy_block {
-                Rect::new(
-                    body.right().saturating_sub(copy_width),
-                    body.y + row as u16,
-                    copy_width,
-                    1,
-                )
+                Rect::new(body.right().saturating_sub(copy_width), y, copy_width, 1)
             } else if copy_message {
-                let (x_offset, label_w) = visible
-                    .get(row)
-                    .map_or((0, copy_width), |line| inline_copy_layout(line, body.width));
+                let (x_offset, label_w) = inline_copy_layout(active_line, body.width);
                 inline_copy_x = Some(x_offset);
-                Rect::new(
-                    body.x.saturating_add(x_offset),
-                    body.y + row as u16,
-                    label_w,
-                    1,
-                )
+                Rect::new(body.x.saturating_add(x_offset), y, label_w, 1)
             } else if continue_button {
                 let label = crate::i18n::t("chat.continue_button");
                 let rail_w = QUIET_RAIL.width() as u16;
                 let btn_w = (label.width() as u16).min(body.width.saturating_sub(rail_w));
-                Rect::new(body.x + rail_w, body.y + row as u16, btn_w, 1)
+                Rect::new(body.x + rail_w, y, btn_w, 1)
             } else if matches!(action, crate::keymap::Action::OpenImageViewer(_)) {
                 let rail_w = RAIL.width() as u16;
                 if projected.image.is_none() {
-                    let label_w = visible
-                        .get(row)
-                        .map_or(0, |line| {
-                            let full = line_text(line);
-                            let content = full
-                                .strip_prefix(RAIL)
-                                .or_else(|| full.strip_prefix(QUIET_RAIL))
-                                .unwrap_or(full.as_str())
-                                .trim_end_matches(' ');
-                            content.width() as u16
-                        })
-                        .min(body.width.saturating_sub(rail_w));
-                    Rect::new(body.x + rail_w, body.y + row as u16, label_w, 1)
+                    let full = line_text(active_line);
+                    let content = full
+                        .strip_prefix(RAIL)
+                        .or_else(|| full.strip_prefix(QUIET_RAIL))
+                        .unwrap_or(full.as_str())
+                        .trim_end_matches(' ');
+                    let label_w = (content.width() as u16).min(body.width.saturating_sub(rail_w));
+                    Rect::new(body.x + rail_w, y, label_w, 1)
                 } else {
-                    Rect::new(
-                        body.x + rail_w,
-                        body.y + row as u16,
-                        body.width.saturating_sub(rail_w),
-                        1,
-                    )
+                    Rect::new(body.x + rail_w, y, body.width.saturating_sub(rail_w), 1)
                 }
             } else {
-                Rect::new(body.x, body.y + row as u16, body.width, 1)
+                Rect::new(body.x, y, body.width, 1)
             };
-            let hovered = app
-                .mouse_position
-                .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
-            if copy_block && let Some(line) = visible.get_mut(row) {
-                overlay_copy_label(line, body.width, hovered);
-            } else if let Some(x_offset) = inline_copy_x
-                && let Some(line) = visible.get_mut(row)
-            {
-                overlay_inline_copy_label(line, body.width, x_offset, hovered);
-            } else if continue_button
-                && hovered
-                && let Some(line) = visible.get_mut(row)
-                && let Some(span) = line.spans.last_mut()
-            {
-                span.style = Style::default()
-                    .fg(theme::CHIP_FG)
-                    .bg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD);
+            let hovered = mouse_pos
+                .is_some_and(|(x, my)| rect.contains(ratatui::layout::Position::new(x, my)));
+            if copy_block {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
+                overlay_copy_label(&mut owned, body.width, hovered);
+                owned_override = Some(owned);
+            } else if let Some(x_offset) = inline_copy_x {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
+                overlay_inline_copy_label(&mut owned, body.width, x_offset, hovered);
+                owned_override = Some(owned);
+            } else if continue_button && hovered {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
+                if let Some(span) = owned.spans.last_mut() {
+                    span.style = Style::default()
+                        .fg(theme::CHIP_FG)
+                        .bg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD);
+                }
+                owned_override = Some(owned);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
@@ -1993,8 +2506,14 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                 modal: false,
             });
         }
+        if let Some(owned) = owned_override.as_ref() {
+            super::paint_line(buf, body.x, y, owned, body.width);
+        } else if let Some(selected_line) = borrowed_selection.as_ref() {
+            super::paint_line(buf, body.x, y, selected_line, body.width);
+        } else {
+            super::paint_line(buf, body.x, y, &projected.line, body.width);
+        }
     }
-    frame.render_widget(Paragraph::new(Text::from(visible)), body);
     place_history_images(frame, app, &projection.lines, body, start);
     if clamped_offset > 0 {
         render_jump_to_bottom_pill(frame, app, body);
@@ -2060,7 +2579,7 @@ fn render_jump_to_bottom_pill(frame: &mut Frame<'_>, app: &mut App, body: Rect) 
 fn place_history_images(
     frame: &mut Frame<'_>,
     app: &mut App,
-    lines: &[std::rc::Rc<ChatProjectedLine>],
+    lines: &ProjectedLineVec,
     body: Rect,
     start: usize,
 ) {
@@ -2136,14 +2655,14 @@ fn render_scrollbar(
     app.chat_scrollbar = Some(bar);
     let state =
         crate::app::scrollbar_state(app.mouse_position, &bar, app.chat_scrollbar_grab.is_some());
-    let lines = theme::scrollbar_lines(
+    theme::paint_scrollbar(
+        frame.buffer_mut(),
+        area,
         total,
-        height,
         start,
         crate::theme::ScrollAxis::Vertical,
         state,
     );
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
 /// Builds the wrapped chat history for a viewport `width` cells wide.
@@ -2177,6 +2696,45 @@ fn hash_str_sample(text: &str, hasher: &mut impl std::hash::Hasher) {
     }
 }
 
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn completed_answers_fingerprint(set: &std::collections::BTreeSet<usize>) -> (usize, u64) {
+    let mut sum = 0u64;
+    for &idx in set {
+        sum = sum.wrapping_add(mix64(idx as u64));
+    }
+    (set.len(), sum)
+}
+
+fn chat_overrides_fingerprint(chat: &crate::chat_state::ChatState) -> (usize, usize, usize, u64) {
+    let mut acc = 0u64;
+    for (&k, &v) in &chat.turns {
+        acc = acc.wrapping_add(mix64(((k as u64) << 1) | u64::from(v)));
+    }
+    for &k in &chat.thoughts {
+        acc = acc.wrapping_add(mix64((k as u64).wrapping_add(0x1_0000_0000)));
+    }
+    for &k in &chat.groups {
+        acc = acc.wrapping_add(mix64((k as u64).wrapping_add(0x2_0000_0000)));
+    }
+    (
+        chat.turns.len(),
+        chat.thoughts.len(),
+        chat.groups.len(),
+        acc,
+    )
+}
+
+/// O(1) projection key for the entire chat transcript.
+///
+/// Relies on `messages_revision` (bumped automatically by every mutation to
+/// `messages`) instead of scanning and hashing hundreds of historical messages
+/// on every scroll tick, inspecting only the trailing active turn when live.
 fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Option<u64> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -2189,7 +2747,7 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     }
     let messages = agent.messages();
     let mut hasher = DefaultHasher::new();
-    app.selected_agent.hash(&mut hasher);
+    agent.id.hash(&mut hasher);
     width.hash(&mut hasher);
     std::mem::discriminant(&placement).hash(&mut hasher);
     agent.selection_warning().hash(&mut hasher);
@@ -2212,6 +2770,8 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     std::mem::discriminant(&agent.status).hash(&mut hasher);
     agent.activity_details_expanded.hash(&mut hasher);
     agent.chat.revision.hash(&mut hasher);
+    agent.chat.messages_revision.hash(&mut hasher);
+    chat_overrides_fingerprint(&agent.chat).hash(&mut hasher);
     agent.task_interrupted().hash(&mut hasher);
     agent.last_finish_reason.hash(&mut hasher);
     agent.turn_cancelled().hash(&mut hasher);
@@ -2219,82 +2779,52 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
     app.inline_images.has_pixels().hash(&mut hasher);
     app.inline_images.font_size().hash(&mut hasher);
     app.project.root_dir.hash(&mut hasher);
-    chrono::Local::now().date_naive().hash(&mut hasher);
-    agent.completed_answers.len().hash(&mut hasher);
-    for idx in &agent.completed_answers {
-        idx.hash(&mut hasher);
-    }
+    cached_today().hash(&mut hasher);
+    completed_answers_fingerprint(&agent.completed_answers).hash(&mut hasher);
     messages.len().hash(&mut hasher);
+
     let now = std::time::Instant::now();
     let mut has_animated_tool = false;
     let mut has_live_thought = false;
     let mut live_thought_text: &str = "";
     let active_status = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval);
-    let last_user = messages
-        .iter()
-        .rposition(|message| message.role == AiRole::User);
-    let mut tool_result_ids = std::collections::HashSet::new();
     if active_status {
-        for msg in messages {
-            if matches!(msg.role, AiRole::Tool)
-                && let Some(id) = msg.tool_call_id.as_deref()
-            {
-                tool_result_ids.insert(id);
-            }
-        }
-    }
-    for (idx, msg) in messages.iter().enumerate() {
-        std::mem::discriminant(&msg.role).hash(&mut hasher);
-        hash_str_sample(&msg.content, &mut hasher);
-        msg.source.hash(&mut hasher);
-        msg.tool_call_id.hash(&mut hasher);
-        msg.timestamp_ms.hash(&mut hasher);
-        if let Some(rc) = &msg.reasoning_content {
-            1u8.hash(&mut hasher);
-            hash_str_sample(rc, &mut hasher);
-        } else {
-            0u8.hash(&mut hasher);
-        }
-        if let Some(calls) = &msg.tool_calls {
-            calls.len().hash(&mut hasher);
-            for call in calls {
-                call.id.hash(&mut hasher);
-                call.name.hash(&mut hasher);
-                call.arguments.len().hash(&mut hasher);
-                if active_status
-                    && last_user.is_none_or(|lu| idx > lu)
-                    && !tool_result_ids.contains(call.id.as_str())
-                {
-                    has_animated_tool = true;
+        // Inspect ONLY the trailing active turn (typically 1-5 messages) rather
+        // than scanning the entire historical conversation.
+        let tail_start = messages
+            .iter()
+            .rposition(|message| message.role == AiRole::User)
+            .map_or(0, |lu| lu + 1);
+        let tail = &messages[tail_start..];
+        for (offset, msg) in tail.iter().enumerate() {
+            let idx = tail_start + offset;
+            if let Some(calls) = &msg.tool_calls {
+                for call in calls {
+                    let has_result = tail.iter().any(|m| {
+                        matches!(m.role, AiRole::Tool)
+                            && m.tool_call_id.as_deref() == Some(call.id.as_str())
+                    });
+                    if !has_result {
+                        has_animated_tool = true;
+                        break;
+                    }
                 }
             }
-        } else {
-            0u8.hash(&mut hasher);
-        }
-        if let Some(activity) = &msg.activity {
-            1u8.hash(&mut hasher);
-            activity.kind.hash(&mut hasher);
-            activity.locations.len().hash(&mut hasher);
-            activity.input.is_some().hash(&mut hasher);
-        } else {
-            0u8.hash(&mut hasher);
-        }
-        if active_status
-            && msg.source.as_deref() == Some("acp_activity")
-            && matches!(
-                msg.reasoning_content.as_deref(),
-                Some("in_progress" | "pending")
-            )
-            && last_user.is_none_or(|lu| lu < idx + 1)
-        {
-            has_animated_tool = true;
-        }
-        if agent.status == AiStatus::Waiting
-            && msg.source.as_deref() == Some("acp_reasoning")
-            && idx + 1 == messages.len()
-        {
-            has_live_thought = true;
-            live_thought_text = msg.reasoning_content.as_deref().unwrap_or_default();
+            if msg.source.as_deref() == Some("acp_activity")
+                && matches!(
+                    msg.reasoning_content.as_deref(),
+                    Some("in_progress" | "pending")
+                )
+            {
+                has_animated_tool = true;
+            }
+            if agent.status == AiStatus::Waiting
+                && msg.source.as_deref() == Some("acp_reasoning")
+                && idx + 1 == messages.len()
+            {
+                has_live_thought = true;
+                live_thought_text = msg.reasoning_content.as_deref().unwrap_or_default();
+            }
         }
     }
     let partial = agent.partial_response();
@@ -2339,6 +2869,84 @@ fn full_projection_key(app: &App, width: usize, placement: ChatPlacement) -> Opt
             thinking_pulse_frame().hash(&mut hasher);
         }
     }
+    Some(hasher.finish())
+}
+
+/// Key for the cached immutable historical message prefix (excludes live
+/// streaming `partial_response` and `partial_reasoning` so streaming tokens
+/// reuse all historical rows in O(1), whether the active turn is folded or not).
+fn history_projection_key(
+    app: &App,
+    width: usize,
+    placement: ChatPlacement,
+    today: chrono::NaiveDate,
+) -> Option<u64> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let agent = app.agent();
+    let messages = agent.messages();
+    let active_status = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval);
+    if active_status {
+        let last_user = messages
+            .iter()
+            .rposition(|message| message.role == AiRole::User);
+        // Check if any trailing message in the live turn is animated or live reasoning.
+        let tail_start = last_user.map_or(0, |lu| lu + 1);
+        let tail = &messages[tail_start..];
+        for (offset, msg) in tail.iter().enumerate() {
+            if msg.source.as_deref() == Some("acp_activity")
+                && matches!(
+                    msg.reasoning_content.as_deref(),
+                    Some("in_progress" | "pending")
+                )
+            {
+                return None;
+            }
+            if agent.status == AiStatus::Waiting
+                && msg.source.as_deref() == Some("acp_reasoning")
+                && tail_start + offset + 1 == messages.len()
+            {
+                return None;
+            }
+            if let Some(calls) = &msg.tool_calls
+                && calls.iter().any(|call| {
+                    !tail.iter().any(|m| {
+                        matches!(m.role, AiRole::Tool)
+                            && m.tool_call_id.as_deref() == Some(call.id.as_str())
+                    })
+                })
+            {
+                return None;
+            }
+        }
+    }
+    let mut hasher = DefaultHasher::new();
+    agent.id.hash(&mut hasher);
+    width.hash(&mut hasher);
+    std::mem::discriminant(&placement).hash(&mut hasher);
+    agent.selection_warning().hash(&mut hasher);
+    if messages.is_empty() {
+        agent.effective_is_connected().hash(&mut hasher);
+        agent.backend_selected.hash(&mut hasher);
+        std::mem::discriminant(&agent.backend_kind()).hash(&mut hasher);
+        crate::llm::is_configured().hash(&mut hasher);
+    }
+    std::mem::discriminant(&agent.status).hash(&mut hasher);
+    agent.activity_details_expanded.hash(&mut hasher);
+    agent.chat.messages_revision.hash(&mut hasher);
+    chat_overrides_fingerprint(&agent.chat).hash(&mut hasher);
+    app.inline_images.has_pixels().hash(&mut hasher);
+    app.inline_images.font_size().hash(&mut hasher);
+    app.project.root_dir.hash(&mut hasher);
+    today.hash(&mut hasher);
+    completed_answers_fingerprint(&agent.completed_answers).hash(&mut hasher);
+    messages.len().hash(&mut hasher);
+    // Include whether a live turn has any partial output (affects whether
+    // `active_turn_start` emits an expanded header right after the user msg).
+    let has_any_partial =
+        !agent.partial_response().is_empty() || !agent.effective_partial_reasoning().is_empty();
+    has_any_partial.hash(&mut hasher);
     Some(hasher.finish())
 }
 
@@ -2395,69 +3003,13 @@ fn build_chat_projection(
             return std::rc::Rc::clone(cached_proj);
         }
     }
-    let mut out: Vec<std::rc::Rc<ChatProjectedLine>> = Vec::new();
-    let mut blocks = Vec::new();
-    let mut user_anchors = Vec::new();
-    let today = chrono::Local::now().date_naive();
+    let today = cached_today();
     let agent = app.agent();
-
-    if let Some(warning) = agent.selection_warning() {
-        append_unselectable(
-            &mut out,
-            wrap_line_to_width(Line::styled(warning.to_owned(), fg(theme::WARNING)), width),
-        );
-        append_blank(&mut out);
-    }
-
-    if agent.messages().is_empty() {
-        let greeting = match placement {
-            ChatPlacement::Tab => crate::i18n::t("chat.greeting"),
-            ChatPlacement::Embedded => crate::i18n::t("chat.greeting.embedded"),
-        };
-        append_unselectable(
-            &mut out,
-            wrap_line_to_width(Line::styled(greeting, muted()), width),
-        );
-        append_blank(&mut out);
-        if !agent.effective_is_connected() {
-            let hint = if agent.backend_selected {
-                crate::i18n::t("chat.hint.preselected")
-            } else {
-                crate::i18n::t("chat.hint.no_agent")
-            };
-            append_unselectable(
-                &mut out,
-                wrap_line_to_width(Line::styled(hint, muted()), width),
-            );
-            append_blank(&mut out);
-        }
-        if agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Native
-            && !crate::llm::is_configured()
-        {
-            let note = crate::i18n::t("chat.hint.auth");
-            append_unselectable(
-                &mut out,
-                wrap_line_to_width(Line::styled(note, fg(theme::WARNING)), width),
-            );
-        }
-    }
-
     let messages = agent.messages();
-    let completed: Vec<usize> = agent
-        .completed_answers
-        .iter()
-        .copied()
-        .filter(|index| {
-            messages
-                .get(*index)
-                .is_some_and(|message| message.role == AiRole::Assistant)
-        })
-        .collect();
-    // Every finished answer keeps its green rail for good: the mark records the
-    // turn that ended, so later turns must not repaint it as a quiet guide.
+    let now = std::time::Instant::now();
     let mut cache = app.chat_layout_cache.borrow_mut();
     let context = ChatLayoutContext {
-        selected_agent: app.selected_agent,
+        agent_id: agent.id,
         width,
         activity_details_expanded: agent.activity_details_expanded,
         has_pixels: app.inline_images.has_pixels(),
@@ -2468,355 +3020,485 @@ fn build_chat_projection(
     if cache.context != context {
         cache.entries.clear();
         cache.activities.clear();
+        cache.history = None;
         cache.partial = None;
         cache.context = context;
     }
     cache.entries.retain(|index, _| *index < messages.len());
     cache.activities.retain(|index, _| *index < messages.len());
-    let last_user = messages
-        .iter()
-        .rposition(|message| message.role == AiRole::User);
-    let mut tool_results: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
-    for msg in messages {
-        if matches!(msg.role, AiRole::Tool)
-            && let Some(id) = msg.tool_call_id.as_deref()
-        {
-            tool_results
-                .entry(id)
-                .or_insert_with(|| msg.content.starts_with("Error:"));
+
+    let hist_key = history_projection_key(app, width, placement, today);
+    let (
+        history_lines,
+        history_blocks,
+        user_anchors,
+        active_turn_start,
+        active_turn_folded,
+        latest_turn_folded,
+        active_header_emitted,
+    ) = if let Some(hkey) = hist_key
+        && let Some(cached_hist) = cache.history.as_ref()
+        && cached_hist.key == hkey
+    {
+        (
+            std::rc::Rc::clone(&cached_hist.lines),
+            std::rc::Rc::clone(&cached_hist.blocks),
+            std::rc::Rc::clone(&cached_hist.user_anchors),
+            cached_hist.active_turn_start,
+            cached_hist.active_turn_folded,
+            cached_hist.latest_turn_folded,
+            cached_hist.active_header_emitted,
+        )
+    } else {
+        let mut out: Vec<std::rc::Rc<ChatProjectedLine>> = Vec::new();
+        let mut blocks = Vec::new();
+        let mut user_anchors = Vec::new();
+
+        if let Some(warning) = agent.selection_warning() {
+            append_unselectable(
+                &mut out,
+                wrap_line_to_width(Line::styled(warning.to_owned(), fg(theme::WARNING)), width),
+            );
+            append_blank(&mut out);
         }
-    }
-    let now = std::time::Instant::now();
-    let turns = crate::chat_state::turns(messages);
-    let active_turn_start = turns
-        .last()
-        .filter(|turn| {
-            agent.is_live_chat_turn(turn)
-                && (turn.start + 1 < messages.len()
-                    || !agent.effective_partial_reasoning().is_empty()
-                    || !agent.partial_response().is_empty())
-        })
-        .map(|turn| turn.start);
-    let active_turn_expanded = active_turn_start.is_some_and(|start| {
-        agent
-            .chat
-            .turns
-            .get(&start)
-            .copied()
-            .unwrap_or(agent.activity_details_expanded)
-    });
-    let active_turn_folded = active_turn_start.is_some() && !active_turn_expanded;
-    let mut latest_turn_folded = active_turn_folded;
-    let mut active_header_emitted = false;
-    let mut turn_index = 0;
-    let mut folded_answer = None;
-    let mut message_index = 0;
-    while let Some(msg) = messages.get(message_index) {
-        while turns
-            .get(turn_index)
-            .is_some_and(|turn| message_index >= turn.end)
-        {
-            turn_index += 1;
-        }
-        if let Some(turn) = turns.get(turn_index)
-            && Some(turn.start) == active_turn_start
-            && message_index == turn.start + 1
-        {
-            if active_turn_folded {
-                break;
+
+        if messages.is_empty() {
+            let greeting = match placement {
+                ChatPlacement::Tab => crate::i18n::t("chat.greeting"),
+                ChatPlacement::Embedded => crate::i18n::t("chat.greeting.embedded"),
+            };
+            append_unselectable(
+                &mut out,
+                wrap_line_to_width(Line::styled(greeting, muted()), width),
+            );
+            append_blank(&mut out);
+            if !agent.effective_is_connected() {
+                let hint = if agent.backend_selected {
+                    crate::i18n::t("chat.hint.preselected")
+                } else {
+                    crate::i18n::t("chat.hint.no_agent")
+                };
+                append_unselectable(
+                    &mut out,
+                    wrap_line_to_width(Line::styled(hint, muted()), width),
+                );
+                append_blank(&mut out);
             }
-            let summary = turn_process_summary(messages, turn);
-            push_turn_header(&mut out, true, &summary, turn.start, width);
-            active_header_emitted = true;
+            if agent.backend_kind() == teshi_agent::backend::AgentBackendKind::Native
+                && !crate::llm::is_configured()
+            {
+                let note = crate::i18n::t("chat.hint.auth");
+                append_unselectable(
+                    &mut out,
+                    wrap_line_to_width(Line::styled(note, fg(theme::WARNING)), width),
+                );
+            }
         }
-        if let Some(turn) = turns.get(turn_index)
-            && Some(turn.start) != active_turn_start
-            && message_index == turn.start + 1
-            && let Some(resume) = turn.fold_resume(messages)
-        {
-            let expanded = agent
+
+        let completed: Vec<usize> = agent
+            .completed_answers
+            .iter()
+            .copied()
+            .filter(|index| {
+                messages
+                    .get(*index)
+                    .is_some_and(|message| message.role == AiRole::Assistant)
+            })
+            .collect();
+        let last_user = messages
+            .iter()
+            .rposition(|message| message.role == AiRole::User);
+        let mut tool_results: std::collections::HashMap<&str, bool> =
+            std::collections::HashMap::new();
+        for msg in messages {
+            if matches!(msg.role, AiRole::Tool)
+                && let Some(id) = msg.tool_call_id.as_deref()
+            {
+                tool_results
+                    .entry(id)
+                    .or_insert_with(|| msg.content.starts_with("Error:"));
+            }
+        }
+        let turns = crate::chat_state::turns(messages);
+        let active_turn_start = turns
+            .last()
+            .filter(|turn| {
+                agent.is_live_chat_turn(turn)
+                    && (turn.start + 1 < messages.len()
+                        || !agent.effective_partial_reasoning().is_empty()
+                        || !agent.partial_response().is_empty())
+            })
+            .map(|turn| turn.start);
+        let active_turn_expanded = active_turn_start.is_some_and(|start| {
+            agent
                 .chat
                 .turns
-                .get(&turn.start)
+                .get(&start)
                 .copied()
-                .unwrap_or(agent.activity_details_expanded);
-            let summary = turn_process_summary(messages, turn);
-            push_turn_header(&mut out, expanded, &summary, turn.start, width);
-            if !expanded {
-                if turn_index + 1 == turns.len() {
-                    latest_turn_folded = true;
+                .unwrap_or(agent.activity_details_expanded)
+        });
+        let active_turn_folded = active_turn_start.is_some() && !active_turn_expanded;
+        let mut latest_turn_folded = active_turn_folded;
+        let mut active_header_emitted = false;
+        let mut turn_index = 0;
+        let mut folded_answer = None;
+        let mut message_index = 0;
+        while let Some(msg) = messages.get(message_index) {
+            while turns
+                .get(turn_index)
+                .is_some_and(|turn| message_index >= turn.end)
+            {
+                turn_index += 1;
+            }
+            if let Some(turn) = turns.get(turn_index)
+                && Some(turn.start) == active_turn_start
+                && message_index == turn.start + 1
+            {
+                if active_turn_folded {
+                    break;
                 }
-                match resume {
-                    crate::chat_state::TurnFoldResume::Answer(answer) => {
-                        message_index = answer;
-                        folded_answer = Some(answer);
-                        if answer > turn.start + 1 {
+                let summary = turn_process_summary(messages, turn);
+                push_turn_header(&mut out, true, &summary, turn.start, width);
+                active_header_emitted = true;
+            }
+            if let Some(turn) = turns.get(turn_index)
+                && Some(turn.start) != active_turn_start
+                && message_index == turn.start + 1
+                && let Some(resume) = turn.fold_resume(messages)
+            {
+                let expanded = agent
+                    .chat
+                    .turns
+                    .get(&turn.start)
+                    .copied()
+                    .unwrap_or(agent.activity_details_expanded);
+                let summary = turn_process_summary(messages, turn);
+                push_turn_header(&mut out, expanded, &summary, turn.start, width);
+                if !expanded {
+                    if turn_index + 1 == turns.len() {
+                        latest_turn_folded = true;
+                    }
+                    match resume {
+                        crate::chat_state::TurnFoldResume::Answer(answer) => {
+                            message_index = answer;
+                            folded_answer = Some(answer);
+                            if answer > turn.start + 1 {
+                                continue;
+                            }
+                        }
+                        crate::chat_state::TurnFoldResume::End(end) => {
+                            message_index = end;
                             continue;
                         }
                     }
-                    crate::chat_state::TurnFoldResume::End(end) => {
-                        message_index = end;
-                        continue;
-                    }
                 }
             }
-        }
-        if msg.source.as_deref() == Some("acp_activity") {
-            let group_end = messages[message_index..]
-                .iter()
-                .take_while(|message| message.source.as_deref() == Some("acp_activity"))
-                .count()
-                + message_index;
-            let group: Vec<&AiChatMessage> = messages[message_index..group_end].iter().collect();
-            let active = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
-                && last_user.is_none_or(|index| index < group_end);
-            let animated = active
-                && group
+            if msg.source.as_deref() == Some("acp_activity") {
+                let group_end = messages[message_index..]
                     .iter()
-                    .any(|message| message.reasoning_content.as_deref() == Some("in_progress"));
-            let group_expanded =
-                agent.activity_details_expanded || agent.chat.groups.contains(&message_index);
-            let animation = if animated { tool_spinner_frame() } else { "" };
-            if let Some((
-                previous,
-                previous_active,
-                previous_expanded,
-                previous_animation,
-                projection,
-            )) = cache.activities.get(&message_index)
-                && *previous_active == active
-                && *previous_expanded == group_expanded
-                && previous_animation == animation
-                && previous.len() == group.len()
-                && previous
+                    .take_while(|message| message.source.as_deref() == Some("acp_activity"))
+                    .count()
+                    + message_index;
+                let group: Vec<&AiChatMessage> =
+                    messages[message_index..group_end].iter().collect();
+                let active = matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
+                    && last_user.is_none_or(|index| index < group_end);
+                let animated = active
+                    && group
+                        .iter()
+                        .any(|message| message.reasoning_content.as_deref() == Some("in_progress"));
+                let group_expanded =
+                    agent.activity_details_expanded || agent.chat.groups.contains(&message_index);
+                let animation = if animated { tool_spinner_frame() } else { "" };
+                if let Some((
+                    previous,
+                    previous_active,
+                    previous_expanded,
+                    previous_animation,
+                    projection,
+                )) = cache.activities.get(&message_index)
+                    && *previous_active == active
+                    && *previous_expanded == group_expanded
+                    && previous_animation == animation
+                    && previous.len() == group.len()
+                    && previous
+                        .iter()
+                        .zip(&group)
+                        .all(|((content, status, details), message)| {
+                            content == &message.content
+                                && status == &message.reasoning_content
+                                && details == &message.activity
+                        })
+                {
+                    out.extend(projection.lines.iter().cloned());
+                    blocks.extend(projection.blocks.iter().cloned());
+                    message_index = group_end;
+                    continue;
+                }
+                let line_start = out.len();
+                let block_start = blocks.len();
+                let mut chunk = Vec::new();
+                push_activity_group(&mut chunk, &group, width, group_expanded, active);
+                let source = group
                     .iter()
-                    .zip(&group)
-                    .all(|((content, status, details), message)| {
-                        content == &message.content
-                            && status == &message.reasoning_content
-                            && details == &message.activity
-                    })
-            {
-                out.extend(projection.lines.iter().cloned());
-                blocks.extend(projection.blocks.iter().cloned());
+                    .map(|message| plain_markdown_text(&message.content))
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut rows = chunk.into_iter();
+                if let Some(header) = rows.next() {
+                    out.push(std::rc::Rc::new(ChatProjectedLine {
+                        line: header,
+                        source: None,
+                        action: Some(crate::keymap::Action::AiToggleTools(message_index)),
+                        image: None,
+                    }));
+                }
+                append_selectable_chunk(
+                    &mut out,
+                    &mut blocks,
+                    rows.collect(),
+                    message_index,
+                    source,
+                );
+                append_blank(&mut out);
+                cache.activities.insert(
+                    message_index,
+                    (
+                        group
+                            .iter()
+                            .map(|message| {
+                                (
+                                    message.content.clone(),
+                                    message.reasoning_content.clone(),
+                                    message.activity.clone(),
+                                )
+                            })
+                            .collect(),
+                        active,
+                        group_expanded,
+                        animation.to_owned(),
+                        ChatChunkProjection {
+                            lines: out[line_start..].to_vec(),
+                            blocks: blocks[block_start..].to_vec(),
+                        },
+                    ),
+                );
                 message_index = group_end;
                 continue;
             }
+            let live_thought = agent.status == AiStatus::Waiting
+                && msg.source.as_deref() == Some("acp_reasoning")
+                && message_index + 1 == messages.len();
+            let entry_expanded =
+                agent.activity_details_expanded || agent.chat.thoughts.contains(&message_index);
+            let entry_show_reasoning = folded_answer != Some(message_index);
+            let entry_completed = completed.contains(&message_index);
+            let tool_outcomes: Option<Vec<bool>> = match msg.tool_calls.as_ref() {
+                None => Some(Vec::new()),
+                Some(calls) if calls.is_empty() => Some(Vec::new()),
+                Some(calls) => calls
+                    .iter()
+                    .map(|tc| tool_results.get(tc.id.as_str()).copied())
+                    .collect(),
+            };
             let line_start = out.len();
-            let block_start = blocks.len();
-            let mut chunk = Vec::new();
-            push_activity_group(&mut chunk, &group, width, group_expanded, active);
-            let source = group
-                .iter()
-                .map(|message| plain_markdown_text(&message.content))
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            // A press on the header toggles the group, so it cannot start a
-            // selection. Map the copyable titles onto the detail rows instead;
-            // otherwise the header claims them and no row can be selected.
-            let mut rows = chunk.into_iter();
-            if let Some(header) = rows.next() {
-                out.push(std::rc::Rc::new(ChatProjectedLine {
-                    line: header,
-                    source: None,
-                    action: Some(crate::keymap::Action::AiToggleTools(message_index)),
-                    image: None,
-                }));
-            }
-            append_selectable_chunk(&mut out, &mut blocks, rows.collect(), message_index, source);
-            append_blank(&mut out);
-            cache.activities.insert(
-                message_index,
-                (
-                    group
-                        .iter()
-                        .map(|message| {
-                            (
-                                message.content.clone(),
-                                message.reasoning_content.clone(),
-                                message.activity.clone(),
-                            )
-                        })
-                        .collect(),
-                    active,
-                    group_expanded,
-                    animation.to_owned(),
-                    ChatProjection {
-                        lines: out[line_start..].to_vec(),
-                        blocks: blocks[block_start..].to_vec(),
-                        user_anchors: Vec::new(),
-                    },
-                ),
-            );
-            message_index = group_end;
-            continue;
-        }
-        // Tool-call rows depend on live approval/result state and animation while
-        // in flight, but once every tool call in the message has a recorded Tool
-        // result, its rows are immutable and safe to cache.
-        let live_thought = agent.status == AiStatus::Waiting
-            && msg.source.as_deref() == Some("acp_reasoning")
-            && message_index + 1 == messages.len();
-        let entry_expanded =
-            agent.activity_details_expanded || agent.chat.thoughts.contains(&message_index);
-        let entry_show_reasoning = folded_answer != Some(message_index);
-        let entry_completed = completed.contains(&message_index);
-        let tool_outcomes: Option<Vec<bool>> = match msg.tool_calls.as_ref() {
-            None => Some(Vec::new()),
-            Some(calls) if calls.is_empty() => Some(Vec::new()),
-            Some(calls) => calls
-                .iter()
-                .map(|tc| tool_results.get(tc.id.as_str()).copied())
-                .collect(),
-        };
-        let line_start = out.len();
-        if msg.role == AiRole::User
-            && !matches!(
-                msg.source.as_deref(),
-                Some("compacted" | "browser_visual_observation")
-            )
-            && !msg.content.trim().is_empty()
-        {
-            let preview = shown_content(msg, &app.project.root_dir).into_owned();
-            user_anchors.push(UserMessageAnchor {
-                line_index: line_start,
-                preview,
-                timestamp: format_message_timestamp(msg.timestamp_ms, today),
-            });
-        }
-        let cacheable = !live_thought && tool_outcomes.is_some();
-        if cacheable
-            && let Some(outcomes) = tool_outcomes.as_deref()
-            && let Some(cached) = cache.entries.get(&message_index)
-            && cached.expanded == entry_expanded
-            && cached.show_reasoning == entry_show_reasoning
-            && cached.completed == entry_completed
-            && cached.tool_outcomes.as_slice() == outcomes
-            && cached.message.role == msg.role
-            && cached.message.content == msg.content
-            && cached.message.source == msg.source
-            && cached.message.reasoning_content == msg.reasoning_content
-            && cached.message.tool_call_id == msg.tool_call_id
-            && cached.message.timestamp_ms == msg.timestamp_ms
-            && tool_calls_equal(cached.message.tool_calls.as_ref(), msg.tool_calls.as_ref())
-        {
-            out.extend(cached.projection.lines.iter().cloned());
-            blocks.extend(cached.projection.blocks.iter().cloned());
-            message_index += 1;
-            continue;
-        }
-        let block_start = blocks.len();
-        let mut chunk = Vec::new();
-        let (header_copy_row, copy_rows) = match msg.role {
-            AiRole::Tool => {
-                push_tool_result(&mut chunk, msg, width);
-                (None, Vec::new())
-            }
-            AiRole::User | AiRole::Assistant => push_message(
-                &mut chunk,
-                app,
-                msg,
-                width,
-                today,
-                MessageDisplay {
-                    expanded: entry_expanded,
-                    show_reasoning: entry_show_reasoning,
-                    live: live_thought.then(|| {
-                        live_stream_metrics(
-                            &agent.chat.reasoning_rate,
-                            msg.reasoning_content.as_deref().unwrap_or_default(),
-                            now,
-                        )
-                    }),
-                    completed: entry_completed,
-                },
-                &tool_results,
-            ),
-        };
-        let block_text = if live_thought && !entry_expanded {
-            String::new()
-        } else {
-            block_text_for_message(msg, &app.project.root_dir)
-        };
-        append_selectable_chunk(&mut out, &mut blocks, chunk, message_index, block_text);
-        if let Some(header_row) = header_copy_row
-            && let Some(line) = out.get_mut(line_start + header_row)
-        {
-            std::rc::Rc::make_mut(line).action =
-                Some(crate::keymap::Action::AiCopyMessage(message_index));
-        }
-        for (row, block_index) in copy_rows {
-            if let Some(line) = out.get_mut(line_start + row) {
-                std::rc::Rc::make_mut(line).action = Some(crate::keymap::Action::AiCopyCodeBlock {
-                    message_index,
-                    block_index,
+            if msg.role == AiRole::User
+                && !matches!(
+                    msg.source.as_deref(),
+                    Some("compacted" | "browser_visual_observation")
+                )
+                && !msg.content.trim().is_empty()
+            {
+                let preview = shown_content(msg, &app.project.root_dir).into_owned();
+                user_anchors.push(UserMessageAnchor {
+                    line_index: line_start,
+                    preview,
+                    timestamp: format_message_timestamp(msg.timestamp_ms, today),
                 });
             }
-        }
-        if shows_transcript_images(msg) {
-            append_message_images(&mut out, app, &msg.content, width, msg.role);
-        }
-        if entry_show_reasoning
-            && (msg.source.as_deref() == Some("acp_reasoning")
-                || msg
-                    .reasoning_content
-                    .as_ref()
-                    .is_some_and(|s| !s.is_empty()))
-            && msg.source.as_deref() != Some("acp_activity")
-            && let Some(row) = out.get_mut(line_start)
-        {
-            std::rc::Rc::make_mut(row).action =
-                Some(crate::keymap::Action::AiToggleThought(message_index));
-        }
-        append_blank(&mut out);
-        if let Some(tool_outcomes) = tool_outcomes
-            && cacheable
-        {
-            cache.entries.insert(
-                message_index,
-                CachedMessageEntry {
-                    message: msg.clone(),
-                    expanded: entry_expanded,
-                    show_reasoning: entry_show_reasoning,
-                    completed: entry_completed,
-                    tool_outcomes,
-                    projection: ChatProjection {
-                        lines: out[line_start..].to_vec(),
-                        blocks: blocks[block_start..].to_vec(),
-                        user_anchors: Vec::new(),
+            let cacheable = !live_thought && tool_outcomes.is_some();
+            if cacheable
+                && let Some(outcomes) = tool_outcomes.as_deref()
+                && let Some(cached) = cache.entries.get(&message_index)
+                && cached.expanded == entry_expanded
+                && cached.show_reasoning == entry_show_reasoning
+                && cached.completed == entry_completed
+                && cached.tool_outcomes.as_slice() == outcomes
+                && cached.message.role == msg.role
+                && cached.message.content == msg.content
+                && cached.message.source == msg.source
+                && cached.message.reasoning_content == msg.reasoning_content
+                && cached.message.tool_call_id == msg.tool_call_id
+                && cached.message.timestamp_ms == msg.timestamp_ms
+                && tool_calls_equal(cached.message.tool_calls.as_ref(), msg.tool_calls.as_ref())
+            {
+                out.extend(cached.projection.lines.iter().cloned());
+                blocks.extend(cached.projection.blocks.iter().cloned());
+                message_index += 1;
+                continue;
+            }
+            let block_start = blocks.len();
+            let mut chunk = Vec::new();
+            let (header_copy_row, copy_rows) = match msg.role {
+                AiRole::Tool => {
+                    push_tool_result(&mut chunk, msg, width);
+                    (None, Vec::new())
+                }
+                AiRole::User | AiRole::Assistant => push_message(
+                    &mut chunk,
+                    app,
+                    msg,
+                    width,
+                    today,
+                    MessageDisplay {
+                        expanded: entry_expanded,
+                        show_reasoning: entry_show_reasoning,
+                        live: live_thought.then(|| {
+                            live_stream_metrics(
+                                &agent.chat.reasoning_rate,
+                                msg.reasoning_content.as_deref().unwrap_or_default(),
+                                now,
+                            )
+                        }),
+                        completed: entry_completed,
                     },
-                },
-            );
-        } else {
-            cache.entries.remove(&message_index);
+                    &tool_results,
+                ),
+            };
+            let block_text = if live_thought && !entry_expanded {
+                String::new()
+            } else {
+                block_text_for_message(msg, &app.project.root_dir)
+            };
+            append_selectable_chunk(&mut out, &mut blocks, chunk, message_index, block_text);
+            if let Some(header_row) = header_copy_row
+                && let Some(line) = out.get_mut(line_start + header_row)
+            {
+                std::rc::Rc::make_mut(line).action =
+                    Some(crate::keymap::Action::AiCopyMessage(message_index));
+            }
+            for (row, block_index) in copy_rows {
+                if let Some(line) = out.get_mut(line_start + row) {
+                    std::rc::Rc::make_mut(line).action =
+                        Some(crate::keymap::Action::AiCopyCodeBlock {
+                            message_index,
+                            block_index,
+                        });
+                }
+            }
+            if shows_transcript_images(msg) {
+                append_message_images(&mut out, app, &msg.content, width, msg.role);
+            }
+            if entry_show_reasoning
+                && (msg.source.as_deref() == Some("acp_reasoning")
+                    || msg
+                        .reasoning_content
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty()))
+                && msg.source.as_deref() != Some("acp_activity")
+                && let Some(row) = out.get_mut(line_start)
+            {
+                std::rc::Rc::make_mut(row).action =
+                    Some(crate::keymap::Action::AiToggleThought(message_index));
+            }
+            append_blank(&mut out);
+            if let Some(tool_outcomes) = tool_outcomes
+                && cacheable
+            {
+                cache.entries.insert(
+                    message_index,
+                    CachedMessageEntry {
+                        message: msg.clone(),
+                        expanded: entry_expanded,
+                        show_reasoning: entry_show_reasoning,
+                        completed: entry_completed,
+                        tool_outcomes,
+                        projection: ChatChunkProjection {
+                            lines: out[line_start..].to_vec(),
+                            blocks: blocks[block_start..].to_vec(),
+                        },
+                    },
+                );
+            } else {
+                cache.entries.remove(&message_index);
+            }
+            message_index += 1;
         }
-        message_index += 1;
-    }
+
+        carry_rail_through_gaps(&mut out);
+        let lines_rc = std::rc::Rc::new(out);
+        let blocks_rc = std::rc::Rc::new(blocks);
+        let anchors_rc = std::rc::Rc::new(user_anchors);
+        cache.history = hist_key.map(|key| CachedHistory {
+            key,
+            lines: std::rc::Rc::clone(&lines_rc),
+            blocks: std::rc::Rc::clone(&blocks_rc),
+            user_anchors: std::rc::Rc::clone(&anchors_rc),
+            active_turn_start,
+            active_turn_folded,
+            latest_turn_folded,
+            active_header_emitted,
+        });
+        (
+            lines_rc,
+            blocks_rc,
+            anchors_rc,
+            active_turn_start,
+            active_turn_folded,
+            latest_turn_folded,
+            active_header_emitted,
+        )
+    };
+
+    // Build ONLY the live tail (active turn live process line, pending diff,
+    // partial reasoning, incremental partial response, waiting indicator,
+    // permission prompt, continue button).
+    let mut tail_pre: Vec<std::rc::Rc<ChatProjectedLine>> = Vec::new();
+    let mut tail_post: Vec<std::rc::Rc<ChatProjectedLine>> = Vec::new();
+    let mut tail_blocks: Vec<ChatBlock> = Vec::new();
 
     if let Some(start) = active_turn_start {
         if active_turn_folded {
-            let line =
-                build_live_process_line(agent, &messages[start + 1..], &tool_results, width, now);
-            out.push(std::rc::Rc::new(ChatProjectedLine {
+            let mut tail_tool_results: std::collections::HashMap<&str, bool> =
+                std::collections::HashMap::new();
+            for msg in &messages[start + 1..] {
+                if matches!(msg.role, AiRole::Tool)
+                    && let Some(id) = msg.tool_call_id.as_deref()
+                {
+                    tail_tool_results
+                        .entry(id)
+                        .or_insert_with(|| msg.content.starts_with("Error:"));
+                }
+            }
+            let line = build_live_process_line(
+                agent,
+                &messages[start + 1..],
+                &tail_tool_results,
+                width,
+                now,
+            );
+            tail_pre.push(std::rc::Rc::new(ChatProjectedLine {
                 line,
                 source: None,
                 action: Some(crate::keymap::Action::AiToggleTurn(start)),
                 image: None,
             }));
-            append_blank(&mut out);
+            append_blank(&mut tail_pre);
         } else if !active_header_emitted {
-            let summary = turns
-                .last()
-                .map(|turn| turn_process_summary(messages, turn))
-                .unwrap_or_else(|| crate::i18n::t("chat.activity").into());
-            push_turn_header(&mut out, true, &summary, start, width);
+            let turn = crate::chat_state::Turn {
+                start,
+                end: messages.len(),
+                answer: None,
+            };
+            let summary = turn_process_summary(messages, &turn);
+            push_turn_header(&mut tail_pre, true, &summary, start, width);
         }
     }
 
     let mut pending = Vec::new();
     push_pending_diff(&mut pending, app, width, view_height);
-    append_unselectable(&mut out, pending);
+    append_unselectable(&mut tail_pre, pending);
 
     if !latest_turn_folded && !agent.effective_partial_reasoning().is_empty() {
         let mut reasoning = Vec::new();
@@ -2834,43 +3516,465 @@ fn build_chat_projection(
             agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX),
             live,
         );
-        let first = out.len();
-        append_unselectable(&mut out, reasoning);
-        if let Some(row) = out.get_mut(first) {
+        let first = tail_pre.len();
+        append_unselectable(&mut tail_pre, reasoning);
+        if let Some(row) = tail_pre.get_mut(first) {
             std::rc::Rc::make_mut(row).action =
                 Some(crate::keymap::Action::AiToggleThought(usize::MAX));
         }
         if agent.partial_response().is_empty() {
-            append_blank(&mut out);
+            append_blank(&mut tail_pre);
         }
     }
 
+    let mut partial_stable_lines: Option<std::rc::Rc<Vec<std::rc::Rc<ChatProjectedLine>>>> = None;
     if !latest_turn_folded && !agent.partial_response().is_empty() {
         let partial = agent.partial_response();
-        let partial_hash = fingerprint(partial);
         let is_waiting = agent.status == AiStatus::Waiting;
-        let hit = cache.partial.as_ref().is_some_and(|cached| {
-            cached.selected_agent == app.selected_agent
+        let full_hash = {
+            use std::hash::Hasher;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            hash_str_sample(partial, &mut h);
+            h.finish()
+        };
+        let exact_hit = cache.partial.as_ref().is_some_and(|cached| {
+            cached.agent_id == agent.id
                 && cached.width == width
-                && cached.len == partial.len()
-                && cached.hash == partial_hash
+                && cached.full_len == partial.len()
+                && cached.full_hash == full_hash
                 && cached.waiting == is_waiting
         });
-        if hit && let Some(cached) = cache.partial.as_ref() {
-            out.extend(cached.projection.lines.iter().cloned());
-            blocks.extend(cached.projection.blocks.iter().cloned());
+        if exact_hit && let Some(cached) = cache.partial.as_ref() {
+            if !cached.stable_lines.is_empty() {
+                partial_stable_lines = Some(std::rc::Rc::clone(&cached.stable_lines));
+            }
+            tail_post.extend(cached.suffix_lines.iter().cloned());
+            tail_blocks.push(cached.block.clone());
         } else {
-            let line_start = out.len();
-            let block_start = blocks.len();
-            let mut body = vec![role_header(
-                AiRole::Assistant,
-                Some("agent_progress"),
-                false,
-                None,
-            )];
-            body.extend(render_markdown_width(partial, rail_body_width(width)));
-            // The blinking cursor marks an actively running turn. A finished turn
-            // must never leave it at the end of the transcript.
+            // Drop any stale full-projection `Rc` before mutating `cache.partial`
+            // so `Rc::make_mut(&mut state.stable_lines)` stays O(1) in-place.
+            cache.full = None;
+            let body_w = rail_body_width(width);
+            let fresh_partial = || CachedPartial {
+                agent_id: agent.id,
+                width,
+                mode: PartialStreamMode::TopLevel,
+                stable_bytes: 0,
+                stable_sample_hash: 0,
+                stable_lines: std::rc::Rc::new(Vec::new()),
+                stable_plain: String::new(),
+                stable_plain_chars: 0,
+                full_len: 0,
+                full_hash: 0,
+                waiting: is_waiting,
+                suffix_lines: Vec::new(),
+                block: ChatBlock {
+                    key: usize::MAX,
+                    text: std::rc::Rc::new(String::new()),
+                },
+            };
+            // Reuse previously finalized prefix when `&partial[..stable_bytes]` is unchanged.
+            let mut state = cache
+                .partial
+                .take()
+                .filter(|cached| {
+                    if cached.agent_id != agent.id
+                        || cached.width != width
+                        || cached.stable_bytes == 0
+                        || partial.len() < cached.stable_bytes
+                        || !partial.is_char_boundary(cached.stable_bytes)
+                    {
+                        return false;
+                    }
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..cached.stable_bytes], &mut h);
+                    std::hash::Hasher::finish(&h) == cached.stable_sample_hash
+                })
+                .unwrap_or_else(fresh_partial);
+
+            // If a plain-paragraph prefix suddenly encounters Markdown syntax
+            // or a newline, fall back cleanly to full Markdown rendering.
+            if state.mode == PartialStreamMode::PlainParagraph
+                && !is_plain_streaming_paragraph(&partial[state.stable_bytes..], false)
+            {
+                state = fresh_partial();
+            }
+
+            // 1. Inside an open fenced code block: stream finalized `\n`-terminated
+            // code lines incrementally in O(delta) time.
+            if let PartialStreamMode::OpenFence(fence_byte, fence_len) = state.mode {
+                let slice = &partial[state.stable_bytes..];
+                let surface = Style::default().bg(theme::BLOCK_BG);
+                let code_style = surface.fg(theme::FG);
+                let mut offset = state.stable_bytes;
+                let mut closed = false;
+                let mut box_abort = false;
+                let mut new_code_lines: Vec<Line<'static>> = Vec::new();
+                let mut new_plain = String::new();
+                for raw_line in slice.split_inclusive('\n') {
+                    if !raw_line.ends_with('\n') {
+                        break;
+                    }
+                    let line = raw_line
+                        .strip_suffix('\n')
+                        .unwrap_or(raw_line)
+                        .strip_suffix('\r')
+                        .unwrap_or(raw_line);
+                    let trimmed = line.trim_start();
+                    let count = trimmed.bytes().take_while(|&b| b == fence_byte).count();
+                    if count >= fence_len {
+                        offset += raw_line.len();
+                        closed = true;
+                        break;
+                    }
+                    if is_box_diagram_line(line) {
+                        box_abort = true;
+                        break;
+                    }
+                    new_code_lines.push(markdown_code_surface_line(
+                        vec![
+                            Span::styled("  ", surface),
+                            Span::styled(line.to_owned(), code_style),
+                        ],
+                        body_w as usize,
+                    ));
+                    if !new_plain.is_empty() {
+                        new_plain.push('\n');
+                    }
+                    new_plain.push_str(line);
+                    offset += raw_line.len();
+                }
+                if box_abort {
+                    state = fresh_partial();
+                } else if offset > state.stable_bytes {
+                    if closed {
+                        new_code_lines.push(markdown_code_surface_line(
+                            vec![Span::styled("  ", surface)],
+                            body_w as usize,
+                        ));
+                    }
+                    let mut chunk = Vec::new();
+                    push_railed(&mut chunk, new_code_lines, RailKind::Guide, width);
+                    let base_offset = if !state.stable_plain.is_empty() && !new_plain.is_empty() {
+                        state.stable_plain.push('\n');
+                        state.stable_plain_chars += 1;
+                        state.stable_plain_chars
+                    } else {
+                        state.stable_plain_chars
+                    };
+                    let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                    append_selectable_lines_with_offset(
+                        stable_vec,
+                        chunk,
+                        usize::MAX,
+                        &new_plain,
+                        base_offset,
+                    );
+                    state.stable_plain_chars += new_plain.chars().count();
+                    state.stable_plain.push_str(&new_plain);
+                    state.stable_bytes = offset;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..offset], &mut h);
+                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                    if closed {
+                        state.mode = PartialStreamMode::TopLevel;
+                    }
+                }
+            }
+
+            // 2. Top-level Markdown block boundary advancement + entering open code fences.
+            if state.mode == PartialStreamMode::TopLevel {
+                let safe_split = find_safe_markdown_split(partial, state.stable_bytes);
+                if safe_split > state.stable_bytes {
+                    let newly_stable = &partial[state.stable_bytes..safe_split];
+                    let md_lines = render_markdown_width(newly_stable, body_w);
+                    if !md_lines.is_empty() {
+                        let new_plain = rendered_markdown_plain_text(&md_lines);
+                        let mut body = Vec::with_capacity(md_lines.len() + 1);
+                        let had_stable_lines = !state.stable_lines.is_empty();
+                        if !had_stable_lines {
+                            body.push(role_header(
+                                AiRole::Assistant,
+                                Some("agent_progress"),
+                                false,
+                                None,
+                            ));
+                        } else {
+                            body.push(Line::default());
+                        }
+                        body.extend(md_lines);
+                        let mut chunk = Vec::new();
+                        push_railed(&mut chunk, body, RailKind::Guide, width);
+
+                        let base_offset = if !state.stable_plain.is_empty() && !new_plain.is_empty()
+                        {
+                            state.stable_plain.push_str("\n\n");
+                            state.stable_plain_chars += 2;
+                            state.stable_plain_chars
+                        } else {
+                            state.stable_plain_chars
+                        };
+                        let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                        append_selectable_lines_with_offset(
+                            stable_vec,
+                            chunk,
+                            usize::MAX,
+                            &new_plain,
+                            base_offset,
+                        );
+                        state.stable_plain_chars += new_plain.chars().count();
+                        state.stable_plain.push_str(&new_plain);
+                    }
+                    state.stable_bytes = safe_split;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..safe_split], &mut h);
+                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                }
+
+                // Check if the remaining suffix opens an unclosed fenced code block
+                // with no box-drawing diagrams; if so, switch into O(delta) OpenFence mode.
+                let rem = &partial[state.stable_bytes..];
+                if !partial.contains("<think>") && !partial.contains("</think>") {
+                    let mut skip = 0usize;
+                    for raw in rem.split_inclusive('\n') {
+                        if raw.trim().is_empty() && raw.ends_with('\n') {
+                            skip += raw.len();
+                        } else {
+                            break;
+                        }
+                    }
+                    let after_blank = &rem[skip..];
+                    if let Some(nl_idx) = after_blank.find('\n') {
+                        let first = after_blank[..nl_idx].trim_end_matches('\r');
+                        let trimmed = first.trim_start();
+                        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                            let fence_byte = trimmed.as_bytes()[0];
+                            let fence_len =
+                                trimmed.bytes().take_while(|&b| b == fence_byte).count();
+                            let body_after_open = &after_blank[nl_idx + 1..];
+                            let has_closing_or_box = body_after_open.lines().any(|l| {
+                                let t = l.trim_start();
+                                t.bytes().take_while(|&b| b == fence_byte).count() >= fence_len
+                                    || is_box_diagram_line(l)
+                            });
+                            if fence_len >= 3 && !has_closing_or_box {
+                                let lang = trimmed[fence_len..].trim();
+                                let surface = Style::default().bg(theme::BLOCK_BG);
+                                let mut top = vec![Span::styled("  ", surface)];
+                                if !lang.is_empty() {
+                                    top.push(Span::styled(
+                                        lang.to_owned(),
+                                        surface.fg(theme::MUTED),
+                                    ));
+                                }
+                                let mut body = Vec::with_capacity(2);
+                                if state.stable_lines.is_empty() {
+                                    body.push(role_header(
+                                        AiRole::Assistant,
+                                        Some("agent_progress"),
+                                        false,
+                                        None,
+                                    ));
+                                } else {
+                                    body.push(Line::default());
+                                }
+                                body.push(markdown_code_surface_line(top, body_w as usize));
+                                let mut chunk = Vec::new();
+                                push_railed(&mut chunk, body, RailKind::Guide, width);
+                                let mut open_plain = String::new();
+                                if !lang.is_empty() {
+                                    open_plain.push_str(lang);
+                                }
+                                let base_offset =
+                                    if !state.stable_plain.is_empty() && !open_plain.is_empty() {
+                                        state.stable_plain.push_str("\n\n");
+                                        state.stable_plain_chars += 2;
+                                        state.stable_plain_chars
+                                    } else {
+                                        state.stable_plain_chars
+                                    };
+                                let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                                append_selectable_lines_with_offset(
+                                    stable_vec,
+                                    chunk,
+                                    usize::MAX,
+                                    &open_plain,
+                                    base_offset,
+                                );
+                                state.stable_plain_chars += open_plain.chars().count();
+                                state.stable_plain.push_str(&open_plain);
+                                let new_offset = state.stable_bytes + skip + nl_idx + 1;
+                                state.stable_bytes = new_offset;
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                hash_str_sample(&partial[..new_offset], &mut h);
+                                state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                                state.mode = PartialStreamMode::OpenFence(fence_byte, fence_len);
+                                // Immediately finalize any complete lines already present in the open fence.
+                                let slice = &partial[state.stable_bytes..];
+                                let code_style = surface.fg(theme::FG);
+                                let mut offset = state.stable_bytes;
+                                let mut new_code_lines: Vec<Line<'static>> = Vec::new();
+                                let mut new_plain = String::new();
+                                for raw_line in slice.split_inclusive('\n') {
+                                    if !raw_line.ends_with('\n') {
+                                        break;
+                                    }
+                                    let line = raw_line
+                                        .strip_suffix('\n')
+                                        .unwrap_or(raw_line)
+                                        .strip_suffix('\r')
+                                        .unwrap_or(raw_line);
+                                    new_code_lines.push(markdown_code_surface_line(
+                                        vec![
+                                            Span::styled("  ", surface),
+                                            Span::styled(line.to_owned(), code_style),
+                                        ],
+                                        body_w as usize,
+                                    ));
+                                    if !new_plain.is_empty() {
+                                        new_plain.push('\n');
+                                    }
+                                    new_plain.push_str(line);
+                                    offset += raw_line.len();
+                                }
+                                if offset > state.stable_bytes {
+                                    let mut chunk = Vec::new();
+                                    push_railed(&mut chunk, new_code_lines, RailKind::Guide, width);
+                                    let base_offset = if !state.stable_plain.is_empty()
+                                        && !new_plain.is_empty()
+                                    {
+                                        state.stable_plain.push('\n');
+                                        state.stable_plain_chars += 1;
+                                        state.stable_plain_chars
+                                    } else {
+                                        state.stable_plain_chars
+                                    };
+                                    let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                                    append_selectable_lines_with_offset(
+                                        stable_vec,
+                                        chunk,
+                                        usize::MAX,
+                                        &new_plain,
+                                        base_offset,
+                                    );
+                                    state.stable_plain_chars += new_plain.chars().count();
+                                    state.stable_plain.push_str(&new_plain);
+                                    state.stable_bytes = offset;
+                                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                                    hash_str_sample(&partial[..offset], &mut h);
+                                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Long plain single paragraph without `\n\n`: finalize completed
+            // wrapped prefix rows so continuous token streams stay O(delta).
+            if matches!(
+                state.mode,
+                PartialStreamMode::TopLevel | PartialStreamMode::PlainParagraph
+            ) {
+                let at_start = state.mode == PartialStreamMode::TopLevel;
+                let rem = &partial[state.stable_bytes..];
+                if is_plain_streaming_paragraph(rem, at_start)
+                    && let Some((consumed, wrapped_rows)) =
+                        split_plain_wrapped_prefix(rem, body_w as usize)
+                {
+                    let mut body = Vec::with_capacity(wrapped_rows.len() + 1);
+                    let had_stable_lines = !state.stable_lines.is_empty();
+                    if !had_stable_lines {
+                        body.push(role_header(
+                            AiRole::Assistant,
+                            Some("agent_progress"),
+                            false,
+                            None,
+                        ));
+                    } else if at_start {
+                        body.push(Line::default());
+                    }
+                    for row_text in wrapped_rows {
+                        body.push(Line::raw(row_text));
+                    }
+                    let mut chunk = Vec::new();
+                    push_railed(&mut chunk, body, RailKind::Guide, width);
+                    let new_plain = &rem[..consumed];
+                    let base_offset = if at_start && !state.stable_plain.is_empty() {
+                        state.stable_plain.push_str("\n\n");
+                        state.stable_plain_chars += 2;
+                        state.stable_plain_chars
+                    } else {
+                        state.stable_plain_chars
+                    };
+                    let stable_vec = std::rc::Rc::make_mut(&mut state.stable_lines);
+                    append_selectable_lines_with_offset(
+                        stable_vec,
+                        chunk,
+                        usize::MAX,
+                        new_plain,
+                        base_offset,
+                    );
+                    state.stable_plain_chars += new_plain.chars().count();
+                    state.stable_plain.push_str(new_plain);
+                    state.stable_bytes += consumed;
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    hash_str_sample(&partial[..state.stable_bytes], &mut h);
+                    state.stable_sample_hash = std::hash::Hasher::finish(&h);
+                    state.mode = PartialStreamMode::PlainParagraph;
+                }
+            }
+
+            // Render ONLY the live streaming suffix after `state.stable_bytes`.
+            let suffix = &partial[state.stable_bytes..];
+            let (body, suffix_plain, plain_sep) = match state.mode {
+                PartialStreamMode::OpenFence(_, _) => {
+                    let surface = Style::default().bg(theme::BLOCK_BG);
+                    let code_style = surface.fg(theme::FG);
+                    let mut body = Vec::with_capacity(2);
+                    if !suffix.is_empty() {
+                        body.push(markdown_code_surface_line(
+                            vec![
+                                Span::styled("  ", surface),
+                                Span::styled(suffix.to_owned(), code_style),
+                            ],
+                            body_w as usize,
+                        ));
+                    }
+                    body.push(markdown_code_surface_line(
+                        vec![Span::styled("  ", surface)],
+                        body_w as usize,
+                    ));
+                    (body, suffix.to_owned(), "\n")
+                }
+                PartialStreamMode::PlainParagraph => {
+                    let body = if suffix.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Line::raw(suffix.to_owned())]
+                    };
+                    (body, suffix.to_owned(), "")
+                }
+                PartialStreamMode::TopLevel => {
+                    let md_suffix = render_markdown_width(suffix, body_w);
+                    let suffix_plain = rendered_markdown_plain_text(&md_suffix);
+                    let mut body = Vec::with_capacity(md_suffix.len() + 1);
+                    let had_stable_lines = !state.stable_lines.is_empty();
+                    if !had_stable_lines {
+                        body.push(role_header(
+                            AiRole::Assistant,
+                            Some("agent_progress"),
+                            false,
+                            None,
+                        ));
+                    } else if !md_suffix.is_empty() {
+                        body.push(Line::default());
+                    }
+                    body.extend(md_suffix);
+                    (body, suffix_plain, "\n\n")
+                }
+            };
+            let mut body = body;
             if is_waiting {
                 let cursor = Span::styled(
                     STREAM_CURSOR,
@@ -2883,26 +3987,51 @@ fn build_chat_projection(
             }
             let mut chunk = Vec::new();
             push_railed(&mut chunk, body, RailKind::Guide, width);
-            append_selectable_chunk(
-                &mut out,
-                &mut blocks,
+            let mut suffix_lines = Vec::with_capacity(chunk.len() + 1);
+            let has_stable_plain = !state.stable_plain.is_empty();
+            let suffix_offset = if has_stable_plain && !suffix_plain.is_empty() {
+                state.stable_plain_chars + plain_sep.len()
+            } else {
+                state.stable_plain_chars
+            };
+            append_selectable_lines_with_offset(
+                &mut suffix_lines,
                 chunk,
                 usize::MAX,
-                plain_markdown_text(partial),
+                &suffix_plain,
+                suffix_offset,
             );
-            append_blank(&mut out);
-            cache.partial = Some(CachedPartial {
-                selected_agent: app.selected_agent,
-                width,
-                len: partial.len(),
-                hash: partial_hash,
-                waiting: is_waiting,
-                projection: ChatProjection {
-                    lines: out[line_start..].to_vec(),
-                    blocks: blocks[block_start..].to_vec(),
-                    user_anchors: Vec::new(),
-                },
-            });
+            append_blank(&mut suffix_lines);
+
+            let full_plain = if !has_stable_plain {
+                suffix_plain
+            } else if suffix_plain.is_empty() {
+                state.stable_plain.clone()
+            } else {
+                let mut combined = String::with_capacity(
+                    state.stable_plain.len() + plain_sep.len() + suffix_plain.len(),
+                );
+                combined.push_str(&state.stable_plain);
+                combined.push_str(plain_sep);
+                combined.push_str(&suffix_plain);
+                combined
+            };
+            let block = ChatBlock {
+                key: usize::MAX,
+                text: std::rc::Rc::new(full_plain),
+            };
+            if !state.stable_lines.is_empty() {
+                partial_stable_lines = Some(std::rc::Rc::clone(&state.stable_lines));
+            }
+            tail_post.extend(suffix_lines.iter().cloned());
+            tail_blocks.push(block.clone());
+
+            state.full_len = partial.len();
+            state.full_hash = full_hash;
+            state.waiting = is_waiting;
+            state.suffix_lines = suffix_lines;
+            state.block = block;
+            cache.partial = Some(state);
         }
     } else {
         cache.partial = None;
@@ -2943,22 +4072,22 @@ fn build_chat_projection(
             .map(str::to_owned)
             .unwrap_or_else(|| crate::i18n::t("chat.waiting").to_string());
         append_unselectable(
-            &mut out,
+            &mut tail_post,
             vec![Line::from(vec![
                 Span::styled(QUIET_RAIL, fg(theme::BORDER)),
                 Span::styled(format!("{} ", thinking_pulse_frame()), fg(theme::PRIMARY)),
                 Span::styled(label, muted()),
             ])],
         );
-        append_blank(&mut out);
+        append_blank(&mut tail_post);
     }
     let mut permission = Vec::new();
     push_acp_permission_prompt(&mut permission, app, width);
-    append_unselectable(&mut out, permission);
+    append_unselectable(&mut tail_post, permission);
     if agent.turn_cancelled() {
         let label = crate::i18n::t("chat.continue_button");
         let (_, chip_style) = theme::action_chip_styles(theme::ActionTone::Primary);
-        out.push(std::rc::Rc::new(ChatProjectedLine {
+        tail_post.push(std::rc::Rc::new(ChatProjectedLine {
             line: Line::from(vec![
                 Span::styled(QUIET_RAIL, fg(theme::BORDER)),
                 Span::styled(label, chip_style),
@@ -2967,12 +4096,84 @@ fn build_chat_projection(
             action: Some(crate::keymap::Action::AiContinueTask),
             image: None,
         }));
-        append_blank(&mut out);
+        append_blank(&mut tail_post);
     }
-    carry_rail_through_gaps(&mut out);
+    carry_rail_through_gaps(&mut tail_pre);
+    carry_rail_through_gaps(&mut tail_post);
+
+    // Bridge trailing blank lines between `tail_pre` (e.g. expanded active turn
+    // header or partial reasoning) and the first row of `partial_stable` /
+    // `tail_post` so the left guide rail stays continuous across live segments.
+    let first_after_pre = partial_stable_lines
+        .iter()
+        .flat_map(|v| v.iter())
+        .chain(tail_post.iter())
+        .find(|row| !row.line.spans.is_empty());
+    if first_after_pre.is_some_and(|row| starts_with_agent_rail(row)) {
+        let trailing_blanks = tail_pre
+            .iter()
+            .rev()
+            .take_while(|row| row.line.spans.is_empty())
+            .count();
+        if trailing_blanks > 0
+            && trailing_blanks < tail_pre.len()
+            && starts_with_agent_rail(&tail_pre[tail_pre.len() - trailing_blanks - 1])
+        {
+            let start_blank = tail_pre.len() - trailing_blanks;
+            for row in &mut tail_pre[start_blank..] {
+                *row = std::rc::Rc::new(ChatProjectedLine {
+                    line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
+                    source: None,
+                    action: None,
+                    image: None,
+                });
+            }
+        }
+    }
+
+    // Bridge trailing blank lines between `history_lines` and the first live
+    // tail row without cloning/mutating `history_lines`.
+    let first_tail_row = tail_pre
+        .iter()
+        .chain(partial_stable_lines.iter().flat_map(|v| v.iter()))
+        .chain(tail_post.iter())
+        .find(|row| !row.line.spans.is_empty());
+    let bridged_history_blanks = if first_tail_row.is_some_and(|row| starts_with_agent_rail(row)) {
+        let trailing_blanks = history_lines
+            .iter()
+            .rev()
+            .take_while(|row| row.line.spans.is_empty())
+            .count();
+        if trailing_blanks > 0
+            && trailing_blanks < history_lines.len()
+            && starts_with_agent_rail(&history_lines[history_lines.len() - trailing_blanks - 1])
+        {
+            trailing_blanks
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let bridge_line = std::rc::Rc::new(ChatProjectedLine {
+        line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
+        source: None,
+        action: None,
+        image: None,
+    });
     let projection = std::rc::Rc::new(ChatProjection {
-        lines: out,
-        blocks,
+        lines: ProjectedLineVec {
+            history: history_lines,
+            bridged_history_blanks,
+            bridge_line,
+            tail_pre,
+            partial_stable: partial_stable_lines,
+            tail_post,
+        },
+        blocks: ChatBlockList {
+            history: history_blocks,
+            tail: tail_blocks,
+        },
         user_anchors,
     });
     cache.full = full_key.map(|key| (key, std::rc::Rc::clone(&projection)));
@@ -4323,10 +5524,11 @@ fn composer_button_width(inner_width: u16) -> u16 {
 }
 
 /// Trigger chips and newline hint shown only while the draft text is empty.
-fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap::Action); 2] {
+fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap::Action); 3] {
     if compact {
         [
             (" # ", crate::keymap::Action::AiSendChar('#')),
+            (" $ ", crate::keymap::Action::AiSendChar('$')),
             (" / ", crate::keymap::Action::AiSendChar('/')),
         ]
     } else {
@@ -4336,6 +5538,10 @@ fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap
                 crate::keymap::Action::AiSendChar('#'),
             ),
             (
+                crate::i18n::t("chat.composer.trigger.model"),
+                crate::keymap::Action::AiSendChar('$'),
+            ),
+            (
                 crate::i18n::t("chat.composer.trigger.slash"),
                 crate::keymap::Action::AiSendChar('/'),
             ),
@@ -4343,7 +5549,7 @@ fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap
     }
 }
 
-/// Columns reserved on the empty first row for `#`/`/` chips and the newline hint.
+/// Columns reserved on the empty first row for `#`/`$`/`/` chips and the newline hint.
 ///
 /// The compact composer keeps only the short trigger chips. Other layouts
 /// drop the newline hint and shorten the chip labels as space runs out.
@@ -4378,7 +5584,9 @@ fn composer_empty_affordance_width(
         .iter()
         .map(|(label, _)| label.width() as u16)
         .sum::<u16>()
-        .saturating_add(compact_gap);
+        .saturating_add(
+            compact_gap.saturating_mul(compact_triggers.len().saturating_sub(1) as u16),
+        );
     let with_compact = base + compact_chips_w + u16::from(button_width > 0) + button_width;
     if inner_width >= with_compact {
         return (compact_chips_w, true, true, false);
@@ -4450,7 +5658,7 @@ fn composer_text_width_for_state(
         .max(1)
 }
 
-/// Draws the empty-composer discovery row: muted placeholder, `#`/`/` chips,
+/// Draws the empty-composer discovery row: muted placeholder, `#`/`$`/`/` chips,
 /// and an optional newline hint before the Send button.
 #[allow(clippy::too_many_arguments)]
 fn render_empty_composer_affordances(
@@ -5318,12 +6526,30 @@ const MIN_PREFERRED_BREAK_COLUMNS: usize = 4;
 /// attached to its content. The line's own style is folded into each span, and
 /// lines whose style sets a background are padded to `width` so block surfaces
 /// stay rectangular. A `width` of `0` returns the line unchanged.
-pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn wrap_line_to_width(mut line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return vec![line];
     }
     let line_style = line.style;
     let pad_style = line_style.bg.is_some().then_some(line_style);
+    // Fast path: when the whole line already fits within `width`, fold
+    // `line_style` into existing spans without exploding into `Vec<(char, Style)>`.
+    let line_w = line.width();
+    if line_w <= width {
+        if line_style != Style::default() {
+            for span in &mut line.spans {
+                span.style = line_style.patch(span.style);
+            }
+            line.style = Style::default();
+        }
+        if let Some(style) = pad_style
+            && line_w < width
+        {
+            line.spans
+                .push(Span::styled(theme::spaces_cow(width - line_w), style));
+        }
+        return vec![line];
+    }
     let cells: Vec<(char, Style)> = line
         .spans
         .iter()
@@ -5394,13 +6620,252 @@ fn build_row(cells: Vec<(char, Style)>, width: usize, pad_style: Option<Style>) 
     if let Some(style) = pad_style
         && used < width
     {
-        spans.push(Span::styled(" ".repeat(width - used), style));
+        spans.push(Span::styled(theme::spaces_cow(width - used), style));
     }
     Line::from(spans)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn incremental_streaming_partial_matches_cold_full_render() {
+        let chunks = [
+            "### Heading One\n\n",
+            "First paragraph with **bold** and `code` tokens.\n\n",
+            "- Bullet A\n- Bullet B\n\n",
+            "```rust\nfn demo() -> usize {\n    42\n}\n```\n\n",
+            "Closing paragraph after fence with *emphasis*.",
+        ];
+        let full_text: String = chunks.concat();
+
+        // Stream chunk by chunk with warm incremental cache.
+        let (mut streaming_app, _p1, _s1) = activity_test_app();
+        streaming_app.agents[0].status = AiStatus::Waiting;
+        streaming_app.agents[0].activity_details_expanded = true;
+        streaming_app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "explain", None));
+        let mut last_proj = None;
+        for chunk in chunks {
+            streaming_app.agents[0]
+                .partial_response_mut()
+                .push_str(chunk);
+            last_proj = Some(build_chat_projection(
+                &streaming_app,
+                80,
+                30,
+                ChatPlacement::Tab,
+            ));
+        }
+        let incremental_lines: Vec<String> = last_proj
+            .unwrap()
+            .lines
+            .iter()
+            .map(|r| line_text(&r.line))
+            .collect();
+
+        // Render complete text cold in one shot.
+        let (mut cold_app, _p2, _s2) = activity_test_app();
+        cold_app.agents[0].status = AiStatus::Waiting;
+        cold_app.agents[0].activity_details_expanded = true;
+        cold_app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "explain", None));
+        *cold_app.agents[0].partial_response_mut() = full_text;
+        let cold_proj = build_chat_projection(&cold_app, 80, 30, ChatPlacement::Tab);
+        let cold_lines: Vec<String> = cold_proj.lines.iter().map(|r| line_text(&r.line)).collect();
+
+        assert_eq!(incremental_lines, cold_lines);
+    }
+
+    #[test]
+    fn test_closing_agent_tab_invalidates_chat_projection_cache() {
+        let (mut app, _p, _s) = activity_test_app();
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Alpha question", None),
+            message(AiRole::Assistant, "Alpha answer", None),
+        ]);
+        app.agents[0].chat.revision = 0;
+        app.agents[0].chat.messages_revision = 0;
+
+        let next_id = app.next_agent_id;
+        app.next_agent_id += 1;
+        let mut second = crate::app::AgentThread::new_with_backend(
+            next_id,
+            "Beta",
+            teshi_agent::backend::AgentBackendKind::Native,
+        );
+        second.messages_mut().extend([
+            message(AiRole::User, "Beta question", None),
+            message(AiRole::Assistant, "Beta answer", None),
+        ]);
+        second.chat.revision = 0;
+        second.chat.messages_revision = 0;
+        app.agents.push(second);
+        app.selected_agent = 0;
+
+        let before = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        let before_text: String = before
+            .lines
+            .iter()
+            .map(|r| line_text(&r.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(before_text.contains("Alpha answer"));
+
+        // Closing agent 0 shifts agent 1 into index 0 while selected_agent stays 0.
+        app.agents.remove(0);
+        app.selected_agent = 0;
+
+        let after = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        let after_text: String = after
+            .lines
+            .iter()
+            .map(|r| line_text(&r.line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            after_text.contains("Beta answer"),
+            "expected shifted agent transcript, got:\n{after_text}"
+        );
+        assert!(
+            !after_text.contains("Alpha answer"),
+            "stale closed-agent transcript leaked from cache:\n{after_text}"
+        );
+    }
+
+    #[test]
+    fn test_live_streaming_bridges_quiet_rail_after_active_turn_header() {
+        let (mut app, _p, _s) = activity_test_app();
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0].activity_details_expanded = true;
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "explain", None));
+        *app.agents[0].partial_response_mut() = "Streaming reply body".into();
+
+        let proj = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        let rows: Vec<String> = proj.lines.iter().map(|r| line_text(&r.line)).collect();
+        let header_idx = rows
+            .iter()
+            .position(|line| line.contains('▾'))
+            .expect("expanded active turn header should render");
+        let reply_idx = rows
+            .iter()
+            .position(|line| line.contains("Streaming reply body"))
+            .expect("streaming reply body should render");
+        assert!(reply_idx > header_idx + 1);
+        for (idx, row) in proj
+            .lines
+            .iter()
+            .enumerate()
+            .take(reply_idx)
+            .skip(header_idx)
+        {
+            assert!(
+                starts_with_agent_rail(row),
+                "broken guide rail at row {idx} between turn header ({header_idx}) and reply ({reply_idx}):\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn test_incremental_streaming_preserves_paragraph_breaks_and_leading_blanks_in_selection() {
+        // Case A: leading blank lines before first text chunk.
+        let (mut leading_app, _p1, _s1) = activity_test_app();
+        leading_app.agents[0].status = AiStatus::Waiting;
+        leading_app.agents[0].activity_details_expanded = true;
+        leading_app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "hi", None));
+        let mut inc_proj = None;
+        for chunk in ["\n\n", "Hello world"] {
+            leading_app.agents[0].partial_response_mut().push_str(chunk);
+            inc_proj = Some(build_chat_projection(
+                &leading_app,
+                80,
+                30,
+                ChatPlacement::Tab,
+            ));
+        }
+        let inc_proj = inc_proj.unwrap();
+
+        let (mut cold_leading_app, _p2, _s2) = activity_test_app();
+        cold_leading_app.agents[0].status = AiStatus::Waiting;
+        cold_leading_app.agents[0].activity_details_expanded = true;
+        cold_leading_app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "hi", None));
+        *cold_leading_app.agents[0].partial_response_mut() = "\n\nHello world".into();
+        let cold_leading = build_chat_projection(&cold_leading_app, 80, 30, ChatPlacement::Tab);
+
+        let inc_lines: Vec<String> = inc_proj.lines.iter().map(|r| line_text(&r.line)).collect();
+        let role_idx = inc_lines
+            .iter()
+            .position(|line| line.contains("Teshi"))
+            .expect("assistant role header should render");
+        let hello_idx = inc_lines
+            .iter()
+            .position(|line| line.contains("Hello world"))
+            .expect("rendered Hello world row");
+        assert_eq!(
+            hello_idx,
+            role_idx + 1,
+            "leading blank lines must not insert a blank row after the role header:\n{}",
+            inc_lines.join("\n")
+        );
+
+        let source = inc_proj.lines[hello_idx]
+            .source
+            .as_ref()
+            .expect("Hello world row must be selectable");
+        let anchor = inc_proj
+            .anchor_at(hello_idx, source.display_start)
+            .expect("start anchor");
+        let focus = inc_proj
+            .anchor_at(hello_idx, source.display_end)
+            .expect("end anchor");
+        let copied = inc_proj
+            .selected_text(ChatSelection {
+                agent_id: leading_app.agents[0].id,
+                anchor,
+                focus,
+            })
+            .expect("selection should resolve");
+        assert_eq!(
+            copied, "Hello world",
+            "leading blank lines shifted selection offset in ChatBlock.text"
+        );
+
+        // Case B: multiple paragraphs preserve blank line separators in block text
+        // (matching `plain_markdown_text` used by finalized messages).
+        let (mut para_app, _p3, _s3) = activity_test_app();
+        para_app.agents[0].status = AiStatus::Waiting;
+        para_app.agents[0].activity_details_expanded = true;
+        para_app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "paragraphs", None));
+        let mut para_proj = None;
+        for chunk in ["First paragraph.\n\n", "Second paragraph."] {
+            para_app.agents[0].partial_response_mut().push_str(chunk);
+            para_proj = Some(build_chat_projection(&para_app, 80, 30, ChatPlacement::Tab));
+        }
+        let para_proj = para_proj.unwrap();
+
+        let inc_block = para_proj
+            .blocks
+            .find(usize::MAX)
+            .expect("streaming block exists");
+        let expected_plain = plain_markdown_text("First paragraph.\n\nSecond paragraph.");
+        assert_eq!(
+            inc_block.text.as_str(),
+            expected_plain.as_str(),
+            "incremental streaming block text must preserve paragraph blank lines"
+        );
+        let _ = cold_leading;
+    }
+
     fn message(role: AiRole, content: &str, source: Option<&str>) -> AiChatMessage {
         AiChatMessage {
             role,
@@ -5772,8 +7237,10 @@ mod tests {
                 .is_some_and(|rest| rest.trim().is_empty()),
             "spacer sits above the rendered image pixels, not a label: {spacer_text:?}"
         );
-        let label_rows: Vec<String> = projection.lines[last_pixel + 1..]
+        let label_rows: Vec<String> = projection
+            .lines
             .iter()
+            .skip(last_pixel + 1)
             .take_while(|row| {
                 row.action
                     == Some(crate::keymap::Action::OpenImageViewer(
@@ -7704,6 +9171,10 @@ mod tests {
             "empty composer shows # ACP chip: {joined}"
         );
         assert!(
+            joined.contains(crate::i18n::t("chat.composer.trigger.model")),
+            "empty composer shows $ Model chip: {joined}"
+        );
+        assert!(
             joined.contains(crate::i18n::t("chat.composer.trigger.slash")),
             "empty composer shows / Command chip: {joined}"
         );
@@ -7723,6 +9194,10 @@ mod tests {
         assert!(
             chip_actions.contains(&crate::keymap::Action::AiSendChar('#')),
             "empty # chip is clickable: {chip_actions:?}"
+        );
+        assert!(
+            chip_actions.contains(&crate::keymap::Action::AiSendChar('$')),
+            "empty $ chip is clickable: {chip_actions:?}"
         );
         assert!(
             chip_actions.contains(&crate::keymap::Action::AiSendChar('/')),

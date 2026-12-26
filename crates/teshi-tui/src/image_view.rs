@@ -5,17 +5,22 @@
 //! viewer: half-block cells turn a UI screenshot into noise, so they are not
 //! offered as a preview.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use ratatui::Frame;
 use ratatui::layout::{Rect, Size};
 use ratatui_image::picker::{Picker, ProtocolType};
+use serde::Deserialize;
 use serde_json::Value;
 use teshi_core::gherkin::BddProject;
+use teshi_engine::replay_evidence::{ReplayRunScenarioSummary, ReplayRunSummary};
 
 mod inline;
 mod pipeline;
@@ -644,44 +649,577 @@ fn history_root(project: &Path) -> PathBuf {
     project.join(".teshi/logs/replay-screenshots")
 }
 
-/// The parts of a run manifest that describe captures.
+/// Lightweight snapshot of parsed feature scenarios used off-thread to resolve
+/// captures that recorded a `step_line` without a scenario name.
+pub(crate) type FeatureLineMap = Vec<(String, Vec<(u64, String)>)>;
+
+/// Extracts `(relative_feature_path, [(scenario_line, scenario_name)])` from a project.
+pub(crate) fn build_feature_line_map(project: &BddProject) -> FeatureLineMap {
+    project
+        .features
+        .iter()
+        .map(|feature| {
+            let rel = relative_feature_path(&project.root_dir, &feature.file_path);
+            let mut scenarios: Vec<(u64, String)> = feature
+                .all_scenarios()
+                .into_iter()
+                .map(|scenario| (scenario.line_number as u64, scenario.name.clone()))
+                .collect();
+            scenarios.sort_by_key(|(line, _)| *line);
+            (rel, scenarios)
+        })
+        .collect()
+}
+
+/// Resolves the scenario containing `line` from a [`FeatureLineMap`].
+fn scenario_at_line_map(lines: &FeatureLineMap, feature: &str, line: Option<u64>) -> String {
+    let Some(line) = line else {
+        return String::new();
+    };
+    let Some((_, scenarios)) = lines.iter().find(|(path, _)| path == feature) else {
+        return String::new();
+    };
+    scenarios
+        .iter()
+        .rev()
+        .find(|(scenario_line, _)| *scenario_line <= line)
+        .map(|(_, name)| name.clone())
+        .unwrap_or_default()
+}
+
+/// Metadata stamp identifying a run directory's `run.json` and `summary.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunFileStamp {
+    run_modified: Option<SystemTime>,
+    run_len: u64,
+    summary_modified: Option<SystemTime>,
+    summary_len: u64,
+}
+
+impl RunFileStamp {
+    fn capture(dir: &Path) -> Option<Self> {
+        let run_meta = std::fs::metadata(dir.join("run.json")).ok()?;
+        let summary_meta = std::fs::metadata(dir.join("summary.json")).ok();
+        Some(Self {
+            run_modified: run_meta.modified().ok(),
+            run_len: run_meta.len(),
+            summary_modified: summary_meta.as_ref().and_then(|meta| meta.modified().ok()),
+            summary_len: summary_meta.as_ref().map_or(0, std::fs::Metadata::len),
+        })
+    }
+
+    fn summary_is_fresh(&self) -> bool {
+        if self.summary_len == 0 {
+            return false;
+        }
+        match (self.summary_modified, self.run_modified) {
+            (Some(sum_t), Some(run_t)) => sum_t >= run_t,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Typed subset of `run.json` used when `summary.json` is absent or stale.
+/// Avoids building a full `serde_json::Value` DOM or cloning the events array.
+#[derive(Deserialize)]
+struct RawRunManifest {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    started_at: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    events: Vec<RawRunEvent>,
+}
+
+#[derive(Deserialize)]
+struct RawRunEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    case_id: String,
+    #[serde(default)]
+    feature: String,
+    #[serde(default)]
+    scenario: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    step_line: Option<u64>,
+    #[serde(default)]
+    step_text: String,
+    #[serde(default)]
+    capture_status: String,
+}
+
+fn summarize_raw_manifest(id: String, manifest: RawRunManifest) -> Option<ReplayRunSummary> {
+    if manifest.schema_version < 2 {
+        return None;
+    }
+    let mut features_by_case: HashMap<&str, (&str, &str, Option<u64>)> = HashMap::new();
+    for event in &manifest.events {
+        if !matches!(event.kind.as_str(), "step_screenshot" | "planned_step") {
+            continue;
+        }
+        if event.case_id.is_empty() || event.feature.is_empty() {
+            continue;
+        }
+        features_by_case.entry(&event.case_id).or_insert((
+            &event.feature,
+            &event.scenario,
+            event.step_line,
+        ));
+    }
+
+    let mut entries: HashMap<(String, String, Option<u64>), ReplayRunScenarioSummary> =
+        HashMap::new();
+    for event in &manifest.events {
+        match event.kind.as_str() {
+            "start_case" => {
+                let mut feature = event.feature.as_str();
+                let mut scenario = event.name.as_str();
+                let mut step_line = None;
+                if let Some((known_feature, known_scenario, known_line)) =
+                    (!event.case_id.is_empty())
+                        .then(|| features_by_case.get(event.case_id.as_str()).copied())
+                        .flatten()
+                {
+                    if feature.is_empty() {
+                        feature = known_feature;
+                    }
+                    if scenario.is_empty() {
+                        scenario = known_scenario;
+                        if scenario.is_empty() {
+                            step_line = known_line;
+                        }
+                    }
+                }
+                if !scenario.is_empty() || (!feature.is_empty() && step_line.is_some()) {
+                    let key = (feature.to_string(), scenario.to_string(), step_line);
+                    entries
+                        .entry(key)
+                        .or_insert_with(|| ReplayRunScenarioSummary {
+                            feature: feature.to_string(),
+                            scenario: scenario.to_string(),
+                            step_line,
+                            capture_count: 0,
+                            step_counts: Vec::new(),
+                        });
+                }
+            }
+            "step_screenshot" if event.capture_status == "available" => {
+                if event.feature.is_empty() {
+                    continue;
+                }
+                let step_line = if event.scenario.is_empty() {
+                    event.step_line
+                } else {
+                    None
+                };
+                let key = (event.feature.clone(), event.scenario.clone(), step_line);
+                let entry = entries
+                    .entry(key)
+                    .or_insert_with(|| ReplayRunScenarioSummary {
+                        feature: event.feature.clone(),
+                        scenario: event.scenario.clone(),
+                        step_line,
+                        capture_count: 0,
+                        step_counts: Vec::new(),
+                    });
+                entry.capture_count += 1;
+                let step = event.step_text.trim();
+                if !step.is_empty() {
+                    match entry.step_counts.iter_mut().find(|(text, _)| text == step) {
+                        Some((_, count)) => *count += 1,
+                        None => entry.step_counts.push((step.to_string(), 1)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut scenarios: Vec<ReplayRunScenarioSummary> = entries.into_values().collect();
+    scenarios.sort_by(|a, b| {
+        a.feature
+            .cmp(&b.feature)
+            .then_with(|| a.scenario.cmp(&b.scenario))
+            .then_with(|| a.step_line.cmp(&b.step_line))
+    });
+    Some(ReplayRunSummary {
+        schema_version: manifest.schema_version,
+        id: if manifest.id.is_empty() {
+            id
+        } else {
+            manifest.id
+        },
+        started_at: manifest.started_at,
+        status: manifest.status,
+        scenarios,
+    })
+}
+
+fn load_run_summary(dir: &Path, run_id: &str, stamp: RunFileStamp) -> Option<ReplayRunSummary> {
+    if stamp.summary_is_fresh()
+        && let Ok(bytes) = std::fs::read(dir.join("summary.json"))
+        && let Ok(summary) = serde_json::from_slice::<ReplayRunSummary>(&bytes)
+    {
+        return (summary.schema_version >= 2).then_some(summary);
+    }
+    let bytes = std::fs::read(dir.join("run.json")).ok()?;
+    let manifest = serde_json::from_slice::<RawRunManifest>(&bytes).ok()?;
+    summarize_raw_manifest(run_id.to_string(), manifest)
+}
+
+/// Inverted index mapping scenario names to `(normalized_feature, run_id)` pairs
+/// (newest first), plus overflow run IDs beyond the eager indexing cap so older
+/// history remains reachable on demand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ScenarioRunIndex {
+    by_scenario: HashMap<String, Vec<(String, String)>>,
+    overflow_runs: Vec<String>,
+}
+
+impl ScenarioRunIndex {
+    /// Returns newest-first candidate run IDs matching `(feature, scenario)`.
+    ///
+    /// Feature matching mirrors `run_history::feature_matches` (exact,
+    /// case-insensitive on Windows, suffix path, and featureless `start_case`).
+    /// Runs older than the eager indexing window are appended at the tail so
+    /// long project histories are never silently truncated.
+    pub(crate) fn candidates_for(&self, feature: &str, scenario: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        if let Some(entries) = self.by_scenario.get(scenario) {
+            for (recorded, run_id) in entries {
+                let matches = recorded.is_empty()
+                    || feature.is_empty()
+                    || teshi_engine::path_util::logical_keys_match(recorded, feature)
+                    || teshi_engine::path_util::logical_key_ends_with(recorded, feature);
+                if matches && seen.insert(run_id.as_str()) {
+                    out.push(run_id.clone());
+                }
+            }
+        }
+        for run_id in &self.overflow_runs {
+            if seen.insert(run_id.as_str()) {
+                out.push(run_id.clone());
+            }
+        }
+        out
+    }
+
+    /// Clears all indexed entries and overflow runs.
+    pub(crate) fn clear(&mut self) {
+        self.by_scenario.clear();
+        self.overflow_runs.clear();
+    }
+}
+
+/// Output produced by one incremental scan of `.teshi/logs/replay-screenshots`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HistoryIndexSnapshot {
+    pub(crate) capture_index: CaptureIndex,
+    /// Inverted index mapping scenarios to newest-first candidate run IDs.
+    pub(crate) scenario_runs: ScenarioRunIndex,
+    /// Ordered list of run IDs scanned in this snapshot (newest first).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) recent_runs: Vec<String>,
+}
+
+/// Incremental cache of run summaries keyed by `(run_id, file stamp)`.
+#[derive(Default)]
+struct HistoryIndexCache {
+    entries: HashMap<String, (RunFileStamp, Option<ReplayRunSummary>)>,
+}
+
+impl HistoryIndexCache {
+    /// Refreshes cached summaries, parsing only newly added or modified runs.
+    ///
+    /// Directories are sorted by `run.json` mtime before reading file contents:
+    /// the newest `MAX_CAPTURE_RUNS` populate capture markers, the newest
+    /// `MAX_INDEXED_RUNS` populate the inverted scenario index, and any older
+    /// run IDs are preserved in `overflow_runs` so history is never lost.
+    fn refresh(&mut self, root: &Path, line_map: &FeatureLineMap) -> HistoryIndexSnapshot {
+        const MAX_CAPTURE_RUNS: usize = 50;
+        const MAX_INDEXED_RUNS: usize = 200;
+        const MAX_ENTRIES: usize = 500;
+
+        let history_dir = history_root(root);
+        let mut candidates: Vec<(String, PathBuf, RunFileStamp)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&history_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == "legacy" {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(stamp) = RunFileStamp::capture(&path) else {
+                    continue;
+                };
+                candidates.push((name, path, stamp));
+            }
+        }
+        // Sort BEFORE reading any JSON file bodies.
+        candidates.sort_by(|a, b| {
+            b.2.run_modified
+                .cmp(&a.2.run_modified)
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        let overflow_runs: Vec<String> = if candidates.len() > MAX_INDEXED_RUNS {
+            candidates
+                .drain(MAX_INDEXED_RUNS..)
+                .map(|(id, _, _)| id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let live_ids: HashSet<&str> = candidates.iter().map(|(id, _, _)| id.as_str()).collect();
+        self.entries.retain(|id, _| live_ids.contains(id.as_str()));
+
+        let mut runs: Vec<(&str, &ReplayRunSummary)> = Vec::new();
+        for (run_id, path, stamp) in &candidates {
+            let needs_reload = self
+                .entries
+                .get(run_id)
+                .is_none_or(|(cached_stamp, _)| *cached_stamp != *stamp);
+            if needs_reload {
+                let summary = load_run_summary(path, run_id, *stamp);
+                self.entries.insert(run_id.clone(), (*stamp, summary));
+            }
+        }
+        for (run_id, _, _) in &candidates {
+            if let Some((_, Some(summary))) = self.entries.get(run_id) {
+                runs.push((run_id.as_str(), summary));
+            }
+        }
+        // Preserve exact RFC3339 ordering when multiple runs share one mtime tick.
+        runs.sort_by(|a, b| {
+            b.1.started_at
+                .cmp(&a.1.started_at)
+                .then_with(|| b.0.cmp(a.0))
+        });
+
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        let mut entries = Vec::new();
+        let mut by_scenario: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut recent_runs = Vec::with_capacity(runs.len());
+
+        for (run_idx, (run_id, run)) in runs.iter().enumerate() {
+            recent_runs.push((*run_id).to_string());
+            // Use ordered maps/sets so repeated refreshes yield identical `by_scenario` order.
+            let mut per_scenario: BTreeMap<(String, String), ScenarioCaptures> = BTreeMap::new();
+            let mut featureless_scenarios: BTreeSet<String> = BTreeSet::new();
+            for item in &run.scenarios {
+                let feature = normalize_feature(root, &item.feature);
+                if feature.is_empty() {
+                    if !item.scenario.is_empty() {
+                        featureless_scenarios.insert(item.scenario.clone());
+                    }
+                    continue;
+                }
+                let scenario = if item.scenario.is_empty() {
+                    scenario_at_line_map(line_map, &feature, item.step_line)
+                } else {
+                    item.scenario.clone()
+                };
+                if scenario.is_empty() && item.capture_count == 0 {
+                    continue;
+                }
+                let captures = per_scenario.entry((feature, scenario)).or_default();
+                captures.count += item.capture_count;
+                for (step, count) in &item.step_counts {
+                    match captures.steps.iter_mut().find(|(text, _)| text == step) {
+                        Some((_, existing)) => *existing += count,
+                        None => captures.steps.push((step.clone(), *count)),
+                    }
+                }
+            }
+            for scenario in featureless_scenarios {
+                by_scenario
+                    .entry(scenario)
+                    .or_default()
+                    .push((String::new(), (*run_id).to_string()));
+            }
+            for ((feature, scenario), captures) in per_scenario {
+                if !scenario.is_empty() {
+                    by_scenario
+                        .entry(scenario.clone())
+                        .or_default()
+                        .push((feature.clone(), (*run_id).to_string()));
+                }
+                if run_idx < MAX_CAPTURE_RUNS
+                    && entries.len() < MAX_ENTRIES
+                    && seen.insert((feature.clone(), scenario.clone()))
+                {
+                    entries.push(CaptureEntry {
+                        feature,
+                        scenario,
+                        count: captures.count,
+                        step_counts: captures.steps,
+                        started_at: run.started_at.clone(),
+                    });
+                }
+            }
+        }
+        entries.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        HistoryIndexSnapshot {
+            capture_index: CaptureIndex { entries },
+            scenario_runs: ScenarioRunIndex {
+                by_scenario,
+                overflow_runs,
+            },
+            recent_runs,
+        }
+    }
+}
+
+/// Request sent to the background replay-history indexer.
+struct IndexRequest {
+    root: PathBuf,
+    line_map: FeatureLineMap,
+}
+
+/// Synchronized request/in-flight/result state for [`HistoryIndexWorker`].
+#[derive(Default)]
+struct WorkerState {
+    latest_req: Option<IndexRequest>,
+    in_flight: bool,
+    latest_res: Option<HistoryIndexSnapshot>,
+}
+
+/// Background worker maintaining an incremental [`HistoryIndexCache`].
 ///
-/// Reading `run.json` directly keeps this off the evidence validation path:
-/// `load_replay_run` re-reads and decodes every capture artifact, which is
-/// far too slow to run while the UI waits for a keypress.
+/// Tab switches enqueue a refresh and return immediately so the UI thread never
+/// stalls on reading or parsing replay manifests.
+pub(crate) struct HistoryIndexWorker {
+    state: Arc<Mutex<WorkerState>>,
+    wake_tx: mpsc::SyncSender<()>,
+}
+
+impl HistoryIndexWorker {
+    /// Spawns a lightweight background worker thread scoped to one project lifetime.
+    pub(crate) fn new() -> Option<Self> {
+        let state = Arc::new(Mutex::new(WorkerState::default()));
+        let (wake_tx, wake_rx) = mpsc::sync_channel::<()>(1);
+
+        let worker_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("history-index".into())
+            .spawn(move || {
+                let mut cache = HistoryIndexCache::default();
+                let mut current_root: Option<PathBuf> = None;
+                while wake_rx.recv().is_ok() {
+                    loop {
+                        let req = {
+                            let Ok(mut slot) = worker_state.lock() else {
+                                return;
+                            };
+                            if let Some(req) = slot.latest_req.take() {
+                                slot.in_flight = true;
+                                req
+                            } else {
+                                slot.in_flight = false;
+                                break;
+                            }
+                        };
+                        if current_root.as_deref() != Some(req.root.as_path()) {
+                            cache.entries.clear();
+                            current_root = Some(req.root.clone());
+                        }
+                        let snapshot = cache.refresh(&req.root, &req.line_map);
+                        if let Ok(mut slot) = worker_state.lock() {
+                            slot.latest_res = Some(snapshot);
+                            if slot.latest_req.is_none() {
+                                slot.in_flight = false;
+                                break;
+                            }
+                        } else {
+                            return;
+                        }
+                    }
+                }
+                if let Ok(mut slot) = worker_state.lock() {
+                    slot.in_flight = false;
+                }
+            })
+            .ok()?;
+        Some(Self { state, wake_tx })
+    }
+
+    /// True while a refresh request is queued, running, or has an unread snapshot.
+    pub(crate) fn is_loading(&self) -> bool {
+        self.state.lock().is_ok_and(|slot| {
+            slot.latest_req.is_some() || slot.in_flight || slot.latest_res.is_some()
+        })
+    }
+
+    /// Enqueues an asynchronous refresh without blocking the UI thread.
+    /// Burst requests coalesce into the single latest request slot.
+    pub(crate) fn request_refresh(&self, root: PathBuf, line_map: FeatureLineMap) {
+        if let Ok(mut slot) = self.state.lock() {
+            slot.latest_req = Some(IndexRequest { root, line_map });
+        }
+        let _ = self.wake_tx.try_send(());
+    }
+
+    /// Returns the newest finished snapshot, if any.
+    pub(crate) fn poll(&self) -> Option<HistoryIndexSnapshot> {
+        self.state.lock().ok()?.latest_res.take()
+    }
+}
+
+/// The parts of a run manifest that describe captures (used by `screenshots_for`).
 struct Manifest {
     id: String,
-    started_at: String,
     events: Vec<Value>,
 }
 
-/// Newest manifests first, bounded by `max`.
+/// Newest manifests first, bounded by `max` (sorted and truncated before parsing).
 fn manifests(project: &Path, max: usize) -> Vec<Manifest> {
     let root = history_root(project);
-    let mut runs = Vec::new();
+    let mut candidates: Vec<(String, PathBuf, Option<SystemTime>)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
-            let Ok(bytes) = std::fs::read(entry.path().join("run.json")) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-                continue;
-            };
-            // Legacy indexes and runs without the current event schema are
-            // ignored; Explore only presents conforming runs.
-            if value["schema_version"].as_u64().unwrap_or(0) < 2 {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "legacy" {
                 continue;
             }
-            runs.push(Manifest {
-                id: entry.file_name().to_string_lossy().to_string(),
-                started_at: value["started_at"].as_str().unwrap_or_default().to_string(),
-                events: value["events"].as_array().cloned().unwrap_or_default(),
-            });
+            let path = entry.path().join("run.json");
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            candidates.push((name, path, meta.modified().ok()));
         }
     }
-    runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    runs.truncate(max);
-    runs
+    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
+    candidates.truncate(max);
+
+    let mut runs = Vec::new();
+    for (id, path, _) in candidates {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if value["schema_version"].as_u64().unwrap_or(0) < 2 {
+            continue;
+        }
+        let started_at = value["started_at"].as_str().unwrap_or_default().to_string();
+        let events = match value.get_mut("events").and_then(Value::as_array_mut) {
+            Some(arr) => std::mem::take(arr),
+            None => Vec::new(),
+        };
+        runs.push((started_at, Manifest { id, events }));
+    }
+    runs.sort_by(|a, b| b.0.cmp(&a.0));
+    runs.into_iter().map(|(_, run)| run).collect()
 }
 
 /// Captures of one run that belong to `feature` and, when known, `scenario`.
@@ -763,111 +1301,16 @@ pub struct CaptureIndex {
 }
 
 impl CaptureIndex {
-    /// Scans the project's replay history.
+    /// Scans the project's replay history synchronously using lightweight summaries.
     ///
-    /// Reading run manifests is bounded: a project with a long history still
-    /// answers quickly, and older runs keep their captures on disk.
+    /// Reading run summaries is bounded and avoids parsing full event logs when
+    /// `summary.json` is present. Interactive tab switches use [`HistoryIndexWorker`]
+    /// so even cold scans never block the UI thread.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn scan(project: &BddProject) -> Self {
-        /// Manifests are read one at a time; this caps the work per refresh.
-        const MAX_RUNS: usize = 50;
-        /// Scenarios kept for the fallback list and the tree marker.
-        const MAX_ENTRIES: usize = 500;
-
-        let root = &project.root_dir;
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut entries = Vec::new();
-        for run in manifests(root, MAX_RUNS) {
-            if entries.len() >= MAX_ENTRIES {
-                break;
-            }
-            let mut per_scenario: HashMap<(String, String), ScenarioCaptures> = HashMap::new();
-            // `start_case` may omit the Feature path; step events carry it.
-            let mut features_by_case: HashMap<String, (String, String)> = HashMap::new();
-            for event in &run.events {
-                if !matches!(
-                    event["type"].as_str(),
-                    Some("step_screenshot" | "planned_step")
-                ) {
-                    continue;
-                }
-                let Some(case_id) = event["case_id"].as_str() else {
-                    continue;
-                };
-                let feature =
-                    normalize_feature(root, event["feature"].as_str().unwrap_or_default());
-                if feature.is_empty() {
-                    continue;
-                }
-                let scenario = event["scenario"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| {
-                        let resolved =
-                            scenario_at_line(project, &feature, event["step_line"].as_u64());
-                        (!resolved.is_empty()).then_some(resolved)
-                    })
-                    .unwrap_or_default();
-                features_by_case
-                    .entry(case_id.to_string())
-                    .or_insert((feature, scenario));
-            }
-            for event in &run.events {
-                // A scenario's newest run decides whether it is marked, even
-                // when that run captured nothing.
-                if event["type"] == "start_case" {
-                    let mut feature =
-                        normalize_feature(root, event["feature"].as_str().unwrap_or_default());
-                    let mut scenario = event["name"].as_str().unwrap_or_default().to_string();
-                    if let Some((known_feature, known_scenario)) = event["case_id"]
-                        .as_str()
-                        .and_then(|id| features_by_case.get(id))
-                    {
-                        if feature.is_empty() {
-                            feature.clone_from(known_feature);
-                        }
-                        if scenario.is_empty() {
-                            scenario.clone_from(known_scenario);
-                        }
-                    }
-                    if !feature.is_empty() && !scenario.is_empty() {
-                        per_scenario.entry((feature, scenario)).or_default();
-                    }
-                    continue;
-                }
-                if event["type"] != "step_screenshot" || event["capture_status"] != "available" {
-                    continue;
-                }
-                let feature =
-                    normalize_feature(root, event["feature"].as_str().unwrap_or_default());
-                if feature.is_empty() {
-                    continue;
-                }
-                let scenario = match event["scenario"].as_str().filter(|name| !name.is_empty()) {
-                    Some(name) => name.to_string(),
-                    None => scenario_at_line(project, &feature, event["step_line"].as_u64()),
-                };
-                let captures = per_scenario.entry((feature, scenario)).or_default();
-                captures.count += 1;
-                let step = event["step_text"].as_str().unwrap_or_default().trim();
-                if !step.is_empty() {
-                    captures.increment_step(step);
-                }
-            }
-            for ((feature, scenario), captures) in per_scenario {
-                if seen.insert((feature.clone(), scenario.clone())) {
-                    entries.push(CaptureEntry {
-                        feature,
-                        scenario,
-                        count: captures.count,
-                        step_counts: captures.steps,
-                        started_at: run.started_at.clone(),
-                    });
-                }
-            }
-        }
-        entries.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-        Self { entries }
+        let mut cache = HistoryIndexCache::default();
+        let line_map = build_feature_line_map(project);
+        cache.refresh(&project.root_dir, &line_map).capture_index
     }
 }
 
@@ -878,42 +1321,12 @@ struct ScenarioCaptures {
     steps: Vec<(String, usize)>,
 }
 
-impl ScenarioCaptures {
-    fn increment_step(&mut self, step: &str) {
-        match self.steps.iter_mut().find(|(text, _)| text == step) {
-            Some((_, count)) => *count += 1,
-            None => self.steps.push((step.to_string(), 1)),
-        }
-    }
-}
-
 /// Project-relative feature path from whatever the runner recorded.
 ///
 /// Runners sometimes record an absolute path, including the Windows
 /// extended-length prefix; both forms must line up with the parsed project.
 pub(crate) fn normalize_feature(root: &Path, recorded: &str) -> String {
     teshi_engine::path_util::recorded_relative(root, recorded)
-}
-
-/// Scenario containing `line`, for runs that recorded no scenario name.
-fn scenario_at_line(project: &BddProject, feature: &str, line: Option<u64>) -> String {
-    let Some(line) = line else {
-        return String::new();
-    };
-    let Some(feature) = project
-        .features
-        .iter()
-        .find(|item| relative_feature_path(&project.root_dir, &item.file_path) == feature)
-    else {
-        return String::new();
-    };
-    feature
-        .all_scenarios()
-        .into_iter()
-        .rev()
-        .find(|scenario| scenario.line_number as u64 <= line)
-        .map(|scenario| scenario.name.clone())
-        .unwrap_or_default()
 }
 
 /// Feature path as runners record it: project-relative with forward slashes.
@@ -1611,6 +2024,129 @@ mod tests {
         assert_eq!(index.entries.len(), 1);
         assert_eq!(index.entries[0].scenario, "First");
         assert_eq!(index.entries[0].count, 0);
+    }
+
+    #[test]
+    fn history_index_cache_uses_summary_and_builds_inverted_index() {
+        let dir = tempfile::tempdir().expect("temp project");
+        let feature_path = dir.path().join("demo.feature");
+        std::fs::write(
+            &feature_path,
+            "Feature: Demo\n  Scenario: Alpha\n    Given a\n",
+        )
+        .unwrap();
+        let project = teshi_core::gherkin::parse_project(dir.path());
+        let line_map = build_feature_line_map(&project);
+
+        let mut run = teshi_engine::replay_evidence::ReplayEvidenceRun::create(dir.path()).unwrap();
+        let id = run.id().to_string();
+        run.record(serde_json::json!({
+            "type": "start_case",
+            "case_id": "c1",
+            "feature": "demo.feature",
+            "name": "Alpha"
+        }))
+        .unwrap();
+        run.record(serde_json::json!({"type": "end_run", "passed": 1, "failed": 0}))
+            .unwrap();
+        let run_dir = run.directory().to_path_buf();
+        drop(run);
+
+        let summary_path = run_dir.join("summary.json");
+        assert!(summary_path.is_file(), "summary.json must be persisted");
+
+        let mut cache = HistoryIndexCache::default();
+        let snap = cache.refresh(dir.path(), &line_map);
+        assert_eq!(
+            snap.scenario_runs.candidates_for("demo.feature", "Alpha"),
+            vec![id.clone()]
+        );
+
+        // A fresh summary.json is authoritative even when run.json is unreadable.
+        let saved_summary = std::fs::read(&summary_path).unwrap();
+        let saved_run = std::fs::read(run_dir.join("run.json")).unwrap();
+        std::fs::write(run_dir.join("run.json"), b"not json").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(&summary_path, saved_summary).unwrap();
+        let from_summary = cache.refresh(dir.path(), &line_map);
+        assert_eq!(from_summary.recent_runs, vec![id.clone()]);
+
+        // When run.json becomes newer than summary.json, the cache invalidates
+        // and falls back to the typed manifest parser.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(run_dir.join("run.json"), saved_run).unwrap();
+        let from_manifest = cache.refresh(dir.path(), &line_map);
+        assert_eq!(from_manifest.recent_runs, vec![id]);
+    }
+
+    #[test]
+    fn history_index_preserves_featureless_suffix_and_overflow_runs() {
+        let dir = tempfile::tempdir().expect("temp project");
+        let nested = dir.path().join("features");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(
+            nested.join("demo.feature"),
+            "Feature: Demo\n  Scenario: Alpha\n    Given a\n",
+        )
+        .unwrap();
+        let project = teshi_core::gherkin::parse_project(dir.path());
+        let line_map = build_feature_line_map(&project);
+
+        // Run 1: featureless start_case (only scenario name recorded).
+        let mut run1 =
+            teshi_engine::replay_evidence::ReplayEvidenceRun::create(dir.path()).unwrap();
+        let id1 = run1.id().to_string();
+        run1.record(serde_json::json!({
+            "type": "start_case",
+            "case_id": "c1",
+            "name": "Alpha"
+        }))
+        .unwrap();
+        run1.record(serde_json::json!({"type": "end_run", "passed": 1, "failed": 0}))
+            .unwrap();
+        drop(run1);
+
+        // Run 2: recorded with a prefixed path whose suffix matches `features/demo.feature`.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let mut run2 =
+            teshi_engine::replay_evidence::ReplayEvidenceRun::create(dir.path()).unwrap();
+        let id2 = run2.id().to_string();
+        run2.record(serde_json::json!({
+            "type": "start_case",
+            "case_id": "c2",
+            "feature": "repo/features/demo.feature",
+            "name": "Alpha"
+        }))
+        .unwrap();
+        run2.record(serde_json::json!({"type": "end_run", "passed": 1, "failed": 0}))
+            .unwrap();
+        drop(run2);
+
+        let mut cache = HistoryIndexCache::default();
+        let mut snap = cache.refresh(dir.path(), &line_map);
+        // Featureless runs do not pollute CaptureIndex, but remain discoverable
+        // in ScenarioRunIndex alongside suffix-matched runs.
+        assert!(
+            snap.capture_index
+                .entries
+                .iter()
+                .all(|entry| !entry.feature.is_empty())
+        );
+        assert_eq!(
+            snap.scenario_runs
+                .candidates_for("features/demo.feature", "Alpha"),
+            vec![id2.clone(), id1.clone()]
+        );
+
+        // Overflow runs beyond the eager indexing cap are appended at the tail.
+        snap.scenario_runs
+            .overflow_runs
+            .push("older-overflow-run".to_string());
+        assert_eq!(
+            snap.scenario_runs
+                .candidates_for("features/demo.feature", "Alpha"),
+            vec![id2, id1, "older-overflow-run".to_string()]
+        );
     }
 
     #[test]

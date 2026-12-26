@@ -472,7 +472,8 @@ def scenario_actions(canonical_name: str, scenario_index: int, root: Path, teshi
             [key("3"), expect("Welcome to AI Chat!"), key("Enter")],
             [write("/settings"), key("Enter"), expect("Model: Alpha")],
             [expect("Thinking"), expect("Settings")],
-            [action("click_text", text="Model Alpha", timeout_ms=15000), expect("Beta")],
+            # Close the modal so the model chip can receive the click.
+            [key("Escape"), action("click_text", text="Model Alpha", timeout_ms=15000), expect("Beta")],
             [key("Down"), key("Enter")],
             [expect("Model Beta")],
             [expect("Thinking Low")],

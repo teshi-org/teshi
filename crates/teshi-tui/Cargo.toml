@@ -66,3 +66,11 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 teshi-agent-runtime = { workspace = true, features = ["test-fixtures"] }
+
+[features]
+bench = ["teshi-agent-runtime/test-fixtures"]
+
+[[bench]]
+name = "tui_perf"
+harness = false
+required-features = ["bench"]

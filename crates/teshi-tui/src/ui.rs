@@ -17,7 +17,7 @@ use crate::highlight::{
     step_keyword_gutter_pad, step_keyword_gutter_styled_span,
 };
 use crate::keymap::Action;
-use teshi_core::gherkin::{BddFeature, BddScenario, ScenarioKind};
+use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, ScenarioKind};
 use teshi_core::gherkin_lang::{
     GherkinLanguage, GherkinLanguages, StepKeywordType, StructuralType,
 };
@@ -218,36 +218,83 @@ fn truncate_line_to_cols(line: Line<'static>, max_cols: u16) -> Line<'static> {
     let line_style = line.style;
     let alignment = line.alignment;
     let mut budget = max;
-    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    let mut out_spans: Vec<Span<'static>> = Vec::with_capacity(line.spans.len());
     for span in line.spans {
         if budget == 0 {
             break;
         }
-        let s = span.content.to_string();
-        let mut acc = String::new();
-        for ch in s.chars() {
-            let w = ch.width().unwrap_or(0);
-            if w == 0 {
-                acc.push(ch);
-                continue;
+        let s = span.content.as_ref();
+        let sw = if s.is_ascii() { s.len() } else { s.width() };
+        if sw <= budget {
+            budget -= sw;
+            out_spans.push(span);
+            continue;
+        }
+        // Only slice the single span that crosses `budget`, avoiding cloning full text.
+        let mut cut = 0usize;
+        if s.is_ascii() {
+            cut = budget.min(s.len());
+        } else {
+            for (byte_idx, ch) in s.char_indices() {
+                let w = ch.width().unwrap_or(0);
+                if w > budget {
+                    break;
+                }
+                budget -= w;
+                cut = byte_idx + ch.len_utf8();
             }
-            if w > budget {
-                break;
-            }
-            acc.push(ch);
-            budget -= w;
         }
-        if !acc.is_empty() {
-            out_spans.push(Span::styled(acc, span.style));
+        if cut > 0 {
+            out_spans.push(Span::styled(s[..cut].to_owned(), span.style));
         }
-        if budget == 0 {
-            break;
-        }
+        break;
     }
     let mut out = Line::from(out_spans);
     out.style = line_style;
     out.alignment = alignment;
     out
+}
+
+/// Write already laid-out spans without re-segmenting printable single-cell
+/// runs. Keep Ratatui's grapheme, control and wide-cell behavior for all other
+/// text. Inspect one extra byte so a combining mark just beyond the right
+/// edge cannot be detached from its base character.
+fn paint_text(buf: &mut Buffer, x: u16, y: u16, text: &str, width: u16, style: Style) -> u16 {
+    let n = text
+        .len()
+        .min(usize::from(width.min(buf.area.right().saturating_sub(x))));
+    if n == 0 {
+        return x;
+    }
+    let bytes = text.as_bytes();
+    if !bytes[..text.len().min(n + 1)]
+        .iter()
+        .all(|b| matches!(b, b' '..=b'~'))
+    {
+        return buf.set_stringn(x, y, text, width as usize, style).0;
+    }
+    let start = buf.index_of(x, y);
+    for (cell, &ch) in buf.content[start..start + n].iter_mut().zip(bytes) {
+        cell.set_char(char::from(ch)).set_style(style);
+    }
+    x + n as u16
+}
+
+fn paint_line(buf: &mut Buffer, mut x: u16, y: u16, line: &Line<'_>, width: u16) {
+    let right = x.saturating_add(width).min(buf.area.right());
+    for span in line {
+        if x >= right {
+            break;
+        }
+        x = paint_text(
+            buf,
+            x,
+            y,
+            &span.content,
+            right - x,
+            line.style.patch(span.style),
+        );
+    }
 }
 
 /// Pads a line to `target_cols` display width using a trailing span (Unicode column widths).
@@ -257,10 +304,11 @@ fn pad_line_to_width(mut line: Line<'static>, target_cols: u16, trail: Style) ->
     if w >= t {
         return line;
     }
-    line.push_span(Span::styled(" ".repeat(t - w), trail));
+    line.push_span(Span::styled(theme::spaces_cow(t - w), trail));
     line
 }
 
+#[cfg(test)]
 fn step_line_display(
     line: &str,
     in_doc_string: bool,
@@ -617,10 +665,10 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Block::default().style(Style::default().fg(theme::FG).bg(theme::SCREEN_BG)),
         frame.area(),
     );
-    // Validate the raw editor buffer on every redraw.  The parser-backed
-    // project remains permissive; these diagnostics are only an editor aid
-    // and never prevent Browse/Insert rendering or input handling.
-    app.refresh_buffer_diagnostics();
+    // Refresh editor buffer diagnostics (synchronous for small/medium files,
+    // debounced off-thread for large buffers so typing never stalls paint).
+    app.refresh_buffer_diagnostics_for_render();
+    app.age_deadline.set(None);
     app.terminal_rows = frame.area().height;
     app.clickable_regions.clear();
     app.vertical_scrollbars.clear();
@@ -1214,17 +1262,22 @@ fn render_tree_pointer_feedback(frame: &mut Frame<'_>, app: &mut App) {
     }
 }
 
-/// Clears `area` before new content and repaints it with `bg`.
+/// Clears `area` before new content and repaints it with `bg` in a single pass.
 ///
 /// `Clear` resets every cell to the terminal's own defaults, which would cut a
 /// transparent hole through the screen surface. Any cleared region that does not
 /// immediately draw its own fill must be cleared through here instead.
 pub(crate) fn clear_to(frame: &mut Frame<'_>, area: Rect, bg: Color) {
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Block::default().style(Style::default().fg(theme::FG).bg(bg)),
-        area,
-    );
+    let style = Style::default().fg(theme::FG).bg(bg);
+    let buf = frame.buffer_mut();
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.reset();
+            cell.set_style(style);
+        }
+    }
 }
 
 /// [`clear_to`] on the screen surface.
@@ -2232,17 +2285,14 @@ fn render_explore_viewport<'a>(
             .explore_horizontal_scroll_grab
             .is_some_and(|(dragged, _)| dragged == column);
         let state = crate::app::scrollbar_state(app.mouse_position, &bar, grabbed);
-        let line = theme::scrollbar_lines(
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
+            scrollbar,
             content_width,
-            viewport_width,
             offset,
             theme::ScrollAxis::Horizontal,
             state,
-        )
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-        frame.render_widget(Paragraph::new(vec![line]), scrollbar);
+        );
         app.clickable_regions
             .push(ClickableRegion::ExploreHorizontalScrollbar {
                 column,
@@ -2795,19 +2845,22 @@ fn explore_scenario_row_line(
 /// the viewport can resolve its scrollbars before any row is rendered.
 fn explore_scenario_content_width(
     app: &App,
-    visible: &[usize],
-    scenarios: Option<&Vec<&BddScenario>>,
+    visible: Option<&[usize]>,
+    feature: Option<&BddFeature>,
     deleted_scenarios: &[teshi_core::git::ScenarioGitStatus],
 ) -> usize {
     let mut content_width = 0usize;
-    if let Some(scenarios) = scenarios {
-        for &i in visible {
-            let Some(scenario) = scenarios.get(i) else {
+    if let Some(feature) = feature {
+        // Flatten Rule-nested scenarios once for the entire width pass.
+        let scenarios = feature.all_scenarios();
+        let count = visible.map_or_else(|| scenarios.len(), |v| v.len());
+        let git_view = app.git_status.current_at(app.explore_selected_feature);
+        for pos in 0..count {
+            let i = visible.map_or(pos, |v| v[pos]);
+            let Some(&scenario) = scenarios.get(i) else {
                 continue;
             };
-            let git_status = app
-                .git_status
-                .current_at(app.explore_selected_feature)
+            let git_status = git_view
                 .map(|view| view.scenario_status(scenario))
                 .unwrap_or_default();
             let captures = app.explore_scenario_captures(i);
@@ -2968,18 +3021,28 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
-    let visible = app.explore_visible_scenario_indices();
-    let deleted_scenarios: Vec<_> =
-        if app.filter_active() || app.authoring_ui.requirement_filter.is_some() {
-            Vec::new()
-        } else {
-            app.git_status
-                .current_at(app.explore_selected_feature)
-                .map(|view| view.deleted_scenarios().cloned().collect())
-                .unwrap_or_default()
-        };
+    let filtered = app.filter_active() || app.authoring_ui.requirement_filter.is_some();
+    let visible: Option<Vec<usize>> = filtered.then(|| app.explore_visible_scenario_indices());
+    let deleted_scenarios: Vec<_> = if filtered {
+        Vec::new()
+    } else {
+        app.git_status
+            .current_at(app.explore_selected_feature)
+            .map(|view| view.deleted_scenarios().cloned().collect())
+            .unwrap_or_default()
+    };
 
-    if visible.is_empty() && deleted_scenarios.is_empty() {
+    let current_scenario_count = visible.as_ref().map_or_else(
+        || {
+            app.project
+                .features
+                .get(app.explore_selected_feature)
+                .map_or(0, BddFeature::scenario_count)
+        },
+        Vec::len,
+    );
+
+    if current_scenario_count == 0 && deleted_scenarios.is_empty() {
         let content_area = render_explore_lines(
             frame,
             app,
@@ -3007,20 +3070,51 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Build styled lines only after the viewport is known: a large Feature can
     // hold hundreds of scenarios, and row dressing (test-point badges, Git
     // markers, capture badges) is pointless for rows the viewport never shows.
-    let current_scenario_count = visible.len();
     let row_count = current_scenario_count + deleted_scenarios.len();
-    let content_width = {
-        let scenarios = app
-            .project
-            .features
+    let width_key = {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        app.explore_selected_feature.hash(&mut h);
+        app.buffers
             .get(app.explore_selected_feature)
-            .map(|f| f.all_scenarios());
-        explore_scenario_content_width(app, &visible, scenarios.as_ref(), &deleted_scenarios)
+            .map(crate::editor_buffer::EditorBuffer::version)
+            .hash(&mut h);
+        app.git_status_revision.hash(&mut h);
+        current_scenario_count.hash(&mut h);
+        deleted_scenarios.len().hash(&mut h);
+        filtered.hash(&mut h);
+        if let Some(ref v) = visible {
+            v.hash(&mut h);
+        }
+        app.explore_captures.len().hash(&mut h);
+        app.authoring_ui
+            .artifacts
+            .as_ref()
+            .map(|a| a.test_points.test_points.len())
+            .hash(&mut h);
+        h.finish()
     };
-    let selected_position = visible
-        .iter()
-        .position(|&index| index == app.explore_selected_scenario)
-        .unwrap_or(0);
+    let content_width = if let Some((k, w)) = app.explore_viewports[1].cached_content_width
+        && k == width_key
+    {
+        w
+    } else {
+        let feature = app.project.features.get(app.explore_selected_feature);
+        let w =
+            explore_scenario_content_width(app, visible.as_deref(), feature, &deleted_scenarios);
+        app.explore_viewports[1].cached_content_width = Some((width_key, w));
+        w
+    };
+    let selected_position = match visible.as_deref() {
+        Some(vis) => vis
+            .iter()
+            .position(|&index| index == app.explore_selected_scenario)
+            .unwrap_or(0),
+        None => app
+            .explore_selected_scenario
+            .min(current_scenario_count.saturating_sub(1)),
+    };
     let content_area = render_explore_viewport(
         frame,
         app,
@@ -3030,20 +3124,25 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         content_width,
         Some(selected_position),
         |app, range| {
-            // Re-derive the flat scenario list from the borrowed App so the
-            // closure does not keep an immutable borrow of `app` alive.
             let scenarios = app
                 .project
                 .features
                 .get(app.explore_selected_feature)
-                .map(|f| f.all_scenarios());
-            let mut lines: Vec<Line> = Vec::new();
+                .map(BddFeature::all_scenarios)
+                .unwrap_or_default();
+            let mut lines: Vec<Line> = Vec::with_capacity(range.len());
             for row in range {
                 if row < current_scenario_count {
-                    let Some(i) = visible.get(row).copied() else {
-                        continue;
+                    let i = match visible.as_deref() {
+                        Some(vis) => {
+                            let Some(&idx) = vis.get(row) else {
+                                continue;
+                            };
+                            idx
+                        }
+                        None => row,
                     };
-                    let Some(scenario) = scenarios.as_ref().and_then(|list| list.get(i)) else {
+                    let Some(&scenario) = scenarios.get(i) else {
                         continue;
                     };
                     lines.push(explore_scenario_row_line(app, i, scenario, focused));
@@ -3089,7 +3188,11 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .get(app.explore_selected_feature)
         .is_some()
     {
-        for (row, &i) in visible.iter().enumerate().skip(offset).take(visible_height) {
+        let end = offset
+            .saturating_add(visible_height)
+            .min(current_scenario_count);
+        for row in offset..end {
+            let i = visible.as_deref().map_or(row, |vis| vis[row]);
             app.clickable_regions
                 .push(ClickableRegion::ExploreScenario {
                     scenario_idx: i,
@@ -3313,6 +3416,16 @@ fn explore_gherkin_language(app: &App) -> &'static GherkinLanguage {
     GherkinLanguages::global().get(code)
 }
 
+fn is_blank_line(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|span| span.content.trim().is_empty())
+}
+
+fn push_blank_separator(lines: &mut Vec<Line<'static>>) {
+    if !lines.is_empty() && !lines.last().is_some_and(is_blank_line) {
+        lines.push(Line::raw(""));
+    }
+}
+
 fn render_git_diff_line(
     diff_line: &teshi_core::git::GitDiffLine,
     state: &mut StepHighlightState,
@@ -3328,9 +3441,52 @@ fn render_git_diff_lines(
     lang: &GherkinLanguage,
     output: &mut Vec<Line<'static>>,
 ) {
+    let mut pending_blank = false;
+    let start_len = output.len();
     for diff_line in lines {
+        if !state.in_doc_string && diff_line.text.trim().is_empty() {
+            if output.len() > start_len {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if pending_blank {
+            push_blank_separator(output);
+            pending_blank = false;
+        }
         output.push(render_git_diff_line(diff_line, state, lang));
     }
+}
+
+fn render_git_diff_line_refs(
+    lines: &[&teshi_core::git::GitDiffLine],
+    state: &mut StepHighlightState,
+    lang: &GherkinLanguage,
+    output: &mut Vec<Line<'static>>,
+) {
+    let mut pending_blank = false;
+    let start_len = output.len();
+    for diff_line in lines {
+        if !state.in_doc_string && diff_line.text.trim().is_empty() {
+            if output.len() > start_len {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if pending_blank {
+            push_blank_separator(output);
+            pending_blank = false;
+        }
+        output.push(render_git_diff_line(diff_line, state, lang));
+    }
+}
+
+fn is_bare_background_header(text: &str, lang: &GherkinLanguage) -> bool {
+    let trimmed = text.trim();
+    lang.match_structural_prefix(trimmed)
+        .is_some_and(|(kw, st)| {
+            st == StructuralType::Background && trimmed[kw.len()..].trim().is_empty()
+        })
 }
 
 fn feature_background_heading(feature: Option<&BddFeature>) -> String {
@@ -3340,6 +3496,26 @@ fn feature_background_heading(feature: Option<&BddFeature>) -> String {
             format!(" {}", lang.primary_structural(StructuralType::Background))
         })
         .unwrap_or_else(|| crate::i18n::t("explore.background_label").to_string())
+}
+
+fn feature_rule_section_heading(feature: Option<&BddFeature>) -> String {
+    feature
+        .map(|f| {
+            let lang = GherkinLanguages::global().get(&f.language);
+            let kw = lang.primary_structural(StructuralType::Rule);
+            format!(" {}", kw.trim_end_matches(':'))
+        })
+        .unwrap_or_else(|| crate::i18n::t("explore.rule").to_string())
+}
+
+fn feature_rule_heading(feature: &BddFeature, rule: &BddRule) -> String {
+    let lang = GherkinLanguages::global().get(&feature.language);
+    let kw = lang.primary_structural(StructuralType::Rule);
+    if rule.name.is_empty() {
+        format!(" {kw}")
+    } else {
+        format!(" {kw} {}", rule.name)
+    }
 }
 
 /// Renders the feature's `Background:` steps in soft browse-mode style followed
@@ -3356,6 +3532,7 @@ fn push_background_context_lines(
         return 0;
     }
     let start = lines.len();
+    push_blank_separator(lines);
     lines.push(Line::styled(
         feature_background_heading(Some(feature)),
         Style::default()
@@ -3404,19 +3581,138 @@ fn push_background_context_lines(
             );
         }
     }
-    lines.push(Line::raw(""));
+    push_blank_separator(lines);
     lines.len() - start
 }
 
-fn has_explore_background(
+/// Renders the enclosing `Rule:` header, tags, and description in soft
+/// browse-mode style (matching [`push_background_context_lines`]), followed by
+/// a single blank separator line. Returns the number of rows appended.
+fn push_rule_context_lines(
+    lines: &mut Vec<Line<'static>>,
+    feature: &BddFeature,
+    rule: &BddRule,
+    inner: Rect,
+) -> usize {
+    let start = lines.len();
+    push_blank_separator(lines);
+    let mut header_spans = vec![Span::styled(
+        feature_rule_heading(feature, rule),
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if !rule.tags.is_empty() {
+        header_spans.push(Span::styled(
+            format!("  {}", rule.tags.join(" ")),
+            Style::default().fg(theme::MUTED),
+        ));
+    }
+    lines.push(pad_line_to_width(
+        Line::from(header_spans),
+        inner.width,
+        Style::default(),
+    ));
+    for desc in &rule.description {
+        let trimmed = desc.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines.push(pad_line_to_width(
+            Line::styled(format!("   {trimmed}"), Style::default().fg(theme::MUTED)),
+            inner.width,
+            Style::default(),
+        ));
+    }
+    push_blank_separator(lines);
+    lines.len() - start
+}
+
+fn split_feature_and_rule_diff_lines<'a>(
+    diff_lines: &'a [teshi_core::git::GitDiffLine],
     feature: Option<&BddFeature>,
-    view: Option<&teshi_core::git::FeatureGitView>,
-) -> bool {
-    view.and_then(|v| v.background.as_ref())
-        .is_some_and(|bg| bg.status != teshi_core::git::DiffStatus::Unchanged)
-        || feature
-            .and_then(|f| f.background.as_ref())
-            .is_some_and(|bg| !bg.steps.is_empty())
+    lang: &GherkinLanguage,
+) -> (
+    Vec<&'a teshi_core::git::GitDiffLine>,
+    Vec<&'a teshi_core::git::GitDiffLine>,
+) {
+    let first_rule_line = feature.and_then(|f| f.rules.iter().map(|r| r.line_number).min());
+    let bg_line = feature.and_then(|f| f.background.as_ref().map(|bg| bg.line_number));
+    let mut header_lines = Vec::new();
+    let mut rule_lines = Vec::new();
+    let mut in_rule_section = false;
+    for (idx, line) in diff_lines.iter().enumerate() {
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !in_rule_section {
+            let is_rule_kw = lang
+                .match_structural_prefix(trimmed)
+                .is_some_and(|(_, st)| st == StructuralType::Rule);
+            let is_tag_before_rule = trimmed.starts_with('@')
+                && diff_lines[idx + 1..]
+                    .iter()
+                    .map(|next| next.text.trim())
+                    .find(|next| !next.is_empty() && !next.starts_with('@'))
+                    .is_some_and(|next| {
+                        lang.match_structural_prefix(next)
+                            .is_some_and(|(_, st)| st == StructuralType::Rule)
+                    });
+            let past_rule_start = line.new_line_number.is_some_and(|num| {
+                first_rule_line.is_some_and(|first| num >= first)
+                    || bg_line.is_some_and(|bg| num > bg)
+            });
+            if is_rule_kw || is_tag_before_rule || past_rule_start {
+                in_rule_section = true;
+            }
+        }
+        if in_rule_section {
+            rule_lines.push(line);
+        } else {
+            header_lines.push(line);
+        }
+    }
+    (header_lines, rule_lines)
+}
+
+fn render_git_rule_diff_lines(
+    rule_lines: &[&teshi_core::git::GitDiffLine],
+    highlight: &mut StepHighlightState,
+    lang: &GherkinLanguage,
+    output: &mut Vec<Line<'static>>,
+) {
+    let mut prev: Option<&teshi_core::git::GitDiffLine> = None;
+    for (idx, diff_line) in rule_lines.iter().enumerate() {
+        let trimmed = diff_line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_rule_kw = lang
+            .match_structural_prefix(trimmed)
+            .is_some_and(|(_, st)| st == StructuralType::Rule);
+        let is_tag_before_rule = trimmed.starts_with('@')
+            && rule_lines[idx + 1..]
+                .iter()
+                .map(|next| next.text.trim())
+                .find(|next| !next.is_empty() && !next.starts_with('@'))
+                .is_some_and(|next| {
+                    lang.match_structural_prefix(next)
+                        .is_some_and(|(_, st)| st == StructuralType::Rule)
+                });
+        if (is_rule_kw || is_tag_before_rule)
+            && let Some(prev_line) = prev
+        {
+            let prev_trimmed = prev_line.text.trim();
+            let same_replace_hunk = prev_line.status == teshi_core::git::DiffStatus::Deleted
+                && diff_line.status == teshi_core::git::DiffStatus::Added;
+            if !prev_trimmed.starts_with('@') && !same_replace_hunk {
+                push_blank_separator(output);
+            }
+        }
+        output.push(render_git_diff_line(diff_line, highlight, lang));
+        prev = Some(diff_line);
+    }
 }
 
 fn push_git_background_lines(
@@ -3430,18 +3726,55 @@ fn push_git_background_lines(
     if let Some(background) = view.and_then(|v| v.background.as_ref())
         && background.status != teshi_core::git::DiffStatus::Unchanged
     {
+        push_blank_separator(lines);
         lines.push(Line::styled(
             feature_background_heading(feature),
             Style::default()
                 .fg(theme::WARNING)
                 .add_modifier(Modifier::BOLD),
         ));
-        for diff_line in &background.diff_lines {
-            lines.push(render_git_diff_line(diff_line, highlight, lang));
-        }
-        lines.push(Line::raw(""));
+        let body: Vec<&teshi_core::git::GitDiffLine> = background
+            .diff_lines
+            .iter()
+            .filter(|diff_line| !is_bare_background_header(&diff_line.text, lang))
+            .collect();
+        render_git_diff_line_refs(&body, highlight, lang, lines);
+        push_blank_separator(lines);
     } else if let Some(feature) = feature {
         push_background_context_lines(lines, feature, inner);
+    }
+}
+
+fn push_git_rule_lines(
+    lines: &mut Vec<Line<'static>>,
+    feature: Option<&BddFeature>,
+    scenario: Option<&BddScenario>,
+    rule_diff_lines: &[&teshi_core::git::GitDiffLine],
+    highlight: &mut StepHighlightState,
+    lang: &'static GherkinLanguage,
+    inner: Rect,
+) {
+    let enclosing_rule = feature.and_then(|f| scenario.and_then(|s| f.rule_for_scenario(s)));
+    if !rule_diff_lines.is_empty() {
+        push_blank_separator(lines);
+        lines.push(Line::styled(
+            feature_rule_section_heading(feature),
+            Style::default()
+                .fg(theme::WARNING)
+                .add_modifier(Modifier::BOLD),
+        ));
+        render_git_rule_diff_lines(rule_diff_lines, highlight, lang, lines);
+        push_blank_separator(lines);
+        if let (Some(feat), Some(rule)) = (feature, enclosing_rule) {
+            let rule_already_shown = rule_diff_lines
+                .iter()
+                .any(|line| line.new_line_number == Some(rule.line_number));
+            if !rule_already_shown {
+                push_rule_context_lines(lines, feat, rule, inner);
+            }
+        }
+    } else if let (Some(feat), Some(rule)) = (feature, enclosing_rule) {
+        push_rule_context_lines(lines, feat, rule, inner);
     }
 }
 
@@ -3476,18 +3809,29 @@ fn render_git_steps(
     };
     let mut lines = Vec::new();
     let mut step_rows = Vec::new();
-    if !view.feature_diff_lines.is_empty() {
+    let feature = app.project.features.get(app.explore_selected_feature);
+    let (header_diff_lines, rule_diff_lines) =
+        split_feature_and_rule_diff_lines(&view.feature_diff_lines, feature, lang);
+    if !header_diff_lines.is_empty() {
         lines.push(Line::styled(
             crate::i18n::t("explore.feature"),
             Style::default()
                 .fg(theme::WARNING)
                 .add_modifier(Modifier::BOLD),
         ));
-        render_git_diff_lines(&view.feature_diff_lines, &mut highlight, lang, &mut lines);
-        lines.push(Line::raw(""));
+        render_git_diff_line_refs(&header_diff_lines, &mut highlight, lang, &mut lines);
+        push_blank_separator(&mut lines);
     }
-    let feature = app.project.features.get(app.explore_selected_feature);
     push_git_background_lines(&mut lines, feature, Some(view), &mut highlight, lang, inner);
+    push_git_rule_lines(
+        &mut lines,
+        feature,
+        Some(scenario),
+        &rule_diff_lines,
+        &mut highlight,
+        lang,
+        inner,
+    );
 
     lines.push(Line::styled(
         format!(
@@ -3502,39 +3846,39 @@ fn render_git_steps(
     ));
     if scenario_status != teshi_core::git::DiffStatus::Unchanged {
         let diff_lines = view.scenario_diff_lines(scenario).unwrap_or_default();
-        if diff_lines.is_empty() {
-            if let Some(diff) = &view.diff {
-                for diff_line in &diff.lines {
-                    if is_scenario_header(diff_line) {
-                        continue;
-                    }
-                    let row_y = inner.y + lines.len() as u16;
-                    lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-                    if let Some(new_line) = diff_line.new_line_number
-                        && let Some(step_idx) = scenario
-                            .steps
-                            .iter()
-                            .position(|step| step.line_number == new_line)
-                    {
-                        step_rows.push((step_idx, row_y));
-                    }
-                }
-            }
+        let source_lines: &[teshi_core::git::GitDiffLine] = if diff_lines.is_empty() {
+            view.diff
+                .as_ref()
+                .map(|diff| diff.lines.as_slice())
+                .unwrap_or(&[])
         } else {
-            for diff_line in diff_lines {
-                if is_scenario_header(diff_line) {
-                    continue;
+            diff_lines
+        };
+        let mut pending_blank = false;
+        let body_start = lines.len();
+        for diff_line in source_lines {
+            if is_scenario_header(diff_line) {
+                continue;
+            }
+            if !highlight.in_doc_string && diff_line.text.trim().is_empty() {
+                if lines.len() > body_start {
+                    pending_blank = true;
                 }
-                let row_y = inner.y + lines.len() as u16;
-                lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-                if let Some(new_line) = diff_line.new_line_number
-                    && let Some(step_idx) = scenario
-                        .steps
-                        .iter()
-                        .position(|step| step.line_number == new_line)
-                {
-                    step_rows.push((step_idx, row_y));
-                }
+                continue;
+            }
+            if pending_blank {
+                push_blank_separator(&mut lines);
+                pending_blank = false;
+            }
+            let row_y = inner.y + lines.len() as u16;
+            lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
+            if let Some(new_line) = diff_line.new_line_number
+                && let Some(step_idx) = scenario
+                    .steps
+                    .iter()
+                    .position(|step| step.line_number == new_line)
+            {
+                step_rows.push((step_idx, row_y));
             }
         }
     } else {
@@ -3563,17 +3907,17 @@ fn render_git_steps(
         if deleted.diff_lines.is_empty() {
             continue;
         }
-        lines.push(Line::raw(""));
+        push_blank_separator(&mut lines);
         lines.push(Line::styled(
             format!(" - Scenario: {}", deleted.name),
             git_diff_status_style(teshi_core::git::DiffStatus::Deleted),
         ));
-        for diff_line in &deleted.diff_lines {
-            if diff_line.old_line_number == deleted.old_line_number {
-                continue;
-            }
-            lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-        }
+        let deleted_body: Vec<&teshi_core::git::GitDiffLine> = deleted
+            .diff_lines
+            .iter()
+            .filter(|diff_line| diff_line.old_line_number != deleted.old_line_number)
+            .collect();
+        render_git_diff_line_refs(&deleted_body, &mut highlight, lang, &mut lines);
     }
     render_explore_lines(frame, app, ColumnFocus::Step, inner, lines);
     step_rows
@@ -3636,16 +3980,27 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .is_none()
             .then(|| app.project.features.get(app.explore_selected_feature))
             .flatten();
+        let scenario = feature.and_then(|f| f.scenario_at(app.explore_selected_scenario));
         let mut lines = Vec::new();
         let lang = explore_gherkin_language(app);
         let mut highlight = StepHighlightState::default();
-        if let Some(view) = view {
-            render_git_diff_lines(&view.feature_diff_lines, &mut highlight, lang, &mut lines);
-        }
-        if !lines.is_empty() && has_explore_background(feature, view) {
-            lines.push(Line::raw(""));
+        let (header_diff_lines, rule_diff_lines) = view
+            .map(|v| split_feature_and_rule_diff_lines(&v.feature_diff_lines, feature, lang))
+            .unwrap_or_default();
+        if !header_diff_lines.is_empty() {
+            render_git_diff_line_refs(&header_diff_lines, &mut highlight, lang, &mut lines);
+            push_blank_separator(&mut lines);
         }
         push_git_background_lines(&mut lines, feature, view, &mut highlight, lang, inner);
+        push_git_rule_lines(
+            &mut lines,
+            feature,
+            scenario,
+            &rule_diff_lines,
+            &mut highlight,
+            lang,
+            inner,
+        );
         let prefix_rows = lines.len();
         lines.extend(changes.iter().enumerate().map(|(index, change)| {
             let mut line =
@@ -3762,8 +4117,15 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     let spans = gherkin_syntax_spans(&dl.text, &mut state, lang, None);
                     lines.push(decorate_diff_row(spans, change_status(dl.kind)));
                 }
-                lines.push(Line::raw(""));
+                push_blank_separator(&mut lines);
             }
+        }
+
+        // Preserve the enclosing Rule context above pending scenario diff lines.
+        if let Some(feat) = feature
+            && let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s))
+        {
+            push_rule_context_lines(&mut lines, feat, rule, inner);
         }
 
         // Filter diff lines to those relevant to the current scenario
@@ -3835,7 +4197,13 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .scenarios
                 .iter()
                 .any(|item| item.status != teshi_core::git::DiffStatus::Unchanged);
-            if view.file_status != teshi_core::git::FileGitStatus::Unmodified && !has_mapped_change
+            let has_file_diff_lines = view
+                .diff
+                .as_ref()
+                .is_some_and(|diff| !diff.lines.is_empty());
+            if view.file_status != teshi_core::git::FileGitStatus::Unmodified
+                && !has_mapped_change
+                && has_file_diff_lines
             {
                 render_git_file_fallback(frame, app, area, &view);
                 return;
@@ -3855,9 +4223,6 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let highlight_style = explore_select_style(focused);
-    let mut lines: Vec<Line> = Vec::new();
-    let mut line_idx = inner.y;
-
     let feature = app.project.features.get(app.explore_selected_feature);
     let scenario = feature.and_then(|f| f.scenario_at(app.explore_selected_scenario));
     let background_steps = feature
@@ -3865,6 +4230,166 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .map(|bg| bg.steps.as_slice())
         .unwrap_or(&[]);
     let scenario_steps = scenario.map(|s| s.steps.as_slice()).unwrap_or(&[]);
+
+    // Fast virtualized path: when steps have no inline data tables or examples
+    // (the dominant case, including 1,000+ step scenarios), compute row count
+    // and content width without allocating off-screen Lines or ClickableRegions.
+    let has_tables_or_examples = scenario.is_some_and(|s| !s.examples.is_empty())
+        || scenario_steps.iter().any(|s| s.data_table.is_some());
+    if !has_tables_or_examples && !(background_steps.is_empty() && scenario_steps.is_empty()) {
+        let mut prefix_lines: Vec<Line<'static>> = Vec::new();
+        if let Some(feat) = feature {
+            push_background_context_lines(&mut prefix_lines, feat, inner);
+            if let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s)) {
+                push_rule_context_lines(&mut prefix_lines, feat, rule, inner);
+            }
+        }
+        if let Some(scenario) = scenario
+            && !scenario.tags.is_empty()
+        {
+            prefix_lines.push(Line::styled(
+                format!(" {}", scenario.tags.join(" ")),
+                Style::default().fg(theme::MUTED),
+            ));
+        }
+        let prefix_len = prefix_lines.len();
+        let row_count = prefix_len + scenario_steps.len();
+        let prefix_max_w = prefix_lines.iter().map(Line::width).max().unwrap_or(0);
+        let steps_width_key = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            app.explore_selected_feature.hash(&mut h);
+            app.explore_selected_scenario.hash(&mut h);
+            app.buffers
+                .get(app.explore_selected_feature)
+                .map(crate::editor_buffer::EditorBuffer::version)
+                .hash(&mut h);
+            scenario_steps.len().hash(&mut h);
+            app.explore_captures.len().hash(&mut h);
+            h.finish()
+        };
+        let steps_max_w = if let Some((k, w)) = app.explore_viewports[2].cached_content_width
+            && k == steps_width_key
+        {
+            w
+        } else {
+            let mut max_w = 0usize;
+            for step in scenario_steps {
+                let kw_w = step_keyword_gutter_pad(&step.keyword) + step.keyword.width();
+                let captures = app.explore_step_captures(&step.text);
+                let badge_w = if captures > 0 {
+                    // " ●" (2 cols) + decimal digits
+                    2 + ((captures.ilog10() as usize) + 1)
+                } else {
+                    0
+                };
+                let w = kw_w + 1 + step.text.width() + badge_w;
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+            app.explore_viewports[2].cached_content_width = Some((steps_width_key, max_w));
+            max_w
+        };
+        let content_width = prefix_max_w.max(steps_max_w);
+        let selected_row = Some(prefix_len + app.explore_selected_step);
+        let mut visible_step_hits: Vec<(usize, usize)> = Vec::new();
+        let content_area = render_explore_viewport(
+            frame,
+            app,
+            ColumnFocus::Step,
+            inner,
+            row_count,
+            content_width,
+            selected_row,
+            |app, range| {
+                let scenario_steps = app
+                    .project
+                    .features
+                    .get(app.explore_selected_feature)
+                    .and_then(|f| f.scenario_at(app.explore_selected_scenario))
+                    .map(|s| s.steps.as_slice())
+                    .unwrap_or(&[]);
+                let mut out = Vec::with_capacity(range.len());
+                let first_step = range.start.saturating_sub(prefix_len);
+                // Resolve inherited major keyword color for And/But by walking
+                // backward to the nearest Given/When/Then (typically 1-3 steps).
+                let mut last_major: Option<Color> = scenario_steps
+                    [..first_step.min(scenario_steps.len())]
+                    .iter()
+                    .rev()
+                    .find_map(|s| match s.keyword_type {
+                        StepKeywordType::Given => Some(theme::PRIMARY),
+                        StepKeywordType::When => Some(theme::WARNING),
+                        StepKeywordType::Then => Some(theme::SUCCESS),
+                        StepKeywordType::And | StepKeywordType::But => None,
+                    });
+                for logical_row in range {
+                    if logical_row < prefix_len {
+                        out.push(prefix_lines[logical_row].clone());
+                        continue;
+                    }
+                    let i = logical_row - prefix_len;
+                    let step = &scenario_steps[i];
+                    let kw_color = match step.keyword_type {
+                        StepKeywordType::Given => {
+                            last_major = Some(theme::PRIMARY);
+                            theme::PRIMARY
+                        }
+                        StepKeywordType::When => {
+                            last_major = Some(theme::WARNING);
+                            theme::WARNING
+                        }
+                        StepKeywordType::Then => {
+                            last_major = Some(theme::SUCCESS);
+                            theme::SUCCESS
+                        }
+                        StepKeywordType::And | StepKeywordType::But => {
+                            last_major.unwrap_or(theme::TAB_INACTIVE)
+                        }
+                    };
+                    let (kw_span, _) = step_keyword_gutter_styled_span(
+                        &step.keyword,
+                        Style::default().fg(kw_color),
+                    );
+                    let body_span = if i == app.explore_selected_step {
+                        Span::styled(format!(" {}", step.text), highlight_style)
+                    } else {
+                        Span::raw(format!(" {}", step.text))
+                    };
+                    let captures = app.explore_step_captures(&step.text);
+                    let mut spans = vec![kw_span, body_span];
+                    if captures > 0 {
+                        spans.push(capture_badge(captures));
+                    }
+                    let trail = if i == app.explore_selected_step {
+                        highlight_style
+                    } else {
+                        Style::default()
+                    };
+                    let line = pad_line_to_width(Line::from(spans), inner.width, trail);
+                    out.push(line);
+                    visible_step_hits.push((i, logical_row));
+                }
+                out
+            },
+        );
+        for (step_idx, logical_row) in visible_step_hits {
+            app.clickable_regions.push(ClickableRegion::ExploreStep {
+                step_idx,
+                row_y: content_area
+                    .y
+                    .saturating_add(logical_row.min(u16::MAX as usize) as u16),
+                col_x: content_area.x,
+                col_right: content_area.right(),
+            });
+        }
+        return;
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut line_idx = inner.y;
 
     if background_steps.is_empty() && scenario_steps.is_empty() {
         lines.push(Line::styled(
@@ -3876,6 +4401,9 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let mut last_major: Option<Color> = None;
         if let Some(feat) = feature {
             line_idx += push_background_context_lines(&mut lines, feat, inner) as u16;
+            if let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s)) {
+                line_idx += push_rule_context_lines(&mut lines, feat, rule, inner) as u16;
+            }
         }
 
         if let Some(scenario) = scenario
@@ -4252,8 +4780,6 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         );
         return;
     }
-    let items = &app.mindmap_index.items;
-
     let highlight_style = theme::selected_row(focused);
 
     // Build title with indicators when highlights/filter are active
@@ -4308,7 +4834,8 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         ),
     ];
     let (content_inner, action_area) = split_pane_action_rows(block_inner, &mindmap_actions);
-    let total_rows = app.tree_state.flatten(items).len();
+    app.tree_state.sync_visible_rows(&app.mindmap_index);
+    let total_rows = app.tree_state.visible_row_count();
     let has_vbar = total_rows > content_inner.height as usize && content_inner.width >= 3;
     let tree_inner = if has_vbar {
         Rect {
@@ -4318,13 +4845,15 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
     } else {
         content_inner
     };
-    let tree = Tree::new(items)
-        .expect("tree construction should succeed")
-        .highlight_style(highlight_style);
 
     app.tree_panel_rect = Some(tree_inner);
 
-    frame.render_stateful_widget(tree, tree_inner, &mut app.tree_state);
+    app.tree_state.render(
+        &app.mindmap_index,
+        tree_inner,
+        frame.buffer_mut(),
+        highlight_style,
+    );
     let offset = app.tree_state.get_offset();
     let visible_rows = total_rows
         .saturating_sub(offset)
@@ -4483,7 +5012,7 @@ fn render_mindmap_scenario_preview(
         if y >= text_area.bottom() {
             break;
         }
-        buf.set_line(text_area.x, y, line, text_area.width);
+        paint_line(buf, text_area.x, y, line, text_area.width);
     }
     if has_vbar {
         let vbar = Rect::new(text_area.right(), text_area.y, 1, text_area.height);
@@ -5063,15 +5592,31 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     } else {
         app.scroll_row
     };
-    let mut visible_rows = if preview {
-        (0..buffer.line_count()).collect::<Vec<_>>()
+    let has_folds = !preview && !app.scenario_fold.is_empty();
+    let folded_rows: Option<Vec<usize>> = has_folds.then(|| app.visible_editor_rows());
+    let total_visible_rows = if let Some(ref rows) = folded_rows {
+        rows.len()
+    } else if preview {
+        buffer.line_count().max(1)
     } else {
-        app.visible_editor_rows()
+        let count = buffer.line_count();
+        let last = count.saturating_sub(1);
+        if count > 1 && buffer.line_cow(last).is_empty() {
+            count - 1
+        } else {
+            count.max(1)
+        }
     };
-    if visible_rows.is_empty() {
-        visible_rows.push(0);
-    }
-    let has_vbar = !preview && visible_rows.len() > visible_lines && editor_source_area.width >= 3;
+    let row_at = |idx: usize| -> Option<usize> {
+        if let Some(ref rows) = folded_rows {
+            rows.get(idx).copied()
+        } else if idx < total_visible_rows {
+            Some(idx)
+        } else {
+            None
+        }
+    };
+    let has_vbar = !preview && total_visible_rows > visible_lines && editor_source_area.width >= 3;
     let editor_area = if has_vbar {
         Rect {
             width: editor_source_area.width - 1,
@@ -5080,16 +5625,18 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     } else {
         editor_source_area
     };
-    let cursor_idx = visible_rows
-        .iter()
-        .position(|&row| row == cursor_row)
-        .or_else(|| visible_rows.iter().rposition(|&row| row <= cursor_row))
-        .unwrap_or(0);
-    let mut scroll_idx = visible_rows
-        .iter()
-        .position(|&row| row == scroll_row)
-        .or_else(|| visible_rows.iter().position(|&row| row >= scroll_row))
-        .unwrap_or(0);
+    let cursor_idx = if let Some(ref rows) = folded_rows {
+        rows.binary_search(&cursor_row)
+            .unwrap_or_else(|ins| ins.saturating_sub(1))
+    } else {
+        cursor_row.min(total_visible_rows.saturating_sub(1))
+    };
+    let mut scroll_idx = if let Some(ref rows) = folded_rows {
+        rows.binary_search(&scroll_row)
+            .unwrap_or_else(|ins| ins.min(rows.len().saturating_sub(1)))
+    } else {
+        scroll_row.min(total_visible_rows.saturating_sub(1))
+    };
     if !preview {
         if cursor_idx < scroll_idx {
             scroll_idx = cursor_idx;
@@ -5100,54 +5647,143 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         scroll_idx = cursor_idx.saturating_sub(visible_lines / 2);
     }
 
-    let mut lines = Vec::with_capacity(visible_lines);
     let preview_row_style = Style::default().bg(theme::CURRENT_LINE_BG).fg(theme::FG);
-    let mut step_state = StepHighlightState::default();
-    // Resolve the Background block once per frame; the per-row dim check
-    // below used to rescan the whole buffer for every visible row.
+    // Resolve the Background block once per buffer version via EditorBuffer's cache.
     let background_range = (!preview && app.editor_focus_scenario_row.is_some())
-        .then(|| crate::bdd_nav::background_block_range(buffer))
+        .then(|| buffer.cached_background_range())
         .flatten();
-    for &row in visible_rows.iter().take(scroll_idx) {
-        if row >= buffer.line_count() {
+    let mut step_state = if let Some(ref rows) = folded_rows {
+        let mut state = StepHighlightState::default();
+        for &row in rows.iter().take(scroll_idx) {
+            if row >= buffer.line_count() {
+                break;
+            }
+            let line = buffer.line_cow(row);
+            crate::highlight::advance_highlight_state(&line, &mut state, buffer.language());
+        }
+        state
+    } else {
+        buffer.highlight_state_before(scroll_idx)
+    };
+    // Track scenario header incrementally across visible rows instead of scanning
+    // backward from every visible row.
+    let mut tracked_scenario_header = if !preview && app.editor_focus_scenario_row.is_some() {
+        row_at(scroll_idx).and_then(|first_row| {
+            if first_row == 0 {
+                None
+            } else {
+                crate::bdd_nav::scenario_header_for_row(buffer, first_row - 1)
+            }
+        })
+    } else {
+        None
+    };
+    let lang = buffer.language();
+    let sel_bounds = (!preview)
+        .then(|| app.selection_anchor.zip(app.selection_end))
+        .flatten()
+        .map(|(a, b)| (a.0.min(b.0), a.0.max(b.0)));
+    let buf = frame.buffer_mut();
+    if preview {
+        let blank_row = theme::spaces_cow(editor_area.width as usize);
+        for i in 0..visible_lines {
+            let y = editor_area.y.saturating_add(i as u16);
+            if y >= editor_area.bottom() {
+                break;
+            }
+            let buffer_row = row_at(scroll_idx.saturating_add(i)).unwrap_or(usize::MAX);
+            let row_fill = if buffer_row == cursor_row && buffer_row < buffer.line_count() {
+                preview_row_style
+            } else {
+                Style::default()
+            };
+            buf.set_string(editor_area.x, y, &blank_row, row_fill);
+        }
+    }
+    for (i, visible_idx) in (scroll_idx..scroll_idx.saturating_add(visible_lines)).enumerate() {
+        let y = editor_area.y.saturating_add(i as u16);
+        if y >= editor_area.bottom() {
             break;
         }
-        let line = buffer.line_cow(row);
-        crate::highlight::advance_highlight_state(&line, &mut step_state, buffer.language());
-    }
-    for visible_idx in scroll_idx..scroll_idx.saturating_add(visible_lines) {
-        let Some(&row) = visible_rows.get(visible_idx) else {
-            let empty = pad_line_to_width(
-                Line::raw(String::new()),
-                editor_area.width,
-                Style::default(),
-            );
-            lines.push(empty);
+        let Some(row) = row_at(visible_idx) else {
             continue;
         };
-        let line = buffer.line(row);
-        let mut display_line = line.clone();
-        if !preview && let Some(step_count) = app.folded_step_count(row) {
-            display_line.push_str(&format!("  [folded: {step_count} steps]"));
-        }
-        let (padded_display, pad_offset, pad_start) =
-            step_line_display(&display_line, step_state.in_doc_string, buffer.language());
-        let display_len = if pad_offset > 0 {
-            padded_display.chars().count()
-        } else {
-            display_line.chars().count()
-        };
-        let mut styled =
-            highlight_line_with_state(&display_line, &mut step_state, buffer.language());
-
-        // Mark source rows with errors while preserving the editor's normal
-        // highlighting and cursor/selection behavior.
-        if !preview
+        let folded_suffix = (!preview).then(|| app.folded_step_count(row)).flatten();
+        let has_error_diag = !preview
             && app.buffer_diagnostics.iter().any(|diagnostic| {
                 diagnostic.line == row.saturating_add(1)
                     && diagnostic.severity == teshi_core::DiagnosticSeverity::Error
-            })
-        {
+            });
+        let has_sel = sel_bounds.is_some_and(|(lo, hi)| row >= lo && row <= hi);
+        let is_cursor_row = row == cursor_row;
+        let is_dimmed = if !preview && let Some(focus_row) = app.editor_focus_scenario_row {
+            let header_row = if has_folds {
+                crate::bdd_nav::scenario_header_for_row(buffer, row)
+            } else {
+                let raw = buffer.line_cow(row);
+                let trimmed = raw.trim_start();
+                if let Some((_, st)) = lang.match_structural_prefix(trimmed) {
+                    match st {
+                        StructuralType::Scenario | StructuralType::ScenarioOutline => {
+                            tracked_scenario_header = Some(row);
+                        }
+                        StructuralType::Feature | StructuralType::Background => {
+                            tracked_scenario_header = None;
+                        }
+                        _ => {}
+                    }
+                }
+                tracked_scenario_header
+            };
+            let is_different_scenario =
+                header_row.is_some() && header_row != Some(focus_row) && header_row != Some(row);
+            let is_not_focused_header = row != focus_row;
+            let in_background = background_range
+                .is_some_and(|(start, end)| row >= start && end.is_none_or(|e| row < e));
+            is_different_scenario && is_not_focused_header && !in_background
+        } else {
+            false
+        };
+
+        // Zero-allocation fast path for ordinary visible rows: reuse the buffer's
+        // cached highlighted `Rc<Line<'static>>` and write directly into `buf`.
+        if folded_suffix.is_none() && !has_error_diag && !is_dimmed && !is_cursor_row && !has_sel {
+            let cached_line = buffer.cached_highlight_line(row, &mut step_state);
+            paint_line(buf, editor_area.x, y, &cached_line, editor_area.width);
+            continue;
+        }
+
+        let line_cow = buffer.line_cow(row);
+        let display_line: std::borrow::Cow<'_, str> = if let Some(step_count) = folded_suffix {
+            std::borrow::Cow::Owned(format!("{line_cow}  [folded: {step_count} steps]"))
+        } else {
+            line_cow
+        };
+        let (pad_offset, pad_start) = if step_state.in_doc_string {
+            (0, 0)
+        } else {
+            let trimmed = display_line.trim_start();
+            if let Some((keyword, _)) = lang.match_step_prefix(trimmed) {
+                let pad = step_keyword_gutter_pad(keyword);
+                if pad > 0 {
+                    (pad, leading_whitespace_chars(&display_line))
+                } else {
+                    (0, 0)
+                }
+            } else {
+                (0, 0)
+            }
+        };
+        let display_len = display_line.chars().count() + pad_offset;
+        let mut styled = if folded_suffix.is_none() {
+            (*buffer.cached_highlight_line(row, &mut step_state)).clone()
+        } else {
+            highlight_line_with_state(&display_line, &mut step_state, lang)
+        };
+
+        // Mark source rows with errors while preserving the editor's normal
+        // highlighting and cursor/selection behavior.
+        if has_error_diag {
             styled = apply_line_background(
                 styled,
                 Style::default()
@@ -5156,27 +5792,16 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             );
         }
 
-        // When a scenario is focused, dim steps in non-focused scenarios
-        if !preview && let Some(focus_row) = app.editor_focus_scenario_row {
-            let header_row = crate::bdd_nav::scenario_header_for_row(buffer, row);
-            // Dim the row if it belongs to a different (non-focused) scenario
-            // AND is NOT itself the focused scenario header
-            let is_different_scenario =
-                header_row.is_some() && header_row != Some(focus_row) && header_row != Some(row);
-            let is_not_focused_header = row != focus_row;
-            let in_background = background_range
-                .is_some_and(|(start, end)| row >= start && end.is_none_or(|e| row < e));
-            if is_different_scenario && is_not_focused_header && !in_background {
-                styled = apply_line_background(
-                    styled,
-                    Style::default()
-                        .fg(theme::MUTED)
-                        .add_modifier(Modifier::DIM),
-                );
-            }
+        if is_dimmed {
+            styled = apply_line_background(
+                styled,
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::DIM),
+            );
         }
 
-        if row == cursor_row && !preview {
+        if is_cursor_row && !preview {
             // Use a block-cursor background for edit mode so the cursor is visible
             // even when positioned at the end of the line (on a space character).
             let edit_cursor_style = Style::default()
@@ -5185,8 +5810,9 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             let line_len = display_len;
             if app.is_editor_nav_mode() {
                 let focus_patch = theme::selected_row(true);
-                let hl_range = nav_body_char_range_in_buffer(buffer, row, &line)
-                    .or_else(|| structural_prefix_char_range(&line, buffer.language()));
+                let raw_line = buffer.line_cow(row);
+                let hl_range = nav_body_char_range_in_buffer(buffer, row, &raw_line)
+                    .or_else(|| structural_prefix_char_range(&raw_line, lang));
                 if let Some(mut r) = hl_range
                     && r.start < r.end
                 {
@@ -5216,102 +5842,60 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
                     styled = Line::from(spans);
                 }
             }
-        } else if row == cursor_row && preview {
+        } else if is_cursor_row && preview {
             // Do not patch syntax-highlight spans: patching by char range can leave columns with
             // default colors between spans, which terminals show as a bright "hole" or bar.
             styled = if display_line.is_empty() {
                 Line::from(vec![Span::styled(" ", preview_row_style)])
             } else {
-                Line::from(Span::styled(display_line.to_string(), preview_row_style))
+                Line::from(Span::styled(display_line.into_owned(), preview_row_style))
             };
         }
 
         // Apply mouse-drag selection highlight (column-accurate).
-        if let (Some(anchor), Some(end)) = (app.selection_anchor, app.selection_end) {
+        if has_sel && let (Some(anchor), Some(end)) = (app.selection_anchor, app.selection_end) {
             let sel_lo = anchor.0.min(end.0);
             let sel_hi = anchor.0.max(end.0);
-            if !preview && row >= sel_lo && row <= sel_hi {
-                let sel_style = Style::default()
-                    .bg(theme::EDITOR_SELECTION_BG)
-                    .fg(theme::FG);
-                let mut range = if sel_lo == sel_hi {
-                    // Single row: highlight the exact column range
-                    let lo_col = anchor.1.min(end.1);
-                    let hi_col = anchor.1.max(end.1).min(display_len);
-                    lo_col..hi_col
-                } else if row == sel_lo {
-                    // First row: from the earlier column to end of line
-                    let col = if anchor.0 < end.0 { anchor.1 } else { end.1 };
-                    col..display_len
-                } else if row == sel_hi {
-                    // Last row: from start of line to the later column
-                    let col = if anchor.0 > end.0 { anchor.1 } else { end.1 }.min(display_len);
-                    0..col
-                } else {
-                    // Middle rows: full row
-                    0..display_len
-                };
-                // Adjust for step-keyword padding, matching the cursor-row logic
-                if pad_offset > 0 && range.start >= pad_start {
-                    range.start = range.start.saturating_add(pad_offset);
-                }
-                if pad_offset > 0 && range.end > pad_start {
-                    range.end = range.end.saturating_add(pad_offset);
-                }
-                if range.start < range.end {
-                    styled = apply_patch_to_char_range(styled, range, sel_style);
-                }
+            let sel_style = Style::default()
+                .bg(theme::EDITOR_SELECTION_BG)
+                .fg(theme::FG);
+            let mut range = if sel_lo == sel_hi {
+                let lo_col = anchor.1.min(end.1);
+                let hi_col = anchor.1.max(end.1).min(display_len);
+                lo_col..hi_col
+            } else if row == sel_lo {
+                let col = if anchor.0 < end.0 { anchor.1 } else { end.1 };
+                col..display_len
+            } else if row == sel_hi {
+                let col = if anchor.0 > end.0 { anchor.1 } else { end.1 }.min(display_len);
+                0..col
+            } else {
+                0..display_len
+            };
+            if pad_offset > 0 && range.start >= pad_start {
+                range.start = range.start.saturating_add(pad_offset);
+            }
+            if pad_offset > 0 && range.end > pad_start {
+                range.end = range.end.saturating_add(pad_offset);
+            }
+            if range.start < range.end {
+                styled = apply_patch_to_char_range(styled, range, sel_style);
             }
         }
 
-        let pad_trail = if preview && row == cursor_row && row < buffer.line_count() {
+        let pad_trail = if preview && is_cursor_row && row < buffer.line_count() {
             preview_row_style
         } else {
             Style::default()
         };
         styled = truncate_line_to_cols(styled, editor_area.width);
         styled = pad_line_to_width(styled, editor_area.width, pad_trail);
-        lines.push(styled);
-    }
-
-    // Stage-2 feature preview (right pane): paint each inner row in two passes. `set_line` alone
-    // can leave columns past a truncated long line unchanged in edge cases; an explicit full-width
-    // space fill first forces every cell in this frame (helps terminal diff + Windows hosts).
-    let buf = frame.buffer_mut();
-    if preview {
-        for i in 0..visible_lines {
-            let y = editor_area.y.saturating_add(i as u16);
-            if y >= editor_area.bottom() {
-                break;
-            }
-            let buffer_row = visible_rows
-                .get(scroll_idx.saturating_add(i))
-                .copied()
-                .unwrap_or(usize::MAX);
-            let row_fill = if buffer_row == cursor_row && buffer_row < buffer.line_count() {
-                preview_row_style
-            } else {
-                Style::default()
-            };
-            buf.set_string(
-                editor_area.x,
-                y,
-                " ".repeat(editor_area.width as usize),
-                row_fill,
-            );
-        }
-    }
-    for (i, line) in lines.iter().enumerate() {
-        let y = editor_area.y.saturating_add(i as u16);
-        if y >= editor_area.bottom() {
-            break;
-        }
-        buf.set_line(editor_area.x, y, line, editor_area.width);
+        paint_line(buf, editor_area.x, y, &styled, editor_area.width);
     }
     if preview {
-        app.preview_scroll_row = visible_rows.get(scroll_idx).copied().unwrap_or(0);
+        app.preview_scroll_row = row_at(scroll_idx).unwrap_or(0);
     } else {
-        app.scroll_row = visible_rows.get(scroll_idx).copied().unwrap_or(0);
+        app.scroll_row = row_at(scroll_idx).unwrap_or(0);
         app.editor_panel_rect = Some(editor_area);
         if has_vbar {
             let vbar = Rect::new(editor_area.right(), editor_area.y, 1, editor_area.height);
@@ -5320,7 +5904,7 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
                 app,
                 crate::app::VerticalScrollTarget::ExploreEditor,
                 vbar,
-                visible_rows.len(),
+                total_visible_rows,
                 scroll_idx,
             );
         }
@@ -5510,13 +6094,16 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     }
     render_explore_details_toggle_chip(frame, app, area, true, !app.explore_edit_mode);
 
-    let detail = app.current_detail().cloned();
-    let active_step = detail
-        .as_ref()
+    let active_step_text = app
+        .current_detail()
         .filter(|case| case.status == RunStatus::Running)
         .and_then(|case| case.steps.last())
-        .filter(|step| step.status.is_none() && !step.text.is_empty());
-    let status = if active_step.is_some() {
+        .filter(|step| step.status.is_none() && !step.text.is_empty())
+        .map(|step| step.text.clone());
+    let detail_header_meta = app
+        .current_detail()
+        .map(|case| (case.status, case.duration_ms, case.started_at.clone()));
+    let status = if active_step_text.is_some() {
         RunStatus::Running
     } else {
         app.detail_selection_status()
@@ -5527,11 +6114,11 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         .explore_history
         .target_status()
         .map(str::to_string)
-        .or_else(|| active_step.map(|step| step.text.clone()))
+        .or(active_step_text)
         .or_else(|| app.explore_selected_step_text())
         .unwrap_or_else(|| "-".into());
     let tabs = app.detail_tabs();
-    let active_tab = app.active_detail_tab();
+    let active_tab = app.active_detail_tab_from(&tabs);
     // Screenshots own the pane: no bottom hint strip, so the fit preview can
     // use the full remaining height (and reflow when the feature tree hides).
     let (body_area, action_area) =
@@ -5543,7 +6130,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     if body_area.height == 0 {
         return;
     }
-    let item_count = app.detail_item_count();
+    let item_count = app.detail_item_count_for(active_tab);
     if app.explore_details_selection >= item_count {
         app.explore_details_selection = item_count.saturating_sub(1);
     }
@@ -5562,15 +6149,14 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         height: body_area.height - header_height,
     };
     let (mut tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, header_area.width);
-    if let Some(case) = &detail
+    if let Some((case_status, duration_ms, _)) = &detail_header_meta
         && !matches!(
-            case.status,
+            case_status,
             RunStatus::Idle | RunStatus::Queued | RunStatus::NotStarted | RunStatus::Running
         )
     {
-        let (outcome, color) = run_status_label(case.status);
-        let elapsed = case
-            .duration_ms
+        let (outcome, color) = run_status_label(*case_status);
+        let elapsed = duration_ms
             .map(|ms| format!(" · {ms} ms"))
             .unwrap_or_default();
         let text = format!(
@@ -5593,9 +6179,9 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     let run_selected = app.explore_history.selected(run_key).unwrap_or(0);
     let menu_open = app.explore_history.menu().is_some();
     let run_selector = (!app.explore_edit_mode)
-        .then_some(detail.as_ref())
+        .then_some(detail_header_meta.as_ref())
         .flatten()
-        .and_then(|detail| detail.started_at.as_deref())
+        .and_then(|(_, _, started_at)| started_at.as_deref())
         .filter(|_| header_area.width > 30)
         .map(|started| {
             let time = short_run_time(started);
@@ -5659,78 +6245,292 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     }
 
     let pixels = app.inline_images.has_pixels();
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut content = DetailContent::default();
-    if matches!(
-        active_tab,
-        Some(
-            crate::app::RunDetailTab::Screenshots
-                | crate::app::RunDetailTab::Metrics
-                | crate::app::RunDetailTab::Logs
-                | crate::app::RunDetailTab::Files
-        )
-    ) && let Some(detail) = &detail
-    {
-        push_case_message(&mut lines, detail, content_area.width);
-    }
-    match active_tab {
-        Some(crate::app::RunDetailTab::Screenshots) => {
-            let shots = app.detail_screenshots();
-            // Fill the pane so hiding the feature tree reflows the fit preview.
-            content = push_screenshot_rows(
-                &mut lines,
-                app,
-                &shots,
-                selection,
-                content_area.width,
-                pixels,
-                content_area.height.max(1),
-            );
+    let viewport_height = content_area.height as usize;
+
+    // Virtualized fast paths for potentially huge Logs and HTTP Exchanges lists:
+    // never clone CaseDetail or build/truncate off-screen rows.
+    let (visible_lines, total_lines, offset, content, already_sliced) = match active_tab {
+        Some(crate::app::RunDetailTab::Logs) => {
+            let mut prefix_lines = Vec::new();
+            if let Some(detail) = app.current_detail() {
+                push_case_message(&mut prefix_lines, detail, content_area.width);
+            }
+            let prefix_len = prefix_lines.len();
+            let log_count = app.current_detail().map_or(0, |d| d.logs.len());
+            let total_lines = if log_count == 0 {
+                prefix_len + 1
+            } else {
+                prefix_len + log_count
+            };
+            let selected_line = (log_count > 0).then_some(prefix_len + selection);
+            let max_offset = total_lines.saturating_sub(viewport_height);
+            let mut offset = app.explore_details_scroll.min(max_offset);
+            if app.explore_details_reveal {
+                if let Some(line) = selected_line {
+                    if line < offset {
+                        offset = line;
+                    } else if line >= offset + viewport_height {
+                        offset = line + 1 - viewport_height;
+                    }
+                }
+                app.explore_details_reveal = false;
+            }
+            app.explore_details_scroll = offset;
+            let has_vbar = total_lines > viewport_height && content_area.width >= 3;
+            let text_w = if has_vbar {
+                content_area.width - 1
+            } else {
+                content_area.width
+            };
+            let mut content = DetailContent {
+                selected_line,
+                ..DetailContent::default()
+            };
+            let end_row = offset.saturating_add(viewport_height).min(total_lines);
+            let buf = frame.buffer_mut();
+            let normal_style = Style::default().fg(theme::FG).bg(theme::SCREEN_BG);
+            let sel_style = theme::selected_row(true);
+            let muted_style = Style::default().fg(theme::MUTED);
+            if let Some(detail) = app.current_detail() {
+                for (rel_y, row) in (offset..end_row).enumerate() {
+                    let y = content_area.y + rel_y as u16;
+                    if let Some(prefix_line) = prefix_lines.get(row) {
+                        paint_line(buf, content_area.x, y, prefix_line, text_w);
+                    } else if log_count == 0 {
+                        buf.set_stringn(
+                            content_area.x,
+                            y,
+                            "  No log lines for this case",
+                            text_w as usize,
+                            muted_style,
+                        );
+                    } else {
+                        let log_idx = row - prefix_len;
+                        let selected = log_idx == selection;
+                        let row_style = if selected { sel_style } else { normal_style };
+                        if text_w > 0 {
+                            buf.set_stringn(content_area.x, y, " ", 1, row_style);
+                            let end_x = paint_text(
+                                buf,
+                                content_area.x + 1,
+                                y,
+                                &detail.logs[log_idx],
+                                text_w - 1,
+                                row_style,
+                            );
+                            let right = content_area.x + text_w;
+                            if end_x < right {
+                                paint_text(
+                                    buf,
+                                    end_x,
+                                    y,
+                                    &theme::spaces_cow((right - end_x) as usize),
+                                    right - end_x,
+                                    row_style,
+                                );
+                            }
+                        }
+                        content.items.push(DetailItemRange {
+                            index: log_idx,
+                            start: row,
+                            end: row + 1,
+                        });
+                    }
+                }
+            }
+            (Vec::new(), total_lines, offset, content, true)
         }
         Some(crate::app::RunDetailTab::Api) => {
-            let exchanges = app.detail_exchanges();
-            content = push_exchange_rows(
-                &mut lines,
-                app,
-                &exchanges,
-                selection,
-                detail.as_ref(),
-                content_area.width,
-            );
+            let (visible, total_lines, offset, content, already_sliced) = {
+                let mut prefix_lines = Vec::new();
+                if let Some(detail) = app.current_detail()
+                    && let Some(message) = detail.message.as_deref()
+                    && !message.trim().is_empty()
+                {
+                    let label = if detail.status == RunStatus::Failed {
+                        "assertion failed  "
+                    } else {
+                        ""
+                    };
+                    prefix_lines.push(pad_detail_line(
+                        Line::styled(
+                            format!(" {label}{}", message.lines().next().unwrap_or("")),
+                            theme::status_style(detail.status),
+                        ),
+                        content_area.width,
+                    ));
+                    prefix_lines.push(pad_detail_line(Line::raw(""), content_area.width));
+                }
+                let prefix_len = prefix_lines.len();
+                let exchanges = app.detail_exchanges();
+                if exchanges.clone().next().is_none() {
+                    prefix_lines.push(Line::styled(
+                        "  No HTTP exchanges for this step",
+                        Style::default().fg(theme::MUTED),
+                    ));
+                    let total_lines = prefix_lines.len();
+                    let max_offset = total_lines.saturating_sub(viewport_height);
+                    let offset = app.explore_details_scroll.min(max_offset);
+                    (
+                        prefix_lines,
+                        total_lines,
+                        offset,
+                        DetailContent::default(),
+                        false,
+                    )
+                } else {
+                    // Compute scroll geometry without a full-history vector of
+                    // references or row ranges. Cloning this iterator copies
+                    // only its cursor and the borrowed step filter.
+                    let height = |exchange: &DetailExchange| {
+                        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
+                        exchange_row_count(exchange, expanded)
+                    };
+                    let mut cursor = prefix_len;
+                    let mut selected_line = None;
+                    for (index, exchange) in exchanges.clone().enumerate() {
+                        let start = cursor;
+                        if index == selection {
+                            selected_line = Some(start);
+                        }
+                        cursor += height(exchange);
+                    }
+                    let total_lines = cursor;
+                    let max_offset = total_lines.saturating_sub(viewport_height);
+                    let mut offset = app.explore_details_scroll.min(max_offset);
+                    if app.explore_details_reveal
+                        && let Some(line) = selected_line
+                    {
+                        if line < offset {
+                            offset = line;
+                        } else if line >= offset + viewport_height {
+                            offset = line + 1 - viewport_height;
+                        }
+                    }
+                    let has_vbar = total_lines > viewport_height && content_area.width >= 3;
+                    let text_w = if has_vbar {
+                        content_area.width - 1
+                    } else {
+                        content_area.width
+                    };
+                    let view_end = offset.saturating_add(viewport_height).min(total_lines);
+                    let buf = frame.buffer_mut();
+                    let mut content = DetailContent {
+                        selected_line,
+                        ..DetailContent::default()
+                    };
+                    let mut y = content_area.y;
+                    if offset < prefix_len {
+                        for line in prefix_lines
+                            .into_iter()
+                            .skip(offset)
+                            .take(view_end - offset)
+                        {
+                            let line = truncate_line_to_cols(line, text_w);
+                            paint_line(buf, content_area.x, y, &line, text_w);
+                            y += 1;
+                        }
+                    }
+                    let mut ex_end = prefix_len;
+                    for (index, exchange) in exchanges.enumerate() {
+                        let ex_start = ex_end;
+                        if ex_start >= view_end {
+                            break;
+                        }
+                        ex_end += height(exchange);
+                        if ex_end <= offset {
+                            continue;
+                        }
+                        let layout = exchange.layout(app, text_w);
+                        debug_assert_eq!(layout.rows.len(), ex_end - ex_start);
+                        for row in offset.max(ex_start)..view_end.min(ex_end) {
+                            let line = if index == selection && row == ex_start {
+                                &layout.selected_header
+                            } else {
+                                &layout.rows[row - ex_start]
+                            };
+                            paint_line(buf, content_area.x, y, line, text_w);
+                            y += 1;
+                        }
+                        content.items.push(DetailItemRange {
+                            index,
+                            start: ex_start,
+                            end: ex_end,
+                        });
+                    }
+                    (Vec::new(), total_lines, offset, content, true)
+                }
+            };
+            app.explore_details_reveal = false;
+            app.explore_details_scroll = offset;
+            (visible, total_lines, offset, content, already_sliced)
         }
-        Some(crate::app::RunDetailTab::Metrics) => {
-            let metrics = app.detail_metrics();
-            content = push_metric_rows(&mut lines, &metrics, selection, content_area.width);
-        }
-        Some(crate::app::RunDetailTab::Logs) => {
-            if let Some(detail) = detail.as_ref() {
-                content = push_log_rows(&mut lines, &detail.logs, selection, content_area.width);
+        _ => {
+            let mut lines: Vec<Line<'static>> = Vec::new();
+            if matches!(
+                active_tab,
+                Some(
+                    crate::app::RunDetailTab::Screenshots
+                        | crate::app::RunDetailTab::Metrics
+                        | crate::app::RunDetailTab::Files
+                )
+            ) && let Some(detail) = app.current_detail()
+            {
+                push_case_message(&mut lines, detail, content_area.width);
             }
+            let content = match active_tab {
+                Some(crate::app::RunDetailTab::Screenshots) => {
+                    let shots = app.detail_screenshots();
+                    push_screenshot_rows(
+                        &mut lines,
+                        app,
+                        &shots,
+                        selection,
+                        content_area.width,
+                        pixels,
+                        content_area.height.max(1),
+                    )
+                }
+                Some(crate::app::RunDetailTab::Metrics) => {
+                    let metrics = app.detail_metric_refs();
+                    push_metric_rows(&mut lines, &metrics, selection, content_area.width)
+                }
+                Some(crate::app::RunDetailTab::Files) => {
+                    let files = app.detail_files();
+                    push_file_rows(&mut lines, app, &files, selection, content_area.width)
+                }
+                None => {
+                    push_empty_detail_rows(
+                        &mut lines,
+                        app.current_detail(),
+                        status,
+                        content_area.width,
+                    );
+                    DetailContent::default()
+                }
+                Some(crate::app::RunDetailTab::Logs | crate::app::RunDetailTab::Api) => {
+                    unreachable!("handled by virtualized paths above")
+                }
+            };
+            let total_lines = lines.len();
+            let max_offset = total_lines.saturating_sub(viewport_height);
+            let mut offset = app.explore_details_scroll.min(max_offset);
+            if app.explore_details_reveal {
+                if let Some(line) = content.selected_line {
+                    if line < offset {
+                        offset = line;
+                    } else if line >= offset + viewport_height {
+                        offset = line + 1 - viewport_height;
+                    }
+                }
+                app.explore_details_reveal = false;
+            }
+            app.explore_details_scroll = offset;
+            (lines, total_lines, offset, content, false)
         }
-        Some(crate::app::RunDetailTab::Files) => {
-            let files = app.detail_files();
-            content = push_file_rows(&mut lines, app, &files, selection, content_area.width);
-        }
-        None => {
-            push_empty_detail_rows(&mut lines, detail.as_ref(), status, content_area.width);
-        }
-    }
+    };
 
-    let total_lines = lines.len();
-    let max_offset = total_lines.saturating_sub(content_area.height as usize);
-    let mut offset = app.explore_details_scroll.min(max_offset);
-    if app.explore_details_reveal {
-        if let Some(line) = content.selected_line {
-            if line < offset {
-                offset = line;
-            } else if line >= offset + content_area.height as usize {
-                offset = line + 1 - content_area.height as usize;
-            }
-        }
-        app.explore_details_reveal = false;
-    }
-    app.explore_details_scroll = offset;
-    let has_vbar = total_lines > content_area.height as usize && content_area.width >= 3;
+    let has_vbar = total_lines > viewport_height && content_area.width >= 3;
     let detail_text_area = if has_vbar {
         Rect {
             width: content_area.width - 1,
@@ -5745,11 +6545,26 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 .push(ClickableRegion::ExploreDetailItem { index, rect });
         }
     }
-    frame.render_widget(
-        Paragraph::new(Text::from(truncate_lines(lines, detail_text_area.width)))
-            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
-        detail_text_area,
-    );
+    if already_sliced {
+        if !visible_lines.is_empty() {
+            let buf = frame.buffer_mut();
+            for (rel_y, line) in visible_lines.iter().enumerate() {
+                let y = detail_text_area.y + rel_y as u16;
+                if y >= detail_text_area.bottom() {
+                    break;
+                }
+                paint_line(buf, detail_text_area.x, y, line, detail_text_area.width);
+            }
+        }
+    } else {
+        let sliced: Vec<Line<'static>> = visible_lines
+            .into_iter()
+            .skip(offset)
+            .take(viewport_height)
+            .map(|line| truncate_line_to_cols(line, detail_text_area.width))
+            .collect();
+        frame.render_widget(Paragraph::new(Text::from(sliced)), detail_text_area);
+    }
     if has_vbar {
         let vbar = Rect::new(
             detail_text_area.right(),
@@ -6051,8 +6866,8 @@ fn detail_tabs_line(
     for tab in tabs {
         let count = match tab {
             crate::app::RunDetailTab::Screenshots => app.detail_screenshots().len(),
-            crate::app::RunDetailTab::Api => app.detail_exchanges().len(),
-            crate::app::RunDetailTab::Metrics => app.detail_metrics().len(),
+            crate::app::RunDetailTab::Api => app.detail_exchange_count(),
+            crate::app::RunDetailTab::Metrics => app.detail_metric_count(),
             crate::app::RunDetailTab::Logs => {
                 app.current_detail().map_or(0, |detail| detail.logs.len())
             }
@@ -6192,7 +7007,7 @@ fn push_screenshot_rows(
 /// Structured measurements and threshold checks emitted by a runner.
 fn push_metric_rows(
     lines: &mut Vec<Line<'static>>,
-    metrics: &[crate::runner::RunMetric],
+    metrics: &[&crate::runner::RunMetric],
     selection: usize,
     width: u16,
 ) -> DetailContent {
@@ -6328,7 +7143,308 @@ fn push_file_rows(
     content
 }
 
-/// HTTP exchanges with folded headers and on-demand bodies.
+/// Keep layout with its immutable payload. Replacement (including a plaintext
+/// response with the same ID) drops both the measurements and styled rows.
+#[derive(Debug, Clone)]
+pub(crate) struct DetailExchange {
+    data: teshi_core::HttpExchange,
+    sizes: std::cell::OnceCell<(usize, usize)>,
+    layout: std::cell::RefCell<Option<ExchangeLayout>>,
+}
+
+#[derive(Debug, Clone)]
+struct ExchangeLayout {
+    width: u16,
+    expanded: bool,
+    rows: Vec<Line<'static>>,
+    selected_header: Line<'static>,
+}
+
+impl From<teshi_core::HttpExchange> for DetailExchange {
+    fn from(data: teshi_core::HttpExchange) -> Self {
+        Self {
+            data,
+            sizes: Default::default(),
+            layout: Default::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for DetailExchange {
+    type Target = teshi_core::HttpExchange;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl DetailExchange {
+    fn layout(&self, app: &App, width: u16) -> std::cell::Ref<'_, ExchangeLayout> {
+        let expanded = app.explore_details_expanded.contains(&self.exchange_id);
+        if self
+            .layout
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| old.width != width || old.expanded != expanded)
+        {
+            let mut rows = Vec::with_capacity(exchange_row_count(self, expanded));
+            let sizes = *self.sizes.get_or_init(|| {
+                (
+                    json_bytes(&self.request_body),
+                    json_bytes(&self.response_body),
+                )
+            });
+            push_single_exchange_rows(&mut rows, app, self, false, width, sizes);
+            let selected_header =
+                truncate_line_to_cols(select_detail_line(rows[0].clone(), true, width), width);
+            for line in &mut rows {
+                *line = truncate_line_to_cols(std::mem::take(line), width);
+            }
+            self.layout.replace(Some(ExchangeLayout {
+                width,
+                expanded,
+                rows,
+                selected_header,
+            }));
+        }
+        std::cell::Ref::map(self.layout.borrow(), |slot| slot.as_ref().unwrap())
+    }
+}
+
+/// Bounded writer that captures at most `max_lines` pretty-printed JSON lines
+/// and aborts serialization as soon as a `(max_lines + 1)`-th line begins.
+struct BoundedJsonLines {
+    buf: Vec<u8>,
+    line_start: usize,
+    ascii: bool,
+    width: usize,
+    newlines: usize,
+    max_lines: usize,
+    truncated: bool,
+}
+
+impl std::io::Write for BoundedJsonLines {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        // Serde escapes newlines in string values. Long ASCII strings (for
+        // example base64 attachments) need only a viewport-sized prefix.
+        // Preserve complete Unicode lines for display-width truncation.
+        for chunk in data.split_inclusive(|b| *b == b'\n') {
+            if self.newlines >= self.max_lines {
+                self.truncated = true;
+                return Err(std::io::Error::other("line limit"));
+            }
+            let bytes = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+            let used = self.buf.len() - self.line_start;
+            if !self.ascii || used <= self.width {
+                // Remember a Unicode run across serde writes so escaped
+                // characters never cause rescans of the accumulated line.
+                self.ascii &= bytes.is_ascii();
+                let take = if self.ascii {
+                    bytes.len().min(self.width + 1 - used)
+                } else {
+                    bytes.len()
+                };
+                self.buf.extend_from_slice(&bytes[..take]);
+            }
+            if bytes.len() != chunk.len() {
+                self.buf.push(b'\n');
+                self.ascii = true;
+                self.newlines += 1;
+                self.line_start = self.buf.len();
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pretty JSON puts each child on a new line and adds a closing delimiter
+/// for nonempty containers. Strings (including escaped newlines) take one row.
+/// Stop descending as soon as the thirteenth, ellipsis row is certain.
+fn json_preview_line_count(value: &serde_json::Value) -> usize {
+    fn count(value: &serde_json::Value, remaining: &mut usize) {
+        *remaining -= 1;
+        if *remaining == 0 {
+            return;
+        }
+        let mut children = |items: &mut dyn Iterator<Item = &serde_json::Value>| {
+            *remaining -= 1;
+            for item in items {
+                if *remaining == 0 {
+                    break;
+                }
+                count(item, remaining);
+            }
+        };
+        match value {
+            serde_json::Value::Array(items) if !items.is_empty() => children(&mut items.iter()),
+            serde_json::Value::Object(items) if !items.is_empty() => children(&mut items.values()),
+            _ => {}
+        }
+    }
+    let mut remaining = 13;
+    count(value, &mut remaining);
+    13 - remaining
+}
+
+/// Exact row count emitted by [`push_single_exchange_rows`] for one HTTP exchange.
+fn exchange_row_count(exchange: &teshi_core::HttpExchange, expanded: bool) -> usize {
+    let failed_asserts = exchange.asserts.iter().filter(|a| !a.passed).count();
+    // Header + meta + failed_asserts + 4 fold rows + hint + divider
+    let mut rows = 2 + failed_asserts + 4 + 2;
+    if expanded {
+        rows += json_preview_line_count(&exchange.request_body);
+        rows += json_preview_line_count(&exchange.response_body);
+        if !exchange.extract.is_null()
+            && exchange
+                .extract
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
+        {
+            rows += 1 + json_preview_line_count(&exchange.extract);
+        }
+    }
+    rows
+}
+
+/// Renders one HTTP exchange into `lines` (called only for exchanges overlapping the viewport).
+fn push_single_exchange_rows(
+    lines: &mut Vec<Line<'static>>,
+    app: &App,
+    exchange: &teshi_core::HttpExchange,
+    selected: bool,
+    width: u16,
+    (request_bytes, response_bytes): (usize, usize),
+) {
+    let status = exchange.status;
+    let status_style = match status {
+        Some(code) if code >= 400 => Style::default().fg(theme::ERROR),
+        Some(_) => Style::default().fg(theme::SUCCESS),
+        None => Style::default().fg(theme::MUTED),
+    };
+    let mut row = vec![
+        Span::styled(
+            format!("{} ", exchange.method),
+            Style::default()
+                .fg(theme::PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(exchange.url.clone(), Style::default().fg(theme::FG)),
+    ];
+    let status = status.map_or_else(|| "-".to_string(), |code| code.to_string());
+    row.push(Span::raw(" "));
+    let line = select_detail_line(
+        detail_line_with_right(row, Span::styled(status, status_style), width),
+        selected,
+        width,
+    );
+    lines.push(line);
+
+    let mut meta = Vec::new();
+    if let Some(duration) = exchange.duration_ms {
+        meta.push(format!("{duration} ms"));
+    }
+
+    meta.push(format!(
+        "req {} · res {}",
+        human_bytes(request_bytes as u64),
+        human_bytes(response_bytes as u64)
+    ));
+    if let Some(content_type) = content_type(exchange) {
+        meta.push(content_type);
+    }
+    lines.push(pad_detail_line(
+        Line::styled(
+            format!(" {}", meta.join(" · ")),
+            Style::default().fg(theme::MUTED),
+        ),
+        width,
+    ));
+
+    for assertion in exchange
+        .asserts
+        .iter()
+        .filter(|assertion| !assertion.passed)
+    {
+        lines.push(pad_detail_line(
+            Line::styled(
+                format!(" ✗ {}", assertion.name),
+                Style::default().fg(theme::ERROR),
+            ),
+            width,
+        ));
+    }
+
+    let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
+    push_fold_row(
+        lines,
+        expanded,
+        "Request headers",
+        &format!("{}", json_count(&exchange.request_headers)),
+        width,
+    );
+    push_fold_row(
+        lines,
+        expanded,
+        "Request body",
+        &format!("{} · not loaded", human_bytes(request_bytes as u64)),
+        width,
+    );
+    if expanded {
+        push_json_lines(lines, &exchange.request_body, width);
+    }
+    push_fold_row(
+        lines,
+        expanded,
+        "Response headers",
+        &format!("{}", json_count(&exchange.response_headers)),
+        width,
+    );
+    push_fold_row(
+        lines,
+        expanded,
+        "Response body",
+        &format!("{} · not loaded", human_bytes(response_bytes as u64)),
+        width,
+    );
+    if expanded {
+        push_json_lines(lines, &exchange.response_body, width);
+        if !exchange.extract.is_null()
+            && exchange
+                .extract
+                .as_object()
+                .is_some_and(|map| !map.is_empty())
+        {
+            lines.push(pad_detail_line(
+                Line::styled(
+                    " extract",
+                    Style::default()
+                        .fg(theme::MUTED)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                width,
+            ));
+            push_json_lines(lines, &exchange.extract, width);
+        }
+    }
+    lines.push(pad_detail_line(
+        Line::styled(
+            "  Space expands · body renders only on demand",
+            Style::default().fg(theme::MUTED),
+        ),
+        width,
+    ));
+    lines.push(pad_detail_line(
+        Line::styled(" ─────", Style::default().fg(theme::BORDER)),
+        width,
+    ));
+}
+
+/// Test wrapper assembling all exchanges eagerly (production renders strictly within viewport).
+#[cfg(test)]
 fn push_exchange_rows(
     lines: &mut Vec<Line<'static>>,
     app: &App,
@@ -6366,171 +7482,20 @@ fn push_exchange_rows(
     for (index, exchange) in exchanges.iter().enumerate() {
         let start = lines.len();
         let selected = index == selection;
-        let status = exchange.status;
-        let status_style = match status {
-            Some(code) if code >= 400 => Style::default().fg(theme::ERROR),
-            Some(_) => Style::default().fg(theme::SUCCESS),
-            None => Style::default().fg(theme::MUTED),
-        };
-        let mut row = vec![
-            Span::styled(
-                format!("{} ", exchange.method),
-                Style::default()
-                    .fg(theme::PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(exchange.url.clone(), Style::default().fg(theme::FG)),
-        ];
-        let status = status.map_or_else(|| "-".to_string(), |code| code.to_string());
-        row.push(Span::raw(" "));
-        let line = select_detail_line(
-            detail_line_with_right(row, Span::styled(status, status_style), width),
-            selected,
-            width,
-        );
         if selected {
             content.selected_line = Some(start);
         }
-        lines.push(line);
-
-        let mut meta = Vec::new();
-        if let Some(duration) = exchange.duration_ms {
-            meta.push(format!("{duration} ms"));
-        }
-        let request_bytes = json_bytes(&exchange.request_body);
-        let response_bytes = json_bytes(&exchange.response_body);
-        meta.push(format!(
-            "req {} · res {}",
-            human_bytes(request_bytes as u64),
-            human_bytes(response_bytes as u64)
-        ));
-        if let Some(content_type) = content_type(exchange) {
-            meta.push(content_type);
-        }
-        lines.push(pad_detail_line(
-            Line::styled(
-                format!(" {}", meta.join(" · ")),
-                Style::default().fg(theme::MUTED),
-            ),
-            width,
-        ));
-
-        for assertion in exchange
-            .asserts
-            .iter()
-            .filter(|assertion| !assertion.passed)
-        {
-            lines.push(pad_detail_line(
-                Line::styled(
-                    format!(" ✗ {}", assertion.name),
-                    Style::default().fg(theme::ERROR),
-                ),
-                width,
-            ));
-        }
-
-        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
-        push_fold_row(
+        push_single_exchange_rows(
             lines,
-            expanded,
-            "Request headers",
-            &format!("{}", json_count(&exchange.request_headers)),
-            width,
-        );
-        push_fold_row(
-            lines,
-            expanded,
-            "Request body",
-            &format!("{} · not loaded", human_bytes(request_bytes as u64)),
-            width,
-        );
-        if expanded {
-            push_json_lines(lines, &exchange.request_body, width);
-        }
-        push_fold_row(
-            lines,
-            expanded,
-            "Response headers",
-            &format!("{}", json_count(&exchange.response_headers)),
-            width,
-        );
-        push_fold_row(
-            lines,
-            expanded,
-            "Response body",
-            &format!("{} · not loaded", human_bytes(response_bytes as u64)),
-            width,
-        );
-        if expanded {
-            push_json_lines(lines, &exchange.response_body, width);
-            if !exchange.extract.is_null()
-                && exchange
-                    .extract
-                    .as_object()
-                    .is_some_and(|map| !map.is_empty())
-            {
-                lines.push(pad_detail_line(
-                    Line::styled(
-                        " extract",
-                        Style::default()
-                            .fg(theme::MUTED)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    width,
-                ));
-                push_json_lines(lines, &exchange.extract, width);
-            }
-        }
-        lines.push(pad_detail_line(
-            Line::styled(
-                "  Space expands · body renders only on demand",
-                Style::default().fg(theme::MUTED),
-            ),
-            width,
-        ));
-        lines.push(pad_detail_line(
-            Line::styled(" ─────", Style::default().fg(theme::BORDER)),
-            width,
-        ));
-        content.items.push(DetailItemRange {
-            index,
-            start,
-            end: lines.len(),
-        });
-    }
-    content
-}
-
-/// Runner logs are case-level; the selected row can be copied.
-fn push_log_rows(
-    lines: &mut Vec<Line<'static>>,
-    logs: &[String],
-    selection: usize,
-    width: u16,
-) -> DetailContent {
-    let mut content = DetailContent::default();
-    if logs.is_empty() {
-        lines.push(Line::styled(
-            "  No log lines for this case",
-            Style::default().fg(theme::MUTED),
-        ));
-        return content;
-    }
-    for (index, log) in logs.iter().enumerate() {
-        let start = lines.len();
-        let selected = index == selection;
-        let line = select_detail_line(
-            pad_detail_line(
-                Line::styled(format!(" {log}"), Style::default().fg(theme::FG)),
-                width,
-            ),
+            app,
+            exchange,
             selected,
             width,
+            (
+                json_bytes(&exchange.request_body),
+                json_bytes(&exchange.response_body),
+            ),
         );
-        if selected {
-            content.selected_line = Some(start);
-        }
-        lines.push(line);
         content.items.push(DetailItemRange {
             index,
             start,
@@ -6608,6 +7573,7 @@ fn push_case_message(lines: &mut Vec<Line<'static>>, detail: &CaseDetail, width:
     else {
         return false;
     };
+    let message = legacy_tui_timeout_summary(message).unwrap_or(message);
     for line in message.lines() {
         lines.extend(chat::wrap_line_to_width(
             Line::styled(format!("  {line}"), theme::status_style(detail.status)),
@@ -6615,6 +7581,31 @@ fn push_case_message(lines: &mut Vec<Line<'static>>, detail: &CaseDetail, width:
         ));
     }
     true
+}
+
+// Older TUI runners appended the failed viewport to the timeout message and
+// also saved it as a text attachment. Keep the summary readable in saved runs.
+fn legacy_tui_timeout_summary(message: &str) -> Option<&str> {
+    let (first_line, _) = message.split_once('\n')?;
+    let step = if let Some(example) = first_line.strip_prefix("Examples row ") {
+        let (row, step) = example.split_once(": ")?;
+        row.parse::<usize>().ok()?;
+        step
+    } else {
+        first_line
+    };
+    let timeout = if let Some((line, timeout)) = step
+        .strip_prefix("TUI step at line ")
+        .and_then(|rest| rest.split_once(": timed out after "))
+    {
+        line.parse::<usize>().ok()?;
+        timeout
+    } else {
+        step.strip_prefix("timed out after ")?
+    };
+    let (duration, _) = timeout.split_once("ms waiting for ")?;
+    duration.parse::<u64>().ok()?;
+    Some(first_line)
 }
 
 fn render_detail_actions(
@@ -6786,14 +7777,24 @@ fn push_fold_row(
 }
 
 fn push_json_lines(lines: &mut Vec<Line<'static>>, value: &serde_json::Value, width: u16) {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    let mut writer = BoundedJsonLines {
+        line_start: 0,
+        ascii: true,
+        width: width as usize,
+        buf: Vec::with_capacity(512),
+        newlines: 0,
+        max_lines: 12,
+        truncated: false,
+    };
+    let _ = serde_json::to_writer_pretty(&mut writer, value);
+    let text = String::from_utf8(writer.buf).unwrap_or_else(|_| value.to_string());
     for line in text.lines().take(12) {
         lines.push(pad_detail_line(
             Line::styled(format!("   {line}"), Style::default().fg(theme::MUTED)),
             width,
         ));
     }
-    if text.lines().count() > 12 {
+    if writer.truncated {
         lines.push(pad_detail_line(
             Line::styled("   …", Style::default().fg(theme::MUTED)),
             width,
@@ -6839,8 +7840,60 @@ fn human_bytes(bytes: u64) -> String {
     }
 }
 
+/// Exact compact JSON serialized byte length without allocating any strings.
+fn json_string_encoded_len(s: &str) -> usize {
+    let mut len = 2; // opening + closing quotes
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1F => 6, // \u00XX
+            _ => 1,
+        };
+    }
+    len
+}
+
 fn json_bytes(value: &serde_json::Value) -> usize {
-    serde_json::to_string(value).map_or(0, |text| text.len())
+    match value {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(true) => 4,
+        serde_json::Value::Bool(false) => 5,
+        serde_json::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                if u == 0 { 1 } else { (u.ilog10() as usize) + 1 }
+            } else if let Some(i) = n.as_i64() {
+                let abs = i.unsigned_abs();
+                let digits = if abs == 0 {
+                    1
+                } else {
+                    (abs.ilog10() as usize) + 1
+                };
+                digits + usize::from(i < 0)
+            } else {
+                // Rare float fallback
+                n.to_string().len()
+            }
+        }
+        serde_json::Value::String(s) => json_string_encoded_len(s),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                2
+            } else {
+                2 + items.len().saturating_sub(1) + items.iter().map(json_bytes).sum::<usize>()
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                2
+            } else {
+                2 + map.len().saturating_sub(1)
+                    + map
+                        .iter()
+                        .map(|(k, v)| json_string_encoded_len(k) + 1 + json_bytes(v))
+                        .sum::<usize>()
+            }
+        }
+    }
 }
 
 fn json_count(value: &serde_json::Value) -> usize {
@@ -7226,7 +8279,21 @@ fn format_session_size(bytes: Option<u64>) -> String {
     }
 }
 
-fn session_relative_age(updated_at: &str) -> String {
+/// Register only the next change in the displayed unit. The main loop checks
+/// this deadline on wakeup, so static panes do not require periodic paints.
+fn schedule_age_change(app: &App, seconds: u64) {
+    let unit = match seconds {
+        0..=3599 => 60,
+        3600..=86_399 => 3600,
+        _ => 86_400,
+    };
+    let next = std::time::Instant::now() + std::time::Duration::from_secs(unit - seconds % unit);
+    if app.age_deadline.get().is_none_or(|old| next < old) {
+        app.age_deadline.set(Some(next));
+    }
+}
+
+fn session_relative_age(app: &App, updated_at: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let Ok(updated) = updated_at.parse::<u64>() else {
         return "—".to_string();
@@ -7236,6 +8303,7 @@ fn session_relative_age(updated_at: &str) -> String {
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(updated);
     let seconds = now.saturating_sub(updated) / 1000;
+    schedule_age_change(app, seconds);
     let (key, value) = match seconds {
         0..=59 => ("age.just_now", None),
         60..=3599 => ("age.minutes", Some(seconds / 60)),
@@ -7408,7 +8476,7 @@ fn render_session_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     crate::i18n::t("sessions.row.meta"),
                     &[
                         ("dir", &dir),
-                        ("age", &session_relative_age(&session.updated_at)),
+                        ("age", &session_relative_age(app, &session.updated_at)),
                         ("model", &model),
                     ],
                 ),
@@ -8771,15 +9839,13 @@ fn render_requirement_scrollbars(
             total: width,
         };
         let state = crate::app::scrollbar_state(ui.pointer, &bar, grabbed(0));
-        frame.render_widget(
-            Paragraph::new(theme::scrollbar_lines(
-                width,
-                viewport.width as usize,
-                offset.0,
-                theme::ScrollAxis::Horizontal,
-                state,
-            )),
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
             rect,
+            width,
+            offset.0,
+            theme::ScrollAxis::Horizontal,
+            state,
         );
         ui.pane_bars[pane][0] = Some(bar);
     }
@@ -8796,15 +9862,13 @@ fn render_requirement_scrollbars(
             total: height,
         };
         let state = crate::app::scrollbar_state(ui.pointer, &bar, grabbed(1));
-        frame.render_widget(
-            Paragraph::new(theme::scrollbar_lines(
-                height,
-                content_height as usize,
-                offset.1,
-                theme::ScrollAxis::Vertical,
-                state,
-            )),
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
             rect,
+            height,
+            offset.1,
+            theme::ScrollAxis::Vertical,
+            state,
         );
         ui.pane_bars[pane][1] = Some(bar);
     }
@@ -9136,6 +10200,8 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.authoring_ui.pane_bars = [[None; 2]; 3];
     app.authoring_ui.pointer = app.mouse_position;
     app.linked_test_points_canvas_rect = None;
+    app.linked_test_points_ui.canvas_hbar_row = None;
+    app.linked_test_points_ui.canvas_hbar_rect = None;
     if area.width < 20 || area.height < 3 {
         return;
     }
@@ -9887,11 +10953,7 @@ fn render_requirements_editor_with_overflow(
     ui.wrap_editor_rows(viewport.width as usize);
     let cursor = (ui.cursor_row, ui.cursor_col);
     let cursor_display_row = ui
-        .editor_display_rows
-        .iter()
-        .position(|&(row, start, end)| {
-            row == ui.cursor_row && start <= ui.cursor_col && ui.cursor_col < end
-        })
+        .display_row_for_cursor(ui.cursor_row, ui.cursor_col)
         .unwrap_or(0);
     let visible_lines = content_inner.height as usize;
     let line_count = ui.editor_display_rows.len();
@@ -9935,17 +10997,54 @@ fn render_requirements_editor_with_overflow(
     };
 
     let mut lines = Vec::with_capacity(visible_lines);
+    let selection_range = ui
+        .selection_anchor
+        .zip(ui.selection_end)
+        .map(|(a, b)| (a.0.min(b.0), a.0.max(b.0)));
     for &(row, start, end) in ui
         .editor_display_rows
         .iter()
         .skip(scroll_row)
         .take(visible_lines)
     {
-        let line_text = buffer.line(row);
-        let mut styled = Line::from(line_text.clone());
+        let line_cow = buffer.line_cow(row);
+        let row_has_highlight = !resolved_highlights.is_empty()
+            && resolved_highlights
+                .iter()
+                .any(|&((sl, _), (el, _))| row >= sl && row <= el);
+        let row_has_selection =
+            selection_range.is_some_and(|(sel_lo, sel_hi)| row >= sel_lo && row <= sel_hi);
+        let row_has_cursor = focused && row == cursor_row;
+        if !row_has_highlight && !row_has_selection && !row_has_cursor {
+            // Fast path: slice only `[start..end]` directly from the borrowed line
+            // without allocating the full logical line or rebuilding spans.
+            let slice_owned = if line_cow.is_ascii() {
+                let s = start.min(line_cow.len());
+                let e = end.min(line_cow.len());
+                if s < e {
+                    line_cow[s..e].to_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                line_cow
+                    .chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect()
+            };
+            lines.push(if slice_owned.is_empty() {
+                Line::default()
+            } else {
+                Line::from(slice_owned)
+            });
+            continue;
+        }
 
-        if !resolved_highlights.is_empty() {
-            let line_len = line_text.chars().count();
+        let line_len = line_cow.chars().count();
+        let mut styled = Line::from(line_cow.into_owned());
+
+        if row_has_highlight {
             for &((start_line, start_col), (end_line, end_col)) in &resolved_highlights {
                 if row < start_line || row > end_line {
                     continue;
@@ -9963,40 +11062,50 @@ fn render_requirements_editor_with_overflow(
             }
         }
 
-        if let (Some(anchor), Some(end)) = (ui.selection_anchor, ui.selection_end) {
-            let sel_lo = anchor.0.min(end.0);
-            let sel_hi = anchor.0.max(end.0);
-            if row >= sel_lo && row <= sel_hi {
-                let line_len = line_text.chars().count();
-                let (lo_col, hi_col) =
-                    if ui.editor_mode == crate::authoring_tab::RequirementsEditorMode::VisualLine {
-                        (0, line_len)
-                    } else if sel_lo == sel_hi {
-                        (anchor.1.min(end.1), anchor.1.max(end.1).min(line_len))
-                    } else if row == sel_lo {
-                        let col = if anchor.0 < end.0 { anchor.1 } else { end.1 };
-                        (col, line_len)
-                    } else if row == sel_hi {
-                        let col = if anchor.0 > end.0 { anchor.1 } else { end.1 }.min(line_len);
-                        (0, col)
+        if row_has_selection
+            && let (Some(anchor), Some(sel_end)) = (ui.selection_anchor, ui.selection_end)
+        {
+            let sel_lo = anchor.0.min(sel_end.0);
+            let sel_hi = anchor.0.max(sel_end.0);
+            let (lo_col, hi_col) =
+                if ui.editor_mode == crate::authoring_tab::RequirementsEditorMode::VisualLine {
+                    (0, line_len)
+                } else if sel_lo == sel_hi {
+                    (
+                        anchor.1.min(sel_end.1),
+                        anchor.1.max(sel_end.1).min(line_len),
+                    )
+                } else if row == sel_lo {
+                    let col = if anchor.0 < sel_end.0 {
+                        anchor.1
                     } else {
-                        (0, line_len)
+                        sel_end.1
                     };
-                if lo_col < hi_col {
-                    styled = apply_col_range_highlight(
-                        styled,
-                        lo_col,
-                        hi_col,
-                        Style::default()
-                            .bg(theme::EDITOR_SELECTION_BG)
-                            .fg(theme::FG),
-                    );
-                }
+                    (col, line_len)
+                } else if row == sel_hi {
+                    let col = if anchor.0 > sel_end.0 {
+                        anchor.1
+                    } else {
+                        sel_end.1
+                    }
+                    .min(line_len);
+                    (0, col)
+                } else {
+                    (0, line_len)
+                };
+            if lo_col < hi_col {
+                styled = apply_col_range_highlight(
+                    styled,
+                    lo_col,
+                    hi_col,
+                    Style::default()
+                        .bg(theme::EDITOR_SELECTION_BG)
+                        .fg(theme::FG),
+                );
             }
         }
 
-        if focused && row == cursor_row {
-            let line_len = line_text.chars().count();
+        if row_has_cursor {
             let cursor_col = ui.cursor_col.min(line_len);
             let cursor_style = Style::default()
                 .fg(theme::FG)
@@ -10080,57 +11189,61 @@ fn render_requirement_preview(
         .preview_selection_anchor
         .zip(ui.preview_selection_end)
         .filter(|(a, b)| a != b);
-    let lines: Vec<Line<'static>> = preview
-        .lines
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(visible)
-        .map(|(index, line)| match preview.images.get(&index) {
-            Some(image) => requirement_image_label(image, viewport.width as usize),
-            None => {
-                let Some((anchor, end)) = selection else {
-                    return line.clone();
-                };
-                let (start, finish) = if anchor <= end {
-                    (anchor, end)
-                } else {
-                    (end, anchor)
-                };
-                if index < start.0 || index > finish.0 {
-                    return line.clone();
-                }
-                let line_len: usize = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.chars().count())
-                    .sum();
-                let lo_col = if index == start.0 {
-                    start.1.min(line_len)
-                } else {
-                    0
-                };
-                let hi_col = if index == finish.0 {
-                    finish.1.min(line_len)
-                } else {
-                    line_len
-                };
-                if lo_col < hi_col {
-                    apply_col_range_highlight(
-                        line.clone(),
-                        lo_col,
-                        hi_col,
-                        Style::default()
-                            .bg(theme::EDITOR_SELECTION_BG)
-                            .fg(theme::FG),
-                    )
-                } else {
-                    line.clone()
-                }
-            }
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(Text::from(lines)), viewport);
+    let end = scroll.saturating_add(visible).min(total);
+    let buf = frame.buffer_mut();
+    for (rel_y, index) in (scroll..end).enumerate() {
+        let y = viewport.y + rel_y as u16;
+        if y >= viewport.bottom() {
+            break;
+        }
+        if let Some(image) = preview.images.get(&index) {
+            let label = requirement_image_label(image, viewport.width as usize);
+            paint_line(buf, viewport.x, y, &label, viewport.width);
+            continue;
+        }
+        let line = &preview.lines[index];
+        let Some((anchor, sel_end)) = selection else {
+            paint_line(buf, viewport.x, y, line, viewport.width);
+            continue;
+        };
+        let (start, finish) = if anchor <= sel_end {
+            (anchor, sel_end)
+        } else {
+            (sel_end, anchor)
+        };
+        if index < start.0 || index > finish.0 {
+            paint_line(buf, viewport.x, y, line, viewport.width);
+            continue;
+        }
+        let line_len: usize = line
+            .spans
+            .iter()
+            .map(|span| span.content.chars().count())
+            .sum();
+        let lo_col = if index == start.0 {
+            start.1.min(line_len)
+        } else {
+            0
+        };
+        let hi_col = if index == finish.0 {
+            finish.1.min(line_len)
+        } else {
+            line_len
+        };
+        if lo_col < hi_col {
+            let highlighted = apply_col_range_highlight(
+                line.clone(),
+                lo_col,
+                hi_col,
+                Style::default()
+                    .bg(theme::EDITOR_SELECTION_BG)
+                    .fg(theme::FG),
+            );
+            paint_line(buf, viewport.x, y, &highlighted, viewport.width);
+        } else {
+            paint_line(buf, viewport.x, y, line, viewport.width);
+        }
+    }
     if let Some(images) = images {
         place_requirement_images(frame, &preview.images, total, images, viewport, scroll);
     }
@@ -10315,6 +11428,12 @@ fn render_requirements_linked_mindmap(
                 theme::ActionTone::Neutral,
             ),
             ActionItem::new(
+                crate::i18n::t("tp.btn.center.key"),
+                crate::i18n::t("tp.btn.center"),
+                Action::TpCenterCanvas,
+                theme::ActionTone::Neutral,
+            ),
+            ActionItem::new(
                 crate::i18n::t("editor.btn.normal.key"),
                 crate::i18n::t("tp.insert.normal"),
                 Action::ReqLinkedExitEdit,
@@ -10322,12 +11441,20 @@ fn render_requirements_linked_mindmap(
             ),
         ]
     } else {
-        vec![ActionItem::new(
-            crate::i18n::t("tp.btn.edit.key"),
-            crate::i18n::t("tp.btn.edit"),
-            Action::ReqLinkedEnterEdit,
-            theme::ActionTone::Primary,
-        )]
+        vec![
+            ActionItem::new(
+                crate::i18n::t("tp.btn.edit.key"),
+                crate::i18n::t("tp.btn.edit"),
+                Action::ReqLinkedEnterEdit,
+                theme::ActionTone::Primary,
+            ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.center.key"),
+                crate::i18n::t("tp.btn.center"),
+                Action::TpCenterCanvas,
+                theme::ActionTone::Neutral,
+            ),
+        ]
     };
     let (content_inner, action_area) = split_pane_action_rows(inner, &actions);
 
@@ -10352,20 +11479,28 @@ fn render_requirements_linked_mindmap(
         );
     } else if content_inner.width > 0 && content_inner.height > 0 {
         let ui = &mut app.linked_test_points_ui;
-        let canvas_area = content_inner;
+        let clipped_x = ui.canvas_scroll_x > 0
+            || i32::from(ui.canvas_width) > ui.canvas_scroll_x + i32::from(content_inner.width);
+        let has_hbar = clipped_x && content_inner.height >= 4;
+        let canvas_area = if has_hbar {
+            Rect {
+                height: content_inner.height - 1,
+                ..content_inner
+            }
+        } else {
+            content_inner
+        };
         app.linked_test_points_canvas_rect = Some(canvas_area);
+        let pane_size = (content_inner.width, content_inner.height);
+        let pane_resized = ui.canvas_pane_size != pane_size;
+        ui.canvas_pane_size = pane_size;
         let viewport = (canvas_area.width, canvas_area.height);
-        let viewport_changed = ui.canvas_viewport != viewport;
         ui.canvas_viewport = viewport;
-        ui.canvas_scroll_x = ui
-            .canvas_scroll_x
-            .min(ui.canvas_width.saturating_sub(canvas_area.width));
-        ui.canvas_scroll_y = ui
-            .canvas_scroll_y
-            .min(ui.canvas_height.saturating_sub(canvas_area.height));
+        ui.clamp_canvas_scroll();
         // A 2D map can clip the selected leaf when the pane shrinks. Follow
-        // selection only on a viewport change so manual pan is not undone.
-        if viewport_changed {
+        // selection only on a true pane resize so toggling `has_hbar` during
+        // manual pan does not snap the viewport back.
+        if pane_resized {
             ui.ensure_selected_visible(viewport.0, viewport.1);
         }
 
@@ -10383,25 +11518,38 @@ fn render_requirements_linked_mindmap(
         // Register clickable hit targets for every visible MindMap node box.
         let vx0 = ui.canvas_scroll_x;
         let vy0 = ui.canvas_scroll_y;
-        let vx1 = vx0.saturating_add(canvas_area.width);
-        let vy1 = vy0.saturating_add(canvas_area.height);
+        let vx1 = vx0 + i32::from(canvas_area.width);
+        let vy1 = vy0 + i32::from(canvas_area.height);
         for node in &ui.placed_nodes {
-            let nx0 = node.x.max(vx0);
-            let ny0 = node.y.max(vy0);
-            let nx1 = node.x.saturating_add(node.width).min(vx1);
-            let ny1 = node.y.saturating_add(node.height).min(vy1);
+            let nx0 = i32::from(node.x).max(vx0);
+            let ny0 = i32::from(node.y).max(vy0);
+            let nx1 = i32::from(node.x.saturating_add(node.width)).min(vx1);
+            let ny1 = i32::from(node.y.saturating_add(node.height)).min(vy1);
             if nx0 < nx1 && ny0 < ny1 {
                 app.clickable_regions
                     .push(ClickableRegion::TestPointCanvasNode {
                         rect: Rect::new(
-                            canvas_area.x + (nx0 - vx0),
-                            canvas_area.y + (ny0 - vy0),
-                            nx1 - nx0,
-                            ny1 - ny0,
+                            canvas_area.x + (nx0 - vx0) as u16,
+                            canvas_area.y + (ny0 - vy0) as u16,
+                            (nx1 - nx0) as u16,
+                            (ny1 - ny0) as u16,
                         ),
                         node_id: node.id.clone(),
                     });
             }
+        }
+
+        if has_hbar {
+            let hbar_row = Rect::new(canvas_area.x, canvas_area.bottom(), canvas_area.width, 1);
+            render_canvas_horizontal_bar(
+                frame,
+                &mut app.clickable_regions,
+                app.mouse_position,
+                ui,
+                hbar_row,
+                canvas_area.width,
+                true,
+            );
         }
     }
 
@@ -12100,6 +13248,8 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         area,
     );
     app.test_points_canvas_rect = None;
+    app.test_points_ui.canvas_hbar_row = None;
+    app.test_points_ui.canvas_hbar_rect = None;
 
     let root_name = app
         .project
@@ -12491,14 +13641,14 @@ fn render_vertical_scrollbar_into(
     };
     let grabbed = grab.is_some_and(|(active, _)| active == target);
     let state = crate::app::scrollbar_state(mouse_position, &bar, grabbed);
-    let lines = theme::scrollbar_lines(
+    theme::paint_scrollbar(
+        frame.buffer_mut(),
+        bar_rect,
         total,
-        bar_rect.height as usize,
         start,
         theme::ScrollAxis::Vertical,
         state,
     );
-    frame.render_widget(Paragraph::new(lines), bar_rect);
     scrollbars.push((target, bar));
 }
 
@@ -12663,6 +13813,110 @@ fn visible_content_rows(inner: Rect, row: usize, count: usize, offset: usize) ->
     })
 }
 
+/// Renders a 1-row horizontal scrollbar below a 2D Test Points canvas, flanked by
+/// clickable `←` / `→` step buttons whenever the row is wide enough so touch-only
+/// terminals (such as Termux) can pan horizontally with simple taps.
+#[allow(clippy::too_many_arguments)]
+fn render_canvas_horizontal_bar(
+    frame: &mut Frame<'_>,
+    clickable_regions: &mut Vec<ClickableRegion>,
+    mouse_position: Option<(u16, u16)>,
+    ui: &mut crate::test_points_tab::TestPointsUiState,
+    hbar_row: Rect,
+    viewport_width: u16,
+    linked: bool,
+) {
+    if hbar_row.is_empty() {
+        return;
+    }
+    let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
+    let span = (max_sx - min_sx).max(0) as usize;
+    if span == 0 {
+        return;
+    }
+    ui.canvas_hbar_row = Some(hbar_row);
+    let step = (viewport_width / 3).max(4) as i16;
+
+    let track_rect = if hbar_row.width >= 10 {
+        let left_rect = Rect::new(hbar_row.x, hbar_row.y, 3, 1);
+        let right_rect = Rect::new(hbar_row.right() - 3, hbar_row.y, 3, 1);
+        let can_left = ui.canvas_scroll_x > min_sx;
+        let can_right = ui.canvas_scroll_x < max_sx;
+        let left_hover = mouse_position
+            .is_some_and(|(x, y)| left_rect.contains(ratatui::layout::Position::new(x, y)));
+        let right_hover = mouse_position
+            .is_some_and(|(x, y)| right_rect.contains(ratatui::layout::Position::new(x, y)));
+
+        let left_style = if can_left {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(if left_hover {
+                    theme::HOVER_BG
+                } else {
+                    theme::FOOTER_BG
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
+        };
+        let right_style = if can_right {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(if right_hover {
+                    theme::HOVER_BG
+                } else {
+                    theme::FOOTER_BG
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
+        };
+
+        frame.render_widget(Paragraph::new(Span::styled(" ← ", left_style)), left_rect);
+        frame.render_widget(Paragraph::new(Span::styled(" → ", right_style)), right_rect);
+        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
+            rect: left_rect,
+            dx: -step,
+            dy: 0,
+            linked,
+        });
+        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
+            rect: right_rect,
+            dx: step,
+            dy: 0,
+            linked,
+        });
+        Rect::new(hbar_row.x + 3, hbar_row.y, hbar_row.width - 6, 1)
+    } else {
+        hbar_row
+    };
+
+    if track_rect.width == 0 {
+        return;
+    }
+    ui.canvas_hbar_rect = Some(track_rect);
+    let bar_total = span + usize::from(track_rect.width);
+    let bar_start = (ui.canvas_scroll_x - min_sx).clamp(0, max_sx - min_sx) as usize;
+    let bar = crate::app::ScrollbarBar {
+        rect: track_rect,
+        axis: theme::ScrollAxis::Horizontal,
+        total: bar_total,
+    };
+    let state = crate::app::scrollbar_state(mouse_position, &bar, ui.canvas_hbar_grab.is_some());
+    theme::paint_scrollbar(
+        frame.buffer_mut(),
+        track_rect,
+        bar_total,
+        bar_start,
+        theme::ScrollAxis::Horizontal,
+        state,
+    );
+    clickable_regions.push(ClickableRegion::TestPointsCanvasHbar {
+        rect: track_rect,
+        linked,
+    });
+}
+
 fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     let filter_label = match app.test_points_ui.review_filter {
         crate::test_points_tab::StatusFilter::All => crate::i18n::t("tp.filter.all"),
@@ -12763,6 +14017,12 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
                 Action::TpToggleFullscreen,
                 theme::ActionTone::Neutral,
             ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.center.key"),
+                crate::i18n::t("tp.btn.center"),
+                Action::TpCenterCanvas,
+                theme::ActionTone::Neutral,
+            ),
         ]
     };
     let (content_inner, action_area) = split_pane_action_rows(inner, &tp_actions);
@@ -12798,23 +14058,45 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         );
     } else if content_inner.width > 0 && content_inner.height > 0 {
         let ui = &mut app.test_points_ui;
-        let has_vbar = ui.canvas_height > content_inner.height && content_inner.width >= 4;
-        let canvas_area = if has_vbar {
-            Rect {
-                width: content_inner.width - 1,
-                ..content_inner
-            }
+        let clipped_x = |w: u16| {
+            ui.canvas_scroll_x > 0 || i32::from(ui.canvas_width) > ui.canvas_scroll_x + i32::from(w)
+        };
+        let clipped_y = |h: u16| {
+            ui.canvas_scroll_y > 0
+                || i32::from(ui.canvas_height) > ui.canvas_scroll_y + i32::from(h)
+        };
+        let mut has_vbar = clipped_y(content_inner.height) && content_inner.width >= 4;
+        let avail_w = if has_vbar {
+            content_inner.width - 1
         } else {
-            content_inner
+            content_inner.width
+        };
+        let has_hbar = clipped_x(avail_w) && content_inner.height >= 4;
+        let avail_h = if has_hbar {
+            content_inner.height - 1
+        } else {
+            content_inner.height
+        };
+        if !has_vbar && clipped_y(avail_h) && content_inner.width >= 4 {
+            has_vbar = true;
+        }
+        let canvas_area = Rect {
+            width: if has_vbar {
+                content_inner.width - 1
+            } else {
+                content_inner.width
+            },
+            height: if has_hbar {
+                content_inner.height - 1
+            } else {
+                content_inner.height
+            },
+            ..content_inner
         };
         app.test_points_canvas_rect = Some(canvas_area);
+        ui.canvas_pane_size = (content_inner.width, content_inner.height);
         ui.canvas_viewport = (canvas_area.width, canvas_area.height);
-        ui.canvas_scroll_x = ui
-            .canvas_scroll_x
-            .min(ui.canvas_width.saturating_sub(canvas_area.width));
-        ui.canvas_scroll_y = ui
-            .canvas_scroll_y
-            .min(ui.canvas_height.saturating_sub(canvas_area.height));
+        ui.clamp_canvas_scroll();
 
         let scroll_x = ui.canvas_scroll_x;
         let scroll_y = ui.canvas_scroll_y;
@@ -12830,21 +14112,21 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         // Register clickable hit targets for every visible MindMap node box.
         let vx0 = ui.canvas_scroll_x;
         let vy0 = ui.canvas_scroll_y;
-        let vx1 = vx0.saturating_add(canvas_area.width);
-        let vy1 = vy0.saturating_add(canvas_area.height);
+        let vx1 = vx0 + i32::from(canvas_area.width);
+        let vy1 = vy0 + i32::from(canvas_area.height);
         for node in &ui.placed_nodes {
-            let nx0 = node.x.max(vx0);
-            let ny0 = node.y.max(vy0);
-            let nx1 = node.x.saturating_add(node.width).min(vx1);
-            let ny1 = node.y.saturating_add(node.height).min(vy1);
+            let nx0 = i32::from(node.x).max(vx0);
+            let ny0 = i32::from(node.y).max(vy0);
+            let nx1 = i32::from(node.x.saturating_add(node.width)).min(vx1);
+            let ny1 = i32::from(node.y.saturating_add(node.height)).min(vy1);
             if nx0 < nx1 && ny0 < ny1 {
                 app.clickable_regions
                     .push(ClickableRegion::TestPointCanvasNode {
                         rect: Rect::new(
-                            canvas_area.x + (nx0 - vx0),
-                            canvas_area.y + (ny0 - vy0),
-                            nx1 - nx0,
-                            ny1 - ny0,
+                            canvas_area.x + (nx0 - vx0) as u16,
+                            canvas_area.y + (ny0 - vy0) as u16,
+                            (nx1 - nx0) as u16,
+                            (ny1 - ny0) as u16,
                         ),
                         node_id: node.id.clone(),
                     });
@@ -12853,6 +14135,10 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
 
         if has_vbar {
             let vbar = Rect::new(canvas_area.right(), canvas_area.y, 1, canvas_area.height);
+            let (min_sy, max_sy) = ui.canvas_scroll_bounds_y();
+            let vbar_span = (max_sy - min_sy).max(0) as usize;
+            let vbar_total = vbar_span + usize::from(canvas_area.height);
+            let vbar_start = (ui.canvas_scroll_y - min_sy).clamp(0, max_sy - min_sy) as usize;
             render_vertical_scrollbar_into(
                 frame,
                 &mut app.vertical_scrollbars,
@@ -12860,8 +14146,21 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
                 app.vertical_scrollbar_grab,
                 crate::app::VerticalScrollTarget::TestPointsPane(0),
                 vbar,
-                ui.canvas_height as usize,
-                ui.canvas_scroll_y as usize,
+                vbar_total,
+                vbar_start,
+            );
+        }
+
+        if has_hbar {
+            let hbar_row = Rect::new(canvas_area.x, canvas_area.bottom(), canvas_area.width, 1);
+            render_canvas_horizontal_bar(
+                frame,
+                &mut app.clickable_regions,
+                app.mouse_position,
+                ui,
+                hbar_row,
+                canvas_area.width,
+                false,
             );
         }
     }
@@ -13303,6 +14602,165 @@ mod truncate_tests {
     use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
     use teshi_core::gherkin;
+
+    #[test]
+    fn viewport_painter_matches_ratatui_at_every_clip_boundary() {
+        use ratatui::{
+            buffer::Buffer,
+            layout::Rect,
+            style::{Modifier, Style},
+        };
+        for text in [
+            "ascii",
+            "a\tb\rc",
+            "a\u{301}b",
+            "a界🙂",
+            "👩‍💻",
+            "xy\u{7f}zz",
+            "x\u{fe0f}",
+        ] {
+            let line = Line::from(vec![
+                Span::styled(">", Style::default().fg(crate::theme::ERROR)),
+                Span::raw(text),
+                Span::raw("tail"),
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD));
+            for width in 0..14 {
+                let mut expected = Buffer::filled(
+                    Rect::new(2, 3, 12, 2),
+                    ratatui::buffer::Cell::new("x")
+                        .set_bg(crate::theme::PRIMARY)
+                        .clone(),
+                );
+                let mut actual = expected.clone();
+                expected.set_line(3, 4, &line, width);
+                super::paint_line(&mut actual, 3, 4, &line, width);
+                assert_eq!(actual, expected, "text={text:?}, width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn exchange_cache_matches_eager_rows_across_resize_selection_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        let mut data = app.explore_case_details[&(0, 0)].exchanges[0].data.clone();
+        for body in [
+            serde_json::json!({"blob":"x".repeat(1024*1024),"n":[1,2,3]}),
+            serde_json::json!({"title":"新しい文字列\n👩‍💻", "status":"changed"}),
+        ] {
+            data.response_body = body;
+            app.explore_case_details.get_mut(&(0, 0)).unwrap().exchanges[0] = data.clone().into();
+            for width in [60, 15, 80] {
+                for expanded in [false, true] {
+                    if expanded {
+                        app.explore_details_expanded
+                            .insert(data.exchange_id.clone());
+                    } else {
+                        app.explore_details_expanded.clear();
+                    }
+                    let ex = &app.explore_case_details[&(0, 0)].exchanges[0];
+                    for selected in [true, false] {
+                        let layout = ex.layout(&app, width);
+                        let mut eager = Vec::new();
+                        push_exchange_rows(
+                            &mut eager,
+                            &app,
+                            std::slice::from_ref(&data),
+                            usize::from(!selected),
+                            None,
+                            width,
+                        );
+                        assert_eq!(
+                            layout.rows.len(),
+                            super::exchange_row_count(&data, expanded)
+                        );
+                        assert_eq!(layout.rows.len(), eager.len());
+                        for (index, line) in eager.into_iter().enumerate() {
+                            let actual = if index == 0 && selected {
+                                &layout.selected_header
+                            } else {
+                                &layout.rows[index]
+                            };
+                            assert_eq!(actual, &truncate_line_to_cols(line, width));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_panels_clear_old_age_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        super::schedule_age_change(&app, 59);
+        let first = app.age_deadline.get().unwrap();
+        super::schedule_age_change(&app, 3600);
+        assert_eq!(app.age_deadline.get(), Some(first));
+        draw_detail_screen(&mut app, 120, 40);
+        assert!(app.age_deadline.get().is_none());
+    }
+
+    #[test]
+    fn json_bytes_matches_serde_compact_serialization_without_allocating() {
+        let samples = [
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(42),
+            serde_json::json!(-987654321),
+            serde_json::json!("plain ascii & 中文"),
+            serde_json::json!("escaped \"quotes\" \\ slash\nnewline\ttab\u{0007}"),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({
+                "items": [1, 2, 3, {"nested": "ok\r\n", "flag": false}],
+                "empty_arr": [],
+                "empty_obj": {}
+            }),
+        ];
+        for val in samples {
+            let expected = serde_json::to_string(&val).unwrap().len();
+            assert_eq!(super::json_bytes(&val), expected, "mismatch for {val}");
+        }
+    }
+
+    #[test]
+    fn bounded_json_preview_matches_pretty_serialization_and_caps_at_12_lines() {
+        let small = serde_json::json!({"a": 1, "b": "ok"});
+        let exact_12 = serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let large = serde_json::json!({
+            "items": (0..50).map(|i| serde_json::json!({"id": i, "name": format!("item-{i}")})).collect::<Vec<_>>()
+        });
+        for val in [&small, &exact_12, &large] {
+            let full = serde_json::to_string_pretty(val).unwrap();
+            let full_count = full.lines().count();
+            let expected_rows = if full_count > 12 { 13 } else { full_count };
+            assert_eq!(super::json_preview_line_count(val), expected_rows);
+            let mut rendered = Vec::new();
+            super::push_json_lines(&mut rendered, val, 80);
+            assert_eq!(rendered.len(), expected_rows);
+            for (got, want) in rendered.iter().take(12).zip(full.lines().take(12)) {
+                let text: String = got.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(
+                    text.trim_end().ends_with(want),
+                    "got={text:?} want={want:?}"
+                );
+            }
+            if full_count > 12 {
+                let last: String = rendered
+                    .last()
+                    .unwrap()
+                    .spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect();
+                assert!(last.contains('…'), "expected ellipsis row, got {last:?}");
+            }
+        }
+    }
 
     #[test]
     fn explore_scenarios_take_only_their_rows_while_steps_and_details_share_the_rest() {
@@ -14174,7 +15632,10 @@ mod truncate_tests {
                 },
             ],
             logs: (0..3).map(|index| format!("log line {index}")).collect(),
-            exchanges: vec![exchange("e1", 200), exchange("e2", 201)],
+            exchanges: vec![exchange("e1", 200), exchange("e2", 201)]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1:L4".into(),
@@ -14210,6 +15671,48 @@ mod truncate_tests {
                 }
             })
             .expect("requested Run Details region")
+    }
+
+    #[test]
+    fn explore_timeout_keeps_saved_terminal_snapshot_in_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(root.path());
+        let detail = app.explore_case_details.get_mut(&(0, 0)).unwrap();
+        detail.status = RunStatus::Failed;
+        detail.attachments.push(crate::runner::RunAttachment {
+            kind: "text".into(),
+            path: "screen.txt".into(),
+            step_id: None,
+        });
+        app.explore_details_tab = crate::app::RunDetailTab::Files;
+        app.explore_details_tab_pinned = true;
+        app.explore_focus = ColumnFocus::Details;
+
+        for prefix in [
+            "TUI step at line 14: ",
+            "Examples row 11: TUI step at line 14: ",
+            "",
+            "Examples row 11: ",
+        ] {
+            app.explore_case_details.get_mut(&(0, 0)).unwrap().message = Some(format!(
+                "{prefix}timed out after 15000ms waiting for \"Beta\" visible=true\n\
+                 ╭ ACP settings ╮\nModel: Alpha\nThinking: High"
+            ));
+            for width in [52, 160] {
+                let screen = draw_detail_screen(&mut app, width, 30);
+                assert!(screen.contains("15000ms"), "{screen}");
+                assert!(screen.contains("screen.txt"), "{screen}");
+                assert!(!screen.contains("Model: Alpha"), "{screen}");
+            }
+        }
+
+        app.explore_case_details.get_mut(&(0, 0)).unwrap().message =
+            Some("Assertion failed\nThe expected column was missing".into());
+        let screen = draw_detail_screen(&mut app, 160, 30);
+        assert!(
+            screen.contains("The expected column was missing"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -14584,7 +16087,7 @@ mod truncate_tests {
             stack: None,
             attachments: Vec::new(),
             logs: Vec::new(),
-            exchanges: vec![exchange],
+            exchanges: vec![exchange].into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1:L4".into(),
@@ -14727,7 +16230,7 @@ mod truncate_tests {
             stack: None,
             attachments: Vec::new(),
             logs: Vec::new(),
-            exchanges: vec![exchange.clone()],
+            exchanges: vec![exchange.clone()].into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: Vec::new(),
             inspector_plaintext: false,
@@ -16199,6 +17702,49 @@ Feature: Rule only
     }
 
     #[test]
+    fn explore_steps_fall_back_to_normal_steps_when_git_diff_is_unavailable() {
+        let source = "Feature: 通过标准 ZIP 和 清单 取回快照文件\n  Scenario: 无需客户端即可提取明文快照\n    Given 用户已将笔记目录中的 \"工作.md\" 保存到明文快照\n    When 用户使用通用 ZIP 工具打开快照\n";
+        let mut app = App::from_args().expect("app init");
+        let path = PathBuf::from("通过标准 ZIP 和 清单 取回快照文件.feature");
+        app.project.features = vec![gherkin::parse_feature(source, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            error: Some("simulated git batch error".into()),
+            current: vec![teshi_core::git::FeatureGitView {
+                path,
+                file_status: teshi_core::git::FileGitStatus::Added,
+                diff: None,
+                scenarios: Vec::new(),
+                background: None,
+                feature_diff_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        app.explore_focus = crate::app::ColumnFocus::Step;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("terminal");
+        terminal
+            .draw(|frame| render(frame, &mut app))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        let mut skip_next = false;
+        for cell in buffer.content() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            let sym = cell.symbol();
+            screen.push_str(sym);
+            if unicode_width::UnicodeWidthStr::width(sym) > 1 {
+                skip_next = true;
+            }
+        }
+        assert!(!screen.contains("Git diff unavailable"), "{screen}");
+        assert!(screen.contains("用户使用通用 ZIP 工具打开快照"), "{screen}");
+    }
+
+    #[test]
     fn explore_steps_render_feature_and_scenario_changes_together() {
         let old = "Feature: Old title\n  Scenario: Restore\n    Given a backup exists\n";
         let new = "Feature: New title\n  Scenario: Restore\n    Given a snapshot exists\n";
@@ -16424,6 +17970,256 @@ Feature: Checkout
             screen.contains("+     Given new payment method"),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn explore_steps_browse_mode_renders_enclosing_rule_context_and_keeps_hits_aligned() {
+        let source = "\
+Feature: Orders
+  Background:
+    Given the user is signed in
+
+  @pay-rule
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    @smoke
+    Scenario: Pay with balance
+      Given sufficient balance
+      When the user confirms payment
+";
+        let path = PathBuf::from("orders_rule_browse.feature");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(source, path)];
+        app.git_status = Default::default();
+        app.explore_focus = crate::app::ColumnFocus::Step;
+        app.explore_selected_step = 1;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let viewport = &app.explore_viewports[crate::app::ColumnFocus::Step.index()];
+        let pane_lines: Vec<String> = (viewport.rect.y..viewport.rect.bottom())
+            .map(|y| {
+                (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let pane_text = pane_lines.join("\n");
+        let bg_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Background:"))
+            .expect("Background heading");
+        let rule_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Payment rules"))
+            .expect("Rule heading");
+        let desc_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Only verified accounts may pay"))
+            .expect("Rule description");
+        let step_row = pane_lines
+            .iter()
+            .position(|line| line.contains("sufficient balance"))
+            .expect("First step");
+        assert!(
+            bg_row < rule_row && rule_row < desc_row && desc_row < step_row,
+            "{pane_text}"
+        );
+        assert!(pane_lines[rule_row].contains("@pay-rule"), "{pane_text}");
+        for pair in pane_lines[..=step_row].windows(2) {
+            assert!(
+                !(pair[0].trim().is_empty() && pair[1].trim().is_empty()),
+                "must not render consecutive blank lines:\n{pane_text}"
+            );
+        }
+
+        let scenario = app.project.features[0].scenario_at(0).unwrap();
+        let mut matched = 0usize;
+        for region in &app.clickable_regions {
+            if let ClickableRegion::ExploreStep {
+                step_idx, row_y, ..
+            } = region
+            {
+                let row: String = (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, *row_y)].symbol())
+                    .collect();
+                assert!(
+                    row.contains(&scenario.steps[*step_idx].text),
+                    "row {row_y} expected '{}', got '{row}'",
+                    scenario.steps[*step_idx].text
+                );
+                matched += 1;
+            }
+        }
+        assert_eq!(matched, scenario.steps.len());
+    }
+
+    #[test]
+    fn explore_git_diff_renders_clean_feature_background_rule_order_without_blank_plus_rows() {
+        let new = "\
+Feature: Orders
+  Manage checkout
+
+  Background:
+    Given the user is signed in
+
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    @pay
+    Scenario: Pay with balance
+      Given sufficient balance
+      When the user confirms payment
+
+  Rule: Refund rules
+    Refunds within 7 days
+
+    @refund
+    Scenario: Request refund
+      Given a paid order
+";
+        let path = PathBuf::from("orders_added.feature");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(new, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            current: vec![teshi_core::git::map_feature_git_diff(
+                path,
+                teshi_core::git::FileGitStatus::Added,
+                teshi_core::git::GitFileDiff::from_contents(None, Some(new)),
+            )],
+            ..Default::default()
+        };
+        app.explore_focus = crate::app::ColumnFocus::Step;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let viewport = &app.explore_viewports[crate::app::ColumnFocus::Step.index()];
+        let pane_lines: Vec<String> = (viewport.rect.y..viewport.rect.bottom())
+            .map(|y| {
+                (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let pane_text = pane_lines.join("\n");
+
+        let feat_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Feature: Orders"))
+            .expect("Feature row");
+        let bg_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Background:"))
+            .expect("Background row");
+        let rule_header_row = pane_lines
+            .iter()
+            .position(|line| line.trim() == "Rule")
+            .expect("Rule section heading");
+        let rule1_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Payment rules"))
+            .expect("First rule");
+        let rule2_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Refund rules"))
+            .expect("Second rule");
+        let step_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Given sufficient balance"))
+            .expect("Step row");
+
+        assert!(
+            feat_row < bg_row
+                && bg_row < rule_header_row
+                && rule_header_row < rule1_row
+                && rule1_row < rule2_row
+                && rule2_row < step_row,
+            "sections must appear in Feature -> Background -> Rule -> Steps order:\n{pane_text}"
+        );
+        assert!(
+            !pane_lines
+                .iter()
+                .any(|line| line.trim() == "+" || line.trim() == "-"),
+            "must not render floating '+' or '-' blank diff rows:\n{pane_text}"
+        );
+        assert_eq!(
+            pane_lines
+                .iter()
+                .filter(|line| line.contains("Background:"))
+                .count(),
+            1,
+            "Background heading must not be duplicated:\n{pane_text}"
+        );
+        for pair in pane_lines[..=step_row].windows(2) {
+            assert!(
+                !(pair[0].trim().is_empty() && pair[1].trim().is_empty()),
+                "must not render consecutive blank lines:\n{pane_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn explore_git_diff_preserves_unchanged_rule_context_when_only_step_changes() {
+        let old = "\
+Feature: Orders
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    Scenario: Pay with balance
+      Given old balance
+";
+        let new = "\
+Feature: Orders
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    Scenario: Pay with balance
+      Given updated balance
+";
+        let path = PathBuf::from("orders_rule_unchanged.feature");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(new, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            current: vec![teshi_core::git::map_feature_git_diff(
+                path,
+                teshi_core::git::FileGitStatus::Modified,
+                teshi_core::git::GitFileDiff::from_contents(Some(old), Some(new)),
+            )],
+            ..Default::default()
+        };
+        app.explore_focus = crate::app::ColumnFocus::Step;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let viewport = &app.explore_viewports[crate::app::ColumnFocus::Step.index()];
+        let pane_lines: Vec<String> = (viewport.rect.y..viewport.rect.bottom())
+            .map(|y| {
+                (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let pane_text = pane_lines.join("\n");
+        let rule_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Payment rules"))
+            .expect("Unchanged Rule heading");
+        let desc_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Only verified accounts may pay"))
+            .expect("Unchanged Rule description");
+        let step_row = pane_lines
+            .iter()
+            .position(|line| line.contains("updated balance"))
+            .expect("Changed step");
+        assert!(rule_row < desc_row && desc_row < step_row, "{pane_text}");
+        assert!(pane_lines[desc_row + 1].trim().is_empty(), "{pane_text}");
     }
 
     #[test]
@@ -17729,6 +19525,10 @@ mod test_points_sidebar_tests {
                 "locale {locale:?}: # ACP chip must remain clickable at 40 cols"
             );
             assert!(
+                has_action_button(&app, &Action::AiSendChar('$')),
+                "locale {locale:?}: $ Model chip must remain clickable at 40 cols"
+            );
+            assert!(
                 has_action_button(&app, &Action::AiSendChar('/')),
                 "locale {locale:?}: / Command chip must remain clickable at 40 cols"
             );
@@ -17831,6 +19631,7 @@ mod test_points_sidebar_tests {
             Action::TpSyncFromFeatures,
             Action::TpReviewFilter,
             Action::TpToggleFullscreen,
+            Action::TpCenterCanvas,
         ] {
             assert!(
                 has_action_button(&app, &expected),

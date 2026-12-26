@@ -9,7 +9,8 @@ pub fn bdd_step_rows(buffer: &EditorBuffer) -> Vec<usize> {
     let lang = buffer.language();
     let mut out = Vec::new();
     for row in 0..buffer.line_count() {
-        if step_edit_start_col(&buffer.line(row), lang).is_some() {
+        let line = buffer.line_cow(row);
+        if step_edit_start_col(&line, lang).is_some() {
             out.push(row);
         }
     }
@@ -18,18 +19,58 @@ pub fn bdd_step_rows(buffer: &EditorBuffer) -> Vec<usize> {
 
 /// Returns the smallest node row strictly greater than `current_row`, if any.
 pub fn next_node_row(rows: &[usize], current_row: usize) -> Option<usize> {
-    rows.iter().find(|&&r| r > current_row).copied()
+    let idx = rows.partition_point(|&r| r <= current_row);
+    rows.get(idx).copied()
 }
 
 /// Returns the greatest node row strictly less than `current_row`, if any.
 pub fn prev_node_row(rows: &[usize], current_row: usize) -> Option<usize> {
-    let mut best: Option<usize> = None;
-    for &r in rows {
-        if r < current_row {
-            best = Some(r);
+    let idx = rows.partition_point(|&r| r < current_row);
+    idx.checked_sub(1).and_then(|i| rows.get(i).copied())
+}
+
+/// Finds the next navigable editor row (`step` or `Background:` header) strictly
+/// after `current_row`, skipping any `hidden` folded rows without scanning the
+/// whole buffer.
+pub fn next_bdd_editor_nav_row(
+    buffer: &EditorBuffer,
+    current_row: usize,
+    hidden: &std::collections::HashSet<usize>,
+) -> Option<usize> {
+    let lang = buffer.language();
+    let line_count = buffer.line_count();
+    for row in current_row.saturating_add(1)..line_count {
+        if !hidden.is_empty() && hidden.contains(&row) {
+            continue;
+        }
+        let line = buffer.line_cow(row);
+        if step_edit_start_col(&line, lang).is_some() || is_background_header_line(&line, lang) {
+            return Some(row);
         }
     }
-    best
+    None
+}
+
+/// Finds the previous navigable editor row (`step` or `Background:` header)
+/// strictly before `current_row`, skipping any `hidden` folded rows without
+/// scanning the whole buffer.
+pub fn prev_bdd_editor_nav_row(
+    buffer: &EditorBuffer,
+    current_row: usize,
+    hidden: &std::collections::HashSet<usize>,
+) -> Option<usize> {
+    let lang = buffer.language();
+    let start = current_row.min(buffer.line_count());
+    for row in (0..start).rev() {
+        if !hidden.is_empty() && hidden.contains(&row) {
+            continue;
+        }
+        let line = buffer.line_cow(row);
+        if step_edit_start_col(&line, lang).is_some() || is_background_header_line(&line, lang) {
+            return Some(row);
+        }
+    }
+    None
 }
 
 /// Ends the free-text block after `Feature:`: the next structural header or a step line.
@@ -50,13 +91,14 @@ fn feature_description_terminator(trimmed: &str, lang: &GherkinLanguage) -> bool
 }
 
 /// One entry per buffer row: line is feature prose (between `Feature:` and the next structural block).
+#[cfg(test)]
 pub fn feature_narrative_row_flags(buffer: &EditorBuffer) -> Vec<bool> {
     let lang = buffer.language();
     let n = buffer.line_count();
     let mut flags = vec![false; n];
     let mut in_feature_description = false;
     for (row, flag) in flags.iter_mut().enumerate() {
-        let line = buffer.line(row);
+        let line = buffer.line_cow(row);
         let trimmed = line.trim_start();
         if lang
             .match_structural_prefix(trimmed)
@@ -77,8 +119,33 @@ pub fn feature_narrative_row_flags(buffer: &EditorBuffer) -> Vec<bool> {
 }
 
 /// `true` when `row` is navigable and editable feature description text (not the `Feature:` header line).
+///
+/// Walks backward from `row` in O(distance to nearest structural/step line)
+/// instead of allocating a full-file flag vector on every frame.
 pub fn is_feature_narrative_row(buffer: &EditorBuffer, row: usize) -> bool {
-    row < buffer.line_count() && feature_narrative_row_flags(buffer)[row]
+    if row >= buffer.line_count() {
+        return false;
+    }
+    let lang = buffer.language();
+    let cur = buffer.line_cow(row);
+    let cur_trimmed = cur.trim_start();
+    if feature_description_terminator(cur_trimmed, lang) {
+        return false;
+    }
+    for r in (0..row).rev() {
+        let line = buffer.line_cow(r);
+        let trimmed = line.trim_start();
+        if lang
+            .match_structural_prefix(trimmed)
+            .is_some_and(|(_, st)| st == StructuralType::Feature)
+        {
+            return true;
+        }
+        if feature_description_terminator(trimmed, lang) {
+            return false;
+        }
+    }
+    false
 }
 
 /// First UTF-8 column where the header title starts (after `Feature:` / `Scenario:` / … and one optional space).
@@ -126,14 +193,13 @@ pub fn is_background_header_line(line: &str, lang: &GherkinLanguage) -> bool {
 /// Row indices for editor ↑↓ navigation: step lines plus `Background:` headers.
 pub fn bdd_editor_nav_rows(buffer: &EditorBuffer) -> Vec<usize> {
     let lang = buffer.language();
-    let mut rows = bdd_step_rows(buffer);
+    let mut rows = Vec::new();
     for row in 0..buffer.line_count() {
-        if is_background_header_line(&buffer.line(row), lang) {
+        let line = buffer.line_cow(row);
+        if step_edit_start_col(&line, lang).is_some() || is_background_header_line(&line, lang) {
             rows.push(row);
         }
     }
-    rows.sort_unstable();
-    rows.dedup();
     rows
 }
 
@@ -148,10 +214,10 @@ pub fn bdd_editor_nav_rows(buffer: &EditorBuffer) -> Vec<usize> {
 pub fn background_block_range(buffer: &EditorBuffer) -> Option<(usize, Option<usize>)> {
     let lang = buffer.language();
     let bg_row =
-        (0..buffer.line_count()).find(|&r| is_background_header_line(&buffer.line(r), lang))?;
+        (0..buffer.line_count()).find(|&r| is_background_header_line(&buffer.line_cow(r), lang))?;
     let mut end = None;
     for r in (bg_row + 1)..buffer.line_count() {
-        if is_scenario_boundary(buffer.line(r).trim_start(), lang) {
+        if is_scenario_boundary(buffer.line_cow(r).trim_start(), lang) {
             end = Some(r);
             break;
         }
@@ -363,7 +429,7 @@ pub fn scenario_header_for_row(buffer: &EditorBuffer, row: usize) -> Option<usiz
         return None;
     }
     for candidate in (0..=row).rev() {
-        let line = buffer.line(candidate);
+        let line = buffer.line_cow(candidate);
         let trimmed = line.trim_start();
         if is_scenario_header(trimmed, lang) {
             return Some(candidate);
@@ -619,6 +685,36 @@ mod tests {
         assert_eq!(step_edit_start_col("  Given I log in", en), Some(8));
         assert_eq!(step_edit_start_col("When x", en), Some(5));
         assert_eq!(step_edit_start_col("Feature: x", en), None);
+    }
+
+    #[test]
+    fn test_fast_nav_and_narrative_match_full_scan() {
+        let buf = EditorBuffer::from_string(
+            "Feature: Fast\n  Narrative line 1\n  Narrative line 2\n  Background:\n    Given bg\n  Scenario: S1\n    Given a\n    When b\n  Scenario: S2\n    Then c\n"
+                .to_string(),
+        );
+        let flags = feature_narrative_row_flags(&buf);
+        for (row, &expected) in flags.iter().enumerate() {
+            assert_eq!(
+                is_feature_narrative_row(&buf, row),
+                expected,
+                "narrative mismatch at row {row}"
+            );
+        }
+        let all_nav = bdd_editor_nav_rows(&buf);
+        let empty = std::collections::HashSet::new();
+        for row in 0..buf.line_count() {
+            assert_eq!(
+                next_bdd_editor_nav_row(&buf, row, &empty),
+                next_node_row(&all_nav, row),
+                "next nav mismatch at row {row}"
+            );
+            assert_eq!(
+                prev_bdd_editor_nav_row(&buf, row, &empty),
+                prev_node_row(&all_nav, row),
+                "prev nav mismatch at row {row}"
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PROTOCOL = ROOT / "crates" / "teshi-agent-daemon" / "src" / "protocol.rs"
 DAEMON_BRIDGE = ROOT / "crates" / "teshi-tui" / "src" / "daemon_bridge.rs"
 APP = ROOT / "crates" / "teshi-tui" / "src" / "app.rs"
+PERF_BENCH = ROOT / "crates" / "teshi-tui" / "src" / "perf_bench.rs"
 TUI_SRC = ROOT / "crates" / "teshi-tui" / "src"
 
 # Snapshot fields handled outside `apply_daemon_snapshot`, with their reason.
@@ -123,10 +124,11 @@ def check() -> list[str]:
             "AgentThread::current_session_id must use the effective session identity"
         )
 
-    # Outside the two modules that own the fields, callers must use the
-    # daemon-aware accessors (`session_id`, `current_session_id`, etc.).
+    # Outside the two modules that own the fields (and the bench-only harness
+    # that synthesizes daemon sessions), callers must use the daemon-aware
+    # accessors (`session_id`, `current_session_id`, etc.).
     for path in sorted(TUI_SRC.rglob("*.rs")):
-        if path in (APP, DAEMON_BRIDGE):
+        if path in (APP, DAEMON_BRIDGE, PERF_BENCH):
             continue
         source = production_source(path.read_text(encoding="utf-8"))
         for lineno, line in enumerate(source.splitlines(), start=1):

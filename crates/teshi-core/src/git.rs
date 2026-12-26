@@ -356,10 +356,14 @@ impl GitCliRepository {
         let output = self
             .command()
             .args([
+                "-c",
+                "core.quotepath=false",
                 "diff",
                 "--no-ext-diff",
                 "--no-color",
                 "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--unified=3",
                 "HEAD",
                 "--",
@@ -882,6 +886,17 @@ pub fn map_feature_git_diff(
         .map(BddFeature::all_scenarios)
         .unwrap_or_default();
 
+    let old_lines: Vec<&str> = diff
+        .old_content
+        .as_deref()
+        .map(|content| content.lines().collect())
+        .unwrap_or_default();
+    let new_lines: Vec<&str> = diff
+        .new_content
+        .as_deref()
+        .map(|content| content.lines().collect())
+        .unwrap_or_default();
+
     let mut used_old = vec![false; old_scenarios.len()];
     let mut scenarios = Vec::with_capacity(old_scenarios.len().max(new_scenarios.len()));
     for (new_index, new_scenario) in new_scenarios.iter().enumerate() {
@@ -892,8 +907,9 @@ pub fn map_feature_git_diff(
         if let Some(index) = old_index {
             used_old[index] = true;
         }
-        let old_range = old_index.and_then(|index| scenario_range(old_feature.as_ref(), index));
-        let new_range = scenario_range(new_feature.as_ref(), new_index);
+        let old_range =
+            old_index.and_then(|index| scenario_range(old_feature.as_ref(), &old_lines, index));
+        let new_range = scenario_range(new_feature.as_ref(), &new_lines, new_index);
         let diff_lines = collect_section_lines(&diff, old_range, new_range);
         let status = if old_index.is_none() {
             DiffStatus::Added
@@ -915,7 +931,7 @@ pub fn map_feature_git_diff(
         if used_old[old_index] {
             continue;
         }
-        let old_range = scenario_range(old_feature.as_ref(), old_index);
+        let old_range = scenario_range(old_feature.as_ref(), &old_lines, old_index);
         let diff_lines = collect_section_lines(&diff, old_range, None);
         scenarios.push(ScenarioGitStatus {
             name: old_scenario.name.clone(),
@@ -926,12 +942,19 @@ pub fn map_feature_git_diff(
         });
     }
 
-    let background = map_background_status(old_feature.as_ref(), new_feature.as_ref(), &diff);
+    let background = map_background_status(
+        old_feature.as_ref(),
+        &old_lines,
+        new_feature.as_ref(),
+        &new_lines,
+        &diff,
+    );
     let feature_diff_lines = diff
         .lines
         .iter()
         .filter(|line| {
             is_changed_line(line)
+                && !line.text.trim().is_empty()
                 && !scenarios
                     .iter()
                     .flat_map(|scenario| &scenario.diff_lines)
@@ -988,7 +1011,9 @@ fn path_is_in_project_scope(
 
 fn map_background_status(
     old_feature: Option<&BddFeature>,
+    old_lines: &[&str],
     new_feature: Option<&BddFeature>,
+    new_lines: &[&str],
     diff: &GitFileDiff,
 ) -> Option<SectionGitStatus> {
     let old_background = old_feature.and_then(|feature| feature.background.as_ref());
@@ -999,31 +1024,13 @@ fn map_background_status(
     let old_range = old_background.map(|background| {
         line_range(
             background.line_number,
-            old_feature
-                .and_then(|feature| {
-                    feature
-                        .all_scenarios()
-                        .first()
-                        .map(|scenario| scenario.line_number)
-                })
-                .unwrap_or_else(|| {
-                    old_feature.map_or(background.line_number, |feature| feature.line_count + 1)
-                }),
+            background_end_exclusive(old_feature, old_lines, background.line_number),
         )
     });
     let new_range = new_background.map(|background| {
         line_range(
             background.line_number,
-            new_feature
-                .and_then(|feature| {
-                    feature
-                        .all_scenarios()
-                        .first()
-                        .map(|scenario| scenario.line_number)
-                })
-                .unwrap_or_else(|| {
-                    new_feature.map_or(background.line_number, |feature| feature.line_count + 1)
-                }),
+            background_end_exclusive(new_feature, new_lines, background.line_number),
         )
     });
     let diff_lines = collect_section_lines(diff, old_range, new_range);
@@ -1035,6 +1042,47 @@ fn map_background_status(
         (None, None) => return None,
     };
     Some(SectionGitStatus { status, diff_lines })
+}
+
+fn block_start_with_tags(lines: &[&str], keyword_line: usize) -> usize {
+    let mut start = keyword_line;
+    while start > 1 {
+        let prev = lines
+            .get(start - 2)
+            .map(|line| line.trim())
+            .unwrap_or_default();
+        if prev.starts_with('@') {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+fn background_end_exclusive(
+    feature: Option<&BddFeature>,
+    lines: &[&str],
+    background_line: usize,
+) -> usize {
+    let Some(feature) = feature else {
+        return background_line + 1;
+    };
+    let next_scenario_line = feature
+        .all_scenarios()
+        .iter()
+        .map(|scenario| block_start_with_tags(lines, scenario.line_number))
+        .filter(|line| *line > background_line)
+        .min()
+        .unwrap_or(feature.line_count + 1);
+    let next_rule_line = feature
+        .rules
+        .iter()
+        .map(|rule| block_start_with_tags(lines, rule.line_number))
+        .filter(|line| *line > background_line)
+        .min()
+        .unwrap_or(feature.line_count + 1);
+    next_scenario_line.min(next_rule_line)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1050,25 +1098,36 @@ fn line_range(start: usize, end_exclusive: usize) -> LineRange {
     }
 }
 
-fn scenario_range(feature: Option<&BddFeature>, index: usize) -> Option<LineRange> {
+fn scenario_range(feature: Option<&BddFeature>, lines: &[&str], index: usize) -> Option<LineRange> {
     let feature = feature?;
     let scenarios = feature.all_scenarios();
     let scenario = scenarios.get(index)?;
+    let start = block_start_with_tags(lines, scenario.line_number);
     let next_scenario_line = scenarios
         .get(index + 1)
-        .map(|next| next.line_number)
+        .map(|next| block_start_with_tags(lines, next.line_number))
         .unwrap_or_else(|| feature.line_count + 1);
     let next_rule_line = feature
         .rules
         .iter()
-        .map(|rule| rule.line_number)
+        .map(|rule| block_start_with_tags(lines, rule.line_number))
         .filter(|line| *line > scenario.line_number)
         .min()
         .unwrap_or(feature.line_count + 1);
-    Some(line_range(
-        scenario.line_number,
-        next_scenario_line.min(next_rule_line),
-    ))
+    Some(line_range(start, next_scenario_line.min(next_rule_line)))
+}
+
+fn trim_blank_diff_lines(lines: &mut Vec<GitDiffLine>) {
+    while lines.last().is_some_and(|line| line.text.trim().is_empty()) {
+        lines.pop();
+    }
+    let leading = lines
+        .iter()
+        .take_while(|line| line.text.trim().is_empty())
+        .count();
+    if leading > 0 {
+        lines.drain(..leading);
+    }
 }
 
 fn collect_section_lines(
@@ -1079,10 +1138,7 @@ fn collect_section_lines(
     if old_range.is_none() && new_range.is_none() {
         return Vec::new();
     }
-    let intersects = |line: &GitDiffLine, changed_only: bool| {
-        if changed_only && !is_changed_line(line) {
-            return false;
-        }
+    let intersects = |line: &GitDiffLine| {
         old_range.is_some_and(|range| {
             line.old_line_number
                 .is_some_and(|number| number >= range.start && number <= range.end)
@@ -1091,14 +1147,17 @@ fn collect_section_lines(
                 .is_some_and(|number| number >= range.start && number <= range.end)
         })
     };
-    if !diff.lines.iter().any(|line| intersects(line, true)) {
+    let mut collected: Vec<GitDiffLine> = diff
+        .lines
+        .iter()
+        .filter(|line| intersects(line))
+        .cloned()
+        .collect();
+    trim_blank_diff_lines(&mut collected);
+    if !collected.iter().any(is_changed_line) {
         return Vec::new();
     }
-    diff.lines
-        .iter()
-        .filter(|line| intersects(line, false))
-        .cloned()
-        .collect()
+    collected
 }
 
 fn is_changed_line(line: &GitDiffLine) -> bool {
@@ -1156,16 +1215,20 @@ fn parse_cat_file_batch(
             .map(|relative| offset + relative)
             .ok_or_else(|| GitError::new("Git HEAD batch response had no header"))?;
         let header = String::from_utf8_lossy(&output[offset..header_end]);
+        let header = header.trim_end_matches('\r');
         offset = header_end + 1;
-        let mut fields = header.split_whitespace();
-        let _object_id = fields.next();
-        let object_type = fields
-            .next()
-            .ok_or_else(|| GitError::new("Git HEAD batch response had an invalid header"))?;
-        if object_type == "missing" {
+        // Missing entries echo `<input> missing`, where `<input>` can contain
+        // spaces from filenames. Check the suffix before splitting on
+        // whitespace so spaced paths are never misparsed as `<oid> <type> <size>`.
+        if header.ends_with(" missing") {
             contents.insert(path_key(path), None);
             continue;
         }
+        let mut fields = header.split_whitespace();
+        let _object_id = fields.next();
+        let _object_type = fields
+            .next()
+            .ok_or_else(|| GitError::new("Git HEAD batch response had an invalid header"))?;
         let size = fields
             .next()
             .ok_or_else(|| GitError::new("Git HEAD batch response omitted content size"))?
@@ -1178,7 +1241,9 @@ fn parse_cat_file_batch(
         let content = String::from_utf8(output[offset..content_end].to_vec())
             .map_err(|error| GitError::new(format!("Git HEAD content is not UTF-8: {error}")))?;
         offset = content_end;
-        if output.get(offset) == Some(&b'\n') {
+        if output.get(offset) == Some(&b'\r') && output.get(offset + 1) == Some(&b'\n') {
+            offset += 2;
+        } else if output.get(offset) == Some(&b'\n') {
             offset += 1;
         }
         contents.insert(path_key(path), Some(content));
@@ -1864,6 +1929,97 @@ mod tests {
     }
 
     #[test]
+    fn background_stops_before_rule_and_blank_diff_lines_are_cleaned() {
+        let root = PathBuf::from("/fixture");
+        let new = "\
+Feature: Orders
+  Order lifecycle
+
+  Background:
+    Given the system is initialized
+
+  @pay-rule
+  Rule: Payment rules
+    Only verified users may pay
+
+    @pay
+    Scenario: Pay with balance
+      Given sufficient balance
+      When the user pays
+
+  Rule: Refund rules
+    Refunds within 7 days
+
+    @refund
+    Scenario: Request refund
+      Given a paid order
+";
+        let view = map_feature_git_diff(
+            root.join("orders.feature"),
+            FileGitStatus::Added,
+            GitFileDiff::from_contents(None, Some(new)),
+        );
+
+        let bg = view.background.as_ref().expect("background");
+        assert_eq!(bg.status, DiffStatus::Added);
+        assert!(
+            !bg.diff_lines
+                .iter()
+                .any(|line| line.text.contains("Rule:") || line.text.contains("@pay-rule")),
+            "Background must not swallow following Rule or Rule tags: {:?}",
+            bg.diff_lines
+        );
+        assert!(
+            !bg.diff_lines.iter().any(|line| line.text.trim().is_empty()),
+            "Background diff lines must not keep boundary blank lines: {:?}",
+            bg.diff_lines
+        );
+        assert!(
+            !view
+                .feature_diff_lines
+                .iter()
+                .any(|line| line.text.trim().is_empty()),
+            "feature_diff_lines must not keep blank-only diff rows: {:?}",
+            view.feature_diff_lines
+        );
+        assert!(
+            !view
+                .feature_diff_lines
+                .iter()
+                .any(|line| line.text.contains("@pay") && !line.text.contains("@pay-rule")),
+            "Scenario tags belong to their scenario, not feature_diff_lines: {:?}",
+            view.feature_diff_lines
+        );
+        assert!(
+            view.scenarios[0]
+                .diff_lines
+                .iter()
+                .any(|line| line.text.trim() == "@pay")
+        );
+        assert!(
+            !view.scenarios[0]
+                .diff_lines
+                .last()
+                .is_some_and(|line| line.text.trim().is_empty())
+        );
+    }
+
+    #[test]
+    fn adding_blank_line_before_new_scenario_keeps_prior_scenario_unchanged() {
+        let root = PathBuf::from("/fixture");
+        let old = "Feature: A\n  Scenario: First\n    Given first\n";
+        let new = "Feature: A\n  Scenario: First\n    Given first\n\n  Scenario: Second\n    Given second\n";
+        let view = map_feature_git_diff(
+            root.join("a.feature"),
+            FileGitStatus::Modified,
+            GitFileDiff::from_contents(Some(old), Some(new)),
+        );
+        assert_eq!(view.scenarios[0].status, DiffStatus::Unchanged);
+        assert!(view.scenarios[0].diff_lines.is_empty());
+        assert_eq!(view.scenarios[1].status, DiffStatus::Added);
+    }
+
+    #[test]
     fn content_overrides_map_unsaved_feature_content() {
         let root = PathBuf::from("/fixture");
         let disk = "Feature: A\n  Scenario: S\n    Given disk\n";
@@ -2187,5 +2343,109 @@ mod tests {
             .expect("renamed target diff");
         assert!(renamed_target.old_content.is_none());
         assert_eq!(renamed_target.new_content.as_deref(), Some(renamed));
+    }
+
+    #[test]
+    fn cat_file_batch_parser_handles_missing_paths_with_spaces_and_unicode() {
+        let missing_path =
+            PathBuf::from("features/云备份仓库/离线恢复/通过标准 ZIP 和 清单 取回快照文件.feature");
+        let existing_path = PathBuf::from("features/应用更新/Mobile 应用自动更新.feature");
+        let body = "Feature: Existing\n";
+        let output = format!(
+            "HEAD:{} missing\n0123456789abcdef0123456789abcdef01234567 blob {}\n{}\n",
+            git_path(&missing_path),
+            body.len(),
+            body
+        );
+
+        let parsed = parse_cat_file_batch(
+            output.as_bytes(),
+            &[missing_path.clone(), existing_path.clone()],
+        )
+        .expect("parse batch with spaced missing path");
+        assert_eq!(parsed.get(&path_key(&missing_path)), Some(&None));
+        assert_eq!(
+            parsed.get(&path_key(&existing_path)),
+            Some(&Some(body.to_string()))
+        );
+    }
+
+    #[test]
+    fn cli_adapter_handles_spaced_unicode_added_and_modified_features() {
+        let probe = git_command("git").arg("--version").output();
+        if probe.as_ref().is_err() || !probe.as_ref().is_ok_and(|output| output.status.success()) {
+            return;
+        }
+        let root = tempfile::tempdir().expect("temp root");
+        let dir = root.path().join("features/云备份仓库/离线恢复");
+        std::fs::create_dir_all(&dir).expect("create nested dir");
+
+        let modified_rel = PathBuf::from("features/云备份仓库/离线恢复/快照 校验.feature");
+        let old_rename_rel =
+            PathBuf::from("features/云备份仓库/离线恢复/repository-archive.feature");
+        let new_rename_rel =
+            PathBuf::from("features/云备份仓库/离线恢复/通过标准 ZIP 和 清单 取回快照文件.feature");
+
+        let modified_v1 = "Feature: 快照校验\n  Scenario: 校验通过\n    Given 旧步骤\n";
+        let modified_v2 = "Feature: 快照校验\n  Scenario: 校验通过\n    Given 新步骤\n";
+        let archive_src = "Feature: 通过标准 ZIP 和 清单 取回快照文件\n  Scenario: 无需客户端即可提取明文快照\n    Given 用户已保存明文快照\n";
+
+        std::fs::write(root.path().join(&modified_rel), modified_v1).expect("write modified v1");
+        std::fs::write(root.path().join(&old_rename_rel), archive_src).expect("write old rename");
+
+        let run = |args: &[&str]| {
+            let output = git_command("git")
+                .current_dir(root.path())
+                .args(args)
+                .output()
+                .expect("git command");
+            assert!(
+                output.status.success(),
+                "git command failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Teshi Test"]);
+        run(&["config", "user.email", "teshi@example.test"]);
+        // Exercise non-default user Git settings that quote Unicode paths and
+        // replace a/b diff prefixes with mnemonic prefixes.
+        run(&["config", "core.quotePath", "true"]);
+        run(&["config", "diff.mnemonicPrefix", "true"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        std::fs::write(root.path().join(&modified_rel), modified_v2).expect("write modified v2");
+        run(&["mv", &git_path(&old_rename_rel), &git_path(&new_rename_rel)]);
+
+        let project = BddProject {
+            root_dir: root.path().to_path_buf(),
+            features: vec![
+                parse_feature(modified_v2, root.path().join(&modified_rel)),
+                parse_feature(archive_src, root.path().join(&new_rename_rel)),
+            ],
+        };
+        let model = load_feature_git_status(&project);
+        assert_eq!(model.error, None, "unexpected git error: {:?}", model.error);
+
+        let modified_view = model.current_at(0).expect("modified feature view");
+        assert_eq!(modified_view.file_status, FileGitStatus::Modified);
+        let modified_diff = modified_view.diff.as_ref().expect("modified diff");
+        assert!(
+            !modified_diff.used_content_fallback,
+            "diff_patch should match spaced Unicode paths under mnemonicPrefix and quotePath"
+        );
+        assert!(
+            modified_diff
+                .lines
+                .iter()
+                .any(|line| line.status == DiffStatus::Added && line.text.contains("新步骤"))
+        );
+
+        let added_view = model.current_at(1).expect("renamed target view");
+        assert_eq!(added_view.file_status, FileGitStatus::Added);
+        assert!(added_view.diff.is_some());
+        assert_eq!(added_view.scenarios.len(), 1);
+        assert_eq!(added_view.scenarios[0].status, DiffStatus::Added);
     }
 }

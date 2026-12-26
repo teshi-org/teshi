@@ -331,6 +331,8 @@ pub enum Action {
     TpRunTestPoint,
     /// Toggle fullscreen 2D MindMap canvas vs 72/28 Inspector split (`z`).
     TpToggleFullscreen,
+    /// Center the 2D Test Points (or linked) MindMap canvas in the viewport.
+    TpCenterCanvas,
     /// Select an FE requirement sidebar row by index.
     TpSelectFe(usize),
     /// Start typing into the FE requirement search box (`/`).
@@ -2033,6 +2035,7 @@ impl Action {
                             (KeyCode::Char('z'), KeyModifiers::NONE) => {
                                 Some(Self::TpToggleFullscreen)
                             }
+                            (KeyCode::Char('0'), KeyModifiers::NONE) => Some(Self::TpCenterCanvas),
                             (KeyCode::Char('1'), KeyModifiers::NONE) => {
                                 Some(Self::SelectTab(MainTab::Requirements))
                             }
@@ -2054,14 +2057,15 @@ impl Action {
                             _ => None,
                         };
                     }
-                    LinkedMindMapMode::Readonly => {
-                        if matches!(
-                            (event.code, event.modifiers),
-                            (KeyCode::Char('e'), KeyModifiers::NONE)
-                        ) {
+                    LinkedMindMapMode::Readonly => match (event.code, event.modifiers) {
+                        (KeyCode::Char('e'), KeyModifiers::NONE) => {
                             return Some(Self::ReqLinkedEnterEdit);
                         }
-                    }
+                        (KeyCode::Char('0'), KeyModifiers::NONE) => {
+                            return Some(Self::TpCenterCanvas);
+                        }
+                        _ => {}
+                    },
                 }
             }
             return match (event.code, event.modifiers) {
@@ -2172,6 +2176,7 @@ impl Action {
                     (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::ToggleLeftPane),
                     (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::TpReviewFilter),
                     (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::TpToggleFullscreen),
+                    (KeyCode::Char('0'), KeyModifiers::NONE) => Some(Self::TpCenterCanvas),
                     (KeyCode::Char('1'), KeyModifiers::NONE) => {
                         Some(Self::SelectTab(MainTab::Requirements))
                     }
@@ -2253,6 +2258,7 @@ impl Action {
                 (KeyCode::Char('o'), KeyModifiers::NONE) => Some(Self::TpFollowScenario),
                 (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::TpReviewFilter),
                 (KeyCode::Char('z'), KeyModifiers::NONE) => Some(Self::TpToggleFullscreen),
+                (KeyCode::Char('0'), KeyModifiers::NONE) => Some(Self::TpCenterCanvas),
                 (KeyCode::Char('1'), KeyModifiers::NONE) => {
                     Some(Self::SelectTab(MainTab::Requirements))
                 }
@@ -5584,6 +5590,13 @@ mod tests {
         );
         assert_eq!(
             Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE),
+                readonly
+            ),
+            Some(Action::TpCenterCanvas)
+        );
+        assert_eq!(
+            Action::from_key_event(
                 KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
                 readonly
             ),
@@ -5618,6 +5631,10 @@ mod tests {
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), edit),
             Some(Action::TpToggleFullscreen)
+        );
+        assert_eq!(
+            Action::from_key_event(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE), edit),
+            Some(Action::TpCenterCanvas)
         );
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), edit),

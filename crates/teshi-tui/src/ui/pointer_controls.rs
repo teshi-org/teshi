@@ -156,11 +156,12 @@ impl SidebarRow {
     }
 }
 
-fn format_compact_age(at: SystemTime) -> String {
+fn format_compact_age(app: &App, at: SystemTime) -> String {
     let secs = SystemTime::now()
         .duration_since(at)
         .unwrap_or_default()
         .as_secs();
+    super::schedule_age_change(app, secs);
     if secs < 60 {
         "<1m".to_string()
     } else if secs < 3600 {
@@ -709,7 +710,10 @@ fn sidebar_card_top_line(
                 } else {
                     theme::MUTED
                 };
-                (format_compact_age(agent.last_activity_at), row_bg.fg(fg))
+                (
+                    format_compact_age(app, agent.last_activity_at),
+                    row_bg.fg(fg),
+                )
             };
             let draft = if has_draft {
                 let badge_gap = u16::from(!badge.is_empty());

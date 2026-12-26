@@ -11,6 +11,10 @@ use teshi_core::llm::ToolCall;
 pub(crate) struct ChatState {
     /// Changes invalidate cached layouts without touching durable message contents.
     pub revision: u64,
+    /// Monotonic counter bumped only when `messages` itself changes (not on
+    /// pure streaming `partial_response` deltas), allowing the historical chat
+    /// projection prefix to be reused in O(1) across streaming tokens.
+    pub messages_revision: u64,
     /// Per-turn overrides of the default collapsed completed-process view.
     pub turns: HashMap<usize, bool>,
     /// Reasoning messages explicitly opened by the user.

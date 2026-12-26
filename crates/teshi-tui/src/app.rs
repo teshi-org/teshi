@@ -1343,6 +1343,8 @@ impl AgentThread {
     }
     pub fn messages_mut(&mut self) -> &mut Vec<AiChatMessage> {
         self.mark_session_dirty();
+        self.chat.revision = self.chat.revision.wrapping_add(1);
+        self.chat.messages_revision = self.chat.messages_revision.wrapping_add(1);
         self.backend.messages_mut()
     }
     pub fn partial_response(&self) -> &str {
@@ -1350,6 +1352,7 @@ impl AgentThread {
     }
     pub fn partial_response_mut(&mut self) -> &mut String {
         self.mark_session_dirty();
+        self.chat.revision = self.chat.revision.wrapping_add(1);
         self.backend.partial_response_mut()
     }
 }
@@ -1527,6 +1530,100 @@ pub(crate) struct ExploreRunMenu {
     pub(crate) selection: usize,
 }
 
+/// Cached result of scanning lazy project features for requirement linkage.
+struct RequirementLinkCache {
+    point_ids: Vec<String>,
+    refs_key: Vec<(String, Option<usize>, Option<String>)>,
+    catalog_revision: u64,
+    loaded_paths: Vec<PathBuf>,
+    matching: HashMap<PathBuf, HashSet<usize>>,
+    sources: Vec<gherkin::BddFeature>,
+}
+
+/// Completed background requirement-linkage scan.
+struct RequirementLinkScanResult {
+    request_id: u64,
+    point_ids: Vec<String>,
+    refs_key: Vec<(String, Option<usize>, Option<String>)>,
+    catalog_revision: u64,
+    loaded_paths: Vec<PathBuf>,
+    matching: HashMap<PathBuf, HashSet<usize>>,
+    sources: Vec<gherkin::BddFeature>,
+    target_tab: MainTab,
+}
+
+fn match_feature_scenarios(
+    root_dir: &Path,
+    feature: &gherkin::BddFeature,
+    point_ids: &HashSet<String>,
+    point_refs: &[(String, Option<usize>, Option<String>)],
+) -> HashSet<usize> {
+    let path = teshi_engine::path_util::display_relative(root_dir, &feature.file_path);
+    feature
+        .all_scenarios()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, scenario)| {
+            let tags = teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags);
+            tags.iter().any(|id| point_ids.contains(id))
+                || (tags.is_empty()
+                    && point_refs.iter().any(|(ref_path, ref_line, ref_name)| {
+                        teshi_engine::path_util::logical_keys_match(ref_path, &path)
+                            && (*ref_line == Some(scenario.line_number)
+                                || ref_name.as_deref() == Some(&scenario.name))
+                    }))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn scan_requirement_link_features_in_memory(
+    root_dir: &Path,
+    features: &[gherkin::BddFeature],
+    point_ids: &HashSet<String>,
+    point_refs: &[(String, Option<usize>, Option<String>)],
+) -> (HashMap<PathBuf, HashSet<usize>>, Vec<gherkin::BddFeature>) {
+    let mut matching = HashMap::new();
+    for feature in features {
+        let scenarios = match_feature_scenarios(root_dir, feature, point_ids, point_refs);
+        if !scenarios.is_empty() {
+            matching.insert(feature.file_path.clone(), scenarios);
+        }
+    }
+    (matching, Vec::new())
+}
+
+fn scan_requirement_link_features(
+    root_dir: &Path,
+    catalog_paths: &[PathBuf],
+    loaded_features: &[gherkin::BddFeature],
+    point_ids: &HashSet<String>,
+    point_refs: &[(String, Option<usize>, Option<String>)],
+) -> (HashMap<PathBuf, HashSet<usize>>, Vec<gherkin::BddFeature>) {
+    let mut matching = HashMap::new();
+    let mut sources = Vec::new();
+    for path in catalog_paths {
+        let loaded = loaded_features.iter().find(|f| &f.file_path == path);
+        let parsed;
+        let feature = match loaded {
+            Some(feature) => feature,
+            None => {
+                let Ok((feature, _)) = crate::lazy_features::read_content(path) else {
+                    continue;
+                };
+                parsed = feature;
+                &parsed
+            }
+        };
+        let scenarios = match_feature_scenarios(root_dir, feature, point_ids, point_refs);
+        if !scenarios.is_empty() {
+            matching.insert(feature.file_path.clone(), scenarios);
+            sources.push(feature.clone());
+        }
+    }
+    (matching, sources)
+}
+
 /// Lazily loaded replay history for the Explore Run Details pane.
 #[derive(Default)]
 pub(crate) struct ExploreHistory {
@@ -1646,7 +1743,7 @@ pub struct CaseDetail {
     pub attachments: Vec<runner::RunAttachment>,
     pub logs: Vec<String>,
     /// HTTP exchanges for this case (redacted unless inspector_plaintext).
-    pub exchanges: Vec<teshi_core::HttpExchange>,
+    pub exchanges: Vec<crate::ui::DetailExchange>,
     /// Structured measurements and threshold checks emitted for this case.
     pub metrics: Vec<runner::RunMetric>,
     /// Step start/end records in scenario order.
@@ -1842,7 +1939,7 @@ fn history_to_detail(case: crate::run_history::HistoryCase) -> CaseDetail {
             })
             .collect(),
         logs: case.logs,
-        exchanges: case.exchanges,
+        exchanges: case.exchanges.into_iter().map(Into::into).collect(),
         metrics: case.metrics,
         steps: case
             .steps
@@ -2127,6 +2224,9 @@ pub(crate) struct ExploreColumnViewport {
     pub(crate) max_horizontal: usize,
     pub(crate) last_selected: Option<usize>,
     pub(crate) last_owner: Option<(usize, Option<usize>, Option<usize>)>,
+    /// Cached `(key_hash, content_width)` to avoid O(N) scans across large
+    /// scenario/step lists on every navigation frame.
+    pub(crate) cached_content_width: Option<(u64, usize)>,
 }
 
 /// Inputs that decide whether the cached workspace context is still valid.
@@ -2422,7 +2522,7 @@ pub struct App {
     /// Earliest time at which a refresh requested by an editor mutation may run.
     git_status_refresh_deadline: Option<Instant>,
     /// Revision of the in-memory project/buffer snapshot represented by Git.
-    git_status_revision: u64,
+    pub(crate) git_status_revision: u64,
     pub step_index: StepIndex,
     pub mindmap_index: mindmap::MindMapIndex,
     pub mindmap_location_selection: HashMap<String, usize>,
@@ -2433,7 +2533,7 @@ pub struct App {
     /// Which buffer is shown in the editor panel (`None` when no file is loaded).
     pub active_buffer_idx: Option<usize>,
     pub view_stage: ViewStage,
-    pub tree_state: tui_tree_widget::TreeState<String>,
+    pub tree_state: mindmap::TreeState<String>,
 
     // ── Active editor state (operates on `buffer`) ──────────────────
     /// The editor buffer currently displayed in the editor panel.
@@ -2445,6 +2545,10 @@ pub struct App {
     pub buffer_diagnostics: Vec<teshi_core::ValidationDiagnostic>,
     /// `(buffer_version, file_path)` for which `buffer_diagnostics` was computed.
     buffer_diagnostics_key: Option<(u64, PathBuf)>,
+    /// Debounce deadline for large-file buffer diagnostics while typing.
+    buffer_diagnostics_dirty_since: Option<Instant>,
+    /// Background worker channel for non-blocking large-file diagnostics.
+    buffer_diagnostics_rx: Option<Receiver<(u64, PathBuf, Vec<teshi_core::ValidationDiagnostic>)>>,
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub desired_col: usize,
@@ -2476,9 +2580,11 @@ pub struct App {
     pub mouse_position: Option<(u16, u16)>,
     /// Screen rectangle of the editor panel, updated each render frame.
     pub editor_panel_rect: Option<ratatui::layout::Rect>,
-    /// Body rectangle of the active chat history, updated each render frame.
+    /// Earliest transition among the relative ages painted in the last frame.
+    pub(crate) age_deadline: std::cell::Cell<Option<Instant>>,
     /// Reusable message layouts for chat rendering and selection.
     pub(crate) chat_layout_cache: std::cell::RefCell<crate::ui::chat::ChatLayoutCache>,
+    /// Body rectangle of the active chat history, updated each render frame.
     pub chat_history_rect: Option<ratatui::layout::Rect>,
     /// Chat scrollbar from the last frame; `None` when the history fits.
     pub(crate) chat_scrollbar: Option<ScrollbarBar>,
@@ -2526,13 +2632,27 @@ pub struct App {
     /// Which scenarios have saved captures, for tree markers and the fallback
     /// list.
     pub capture_index: crate::image_view::CaptureIndex,
+    /// Inverted index mapping scenarios to newest-first candidate run IDs.
+    pub(crate) scenario_run_index: crate::image_view::ScenarioRunIndex,
+    /// True once the background history indexer has finished at least one pass.
+    pub(crate) history_index_ready: bool,
+    /// Incremental background worker refreshing `capture_index` and `scenario_run_index`.
+    history_index_worker: Option<crate::image_view::HistoryIndexWorker>,
+    /// Cached requirement-linkage scan result for lazy projects.
+    requirement_link_cache: Option<RequirementLinkCache>,
+    /// Pending background requirement-linkage scan for lazy projects.
+    requirement_link_rx: Option<Receiver<RequirementLinkScanResult>>,
+    /// Monotonic token discarding stale requirement-linkage scan completions.
+    requirement_link_request_id: u64,
     /// Newest capture of each parsed scenario, for Explore capture markers.
-    explore_captures: HashMap<(usize, usize), crate::image_view::CaptureEntry>,
+    pub(crate) explore_captures: HashMap<(usize, usize), crate::image_view::CaptureEntry>,
     undo_stack: Vec<(EditorBuffer, usize, usize)>,
     redo_stack: Vec<(EditorBuffer, usize, usize)>,
     /// Project `[[runners]]` routing, or the configuration error shown on run.
     pub run_routes: Result<teshi_engine::run_routing::RunRoutes, String>,
     runner_rx: Option<Receiver<RunEvent>>,
+    /// True when a bounded `poll_runner_events` cycle left more runner events queued.
+    pub(crate) runner_has_backlog: bool,
     runner_cancel: Option<Sender<()>>,
     last_external_check: Instant,
     pub(crate) feature_discovery_root: Option<PathBuf>,
@@ -2627,6 +2747,8 @@ pub struct App {
     pub(crate) daemon_client: Option<teshi_agent_daemon::DaemonClient>,
     /// Whether the WebSocket link to the user-level daemon is currently healthy.
     pub(crate) daemon_connected: bool,
+    /// Poll immediately after a daemon or standalone backend exhausts its batch.
+    pub(crate) agent_has_backlog: bool,
     /// Persistent non-blocking daemon status notice (e.g., build mismatch).
     pub(crate) daemon_notice: Option<String>,
     /// Session IDs created or opened by this client that should be selected on `SessionCreated`.
@@ -2900,7 +3022,7 @@ struct PreparedProjectContext {
     buffer_dirty: Vec<bool>,
     disk_stamps: Vec<Option<FileStamp>>,
     active_buffer_idx: Option<usize>,
-    tree_state: tui_tree_widget::TreeState<String>,
+    tree_state: mindmap::TreeState<String>,
     buffer: EditorBuffer,
     file_path: Option<PathBuf>,
     authoring_ui: crate::authoring_tab::AuthoringUiState,
@@ -3379,6 +3501,18 @@ pub enum ClickableRegion {
         content_width: usize,
         viewport_width: usize,
     },
+    /// Clickable `←` / `→` step-pan control below a 2D Test Points canvas.
+    TestPointsCanvasPan {
+        rect: ratatui::layout::Rect,
+        dx: i16,
+        dy: i16,
+        linked: bool,
+    },
+    /// Clickable/draggable horizontal scrollbar track below a 2D Test Points canvas.
+    TestPointsCanvasHbar {
+        rect: ratatui::layout::Rect,
+        linked: bool,
+    },
     /// Editor panel area — reserved for click-to-focus.
     #[allow(dead_code)]
     EditorPanel,
@@ -3667,6 +3801,14 @@ impl App {
         self.git_status_deadline_clear();
         self.git_status_revision = 0;
         self.step_index = prepared.step_index;
+        self.capture_index = Default::default();
+        self.scenario_run_index.clear();
+        self.history_index_ready = false;
+        self.history_index_worker = None;
+        self.requirement_link_cache = None;
+        self.requirement_link_rx = None;
+        self.requirement_link_request_id = self.requirement_link_request_id.wrapping_add(1);
+        self.explore_captures.clear();
         self.mindmap_index = prepared.mindmap_index;
         self.mindmap_location_selection.clear();
         self.buffers = prepared.buffers;
@@ -5450,10 +5592,17 @@ impl App {
     ///
     /// A newly created, file-less buffer has no source location yet, so it is
     /// left without diagnostics until it is associated with a Feature file.
+    /// Maximum line count for synchronous in-render buffer diagnostics.
+    /// Larger buffers run validation off the UI thread after a short typing debounce.
+    const SYNC_DIAGNOSTICS_MAX_LINES: usize = 400;
+    const DIAGNOSTICS_DEBOUNCE: Duration = Duration::from_millis(200);
+
     pub fn refresh_buffer_diagnostics(&mut self) {
         let Some(path) = self.file_path.as_ref() else {
             self.buffer_diagnostics.clear();
             self.buffer_diagnostics_key = None;
+            self.buffer_diagnostics_dirty_since = None;
+            self.buffer_diagnostics_rx = None;
             return;
         };
         let version = self.buffer.version();
@@ -5462,12 +5611,192 @@ impl App {
             .as_ref()
             .is_some_and(|(cached_ver, cached_path)| *cached_ver == version && cached_path == path)
         {
+            self.buffer_diagnostics_dirty_since = None;
             return;
         }
         let path = path.clone();
         self.buffer_diagnostics =
             teshi_core::validate_feature_source(&self.buffer.as_string(), &path).diagnostics;
         self.buffer_diagnostics_key = Some((version, path));
+        self.buffer_diagnostics_dirty_since = None;
+        self.buffer_diagnostics_rx = None;
+    }
+
+    /// Render-path diagnostics refresh: synchronous for small/medium files,
+    /// debounced & off-thread for large buffers so typing never stalls paint.
+    pub(crate) fn refresh_buffer_diagnostics_for_render(&mut self) {
+        if !self.explore_edit_mode {
+            return;
+        }
+        let Some(path) = self.file_path.as_ref() else {
+            self.buffer_diagnostics.clear();
+            self.buffer_diagnostics_key = None;
+            self.buffer_diagnostics_dirty_since = None;
+            self.buffer_diagnostics_rx = None;
+            return;
+        };
+        let version = self.buffer.version();
+        if self
+            .buffer_diagnostics_key
+            .as_ref()
+            .is_some_and(|(cached_ver, cached_path)| *cached_ver == version && cached_path == path)
+        {
+            self.buffer_diagnostics_dirty_since = None;
+            return;
+        }
+        if self.buffer.line_count() <= Self::SYNC_DIAGNOSTICS_MAX_LINES {
+            self.refresh_buffer_diagnostics();
+            return;
+        }
+        if self.step_input_active {
+            // Defer heavy full-file validation while actively typing; the
+            // event loop spawns a background parse once typing pauses.
+            self.buffer_diagnostics_dirty_since = Some(Instant::now());
+        } else if self.buffer_diagnostics_rx.is_none() {
+            self.spawn_buffer_diagnostics(version, path.clone());
+        }
+    }
+
+    fn spawn_buffer_diagnostics(&mut self, version: u64, path: PathBuf) {
+        let source = self.buffer.as_string();
+        let (tx, rx) = mpsc::channel();
+        self.buffer_diagnostics_rx = Some(rx);
+        self.buffer_diagnostics_dirty_since = None;
+        std::thread::spawn(move || {
+            let diagnostics = teshi_core::validate_feature_source(&source, &path).diagnostics;
+            let _ = tx.send((version, path, diagnostics));
+        });
+    }
+
+    /// Polls debounced/background buffer diagnostics without blocking the UI thread.
+    pub fn poll_buffer_diagnostics(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.buffer_diagnostics_rx.take() {
+            match rx.try_recv() {
+                Ok((ver, path, diagnostics)) => {
+                    if self.buffer.version() == ver && self.file_path.as_ref() == Some(&path) {
+                        self.buffer_diagnostics = diagnostics;
+                        self.buffer_diagnostics_key = Some((ver, path));
+                        changed = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.buffer_diagnostics_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(since) = self.buffer_diagnostics_dirty_since
+            && since.elapsed() >= Self::DIAGNOSTICS_DEBOUNCE
+            && self.buffer_diagnostics_rx.is_none()
+            && let Some(path) = self.file_path.clone()
+        {
+            let version = self.buffer.version();
+            if !self
+                .buffer_diagnostics_key
+                .as_ref()
+                .is_some_and(|(v, p)| *v == version && p == &path)
+            {
+                self.spawn_buffer_diagnostics(version, path);
+            } else {
+                self.buffer_diagnostics_dirty_since = None;
+            }
+        }
+        changed
+    }
+
+    /// Lightweight fingerprint of all hover-sensitive visual targets at the
+    /// current `mouse_position`. Moving the pointer across empty or passive
+    /// space keeps the fingerprint unchanged so the UI skips redundant redraws.
+    pub(crate) fn hover_visual_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        // Modals/overlays may track per-row hover without registering every row
+        // in `clickable_regions`; fall back to exact coordinates while open.
+        if self.help_guide.active
+            || self.settings_panel_active
+            || self.approval_panel_active
+            || self.authoring_ui.requirement_picker_open
+            || self.authoring_ui.overlay_active()
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+            || self.action_overflow_menu.is_some()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+        {
+            2u8.hash(&mut h);
+            self.mouse_position.hash(&mut h);
+            return h.finish();
+        }
+        0u8.hash(&mut h);
+        let pos = self
+            .mouse_position
+            .map(|(col, row)| ratatui::layout::Position::new(col, row));
+        // Find topmost interactive clickable region (ignoring passive pane boxes).
+        let hit = pos.and_then(|pos| {
+            self.hit_test(&pos).map(|region| {
+                let ptr = region as *const ClickableRegion as usize;
+                match region {
+                    ClickableRegion::Tree { rows, .. } => {
+                        (ptr, rows.contains(pos).then_some(pos.y))
+                    }
+                    _ => (ptr, None),
+                }
+            })
+        });
+        hit.hash(&mut h);
+        if let Some(bar) = self.chat_scrollbar.as_ref() {
+            let s = scrollbar_state(self.mouse_position, bar, self.chat_scrollbar_grab.is_some());
+            std::mem::discriminant(&s).hash(&mut h);
+        }
+        if let Some(pos) = pos {
+            for (idx, (_, bar)) in self.vertical_scrollbars.iter().enumerate() {
+                if bar.rect.contains(pos) {
+                    idx.hash(&mut h);
+                    let s = scrollbar_state(
+                        self.mouse_position,
+                        bar,
+                        self.vertical_scrollbar_grab.is_some(),
+                    );
+                    std::mem::discriminant(&s).hash(&mut h);
+                }
+            }
+        }
+        self.ai_sidebar_hover.hovered_card_key.hash(&mut h);
+        self.ai_sidebar_hover.hovering_archive_btn.hash(&mut h);
+        self.test_points_ui.hovered_node_id.hash(&mut h);
+        if let Some(clear_rect) = self.feature_tags.clear_hit {
+            pos.is_some_and(|p| clear_rect.contains(p)).hash(&mut h);
+        }
+        if self.active_tab == MainTab::Requirements {
+            let req_row = pos.and_then(|p| {
+                self.req_tree_row_spans
+                    .iter()
+                    .position(|&(y_start, height)| {
+                        p.y >= y_start && p.y < y_start.saturating_add(height)
+                    })
+            });
+            req_row.hash(&mut h);
+        }
+        if self.active_tab == MainTab::Explore
+            && let Some(pos) = pos
+        {
+            for (idx, vp) in self.explore_viewports.iter().enumerate() {
+                if vp.max_horizontal > 0
+                    && pos.y == vp.rect.bottom()
+                    && pos.x >= vp.rect.x
+                    && pos.x < vp.rect.right()
+                {
+                    idx.hash(&mut h);
+                    pos.x.hash(&mut h);
+                }
+            }
+        }
+        h.finish()
     }
 
     /// Whether any visible spinner or live timer animation requires periodic redraws.
@@ -5495,8 +5824,15 @@ impl App {
         self.feature_browser.has_pending_search()
             || self.authoring_ui.has_pending_search()
             || self.status_message_deadline.is_some()
+            || self.buffer_diagnostics_dirty_since.is_some()
+            || self.buffer_diagnostics_rx.is_some()
             || self.git_status_rx.is_some()
             || self.git_status_refresh_requested
+            || self
+                .history_index_worker
+                .as_ref()
+                .is_some_and(crate::image_view::HistoryIndexWorker::is_loading)
+            || self.requirement_link_rx.is_some()
             || self.agents.iter().any(|agent| agent.title_job.is_some())
             || self.pending_session_restore.is_some()
     }
@@ -5755,6 +6091,8 @@ impl App {
             file_path,
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -5780,6 +6118,7 @@ impl App {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -5804,11 +6143,18 @@ impl App {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -5866,6 +6212,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6081,6 +6428,8 @@ impl App {
             file_path: Some(path.clone()),
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -6106,6 +6455,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6178,6 +6528,7 @@ impl App {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -6202,11 +6553,18 @@ impl App {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -6394,6 +6752,8 @@ impl App {
             file_path: None,
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -6419,6 +6779,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6491,6 +6852,7 @@ impl App {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -6515,11 +6877,18 @@ impl App {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -7002,33 +7371,58 @@ impl App {
         })
     }
 
+    #[cfg(feature = "bench")]
+    pub(crate) fn set_bench_runner_rx(&mut self, rx: Receiver<RunEvent>) {
+        self.runner_rx = Some(rx);
+    }
+
+    /// Maximum runner events drained per UI poll cycle so rapid log or
+    /// exchange bursts never starve keyboard input.
+    pub(crate) const MAX_RUNNER_EVENTS_PER_POLL: usize = 128;
+
     pub fn poll_runner_events(&mut self) -> bool {
         let Some(rx) = self.runner_rx.take() else {
+            self.runner_has_backlog = false;
             return self.poll_project_switch();
         };
-        let mut changed = false;
+        // Include the old one-event lookahead in this batch. Never read beyond
+        // an exit or reorder adjacent logs across a lifecycle/selection event.
+        let mut processed = 0;
         let mut keep_rx = true;
-        loop {
-            match rx.try_recv() {
-                Ok(event) => {
-                    changed = true;
-                    let end = matches!(
-                        event,
-                        RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
-                    );
-                    self.apply_run_event(event);
-                    if end {
-                        keep_rx = false;
-                    }
-                }
+        let mut logs = Vec::new();
+        let mut log_case = None;
+        while processed <= Self::MAX_RUNNER_EVENTS_PER_POLL {
+            let event = match rx.try_recv() {
+                Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    changed = true;
+                    keep_rx = false;
+                    break;
+                }
+            };
+            processed += 1;
+            if let RunEvent::Log { case_id, message } = event {
+                if log_case != case_id {
+                    self.flush_runner_logs(&mut log_case, &mut logs);
+                    log_case = case_id;
+                }
+                logs.push(message);
+            } else {
+                self.flush_runner_logs(&mut log_case, &mut logs);
+                let end = matches!(
+                    event,
+                    RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
+                );
+                self.apply_run_event(event);
+                if end {
                     keep_rx = false;
                     break;
                 }
             }
         }
+        self.flush_runner_logs(&mut log_case, &mut logs);
+        let changed = processed != 0 || !keep_rx;
+        self.runner_has_backlog = keep_rx && processed > Self::MAX_RUNNER_EVENTS_PER_POLL;
         if keep_rx {
             self.runner_rx = Some(rx);
         } else {
@@ -10537,6 +10931,7 @@ impl App {
             return self.poll_daemon_events();
         }
         let mut changed = false;
+        self.agent_has_backlog = false;
         self.poll_closed_agent_backends();
         for agent in &mut self.agents {
             agent.poll_shutdown();
@@ -10559,13 +10954,27 @@ impl App {
             if self.poll_acp_host_tools(i) {
                 changed = true;
             }
+            // Yield to terminal input even if a standalone producer never
+            // stops writing. Count ignored events too and give each agent a
+            // turn. Leave the next event in its channel until the next poll.
+            let mut remaining = Self::MAX_DAEMON_EVENTS_PER_POLL;
             loop {
+                if remaining == 0 {
+                    self.agent_has_backlog = true;
+                    break;
+                }
+                remaining -= 1;
                 let next_event = match self.agents[i].backend.try_next_event() {
                     Ok(None) | Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Ok(Some(AgentBackendEvent::Ignored)) => continue,
                     other => {
                         changed = true;
                         self.agents[i].mark_session_dirty();
+                        self.agents[i].chat.revision = self.agents[i].chat.revision.wrapping_add(1);
+                        if !matches!(other, Ok(Some(AgentBackendEvent::MessageChunk { .. }))) {
+                            self.agents[i].chat.messages_revision =
+                                self.agents[i].chat.messages_revision.wrapping_add(1);
+                        }
                         other
                     }
                 };
@@ -13046,8 +13455,9 @@ impl App {
         self.bump_git_status_revision();
         self.rebuild_project_views(None);
         self.refresh_git_status();
-        // Captures belong to this Feature now; the Explore markers would
-        // otherwise wait for the next viewer open.
+        // Captures belong to this Feature now; remap from the cached index
+        // immediately and enqueue a non-blocking refresh for line-based entries.
+        self.apply_capture_index();
         self.refresh_capture_index();
         self.status =
             crate::i18n::t("status.feature_loaded_ast_and_mindmap_scope_current_feature").into();
@@ -14548,6 +14958,35 @@ impl App {
         self.quit_pending_confirm = false;
     }
 
+    // Apply the first log through the normal state machine (including pinned
+    // history, historical replacement and quit confirmation). The rest can
+    // only append to this case, so trim the 200-line window in one move.
+    fn flush_runner_logs(&mut self, case: &mut Option<String>, logs: &mut Vec<String>) {
+        if logs.is_empty() {
+            return;
+        }
+        let case_id = case.take();
+        let key = case_id
+            .as_ref()
+            .and_then(|id| self.explore_case_map.get(id))
+            .copied();
+        let mut batch = logs.drain(..);
+        self.apply_run_event(RunEvent::Log {
+            case_id,
+            message: batch.next().unwrap(),
+        });
+        if let Some(key) = key
+            && !self.explore_history.pinned(key)
+            && let Some(detail) = self.explore_case_details.get_mut(&key)
+        {
+            let evict = (detail.logs.len() + batch.len())
+                .saturating_sub(200)
+                .min(batch.len());
+            detail.logs.drain(..evict);
+            detail.logs.extend(batch);
+        }
+    }
+
     fn apply_run_event(&mut self, event: RunEvent) {
         // Pinned history rows are read-only; live events must not overwrite them.
         if let Some(case_id) = case_id_of(&event)
@@ -14822,7 +15261,7 @@ impl App {
                         .explore_case_details
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(case_id));
-                    detail.exchanges.push(*exchange);
+                    detail.exchanges.push((*exchange).into());
                 }
             }
             RunEvent::RunnerExit { success, .. } => {
@@ -15214,7 +15653,8 @@ impl App {
         Some((relative, scenario.name.clone(), lines))
     }
 
-    /// Loads a scenario's full run list without replacing the current detail.
+    /// Loads a scenario's run list using the inverted index when available,
+    /// parsing only the newest matching run on initial selection.
     fn ensure_history_for(&mut self, key: (usize, usize)) {
         if self.explore_history.scenarios.contains_key(&key) {
             return;
@@ -15223,10 +15663,27 @@ impl App {
             return;
         };
         let project = self.project.root_dir.clone();
-        let mut history =
-            crate::run_history::ScenarioHistory::open(&project, &feature, &scenario, lines);
-        history.scan_all();
-        let total = history.total();
+        let mut history = if self.history_index_ready {
+            let candidates = self.scenario_run_index.candidates_for(&feature, &scenario);
+            let mut h = crate::run_history::ScenarioHistory::with_candidates(
+                &project, &feature, &scenario, lines, candidates,
+            );
+            h.ensure_loaded(0);
+            h
+        } else if self.history_index_worker.is_some() {
+            // Initial background scan is still running; do not stall the UI thread.
+            return;
+        } else {
+            let mut h =
+                crate::run_history::ScenarioHistory::open(&project, &feature, &scenario, lines);
+            h.scan_all();
+            h
+        };
+        let total = if history.exhausted() {
+            history.total()
+        } else {
+            history.candidate_count()
+        };
         // Keep the displayed historical run selected when it is still present.
         let started = self
             .explore_case_details
@@ -15235,13 +15692,19 @@ impl App {
         let index = started
             .as_deref()
             .and_then(|started| {
-                (0..total).find(|index| {
+                history.scan_all();
+                (0..history.total()).find(|index| {
                     history
                         .case_at(*index)
                         .is_some_and(|case| case.started_at == started)
                 })
             })
             .unwrap_or(0);
+        let total = if history.exhausted() {
+            history.total()
+        } else {
+            total
+        };
         self.explore_history.scenarios.insert(key, history);
         self.explore_history.totals.insert(key, total);
         self.explore_history.selected.entry(key).or_insert(index);
@@ -15249,15 +15712,20 @@ impl App {
 
     fn load_history_case(&mut self, key: (usize, usize), index: usize) -> bool {
         self.ensure_history_for(key);
-        let Some(history) = self.explore_history.scenarios.get(&key) else {
+        let Some(history) = self.explore_history.scenarios.get_mut(&key) else {
             return false;
         };
+        history.ensure_loaded(index);
         let case = history.case_at(index).cloned();
-        let total = history.total();
+        let total = if history.exhausted() {
+            history.total()
+        } else {
+            history.candidate_count()
+        };
+        self.explore_history.totals.insert(key, total);
         let Some(case) = case else {
             return false;
         };
-        self.explore_history.totals.insert(key, total);
         self.install_history_case(key, index, case);
         true
     }
@@ -15270,6 +15738,10 @@ impl App {
         }
         let key = self.current_detail_key();
         self.ensure_history_for(key);
+        if let Some(history) = self.explore_history.scenarios.get_mut(&key) {
+            history.scan_all();
+            self.explore_history.totals.insert(key, history.total());
+        }
         let total = self.explore_history.total(key);
         if total == 0 {
             self.status = "No run history for this scenario".into();
@@ -15409,20 +15881,29 @@ impl App {
         }
     }
 
-    /// Exchange rows for the selected step, case-level rows included.
-    pub(crate) fn detail_exchanges(&self) -> Vec<teshi_core::HttpExchange> {
-        let Some(detail) = self.current_detail() else {
-            return Vec::new();
-        };
-        let current = self
-            .current_run_step(detail)
+    /// Borrow step-visible exchanges in display order, including case-level
+    /// evidence. Selection and copy/open commands need only one ID or URL.
+    pub(crate) fn detail_exchanges(
+        &self,
+    ) -> impl Iterator<Item = &crate::ui::DetailExchange> + Clone {
+        let detail = self.current_detail();
+        let current = detail
+            .and_then(|d| self.current_run_step(d))
             .map(|step| step.step_id.as_str());
         detail
-            .exchanges
-            .iter()
-            .filter(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
-            .cloned()
-            .collect()
+            .into_iter()
+            .flat_map(|d| &d.exchanges)
+            .filter(move |exchange| {
+                Self::step_evidence_visible(exchange.step_id.as_deref(), current)
+            })
+    }
+
+    pub(crate) fn has_detail_exchanges(&self) -> bool {
+        self.detail_exchanges().next().is_some()
+    }
+
+    pub(crate) fn detail_exchange_count(&self) -> usize {
+        self.detail_exchanges().count()
     }
 
     /// Image artifacts and replay captures for the selected step.
@@ -15516,7 +15997,7 @@ impl App {
     }
 
     /// Structured metrics for the selected step (plus case-level metrics).
-    pub(crate) fn detail_metrics(&self) -> Vec<runner::RunMetric> {
+    pub(crate) fn detail_metric_refs(&self) -> Vec<&runner::RunMetric> {
         let Some(detail) = self.current_detail() else {
             return Vec::new();
         };
@@ -15527,8 +16008,38 @@ impl App {
             .metrics
             .iter()
             .filter(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
-            .cloned()
             .collect()
+    }
+
+    pub(crate) fn has_detail_metrics(&self) -> bool {
+        let Some(detail) = self.current_detail() else {
+            return false;
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .metrics
+            .iter()
+            .any(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
+    }
+
+    pub(crate) fn detail_metric_count(&self) -> usize {
+        let Some(detail) = self.current_detail() else {
+            return 0;
+        };
+        let current = self
+            .current_run_step(detail)
+            .map(|step| step.step_id.as_str());
+        detail
+            .metrics
+            .iter()
+            .filter(|metric| Self::step_evidence_visible(metric.step_id.as_deref(), current))
+            .count()
+    }
+
+    pub(crate) fn detail_metrics(&self) -> Vec<runner::RunMetric> {
+        self.detail_metric_refs().into_iter().cloned().collect()
     }
 
     /// Content families that have something to show for this step.
@@ -15537,10 +16048,10 @@ impl App {
         if !self.detail_screenshots().is_empty() {
             tabs.push(RunDetailTab::Screenshots);
         }
-        if !self.detail_exchanges().is_empty() {
+        if self.has_detail_exchanges() {
             tabs.push(RunDetailTab::Api);
         }
-        if !self.detail_metrics().is_empty() {
+        if self.has_detail_metrics() {
             tabs.push(RunDetailTab::Metrics);
         }
         if self
@@ -15561,6 +16072,10 @@ impl App {
     /// pinned another tab for this step.
     pub(crate) fn active_detail_tab(&self) -> Option<RunDetailTab> {
         let tabs = self.detail_tabs();
+        self.active_detail_tab_from(&tabs)
+    }
+
+    pub(crate) fn active_detail_tab_from(&self, tabs: &[RunDetailTab]) -> Option<RunDetailTab> {
         if tabs.is_empty() {
             None
         } else if !self.explore_details_tab_pinned
@@ -15593,10 +16108,14 @@ impl App {
 
     /// Number of selectable rows in the active inner tab.
     pub(crate) fn detail_item_count(&self) -> usize {
-        match self.active_detail_tab() {
+        self.detail_item_count_for(self.active_detail_tab())
+    }
+
+    pub(crate) fn detail_item_count_for(&self, tab: Option<RunDetailTab>) -> usize {
+        match tab {
             Some(RunDetailTab::Screenshots) => self.detail_screenshots().len(),
-            Some(RunDetailTab::Api) => self.detail_exchanges().len(),
-            Some(RunDetailTab::Metrics) => self.detail_metrics().len(),
+            Some(RunDetailTab::Api) => self.detail_exchange_count(),
+            Some(RunDetailTab::Metrics) => self.detail_metric_count(),
             Some(RunDetailTab::Logs) => self.current_detail().map_or(0, |detail| detail.logs.len()),
             Some(RunDetailTab::Files) => self.detail_files().len(),
             None => 0,
@@ -15654,10 +16173,13 @@ impl App {
         let selection = self.explore_details_selection;
         match self.active_detail_tab() {
             Some(RunDetailTab::Api) => {
-                let Some(exchange) = self.detail_exchanges().get(selection).cloned() else {
+                let Some(id) = self
+                    .detail_exchanges()
+                    .nth(selection)
+                    .map(|ex| ex.exchange_id.clone())
+                else {
                     return;
                 };
-                let id = exchange.exchange_id;
                 if !self.explore_details_expanded.remove(&id) {
                     self.explore_details_expanded.insert(id);
                 }
@@ -15752,10 +16274,14 @@ impl App {
                 }
             }
             Some(RunDetailTab::Api) => {
-                if let Some(exchange) = self.detail_exchanges().get(selection)
-                    && is_web_url(&exchange.url)
+                let url = self
+                    .detail_exchanges()
+                    .nth(selection)
+                    .map(|ex| ex.url.clone());
+                if let Some(url) = url
+                    && is_web_url(&url)
                 {
-                    self.open_detail_file(Path::new(&exchange.url));
+                    self.open_detail_file(Path::new(&url));
                 }
             }
             Some(RunDetailTab::Logs | RunDetailTab::Metrics) | None => {
@@ -15785,7 +16311,7 @@ impl App {
             }),
             Some(RunDetailTab::Api) => self
                 .detail_exchanges()
-                .get(selection)
+                .nth(selection)
                 .map(|exchange| exchange.url.clone()),
             Some(RunDetailTab::Metrics) => self
                 .detail_metrics()
@@ -15933,7 +16459,7 @@ impl App {
                             .get_mut(&key)
                             .and_then(|d| d.exchanges.get_mut(index))
                     {
-                        *slot = parsed;
+                        *slot = parsed.into();
                     }
                 }
                 Err(err) => {
@@ -16738,17 +17264,65 @@ impl App {
         }
     }
 
-    /// Rescans replay history for tree markers and the fallback list.
+    /// Requests an asynchronous, incremental replay-history index refresh.
     ///
-    /// Losing the markers when the project is rebuilt would silently hide
-    /// every capture, so the tree is updated on each refresh; the marker state
-    /// itself decides whether a rebuild is needed.
+    /// Existing capture markers remain visible while the worker runs, so tab
+    /// switches never block the UI thread on manifest I/O.
     fn refresh_capture_index(&mut self) {
-        self.capture_index = crate::image_view::CaptureIndex::scan(&self.project);
+        if self.history_index_worker.is_none() {
+            self.history_index_worker = crate::image_view::HistoryIndexWorker::new();
+        }
+        let line_map = crate::image_view::build_feature_line_map(&self.project);
+        if let Some(worker) = self.history_index_worker.as_ref() {
+            worker.request_refresh(self.project.root_dir.clone(), line_map);
+        }
+    }
+
+    /// Applies any completed background replay-history index snapshot.
+    ///
+    /// Returns `true` when visible markers or Explore history changed.
+    pub(crate) fn poll_history_index(&mut self) -> bool {
+        let Some(snapshot) = self
+            .history_index_worker
+            .as_ref()
+            .and_then(crate::image_view::HistoryIndexWorker::poll)
+        else {
+            return false;
+        };
+        let had_ready = self.history_index_ready;
+        let runs_changed = snapshot.scenario_runs != self.scenario_run_index;
+        let entries_changed = snapshot.capture_index.entries != self.capture_index.entries;
+        self.capture_index = snapshot.capture_index;
+        self.scenario_run_index = snapshot.scenario_runs;
+        self.history_index_ready = true;
+        if entries_changed || !had_ready {
+            self.apply_capture_index();
+        }
+        if runs_changed || !had_ready {
+            // A new run appeared (or the initial index just landed); let
+            // Explore rebuild per-scenario history from the fresh inverted index.
+            self.explore_history.invalidate();
+            if self.active_tab == MainTab::Explore {
+                // If a live run ended before its manifest became visible, upgrade
+                // the live detail now that the background scan observed it.
+                if self.runner_rx.is_none()
+                    && self
+                        .current_detail()
+                        .is_some_and(|detail| !detail.historical)
+                {
+                    self.reload_finished_run();
+                }
+                self.ensure_explore_detail();
+            }
+        }
+        entries_changed || runs_changed || !had_ready
+    }
+
+    /// Recomputes Explore and MindMap markers from the cached `capture_index`
+    /// without touching the filesystem.
+    fn apply_capture_index(&mut self) {
         self.explore_captures = self.captured_scenarios(&self.project);
         self.update_mindmap_captures();
-        // A new run can change the captures and the runs backing Run Details.
-        self.explore_history.invalidate();
     }
 
     fn update_mindmap_captures(&mut self) {
@@ -16778,12 +17352,21 @@ impl App {
         let Some(run_id) = self.explore_history.active_run_id.clone() else {
             return;
         };
-        self.ensure_history_for(key);
-        let case = self
-            .explore_history
-            .scenarios
-            .get(&key)
-            .and_then(|history| history.case_at(0))
+        let Some((feature, scenario, lines)) = self.history_target(key) else {
+            return;
+        };
+        // Load the just-finished manifest directly instead of relying on the
+        // asynchronous history indexer, which may still hold the pre-run index.
+        let mut single = crate::run_history::ScenarioHistory::with_candidates(
+            &self.project.root_dir,
+            &feature,
+            &scenario,
+            lines,
+            vec![run_id.clone()],
+        );
+        single.ensure_loaded(0);
+        let case = single
+            .case_at(0)
             .filter(|case| {
                 case.run_id == run_id
                     && self.explore_case_status.get(&key).is_some_and(|status| {
@@ -16792,6 +17375,7 @@ impl App {
             })
             .cloned();
         if let Some(case) = case {
+            self.explore_history.invalidate();
             self.install_history_case(key, 0, case);
         }
     }
@@ -17092,6 +17676,7 @@ impl App {
         if self.tree_state.selected().len() <= 1 {
             return;
         }
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.key_up();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17101,6 +17686,7 @@ impl App {
     }
 
     fn tree_move_down(&mut self) {
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.key_down();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17134,6 +17720,7 @@ impl App {
     }
 
     fn tree_home(&mut self) {
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.select_first();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17143,6 +17730,7 @@ impl App {
     }
 
     fn tree_end(&mut self) {
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
         self.tree_state.select_last();
         if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
             self.mindmap_index.apply_highlight_categories(id);
@@ -17174,6 +17762,7 @@ impl App {
             if let Some(current_id) = mindmap::selected_node_id(&self.tree_state)
                 && self.mindmap_index.has_children(current_id)
             {
+                self.tree_state.sync_visible_rows(&self.mindmap_index);
                 self.tree_state.key_down();
                 if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
                     self.mindmap_index.apply_highlight_categories(id);
@@ -17182,6 +17771,7 @@ impl App {
         } else {
             // Collapsed: expand the node to reveal children
             self.tree_state.key_right();
+            self.tree_state.sync_visible_rows(&self.mindmap_index);
             if let Some(id) = mindmap::selected_node_id(&self.tree_state) {
                 self.mindmap_index.apply_highlight_categories(id);
             }
@@ -19819,6 +20409,15 @@ impl App {
                     self.quit_pending_confirm = false;
                 }
             }
+            Action::TpCenterCanvas => {
+                if self.active_tab == MainTab::Requirements {
+                    self.linked_test_points_ui.center_canvas_view();
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
+                    self.test_points_ui.center_canvas_view();
+                    self.quit_pending_confirm = false;
+                }
+            }
             Action::TpSelectFe(row) => {
                 if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
@@ -20109,14 +20708,15 @@ impl App {
             }
             Action::AiSendChar(ch) => {
                 self.focus_ai_input();
-                // `#` (or its full-width form) typed on an empty composer opens
-                // the installed ACP agents panel, mirroring `/acp`. Anywhere
-                // else `#` stays literal text.
-                let opens_acp_panel = matches!(ch, '#' | '＃')
-                    && self.composer_editor.is_none()
-                    && self.agent().input.text().is_empty();
-                if opens_acp_panel {
+                // `#` / `＃` opens installed ACP agents and `$` / `＄` opens the
+                // model picker when typed on an empty composer. Anywhere else
+                // they stay literal text.
+                let empty_composer =
+                    self.composer_editor.is_none() && self.agent().input.text().is_empty();
+                if empty_composer && matches!(ch, '#' | '＃') {
                     self.open_agent_backend_panel(AgentPanelMode::InstalledAcp);
+                } else if empty_composer && matches!(ch, '$' | '＄') {
+                    self.cmd_models()?;
                 } else {
                     self.active_composer_mut().insert_char(ch);
                     if self.composer_editor.is_none() {
@@ -21364,6 +21964,8 @@ impl App {
             self.linked_test_points_ui.selected_test_point_id = None;
             self.linked_test_points_ui.canvas_scroll_x = 0;
             self.linked_test_points_ui.canvas_scroll_y = 0;
+            self.linked_test_points_ui.canvas_drag = None;
+            self.linked_test_points_ui.canvas_hbar_grab = None;
             self.linked_test_points_ui.clear_history();
         }
         let root_label = self
@@ -22395,45 +22997,159 @@ impl App {
         if !matches!(self.active_tab, MainTab::Explore | MainTab::MindMap) {
             return;
         }
-        let point_ids: HashSet<_> = points.iter().map(|point| point.id.as_str()).collect();
-        let mut matching = HashMap::new();
-        let mut sources = Vec::new();
-        if !points.is_empty() {
-            for feature in self.feature_scope(None).filter_map(Result::ok) {
-                let path = teshi_engine::path_util::display_relative(
-                    &self.project.root_dir,
-                    &feature.file_path,
-                );
-                let scenarios: HashSet<_> = feature
-                    .all_scenarios()
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, scenario)| {
-                        let tags = teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags);
-                        tags.iter().any(|id| point_ids.contains(id.as_str()))
-                            || (tags.is_empty()
-                                && points.iter().any(|point| {
-                                    point.scenario_refs.iter().any(|reference| {
-                                        teshi_engine::path_util::logical_keys_match(
-                                            &reference.feature_path,
-                                            &path,
-                                        ) && (reference.scenario_line == Some(scenario.line_number)
-                                            || reference.scenario_name.as_deref()
-                                                == Some(&scenario.name))
-                                    })
-                                }))
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                if !scenarios.is_empty() {
-                    matching.insert(feature.file_path.clone(), scenarios);
-                    if self.active_tab == MainTab::MindMap && self.lazy_features.is_some() {
-                        sources.push(feature.into_owned());
-                    }
-                }
-            }
+        let mut point_ids: Vec<String> = points.iter().map(|point| point.id.clone()).collect();
+        point_ids.sort();
+        let mut refs_key: Vec<(String, Option<usize>, Option<String>)> = points
+            .iter()
+            .flat_map(|point| {
+                point.scenario_refs.iter().map(|reference| {
+                    (
+                        reference.feature_path.clone(),
+                        reference.scenario_line,
+                        reference.scenario_name.clone(),
+                    )
+                })
+            })
+            .collect();
+        refs_key.sort();
+
+        if points.is_empty() {
+            self.requirement_link_rx = None;
+            self.apply_requirement_link_match(HashMap::new(), Vec::new());
+            return;
         }
+
+        if let Some(catalog) = &self.lazy_features {
+            if !catalog.ready {
+                return;
+            }
+            let loaded_paths: Vec<PathBuf> = self
+                .project
+                .features
+                .iter()
+                .map(|f| f.file_path.clone())
+                .collect();
+            let has_dirty = self.buffer_dirty.iter().any(|dirty| *dirty);
+            if !has_dirty
+                && let Some(cache) = &self.requirement_link_cache
+                && cache.point_ids == point_ids
+                && cache.refs_key == refs_key
+                && cache.catalog_revision == catalog.revision
+                && cache.loaded_paths == loaded_paths
+            {
+                let matching = cache.matching.clone();
+                let sources = if self.active_tab == MainTab::MindMap {
+                    cache.sources.clone()
+                } else {
+                    Vec::new()
+                };
+                self.requirement_link_rx = None;
+                self.apply_requirement_link_match(matching, sources);
+                return;
+            }
+
+            // Scan unloaded lazy `.feature` files off the UI thread so tab
+            // switches stay instantaneous even on large repositories.
+            let request_id = self.requirement_link_request_id.wrapping_add(1);
+            self.requirement_link_request_id = request_id;
+            let catalog_revision = catalog.revision;
+            let catalog_paths = catalog.paths.clone();
+            let root_dir = self.project.root_dir.clone();
+            let loaded_features = self.project.features.clone();
+            let target_tab = self.active_tab;
+            let point_id_set: HashSet<String> = point_ids.iter().cloned().collect();
+            let point_refs = refs_key.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name("req-link-scan".into())
+                .spawn(move || {
+                    let (matching, sources) = scan_requirement_link_features(
+                        &root_dir,
+                        &catalog_paths,
+                        &loaded_features,
+                        &point_id_set,
+                        &point_refs,
+                    );
+                    let _ = tx.send(RequirementLinkScanResult {
+                        request_id,
+                        point_ids,
+                        refs_key,
+                        catalog_revision,
+                        loaded_paths,
+                        matching,
+                        sources,
+                        target_tab,
+                    });
+                });
+            if spawned.is_ok() {
+                self.requirement_link_rx = Some(rx);
+            }
+            return;
+        }
+
+        let point_id_set: HashSet<String> = point_ids.into_iter().collect();
+        let (matching, sources) = scan_requirement_link_features_in_memory(
+            &self.project.root_dir,
+            &self.project.features,
+            &point_id_set,
+            &refs_key,
+        );
+        let _ = sources;
+        self.apply_requirement_link_match(matching, Vec::new());
+    }
+
+    /// Applies any finished background requirement-linkage scan.
+    pub(crate) fn poll_requirement_link_scan(&mut self) -> bool {
+        let Some(rx) = self.requirement_link_rx.as_ref() else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.requirement_link_rx = None;
+                return false;
+            }
+        };
+        self.requirement_link_rx = None;
+        if result.request_id != self.requirement_link_request_id {
+            return false;
+        }
+        self.requirement_link_cache = Some(RequirementLinkCache {
+            point_ids: result.point_ids,
+            refs_key: result.refs_key,
+            catalog_revision: result.catalog_revision,
+            loaded_paths: result.loaded_paths,
+            matching: result.matching.clone(),
+            sources: result.sources.clone(),
+        });
+        if !self.is_requirement_linked()
+            || !matches!(self.active_tab, MainTab::Explore | MainTab::MindMap)
+        {
+            return false;
+        }
+        let sources =
+            if self.active_tab == MainTab::MindMap || result.target_tab == MainTab::MindMap {
+                result.sources
+            } else {
+                Vec::new()
+            };
+        self.apply_requirement_link_match(result.matching, sources);
+        true
+    }
+
+    fn apply_requirement_link_match(
+        &mut self,
+        matching: HashMap<PathBuf, HashSet<usize>>,
+        sources: Vec<gherkin::BddFeature>,
+    ) {
         self.authoring_ui.requirement_filter = Some(matching);
+        // Invalidate the Feature browser row cache in case an intermediate frame
+        // cached unfiltered rows while the background scan was in flight.
+        self.authoring_ui.requirement_filter_revision = self
+            .authoring_ui
+            .requirement_filter_revision
+            .wrapping_add(1);
         if self.active_tab == MainTab::MindMap {
             self.authoring_ui.mindmap_source = self.lazy_features.is_some().then(|| BddProject {
                 root_dir: self.project.root_dir.clone(),
@@ -22456,6 +23172,33 @@ impl App {
             self.ensure_selected_feature();
         }
         self.normalize_explore_selection();
+    }
+
+    #[cfg(test)]
+    fn wait_for_requirement_link_scan(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.requirement_link_rx.is_some() && Instant::now() < deadline {
+            if self.poll_requirement_link_scan() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_history_index(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.poll_history_index();
+            let loading = self
+                .history_index_worker
+                .as_ref()
+                .is_some_and(crate::image_view::HistoryIndexWorker::is_loading);
+            if self.history_index_ready && !loading {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub(crate) fn mindmap_project(&self) -> &BddProject {
@@ -22876,7 +23619,10 @@ impl App {
             VerticalScrollTarget::ExploreEditor => self.scroll_row,
             VerticalScrollTarget::MindMapTree => self.tree_state.get_offset(),
             VerticalScrollTarget::MindMapPreview => self.preview_scroll_row,
-            VerticalScrollTarget::TestPointsPane(0) => self.test_points_ui.canvas_scroll_y as usize,
+            VerticalScrollTarget::TestPointsPane(0) => {
+                let (min_sy, max_sy) = self.test_points_ui.canvas_scroll_bounds_y();
+                (self.test_points_ui.canvas_scroll_y - min_sy).clamp(0, max_sy - min_sy) as usize
+            }
             VerticalScrollTarget::TestPointsPane(pane) => self
                 .test_points_ui
                 .scroll_offsets
@@ -22925,7 +23671,9 @@ impl App {
                 self.preview_cursor_row = clamped;
             }
             VerticalScrollTarget::TestPointsPane(0) => {
-                self.test_points_ui.canvas_scroll_y = clamped as u16;
+                let (min_sy, max_sy) = self.test_points_ui.canvas_scroll_bounds_y();
+                self.test_points_ui.canvas_scroll_y =
+                    (min_sy + clamped as i32).clamp(min_sy, max_sy);
             }
             VerticalScrollTarget::TestPointsPane(pane) => {
                 if let Some(slot) = self.test_points_ui.scroll_offsets.get_mut(pane) {
@@ -22967,6 +23715,26 @@ impl App {
                 }),
                 _ => None,
             })
+    }
+
+    /// Horizontal scrollbar below the Test Points (or Requirements linked) 2D canvas.
+    fn test_points_canvas_hbar(&self, linked: bool) -> Option<ScrollbarBar> {
+        let ui = if linked {
+            &self.linked_test_points_ui
+        } else {
+            &self.test_points_ui
+        };
+        let rect = ui.canvas_hbar_rect?;
+        let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
+        let span = (max_sx - min_sx).max(0) as usize;
+        if span == 0 || rect.width == 0 {
+            return None;
+        }
+        Some(ScrollbarBar {
+            rect,
+            axis: crate::theme::ScrollAxis::Horizontal,
+            total: span + usize::from(rect.width),
+        })
     }
 
     fn chat_max_scroll(&self) -> Option<usize> {
@@ -23709,6 +24477,8 @@ impl App {
             BddFocusSlot::Keyword => {
                 self.clear_step_input_state();
                 if let Some(idx) = current_step_keyword_index(&line, self.buffer.language()) {
+                    // A click in a previous picker cannot start a double-click here.
+                    self.last_click = None;
                     self.step_keyword_picker = Some(StepKeywordPicker {
                         buffer_row: self.cursor_row,
                         selected: idx,
@@ -24158,10 +24928,111 @@ impl App {
         self.buffer.text_range(anchor, end)
     }
 
-    /// Handle a mouse event from crossterm.
+    /// Handles coalesced wheel events. Returns false only for a proven no-op.
     ///
-    /// Dispatches to clickable UI regions first, then falls back to
-    /// editor text-selection and AI-chat scroll behaviour.
+    /// Preserves exact total scroll distance while avoiding redundant hit-tests
+    /// and focus bookkeeping during rapid trackpad/wheel bursts.
+    pub fn handle_mouse_scroll_burst(
+        &mut self,
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+        modifiers: KeyModifiers,
+        count: usize,
+    ) -> Result<bool> {
+        if count == 0 {
+            return Ok(false);
+        }
+        if count == 1 {
+            self.handle_mouse_event(kind, col, row, modifiers)?;
+            return Ok(true);
+        }
+        let pos = ratatui::layout::Position::new(col, row);
+        let has_blocking_panel = self.screenshot.visible
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+            || self.authoring_ui.overlay_active()
+            || self.authoring_ui.requirement_picker_open
+            || self.agent().acp_controls_ui.picker_active()
+            || self.pending_delete.is_some()
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+            || self.auth_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.help_guide.active
+            || self.action_overflow_menu.is_some()
+            || self.agent_profile_panel_active
+            || self.change_summary_visible
+            || self.scenario_dropdown_open
+            || self.step_keyword_picker.is_some()
+            || self.history_search.is_some()
+            || self.composer_editor.is_some()
+            || self.clickable_regions.iter().any(|region| {
+                matches!(
+                    region,
+                    ClickableRegion::ModalList { rect, .. } if rect.contains(pos)
+                )
+            });
+        if !has_blocking_panel
+            && matches!(
+                kind,
+                MouseEventKind::ScrollUp
+                    | MouseEventKind::ScrollDown
+                    | MouseEventKind::ScrollLeft
+                    | MouseEventKind::ScrollRight
+            )
+            && (self.active_tab == MainTab::Ai
+                || (self.active_tab == MainTab::MindMap && self.mindmap_ai_panel_visible))
+            && self.chat_history_rect.is_some_and(|r| r.contains(pos))
+            && !self.modal_card_rect.is_some_and(|card| card.contains(pos))
+        {
+            let prev_agent = (self.selected_agent, self.agent().id);
+            let prev_focus = self.ai_focus_snapshot();
+            let position = |agent: &AgentThread| {
+                (
+                    agent.scroll_anchor_top,
+                    agent.scroll_offset,
+                    agent.horizontal_scroll,
+                    agent.unseen_completion,
+                )
+            };
+            let before = position(self.agent());
+            let horizontal = modifiers.contains(KeyModifiers::SHIFT)
+                || matches!(
+                    kind,
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                );
+            if horizontal {
+                let delta = 4usize.saturating_mul(count);
+                if matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft) {
+                    self.agent_mut().horizontal_scroll =
+                        self.agent().horizontal_scroll.saturating_sub(delta);
+                } else {
+                    self.agent_mut().horizontal_scroll =
+                        self.agent().horizontal_scroll.saturating_add(delta);
+                }
+            } else {
+                let step = content_wheel_step(self.chat_viewport_height()).saturating_mul(count);
+                match kind {
+                    MouseEventKind::ScrollUp => self.scroll_chat_up(step),
+                    MouseEventKind::ScrollDown => self.scroll_chat_down(step),
+                    _ => {}
+                }
+            }
+            self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
+            return Ok(position(self.agent()) != before);
+        }
+        for _ in 0..count {
+            self.handle_mouse_event(kind, col, row, modifiers)?;
+        }
+        Ok(true)
+    }
+
     pub fn handle_mouse_event(
         &mut self,
         kind: MouseEventKind,
@@ -24701,7 +25572,9 @@ impl App {
                     region @ (ClickableRegion::ActionButton { .. }
                     | ClickableRegion::ReqSearchTrigger { .. }
                     | ClickableRegion::ReqSearchConfirm { .. }
-                    | ClickableRegion::ReqSearchClear { .. }),
+                    | ClickableRegion::ReqSearchClear { .. }
+                    | ClickableRegion::TestPointsCanvasPan { .. }
+                    | ClickableRegion::TestPointsCanvasHbar { .. }),
                 ) = self.hit_test(&pos).cloned()
             {
                 return self.handle_region_click(&region, &pos);
@@ -24752,6 +25625,31 @@ impl App {
             }
             let on_tree_row =
                 left_click && pane == Some(0) && self.requirement_tree_has_row_at(pos.y);
+            if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
+                self.linked_test_points_ui.canvas_drag = None;
+                self.linked_test_points_ui.canvas_hbar_grab = None;
+            }
+            if matches!(kind, MouseEventKind::Drag(MouseButton::Left)) {
+                if let Some(grab) = self.linked_test_points_ui.canvas_hbar_grab
+                    && let Some(bar) = self.test_points_canvas_hbar(true)
+                {
+                    let pointer = bar.track_pos(pos);
+                    let (min_sx, max_sx) = self.linked_test_points_ui.canvas_scroll_bounds_x();
+                    self.linked_test_points_ui.canvas_scroll_x = (min_sx
+                        + scrollbar_drag_offset(&bar, pointer, grab) as i32)
+                        .clamp(min_sx, max_sx);
+                    return Ok(());
+                }
+                if let Some((sx, sy, ox, oy)) = self.linked_test_points_ui.canvas_drag {
+                    let (min_sx, max_sx) = self.linked_test_points_ui.canvas_scroll_bounds_x();
+                    let (min_sy, max_sy) = self.linked_test_points_ui.canvas_scroll_bounds_y();
+                    let dx = i32::from(sx) - i32::from(col);
+                    let dy = i32::from(sy) - i32::from(row);
+                    self.linked_test_points_ui.canvas_scroll_x = (ox + dx).clamp(min_sx, max_sx);
+                    self.linked_test_points_ui.canvas_scroll_y = (oy + dy).clamp(min_sy, max_sy);
+                    return Ok(());
+                }
+            }
             let ui = &mut self.authoring_ui;
             if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
                 ui.selection_dragging = false;
@@ -24830,22 +25728,22 @@ impl App {
                         | MouseEventKind::ScrollRight
                 ) {
                     if pane == 2 {
-                        let (dx, dy) = match kind {
-                            MouseEventKind::ScrollUp if modifiers.contains(KeyModifiers::SHIFT) => {
-                                (-4, 0)
-                            }
-                            MouseEventKind::ScrollDown
-                                if modifiers.contains(KeyModifiers::SHIFT) =>
-                            {
-                                (4, 0)
-                            }
-                            MouseEventKind::ScrollLeft => (-4, 0),
-                            MouseEventKind::ScrollRight => (4, 0),
-                            MouseEventKind::ScrollUp => (0, -3),
-                            MouseEventKind::ScrollDown => (0, 3),
-                            _ => (0, 0),
-                        };
-                        self.linked_test_points_ui.pan_canvas(dx, dy);
+                        let on_hbar = self
+                            .linked_test_points_ui
+                            .canvas_hbar_row
+                            .is_some_and(|r| r.contains(pos));
+                        let horiz = on_hbar
+                            || modifiers.contains(KeyModifiers::SHIFT)
+                            || matches!(
+                                kind,
+                                MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                            );
+                        let positive = matches!(
+                            kind,
+                            MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+                        );
+                        self.linked_test_points_ui
+                            .pan_canvas_from_wheel(horiz, positive, 3);
                         return Ok(());
                     }
                     let axis = usize::from(
@@ -24937,13 +25835,25 @@ impl App {
                     }
                 }
                 // Requirements returns before the generic click dispatcher, so
-                // linked-mindmap node hits must be applied here after pane focus.
-                if matches!(kind, MouseEventKind::Down(MouseButton::Left))
-                    && pane == 2
-                    && let Some(region) = self.hit_test(&pos).cloned()
-                    && matches!(region, ClickableRegion::TestPointCanvasNode { .. })
-                {
-                    return self.handle_region_click(&region, &pos);
+                // linked-mindmap node hits and blank-canvas drags must be applied
+                // here after pane focus.
+                if matches!(kind, MouseEventKind::Down(MouseButton::Left)) && pane == 2 {
+                    if let Some(region) = self.hit_test(&pos).cloned()
+                        && matches!(region, ClickableRegion::TestPointCanvasNode { .. })
+                    {
+                        return self.handle_region_click(&region, &pos);
+                    }
+                    if self
+                        .linked_test_points_canvas_rect
+                        .is_some_and(|r| r.contains(pos))
+                    {
+                        self.linked_test_points_ui.canvas_drag = Some((
+                            pos.x,
+                            pos.y,
+                            self.linked_test_points_ui.canvas_scroll_x,
+                            self.linked_test_points_ui.canvas_scroll_y,
+                        ));
+                    }
                 }
                 return Ok(());
             }
@@ -25050,28 +25960,22 @@ impl App {
                 })
         {
             if pane == 0 {
-                let horiz = modifiers.contains(KeyModifiers::SHIFT)
+                let on_hbar = self
+                    .test_points_ui
+                    .canvas_hbar_row
+                    .is_some_and(|r| r.contains(pos));
+                let horiz = on_hbar
+                    || modifiers.contains(KeyModifiers::SHIFT)
                     || matches!(
                         kind,
                         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
                     );
-                match kind {
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => {
-                        if horiz {
-                            self.test_points_ui.pan_canvas(-4, 0);
-                        } else {
-                            self.test_points_ui.pan_canvas(0, -2);
-                        }
-                    }
-                    MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
-                        if horiz {
-                            self.test_points_ui.pan_canvas(4, 0);
-                        } else {
-                            self.test_points_ui.pan_canvas(0, 2);
-                        }
-                    }
-                    _ => {}
-                }
+                let positive = matches!(
+                    kind,
+                    MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+                );
+                self.test_points_ui
+                    .pan_canvas_from_wheel(horiz, positive, 2);
             } else {
                 let target = if pane == 2 { 2 } else { 1 };
                 match kind {
@@ -25101,16 +26005,13 @@ impl App {
                         .test_points_canvas_rect
                         .filter(|r| r.contains(pos))
                         .and_then(|r| {
-                            let cx = self
-                                .test_points_ui
-                                .canvas_scroll_x
-                                .saturating_add(col - r.x);
-                            let cy = self
-                                .test_points_ui
-                                .canvas_scroll_y
-                                .saturating_add(row - r.y);
+                            let cx = self.test_points_ui.canvas_scroll_x + i32::from(col - r.x);
+                            let cy = self.test_points_ui.canvas_scroll_y + i32::from(row - r.y);
+                            if cx < 0 || cy < 0 {
+                                return None;
+                            }
                             self.test_points_ui
-                                .node_at_canvas(cx, cy)
+                                .node_at_canvas(cx as u16, cy as u16)
                                 .map(|n| n.id.clone())
                         });
                 }
@@ -25162,15 +26063,24 @@ impl App {
             MouseEventKind::Drag(button) => {
                 if button == MouseButton::Left
                     && self.active_tab == MainTab::TestPoints
+                    && let Some(grab) = self.test_points_ui.canvas_hbar_grab
+                    && let Some(bar) = self.test_points_canvas_hbar(false)
+                {
+                    let pointer = bar.track_pos(pos);
+                    let (min_sx, max_sx) = self.test_points_ui.canvas_scroll_bounds_x();
+                    self.test_points_ui.canvas_scroll_x = (min_sx
+                        + scrollbar_drag_offset(&bar, pointer, grab) as i32)
+                        .clamp(min_sx, max_sx);
+                } else if button == MouseButton::Left
+                    && self.active_tab == MainTab::TestPoints
                     && let Some((sx, sy, ox, oy)) = self.test_points_ui.canvas_drag
                 {
-                    let (vp_w, vp_h) = self.test_points_ui.canvas_viewport;
-                    let max_sx = self.test_points_ui.canvas_width.saturating_sub(vp_w) as i32;
-                    let max_sy = self.test_points_ui.canvas_height.saturating_sub(vp_h) as i32;
-                    let dx = sx as i32 - col as i32;
-                    let dy = sy as i32 - row as i32;
-                    self.test_points_ui.canvas_scroll_x = (ox as i32 + dx).clamp(0, max_sx) as u16;
-                    self.test_points_ui.canvas_scroll_y = (oy as i32 + dy).clamp(0, max_sy) as u16;
+                    let (min_sx, max_sx) = self.test_points_ui.canvas_scroll_bounds_x();
+                    let (min_sy, max_sy) = self.test_points_ui.canvas_scroll_bounds_y();
+                    let dx = i32::from(sx) - i32::from(col);
+                    let dy = i32::from(sy) - i32::from(row);
+                    self.test_points_ui.canvas_scroll_x = (ox + dx).clamp(min_sx, max_sx);
+                    self.test_points_ui.canvas_scroll_y = (oy + dy).clamp(min_sy, max_sy);
                 } else if button == MouseButton::Left
                     && let Some((column, grab)) = self.explore_horizontal_scroll_grab
                     && let Some(bar) = self.explore_scrollbar(column)
@@ -25188,6 +26098,9 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 self.explore_horizontal_scroll_grab = None;
                 self.test_points_ui.canvas_drag = None;
+                self.test_points_ui.canvas_hbar_grab = None;
+                self.linked_test_points_ui.canvas_drag = None;
+                self.linked_test_points_ui.canvas_hbar_grab = None;
             }
             MouseEventKind::Up(MouseButton::Right) => {
                 // Inside the composer, right-click copies an active selection
@@ -25521,6 +26434,8 @@ impl App {
                     rect, modal: false, ..
                 }
                 | ClickableRegion::TestPointCanvasNode { rect, .. }
+                | ClickableRegion::TestPointsCanvasPan { rect, .. }
+                | ClickableRegion::TestPointsCanvasHbar { rect, .. }
                 | ClickableRegion::TestPointField { rect, .. }
                 | ClickableRegion::TestPointExcerpt { rect, .. }
                 | ClickableRegion::TestPointScenario { rect, .. }
@@ -25554,6 +26469,8 @@ impl App {
                 ClickableRegion::ActionButton { .. }
                 | ClickableRegion::RequirementFilterOption { .. }
                 | ClickableRegion::TestPointCanvasNode { .. }
+                | ClickableRegion::TestPointsCanvasPan { .. }
+                | ClickableRegion::TestPointsCanvasHbar { .. }
                 | ClickableRegion::TestPointField { .. }
                 | ClickableRegion::TestPointExcerpt { .. }
                 | ClickableRegion::TestPointScenario { .. }
@@ -25898,6 +26815,14 @@ impl App {
                             None => {}
                         }
                     }
+                    if self.linked_test_points_ui.inline_edit.is_none() {
+                        self.linked_test_points_ui.canvas_drag = Some((
+                            pos.x,
+                            pos.y,
+                            self.linked_test_points_ui.canvas_scroll_x,
+                            self.linked_test_points_ui.canvas_scroll_y,
+                        ));
+                    }
                     return Ok(());
                 }
                 self.commit_test_point_field_edit()?;
@@ -25931,6 +26856,14 @@ impl App {
                         }
                         None => {}
                     }
+                }
+                if self.test_points_ui.inline_edit.is_none() {
+                    self.test_points_ui.canvas_drag = Some((
+                        pos.x,
+                        pos.y,
+                        self.test_points_ui.canvas_scroll_x,
+                        self.test_points_ui.canvas_scroll_y,
+                    ));
                 }
             }
             ClickableRegion::TestPointField { rect, field } => {
@@ -26218,6 +27151,51 @@ impl App {
             ClickableRegion::ExploreTagScroll { down, .. } => {
                 let page = self.feature_tags.visible_rows.max(1);
                 self.scroll_feature_tags(*down, page);
+            }
+            ClickableRegion::TestPointsCanvasPan { dx, dy, linked, .. } => {
+                if *linked {
+                    self.authoring_ui.exit_insert_mode();
+                    self.authoring_ui.focus =
+                        crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                    self.linked_test_points_ui
+                        .pan_canvas(i32::from(*dx), i32::from(*dy));
+                } else {
+                    self.focus_test_points_pane(0)?;
+                    self.test_points_ui
+                        .pan_canvas(i32::from(*dx), i32::from(*dy));
+                }
+            }
+            ClickableRegion::TestPointsCanvasHbar { linked, .. } => {
+                if *linked {
+                    self.authoring_ui.exit_insert_mode();
+                    self.authoring_ui.focus =
+                        crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                } else {
+                    self.focus_test_points_pane(0)?;
+                }
+                let Some(bar) = self.test_points_canvas_hbar(*linked) else {
+                    return Ok(());
+                };
+                let ui = if *linked {
+                    &mut self.linked_test_points_ui
+                } else {
+                    &mut self.test_points_ui
+                };
+                let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
+                let start = (ui.canvas_scroll_x - min_sx).clamp(0, max_sx - min_sx) as usize;
+                let page = i32::from(ui.canvas_viewport.0).max(4);
+                match scrollbar_mouse(MouseEventKind::Down(MouseButton::Left), *pos, &bar, start) {
+                    Some(ScrollbarAction::Grab(offset)) => {
+                        ui.canvas_hbar_grab = Some(offset);
+                    }
+                    Some(ScrollbarAction::PageBack) => {
+                        ui.pan_canvas(-page, 0);
+                    }
+                    Some(ScrollbarAction::PageForward) => {
+                        ui.pan_canvas(page, 0);
+                    }
+                    _ => {}
+                }
             }
             ClickableRegion::ExploreHorizontalScrollbar {
                 column,
@@ -26592,8 +27570,15 @@ impl App {
             return;
         }
         if self.is_editor_nav_mode() {
-            let (rows, body_chain_nav) = self.vertical_nav_rows();
-            if let Some(r) = prev_node_row(&rows, self.cursor_row) {
+            let body_chain_nav = self.focus_slot == BddFocusSlot::Body;
+            let hidden = if self.scenario_fold.is_empty() {
+                HashSet::new()
+            } else {
+                self.hidden_editor_rows()
+            };
+            if let Some(r) =
+                crate::bdd_nav::prev_bdd_editor_nav_row(&self.buffer, self.cursor_row, &hidden)
+            {
                 self.apply_vertical_nav_jump(r, body_chain_nav);
             }
             self.quit_pending_confirm = false;
@@ -26605,8 +27590,15 @@ impl App {
             return;
         }
         if self.is_editor_nav_mode() {
-            let (rows, body_chain_nav) = self.vertical_nav_rows();
-            if let Some(r) = next_node_row(&rows, self.cursor_row) {
+            let body_chain_nav = self.focus_slot == BddFocusSlot::Body;
+            let hidden = if self.scenario_fold.is_empty() {
+                HashSet::new()
+            } else {
+                self.hidden_editor_rows()
+            };
+            if let Some(r) =
+                crate::bdd_nav::next_bdd_editor_nav_row(&self.buffer, self.cursor_row, &hidden)
+            {
                 self.apply_vertical_nav_jump(r, body_chain_nav);
             }
             self.quit_pending_confirm = false;
@@ -27156,6 +28148,12 @@ impl App {
         self.external_change_prompt = None;
         self.scenario_fold.clear();
         self.capture_index = Default::default();
+        self.scenario_run_index.clear();
+        self.history_index_ready = false;
+        self.history_index_worker = None;
+        self.requirement_link_cache = None;
+        self.requirement_link_rx = None;
+        self.requirement_link_request_id = self.requirement_link_request_id.wrapping_add(1);
         self.explore_captures.clear();
         self.normalize_explore_selection();
         self.status = crate::i18n::fill(
@@ -28897,7 +29895,7 @@ impl App {
                 .config
                 .options
                 .iter()
-                .find(|o| o.category.as_deref() == Some("model"))
+                .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
                 .map(|o| o.id.clone());
             self.open_acp_controls(id);
             return Ok(());
@@ -29134,6 +30132,8 @@ impl App {
             AgentThread::from_saved_session(id, session, selection_root, &self.project.root_dir);
         let settled = restored.settled;
         *self.agent_mut() = restored;
+        // The same agent ID and message revision can now name different text.
+        *self.chat_layout_cache.get_mut() = Default::default();
         self.ai_chat_empty = false;
         if settled {
             self.ai_sidebar_settled_expanded = true;
@@ -34854,6 +35854,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restoring_same_length_history_replaces_cached_rows() {
+        let (mut app, project, _other, _store) = project_switch_app();
+        app.active_tab = MainTab::Ai;
+        for text in ["original history", "replaced history"] {
+            let mut session = crate::session::Session::from_messages(
+                vec![AiChatMessage {
+                    role: AiRole::User,
+                    content: text.into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                    timestamp_ms: None,
+                }],
+                None,
+            );
+            session.project_root = Some(project.path().to_path_buf());
+            assert!(app.restore_session(session, false));
+            assert!(render_rows(&mut app, 120).join("\n").contains(text));
+        }
+    }
+
+    #[test]
     fn session_restore_enforces_ownership_and_explicit_legacy_access() {
         let (mut app, project_a, project_b, _store) = project_switch_app();
         let mut session = crate::session::Session::from_messages(
@@ -36621,14 +37645,111 @@ pub(crate) mod tests {
         app.handle_action(Action::AiSendChar('！')).unwrap();
         assert_eq!(app.agent().input.text(), "!");
 
-        // A full-width `＃` normalizes to `#` at the caret of a non-empty
-        // draft; on an empty draft it opens the ACP panel instead (see
-        // `hash_on_empty_composer_opens_installed_acp_agents_panel`).
+        // A full-width `＃` normalizes to `#` and `＄` normalizes to `$` at
+        // the caret of a non-empty draft; on an empty draft they open the ACP
+        // agents / model picker instead (see
+        // `hash_on_empty_composer_opens_installed_acp_agents_panel` and
+        // `dollar_on_empty_composer_opens_model_picker`).
         app.agent_mut().input.set_text("abc".to_string());
         app.agent_mut().input.set_cursor(0);
         app.handle_action(Action::AiSendChar('＃')).unwrap();
         assert_eq!(app.agent().input.text(), "#abc");
         assert!(!app.agent_profile_panel_active);
+
+        app.agent_mut().input.set_text("abc".to_string());
+        app.agent_mut().input.set_cursor(0);
+        app.handle_action(Action::AiSendChar('＄')).unwrap();
+        assert_eq!(app.agent().input.text(), "$abc");
+        assert!(!app.model_panel_active);
+    }
+
+    #[test]
+    fn dollar_on_empty_composer_opens_model_picker() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agent_mut().input.set_text(String::new());
+
+        // Native mode opens the model profile panel without inserting `$`.
+        app.handle_action(Action::AiSendChar('$')).unwrap();
+        assert!(app.model_panel_active);
+        assert_eq!(app.agent().input.text(), "");
+        app.handle_action(Action::ModelPanelClose).unwrap();
+        assert!(!app.model_panel_active);
+
+        // Full-width `＄` behaves identically on an empty draft.
+        app.handle_action(Action::AiSendChar('＄')).unwrap();
+        assert!(app.model_panel_active);
+        assert_eq!(app.agent().input.text(), "");
+        app.handle_action(Action::ModelPanelClose).unwrap();
+
+        // Non-empty draft keeps `$` literal.
+        app.agent_mut().input.set_text("echo ".to_string());
+        app.handle_action(Action::AiSendChar('$')).unwrap();
+        assert!(!app.model_panel_active);
+        assert_eq!(app.agent().input.text(), "echo $");
+
+        // ACP mode jumps straight to the model option picker (matching by id or category).
+        let acp_id = app.next_agent_id;
+        app.next_agent_id += 1;
+        let mut acp_agent = AgentThread::new_with_backend(
+            acp_id,
+            "ACP",
+            teshi_agent::backend::AgentBackendKind::Acp,
+        );
+        acp_agent.daemon_session_id = Some("test-acp-session".into());
+        acp_agent.mirrored_acp_controls = Some(teshi_agent_runtime::AcpControls {
+            ready: true,
+            config: teshi_acp::session_config::SessionConfig {
+                options: vec![teshi_acp::session_config::ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    category: None,
+                    kind: "select".into(),
+                    current: serde_json::json!("alpha"),
+                    choices: vec![
+                        teshi_acp::session_config::ConfigChoice {
+                            value: serde_json::json!("alpha"),
+                            name: "Alpha".into(),
+                            description: None,
+                            group: None,
+                        },
+                        teshi_acp::session_config::ConfigChoice {
+                            value: serde_json::json!("beta"),
+                            name: "Beta".into(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                    route: teshi_acp::session_config::ConfigRoute::Model,
+                }],
+            },
+            ..Default::default()
+        });
+        app.agents[0] = acp_agent;
+        app.selected_agent = 0;
+        app.agent_mut().input.set_text(String::new());
+
+        app.handle_action(Action::AiSendChar('$')).unwrap();
+        assert!(app.agent().acp_controls_ui.picker_active());
+        assert_eq!(app.agent().input.text(), "");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::acp_controls::render_picker(frame, &mut app))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(
+            screen.contains("Alpha") && screen.contains("Beta"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -37216,6 +38337,84 @@ pub(crate) mod tests {
             teshi_agent::backend::AgentBackendKind::Acp
         );
         assert!(!app.agent_profile_panel_active);
+    }
+
+    #[test]
+    fn runner_log_batches_preserve_per_case_order_and_retention_across_polls() {
+        let (mut app, _project, _store) = slash_test_app();
+        let (tx, rx) = mpsc::channel();
+        app.runner_rx = Some(rx);
+        let mut expected = [Vec::new(), Vec::new()];
+        for index in 0..1025 {
+            let case = (index / 175) % 2;
+            app.explore_case_map.insert(case.to_string(), (0, case));
+            expected[case].push(index.to_string());
+            tx.send(crate::runner::RunEvent::Log {
+                case_id: Some(case.to_string()),
+                message: index.to_string(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        assert!(app.poll_runner_events());
+        assert!(app.runner_has_backlog);
+        assert_eq!(
+            app.explore_case_details[&(0, 0)].logs.len(),
+            App::MAX_RUNNER_EVENTS_PER_POLL + 1
+        );
+        while app.runner_rx.is_some() {
+            app.poll_runner_events();
+        }
+        assert!(!app.runner_has_backlog);
+        for (case, all) in expected.iter().enumerate() {
+            assert_eq!(
+                app.explore_case_details[&(0, case)].logs,
+                all[all.len() - 200..]
+            );
+        }
+    }
+
+    #[test]
+    fn native_flood_yields_to_input_then_drains_in_order() {
+        let (mut app, _project, _store) = slash_test_app();
+        let (tx, rx) = mpsc::channel();
+        app.agent_mut()
+            .backend
+            .attach_model_event_receiver_for_tests(rx);
+        app.agent_mut().backend.start().unwrap();
+        app.agent_mut().status = AiStatus::Waiting;
+        let text = "abcdefghij".repeat(500);
+        for ch in text.chars() {
+            tx.send(crate::llm::LlmEvent::Chunk {
+                content: ch.to_string(),
+            })
+            .unwrap();
+        }
+        assert!(app.poll_llm_events());
+        assert!(app.agent_has_backlog);
+        assert_eq!(
+            app.agent().partial_response().len(),
+            App::MAX_DAEMON_EVENTS_PER_POLL
+        );
+        assert!(
+            crate::compute_event_wait(
+                &app,
+                false,
+                false,
+                true,
+                Instant::now(),
+                Duration::from_millis(33)
+            )
+            .is_zero()
+        );
+        for _ in 0..50 {
+            if !app.agent_has_backlog {
+                break;
+            }
+            app.poll_llm_events();
+        }
+        assert!(!app.agent_has_backlog);
+        assert_eq!(app.agent().partial_response(), text);
     }
 
     #[test]
@@ -41236,6 +42435,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn keyword_double_click_is_scoped_to_one_picker() {
+        let mut app = editor_test_app();
+        app.buffer = EditorBuffer::from_string("Given hello".to_string());
+        app.sync_cursor_to_first_node();
+        app.focus_slot = BddFocusSlot::Keyword;
+        for _ in 0..2 {
+            app.handle_action(Action::ActivateStepInput).unwrap();
+            assert!(!app.register_click(super::ClickTarget::StepKeywordRow(1)));
+            app.handle_action(Action::StepKeywordPickerCancel).unwrap();
+        }
+    }
+
+    #[test]
     fn test_step_keyword_picker_cancel_leaves_buffer() {
         let mut app = editor_test_app();
         app.buffer = EditorBuffer::from_string("Given hello".to_string());
@@ -41946,6 +43158,10 @@ pub(crate) mod tests {
             Some("linked")
         );
         app.select_tab(MainTab::Explore);
+        // Simulate a frame rendering before the background scan finishes so the
+        // row cache holds unfiltered rows and must be invalidated on completion.
+        let _ = app.feature_browser_rows();
+        app.wait_for_requirement_link_scan();
         assert_eq!(app.project.features.len(), if lazy { 1 } else { 3 });
         assert_eq!(app.explore_visible_scenario_indices(), vec![0]);
         app.explore_focus = ColumnFocus::Feature;
@@ -41965,6 +43181,7 @@ pub(crate) mod tests {
         );
 
         app.select_tab(MainTab::MindMap);
+        app.wait_for_requirement_link_scan();
         let labels = &app.mindmap_index.node_labels;
         for label in ["first step", "second step"] {
             assert!(
@@ -42305,6 +43522,550 @@ pub(crate) mod tests {
         assert!(
             screen.contains("Linked point 1"),
             "resized linked mindmap must keep the selected leaf visible:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn test_points_canvas_node_drag_and_horizontal_touch_controls() {
+        let (mut app, project, store) = requirements_test_app();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        points.test_points.push(teshi_core::authoring::TestPoint {
+            id: "tp-wide-1".into(),
+            title: "Deep mobile touch panning leaf".into(),
+            objective: "Verify touch and drag panning".into(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec![
+                "Authentication".into(),
+                "OAuth Login".into(),
+            ]),
+            review_state: teshi_core::authoring::ReviewState::Proposed,
+            requirement_links: Vec::new(),
+            scenario_refs: Vec::new(),
+        });
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+
+        let mut phone = Terminal::new(TestBackend::new(42, 28)).unwrap();
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.test_points_ui.canvas_width > app.test_points_ui.canvas_viewport.0,
+            "deep mindmap must overflow horizontally on a 42-col phone"
+        );
+        assert!(
+            app.test_points_ui.canvas_height <= app.test_points_ui.canvas_viewport.1,
+            "single-leaf mindmap fits vertically on a 28-row phone"
+        );
+
+        // 1. Pressing on a node box (not just blank space) starts a canvas drag.
+        let node_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("canvas renders at least one visible node");
+        app.test_points_ui.canvas_scroll_x = 0;
+        let drag_start_x = node_rect.x + node_rect.width.saturating_sub(1);
+        let drag_y = node_rect.y;
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            drag_start_x,
+            drag_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_drag.is_some(),
+            "pressing a node box must initialize canvas_drag"
+        );
+        let after_down = app.test_points_ui.canvas_scroll_x;
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            drag_start_x.saturating_sub(6),
+            drag_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x > after_down,
+            "dragging left from a node box must pan the canvas right"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            drag_start_x.saturating_sub(6),
+            drag_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_drag.is_none());
+
+        // 2. Termux maps vertical finger swipes to ScrollUp/ScrollDown. When the
+        //    canvas only overflows horizontally, plain wheel falls back to X pan.
+        app.test_points_ui.canvas_scroll_x = 0;
+        app.test_points_ui.canvas_scroll_y = 0;
+        let canvas_rect = app.test_points_canvas_rect.expect("canvas rect set");
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 4);
+        app.handle_mouse_event(
+            MouseEventKind::ScrollUp,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 0);
+
+        // Even after Center (`0`) shifts a short mindmap to negative `canvas_scroll_y`,
+        // plain wheel must still fall back to horizontal panning while the mindmap fits vertically.
+        app.handle_action(Action::TpCenterCanvas).unwrap();
+        let centered_x = app.test_points_ui.canvas_scroll_x;
+        let centered_y = app.test_points_ui.canvas_scroll_y;
+        assert!(
+            centered_y < 0,
+            "centering a short mindmap should place it at negative vertical scroll"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, centered_x + 4);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, centered_y);
+        app.test_points_ui.canvas_scroll_x = 0;
+        app.test_points_ui.canvas_scroll_y = 0;
+
+        // 3. Tapping the rendered `→` and `←` controls pans horizontally.
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let right_pan = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasPan {
+                    rect,
+                    dx,
+                    linked: false,
+                    ..
+                } if *dx > 0 => Some(*rect),
+                _ => None,
+            })
+            .expect("wide canvas must expose clickable right pan button");
+        let left_pan = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasPan {
+                    rect,
+                    dx,
+                    linked: false,
+                    ..
+                } if *dx < 0 => Some(*rect),
+                _ => None,
+            })
+            .expect("wide canvas must expose clickable left pan button");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            right_pan.x + 1,
+            right_pan.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x > 0,
+            "tapping → must pan canvas right"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            left_pan.x + 1,
+            left_pan.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.test_points_ui.canvas_scroll_x, 0,
+            "tapping ← must pan canvas back left"
+        );
+
+        // 4. Tapping and dragging the horizontal scrollbar track pans across the
+        //    full overscroll bounds, and wheel events over the hbar row pan horizontally.
+        let hbar = app
+            .test_points_ui
+            .canvas_hbar_rect
+            .expect("wide canvas must render horizontal scrollbar track");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hbar.right().saturating_sub(1),
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x > 0,
+            "tapping right of horizontal scrollbar thumb must page forward"
+        );
+        let (min_sx, max_sx) = app.test_points_ui.canvas_scroll_bounds_x();
+        app.test_points_ui.canvas_scroll_x = min_sx;
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let hbar = app
+            .test_points_ui
+            .canvas_hbar_rect
+            .expect("horizontal scrollbar track");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hbar.x,
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_hbar_grab.is_some());
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            hbar.right().saturating_sub(1),
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.test_points_ui.canvas_scroll_x, max_sx,
+            "dragging horizontal thumb to right end must reach max_sx"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            hbar.right().saturating_sub(1),
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_hbar_grab.is_none());
+
+        // Simulate vertical overflow as well: wheel over hbar row still pans horizontally.
+        app.test_points_ui.canvas_height = app.test_points_ui.canvas_viewport.1 + 10;
+        let before_hbar_wheel = app.test_points_ui.canvas_scroll_x;
+        let hbar_row = app
+            .test_points_ui
+            .canvas_hbar_row
+            .expect("hbar row recorded");
+        app.handle_mouse_event(
+            MouseEventKind::ScrollUp,
+            hbar_row.x + 1,
+            hbar_row.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x < before_hbar_wheel,
+            "ScrollUp over hbar row must pan horizontally even when canvas overflows vertically"
+        );
+    }
+
+    #[test]
+    fn test_points_canvas_free_pan_overscroll_and_center() {
+        let (mut app, project, store) = requirements_test_app();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        points.test_points.push(teshi_core::authoring::TestPoint {
+            id: "tp-small-1".into(),
+            title: "Small leaf".into(),
+            objective: "Verify free-canvas overscroll when smaller than viewport".into(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Core".into()]),
+            review_state: teshi_core::authoring::ReviewState::Proposed,
+            requirement_links: Vec::new(),
+            scenario_refs: Vec::new(),
+        });
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+
+        // Large desktop terminal where the small mindmap fits easily inside the canvas.
+        let mut desktop = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(app.test_points_ui.canvas_width < app.test_points_ui.canvas_viewport.0);
+        assert!(app.test_points_ui.canvas_height < app.test_points_ui.canvas_viewport.1);
+
+        let (min_sx, max_sx) = app.test_points_ui.canvas_scroll_bounds_x();
+        let (min_sy, max_sy) = app.test_points_ui.canvas_scroll_bounds_y();
+        assert!(
+            min_sx < 0 && max_sx > 0,
+            "expected generous horizontal overscroll bounds"
+        );
+        assert!(
+            min_sy < 0 && max_sy > 0,
+            "expected generous vertical overscroll bounds"
+        );
+
+        // Dragging right and down pans into negative scroll coordinates (moving mindmap toward center).
+        let canvas = app.test_points_canvas_rect.expect("canvas rect");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            canvas.x + 2,
+            canvas.y + 2,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            canvas.x + 22,
+            canvas.y + 12,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x < 0 && app.test_points_ui.canvas_scroll_y < 0,
+            "dragging a small mindmap right/down must pan into negative overscroll"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            canvas.x + 22,
+            canvas.y + 12,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+
+        // Re-render at negative scroll: hit targets and hover shift with the overscrolled canvas.
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let (node_rect, node_id) = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, node_id } => {
+                    Some((*rect, node_id.clone()))
+                }
+                _ => None,
+            })
+            .expect("overscrolled canvas must still register visible node hitboxes");
+        app.handle_mouse_event(
+            MouseEventKind::Moved,
+            node_rect.x + 1,
+            node_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.test_points_ui.hovered_node_id.as_deref(),
+            Some(node_id.as_str()),
+            "hovering a node at negative scroll must resolve its exact canvas coordinates"
+        );
+
+        // Extreme pan clamps to anti-lost bounds so nodes never disappear completely offscreen.
+        let (min_sx, max_sx) = app.test_points_ui.canvas_scroll_bounds_x();
+        let (min_sy, max_sy) = app.test_points_ui.canvas_scroll_bounds_y();
+        app.test_points_ui.pan_canvas(-10_000, -10_000);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, min_sx);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, min_sy);
+        app.test_points_ui.pan_canvas(10_000, 10_000);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, max_sx);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, max_sy);
+
+        // Center action (`0` / Center chip) centers the small mindmap in the viewport
+        // without spawning spurious scrollbars or shrinking the canvas viewport.
+        let viewport_before_center = app.test_points_ui.canvas_viewport;
+        app.handle_action(Action::TpCenterCanvas).unwrap();
+        let expected_x = -((i32::from(viewport_before_center.0)
+            - i32::from(app.test_points_ui.canvas_width))
+            / 2);
+        let expected_y = -((i32::from(viewport_before_center.1)
+            - i32::from(app.test_points_ui.canvas_height))
+            / 2);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, expected_x);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, expected_y);
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert_eq!(
+            app.test_points_ui.canvas_viewport, viewport_before_center,
+            "centering a fitting mindmap must not shrink the canvas viewport"
+        );
+        assert!(
+            app.test_points_ui.canvas_hbar_rect.is_none(),
+            "centering a fitting mindmap must not spawn a horizontal scrollbar"
+        );
+    }
+
+    #[test]
+    fn test_requirements_linked_mindmap_supports_node_drag_and_hbar_touch_pan() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let store_id = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.index.store_id.clone())
+            .expect("requirement store is initialized");
+        let revision = app
+            .authoring_ui
+            .current_document_meta()
+            .expect("selected document")
+            .revision
+            .as_str()
+            .to_string();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        points.test_points.push(teshi_core::authoring::TestPoint {
+            id: "tp-linked-wide".into(),
+            title: "Linked deep leaf for mobile pan".into(),
+            objective: "Verify linked canvas drag and touch pan".into(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec![
+                "Payments".into(),
+                "Checkout Flow".into(),
+            ]),
+            review_state: teshi_core::authoring::ReviewState::Proposed,
+            requirement_links: vec![
+                teshi_core::authoring::create_requirement_link(
+                    store_id,
+                    &doc_id,
+                    &revision,
+                    &body,
+                    teshi_core::authoring::TextRange::new(
+                        start as u32,
+                        (start + quote.len()) as u32,
+                    ),
+                )
+                .expect("link seeded point"),
+            ],
+            scenario_refs: Vec::new(),
+        });
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+        app.active_tab = MainTab::Requirements;
+
+        let mut phone = Terminal::new(TestBackend::new(42, 28)).unwrap();
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui.canvas_width > app.linked_test_points_ui.canvas_viewport.0
+        );
+        app.linked_test_points_ui.canvas_scroll_x = 0;
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        // Tap `→` pan button on linked canvas.
+        let right_pan = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasPan {
+                    rect,
+                    dx,
+                    linked: true,
+                    ..
+                } if *dx > 0 => Some(*rect),
+                _ => None,
+            })
+            .expect("wide linked canvas must expose clickable right pan button");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            right_pan.x + 1,
+            right_pan.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_scroll_x > 0);
+
+        // Drag starting on a linked canvas node pans the linked canvas.
+        app.linked_test_points_ui.canvas_scroll_x = 0;
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let node_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("linked canvas renders at least one visible node");
+        let sx = node_rect.x + node_rect.width.saturating_sub(1);
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            sx,
+            node_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        let after_down = app.linked_test_points_ui.canvas_scroll_x;
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            sx.saturating_sub(5),
+            node_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_scroll_x > after_down);
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            sx.saturating_sub(5),
+            node_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_drag.is_none());
+
+        // On a wide desktop pane where the linked canvas fits without an hbar,
+        // panning it partially offscreen spawns the hbar without snapping scroll back.
+        app.linked_test_points_ui.fullscreen_canvas = true;
+        let mut desktop = Terminal::new(TestBackend::new(160, 36)).unwrap();
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui.canvas_width < app.linked_test_points_ui.canvas_viewport.0
+        );
+        app.linked_test_points_ui.canvas_scroll_x = 0;
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(app.linked_test_points_ui.canvas_hbar_rect.is_none());
+        app.linked_test_points_ui.pan_canvas(25, 0);
+        let panned_x = app.linked_test_points_ui.canvas_scroll_x;
+        assert!(panned_x > 0);
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui.canvas_hbar_rect.is_some(),
+            "clipping the linked canvas by panning must show the horizontal scrollbar"
+        );
+        assert_eq!(
+            app.linked_test_points_ui.canvas_scroll_x, panned_x,
+            "toggling the horizontal scrollbar during pan must not snap scroll back"
         );
     }
 
@@ -43061,6 +44822,8 @@ pub(crate) mod tests {
             file_path: Some(PathBuf::from("test.feature")),
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -43085,6 +44848,7 @@ pub(crate) mod tests {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -43109,11 +44873,18 @@ pub(crate) mod tests {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             run_routes: Ok(Default::default()),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -43166,6 +44937,7 @@ pub(crate) mod tests {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -43372,6 +45144,8 @@ Feature: B
             file_path: None,
             buffer_diagnostics: Vec::new(),
             buffer_diagnostics_key: None,
+            buffer_diagnostics_dirty_since: None,
+            buffer_diagnostics_rx: None,
             cursor_row: 0,
             cursor_col: 0,
             desired_col: 0,
@@ -43396,6 +45170,7 @@ Feature: B
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -43420,11 +45195,18 @@ Feature: B
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             run_routes: Ok(Default::default()),
             runner_rx: None,
+            runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
             feature_discovery_root: None,
@@ -43477,6 +45259,7 @@ Feature: B
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -44229,6 +46012,7 @@ Feature: B
         )
         .unwrap();
         app.active_tab = MainTab::Explore;
+        app.wait_for_history_index();
         (app, project, store)
     }
 
@@ -44294,22 +46078,23 @@ Feature: B
                 "status": 200
             }))
             .expect("case exchange"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         app.explore_case_details.insert((0, 0), detail);
 
         app.explore_selected_step = 0;
         let first: Vec<_> = app
             .detail_exchanges()
-            .into_iter()
-            .map(|exchange| exchange.exchange_id)
+            .map(|exchange| exchange.exchange_id.clone())
             .collect();
         assert_eq!(first, vec!["step-one", "case-wide"]);
 
         app.explore_selected_step = 1;
         let second: Vec<_> = app
             .detail_exchanges()
-            .into_iter()
-            .map(|exchange| exchange.exchange_id)
+            .map(|exchange| exchange.exchange_id.clone())
             .collect();
         assert_eq!(
             second,
@@ -44368,7 +46153,10 @@ Feature: B
                 "status": 200
             }))
             .expect("exchange"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         app.explore_case_details.insert((0, 0), detail);
         app.explore_focus = ColumnFocus::Details;
 
@@ -44521,7 +46309,10 @@ Feature: B
                 "status": 500
             }))
             .expect("exchange"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         app.explore_case_details.insert((0, 0), detail);
         app.explore_selected_step = 1;
 
@@ -44550,6 +46341,9 @@ Feature: B
         // A newer run that logged but captured nothing wins the default.
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
         let (logs, screenshots) = {
             let detail = app.current_detail().expect("history detail");
@@ -44572,10 +46366,42 @@ Feature: B
     }
 
     #[test]
+    fn reload_finished_run_upgrades_live_detail_before_async_index_catches_up() {
+        let (mut app, project, _store) = explore_capture_test_app();
+        assert!(app.history_index_ready);
+        // Simulate a finished live run whose manifest is on disk while the
+        // background history index still holds only the older pre-run snapshot.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_log_run(project.path(), "Detail", "persisted after end_run");
+        let run_id = "22222222-2222-4222-8222-222222222222".to_string();
+        let key = (0, 0);
+        app.explore_history.active_run_id = Some(run_id);
+        app.explore_case_status.insert(key, RunStatus::Passed);
+        let mut live_detail = super::empty_running_detail("f0:s0".into());
+        live_detail.status = RunStatus::Passed;
+        live_detail.logs = vec!["live stream line".into()];
+        app.explore_case_details.insert(key, live_detail);
+
+        // Even before `poll_history_index()` delivers the new index, EndRun's
+        // `reload_finished_run()` must immediately upgrade the live detail.
+        app.refresh_capture_index();
+        app.reload_finished_run();
+        let detail = app.current_detail().expect("reloaded persisted detail");
+        assert!(
+            detail.historical,
+            "live detail must be upgraded to persisted"
+        );
+        assert_eq!(detail.logs, vec!["persisted after end_run"]);
+    }
+
+    #[test]
     fn run_details_header_shows_the_latest_run_selector() {
         let (mut app, project, _store) = explore_capture_test_app();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
 
         let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
@@ -44597,6 +46423,9 @@ Feature: B
         let (mut app, project, _store) = explore_capture_test_app();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
 
         let h_key = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
@@ -44617,6 +46446,9 @@ Feature: B
         let (mut app, project, _store) = explore_capture_test_app();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
         app.toggle_run_menu();
 
@@ -45885,6 +47717,92 @@ Feature: B
         assert_eq!(app.preview_cursor_row, max_row.saturating_sub(step));
 
         fs::remove_file(path).expect("feature fixture should be removed");
+    }
+
+    #[test]
+    fn test_mouse_scroll_burst_respects_overlays_and_matches_single_scroll() {
+        // Case A: requirement picker open over AI tab must consume wheel bursts instead of scrolling chat.
+        let (mut app, project, _store) = requirements_test_app();
+        for idx in 0..25 {
+            app.authoring_ui
+                .create_document(&format!("req_{idx:02}.md"), &format!("Req {idx:02}"))
+                .unwrap();
+            app.authoring_ui
+                .save_current_document(project.path())
+                .unwrap();
+        }
+        app.active_tab = MainTab::Ai;
+        app.authoring_ui.requirement_picker_open = true;
+        render_test_app(&mut app, 120);
+        app.chat_history_rect = Some(Rect::new(0, 2, 80, 20));
+        app.chat_max_scroll = Some((20, 100));
+        app.agent_mut().scroll_offset = 20;
+        app.authoring_ui.set_pane_scroll(0, 1, 0);
+
+        app.handle_mouse_scroll_burst(MouseEventKind::ScrollDown, 10, 10, KeyModifiers::NONE, 3)
+            .unwrap();
+        assert_eq!(
+            app.agent().scroll_offset,
+            20,
+            "chat behind requirement picker must not scroll during wheel burst"
+        );
+        assert!(
+            app.authoring_ui.pane_scroll(0, 1) > 0,
+            "requirement picker should receive the wheel burst"
+        );
+
+        // Case B: ACP controls picker open over AI tab must not be bypassed by wheel burst.
+        app.authoring_ui.requirement_picker_open = false;
+        let acp_id = app.next_agent_id;
+        app.next_agent_id += 1;
+        let mut acp_agent = AgentThread::new_with_backend(
+            acp_id,
+            "ACP",
+            teshi_agent::backend::AgentBackendKind::Acp,
+        );
+        acp_agent.daemon_session_id = Some("test-acp-session".into());
+        acp_agent.mirrored_acp_controls = Some(teshi_agent_runtime::AcpControls {
+            ready: true,
+            ..Default::default()
+        });
+        app.agents[0] = acp_agent;
+        app.selected_agent = 0;
+        app.open_acp_controls(None);
+        assert!(app.agent().acp_controls_ui.picker_active());
+        app.agent_mut().scroll_offset = 20;
+        app.handle_mouse_scroll_burst(MouseEventKind::ScrollUp, 10, 10, KeyModifiers::NONE, 3)
+            .unwrap();
+        assert_eq!(
+            app.agent().scroll_offset,
+            20,
+            "chat behind ACP controls picker must not scroll during wheel burst"
+        );
+
+        // Case C: MindMap AI panel burst scroll must equal calling handle_mouse_event `count` times.
+        let (mut mm_app, _p2, _s2) = requirements_test_app();
+        mm_app.active_tab = MainTab::MindMap;
+        mm_app.mindmap_ai_panel_visible = true;
+        mm_app.mindmap_focus = MindMapFocus::Main;
+        mm_app.chat_history_rect = Some(Rect::new(40, 2, 60, 20));
+        mm_app.chat_max_scroll = Some((20, 100));
+        mm_app.agent_mut().scroll_offset = 20;
+
+        for _ in 0..3 {
+            mm_app
+                .handle_mouse_event(MouseEventKind::ScrollUp, 50, 10, KeyModifiers::NONE)
+                .unwrap();
+        }
+        let after_three_singles = mm_app.agent().scroll_offset;
+
+        mm_app.agent_mut().scroll_offset = 20;
+        mm_app
+            .handle_mouse_scroll_burst(MouseEventKind::ScrollUp, 50, 10, KeyModifiers::NONE, 3)
+            .unwrap();
+        let after_burst = mm_app.agent().scroll_offset;
+        assert_eq!(
+            after_burst, after_three_singles,
+            "3-tick burst scroll on MindMap AI panel must equal 3 single-tick scrolls"
+        );
     }
 
     #[test]
@@ -47558,6 +49476,7 @@ Feature: B
         .unwrap();
         app.explore_selected_feature = 0;
         app.explore_selected_scenario = 2;
+        app.wait_for_history_index();
         // Cold scan: every run manifest is parsed on the first selection.
         let start = Instant::now();
         app.ensure_history_for((0, 2));

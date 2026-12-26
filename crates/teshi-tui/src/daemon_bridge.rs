@@ -220,6 +220,7 @@ impl AgentThread {
                     selected: prev_selected.min(p.options.len().saturating_sub(1)),
                 });
         self.chat.revision = self.chat.revision.wrapping_add(1);
+        self.chat.messages_revision = self.chat.messages_revision.wrapping_add(1);
         if was_connected
             && !snap.is_connected
             && snap.acp_controls.is_none()
@@ -250,6 +251,7 @@ impl AgentThread {
         self.acp_commands.clear();
         self.chat.queue.clear();
         self.chat.revision = self.chat.revision.wrapping_add(1);
+        self.chat.messages_revision = self.chat.messages_revision.wrapping_add(1);
     }
 }
 
@@ -305,33 +307,135 @@ impl App {
         }
     }
 
-    /// Poll all pending notifications from the connected daemon client without blocking.
+    /// Maximum daemon notifications drained per UI poll cycle so rapid token
+    /// bursts cannot starve keyboard input or delay interactive paints.
+    pub(crate) const MAX_DAEMON_EVENTS_PER_POLL: usize = 128;
+
+    /// Poll a bounded batch of pending notifications from the connected daemon
+    /// client without blocking, coalescing adjacent `StreamDelta` chunks for
+    /// the same `(session_id, is_reasoning)`.
     pub(crate) fn poll_daemon_events(&mut self) -> bool {
         let mut notifications = Vec::new();
+        let mut hit_cap = false;
         if let Some(client) = &self.daemon_client {
-            while let Some(notif) = client.try_recv() {
+            while notifications.len() < Self::MAX_DAEMON_EVENTS_PER_POLL {
+                let Some(notif) = client.try_recv() else {
+                    break;
+                };
                 notifications.push(notif);
             }
+            if notifications.len() >= Self::MAX_DAEMON_EVENTS_PER_POLL {
+                // Peek one more notification into the batch only to detect backlog
+                // without dropping it.
+                if let Some(extra) = client.try_recv() {
+                    notifications.push(extra);
+                    hit_cap = true;
+                }
+            }
         } else {
+            self.agent_has_backlog = false;
             return false;
         }
+        self.agent_has_backlog = hit_cap;
+        self.apply_daemon_notification_batch(notifications)
+    }
+
+    /// Apply a batch of daemon notifications, coalescing adjacent `StreamDelta`
+    /// chunks for the same `(session_id, is_reasoning)` and only ticking
+    /// `task_elapsed` redraws when the displayed whole second changes.
+    pub(crate) fn apply_daemon_notification_batch(
+        &mut self,
+        notifications: Vec<ClientNotification>,
+    ) -> bool {
         if notifications.is_empty() {
-            // Still advance elapsed timers for active mirrored agents.
+            // Advance elapsed timers for active mirrored agents, but only ask
+            // for a redraw when the displayed whole second actually changes.
             let mut ticked = false;
             for agent in &mut self.agents {
                 if let Some(start) = agent.task_started
                     && matches!(agent.status, AiStatus::Waiting | AiStatus::AwaitingApproval)
                 {
+                    let prev_secs = agent.task_elapsed.as_secs();
                     agent.task_elapsed = start.elapsed();
-                    ticked = true;
+                    if agent.task_elapsed.as_secs() != prev_secs {
+                        ticked = true;
+                    }
                 }
             }
             return ticked;
         }
+        let mut saw_non_delta = false;
+        let mut pending_delta: Option<(u64, String, bool, String)> = None;
         for notif in notifications {
-            self.handle_daemon_notification(notif);
+            match notif {
+                ClientNotification::Event(SequencedEvent {
+                    seq,
+                    event:
+                        DaemonEvent::StreamDelta {
+                            session_id,
+                            is_reasoning,
+                            delta,
+                        },
+                }) => {
+                    self.daemon_connected = true;
+                    if let Some((last_seq, last_sid, last_reasoning, buf)) = pending_delta.as_mut()
+                        && *last_sid == session_id
+                        && *last_reasoning == is_reasoning
+                    {
+                        *last_seq = seq;
+                        buf.push_str(&delta);
+                    } else {
+                        if let Some((p_seq, p_sid, p_reasoning, p_delta)) = pending_delta.take() {
+                            self.apply_daemon_event_inner(
+                                SequencedEvent {
+                                    seq: p_seq,
+                                    event: DaemonEvent::StreamDelta {
+                                        session_id: p_sid,
+                                        is_reasoning: p_reasoning,
+                                        delta: p_delta,
+                                    },
+                                },
+                                true,
+                            );
+                        }
+                        pending_delta = Some((seq, session_id, is_reasoning, delta));
+                    }
+                }
+                other => {
+                    if let Some((p_seq, p_sid, p_reasoning, p_delta)) = pending_delta.take() {
+                        self.apply_daemon_event_inner(
+                            SequencedEvent {
+                                seq: p_seq,
+                                event: DaemonEvent::StreamDelta {
+                                    session_id: p_sid,
+                                    is_reasoning: p_reasoning,
+                                    delta: p_delta,
+                                },
+                            },
+                            true,
+                        );
+                    }
+                    saw_non_delta = true;
+                    self.handle_daemon_notification(other);
+                }
+            }
         }
-        self.refresh_acp_controls();
+        if let Some((p_seq, p_sid, p_reasoning, p_delta)) = pending_delta.take() {
+            self.apply_daemon_event_inner(
+                SequencedEvent {
+                    seq: p_seq,
+                    event: DaemonEvent::StreamDelta {
+                        session_id: p_sid,
+                        is_reasoning: p_reasoning,
+                        delta: p_delta,
+                    },
+                },
+                true,
+            );
+        }
+        if saw_non_delta {
+            self.refresh_acp_controls();
+        }
         true
     }
 
@@ -544,8 +648,8 @@ impl App {
             .position(|a| a.daemon_session_id.as_deref() == Some(session_id))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn apply_daemon_event(&mut self, sequenced: SequencedEvent) {
+    #[cfg_attr(not(any(test, feature = "bench")), allow(dead_code))]
+    pub(crate) fn apply_daemon_event(&mut self, sequenced: SequencedEvent) {
         self.apply_daemon_event_inner(sequenced, true);
     }
 
@@ -697,6 +801,8 @@ impl App {
                     }
                     self.agents[idx].refresh_display_title();
                     self.agents[idx].chat.revision = self.agents[idx].chat.revision.wrapping_add(1);
+                    self.agents[idx].chat.messages_revision =
+                        self.agents[idx].chat.messages_revision.wrapping_add(1);
                 }
             }
             DaemonEvent::MessageUpdated {
@@ -710,6 +816,8 @@ impl App {
                         msgs[index] = message;
                         self.agents[idx].chat.revision =
                             self.agents[idx].chat.revision.wrapping_add(1);
+                        self.agents[idx].chat.messages_revision =
+                            self.agents[idx].chat.messages_revision.wrapping_add(1);
                     }
                 }
             }
@@ -730,6 +838,8 @@ impl App {
                             last.reasoning_content
                                 .get_or_insert_default()
                                 .push_str(&delta);
+                            self.agents[idx].chat.messages_revision =
+                                self.agents[idx].chat.messages_revision.wrapping_add(1);
                         } else {
                             self.agents[idx].mirrored_partial_reasoning.push_str(&delta);
                         }
