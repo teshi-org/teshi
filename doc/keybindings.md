@@ -537,6 +537,7 @@ coverage/execution status: `○` Uncovered, `◐` Linked, `⠋` Running, `✔` P
 | `o` | Jump to the selected realized Gherkin Scenario in Explore |
 | `f` | Cycle live coverage/execution filter (All / Uncovered / Linked / Passed / Failed) |
 | `z` | Toggle fullscreen MindMap canvas |
+| `0` | Center the 2D MindMap canvas in the viewport |
 | `s` / Ctrl+S | Save `testpoints/testpoints.json` |
 | Drag / Wheel / Shift+Wheel | Pan the 2D MindMap canvas vertically and horizontally; click selects node, double-click folds branch or edits leaf |
 

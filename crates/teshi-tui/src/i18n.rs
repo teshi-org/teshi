@@ -263,6 +263,8 @@ fn en(key: &str) -> Option<&'static str> {
         "tp.btn.sync.key" => " Sync [S]",
         "tp.btn.zoom" => " Zoom",
         "tp.btn.zoom.key" => " Zoom [z]",
+        "tp.btn.center" => " Center",
+        "tp.btn.center.key" => " Center [0]",
         // ── Explore footer ──────────────────────────────────
         "explore.run" => " Run",
         "explore.run.key" => " Run [r]",
@@ -438,6 +440,7 @@ fn en(key: &str) -> Option<&'static str> {
         "explore.feature" => " Feature",
         "explore.background" => " Background",
         "explore.background_label" => " Background:",
+        "explore.rule" => " Rule",
         "explore.examples" => " Examples:",
         "mindmap.pane.current" => "MindMap [current Feature]",
         "mindmap.pane" => "MindMap",
@@ -1784,6 +1787,8 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "tp.btn.sync.key" => " 提取 [S]",
         "tp.btn.zoom" => " 全屏",
         "tp.btn.zoom.key" => " 全屏 [z]",
+        "tp.btn.center" => " 居中",
+        "tp.btn.center.key" => " 居中 [0]",
         // ── Explore footer ──────────────────────────────────
         "explore.run" => " 运行",
         "explore.run.key" => " 运行 [r]",
@@ -1955,6 +1960,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "explore.feature" => " 功能",
         "explore.background" => " 背景",
         "explore.background_label" => " 背景：",
+        "explore.rule" => " 规则",
         "explore.examples" => " 示例：",
         "mindmap.pane.current" => "思维导图 [当前功能]",
         "mindmap.pane" => "思维导图",

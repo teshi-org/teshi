@@ -522,69 +522,83 @@ impl TpCanvas {
         }
     }
 
-    /// Extract a viewport slice with CJK wide-character edge clipping and explicit background fills.
+    /// Extract a viewport slice with CJK wide-character edge clipping, signed
+    /// overscroll padding, and explicit background fills.
     pub fn to_ratatui_lines(
         &self,
-        scroll_x: u16,
-        scroll_y: u16,
+        scroll_x: i32,
+        scroll_y: i32,
         vp_w: u16,
         vp_h: u16,
         default_bg: Color,
     ) -> Vec<Line<'static>> {
-        let sx = scroll_x as usize;
-        let sy = scroll_y as usize;
         let w = vp_w as usize;
         let h = vp_h as usize;
         let bg_fill = Style::default().fg(theme::FG).bg(default_bg);
         let mut lines = Vec::with_capacity(h);
 
+        let push_char = |spans: &mut Vec<Span<'static>>,
+                         cur_style: &mut Option<Style>,
+                         cur_text: &mut String,
+                         ch: char,
+                         style: Style| {
+            if let Some(prev) = *cur_style {
+                if prev == style {
+                    cur_text.push(ch);
+                    return;
+                }
+                spans.push(Span::styled(std::mem::take(cur_text), prev));
+            }
+            *cur_style = Some(style);
+            cur_text.push(ch);
+        };
+
+        let push_spaces = |spans: &mut Vec<Span<'static>>,
+                           cur_style: &mut Option<Style>,
+                           cur_text: &mut String,
+                           count: usize,
+                           style: Style| {
+            if count == 0 {
+                return;
+            }
+            if let Some(prev) = *cur_style {
+                if prev == style {
+                    cur_text.extend(std::iter::repeat_n(' ', count));
+                    return;
+                }
+                spans.push(Span::styled(std::mem::take(cur_text), prev));
+            }
+            *cur_style = Some(style);
+            cur_text.extend(std::iter::repeat_n(' ', count));
+        };
+
         for vy in 0..h {
-            let cy = sy + vy;
-            if cy >= self.height {
+            let cy = scroll_y + vy as i32;
+            if cy < 0 || cy >= self.height as i32 {
                 lines.push(Line::from(Span::styled(" ".repeat(w), bg_fill)));
                 continue;
             }
-            let row_base = cy * self.width;
+            let row_base = (cy as usize) * self.width;
             let mut spans: Vec<Span<'static>> = Vec::new();
             let mut cur_style: Option<Style> = None;
             let mut cur_text = String::new();
 
-            let push_char = |spans: &mut Vec<Span<'static>>,
-                             cur_style: &mut Option<Style>,
-                             cur_text: &mut String,
-                             ch: char,
-                             style: Style| {
-                if let Some(prev) = *cur_style {
-                    if prev == style {
-                        cur_text.push(ch);
-                        return;
-                    }
-                    spans.push(Span::styled(std::mem::take(cur_text), prev));
+            let mut vx = 0usize;
+            while vx < w {
+                let cx = scroll_x + vx as i32;
+                if cx < 0 {
+                    let pad = ((-cx) as usize).min(w - vx);
+                    push_spaces(&mut spans, &mut cur_style, &mut cur_text, pad, bg_fill);
+                    vx += pad;
+                    continue;
                 }
-                *cur_style = Some(style);
-                cur_text.push(ch);
-            };
-
-            let end_x = sx + w;
-            let mut cx = sx;
-            while cx < end_x {
-                if cx >= self.width {
-                    let pad = end_x - cx;
-                    if let Some(prev) = cur_style {
-                        if prev == bg_fill {
-                            cur_text.extend(std::iter::repeat_n(' ', pad));
-                        } else {
-                            spans.push(Span::styled(std::mem::take(&mut cur_text), prev));
-                            cur_style = Some(bg_fill);
-                            cur_text.extend(std::iter::repeat_n(' ', pad));
-                        }
-                    } else {
-                        cur_style = Some(bg_fill);
-                        cur_text.extend(std::iter::repeat_n(' ', pad));
-                    }
+                let cx_u = cx as usize;
+                if cx_u >= self.width {
+                    let pad = w - vx;
+                    push_spaces(&mut spans, &mut cur_style, &mut cur_text, pad, bg_fill);
                     break;
                 }
-                let idx = row_base + cx;
+                let idx = row_base + cx_u;
                 let cell = self.chars[idx];
                 let mut cell_style = self.styles[idx];
                 if cell_style.bg.is_none() {
@@ -594,18 +608,18 @@ impl TpCanvas {
                 if cell == '\0' {
                     // Split wide char entering at the left viewport boundary: paint space.
                     push_char(&mut spans, &mut cur_style, &mut cur_text, ' ', cell_style);
-                    cx += 1;
+                    vx += 1;
                     continue;
                 }
                 let cell_w = cell.width().unwrap_or(1);
-                if cell_w == 2 && cx + 2 > end_x {
+                if cell_w == 2 && vx + 2 > w {
                     // Wide char does not fit at the right viewport boundary: replace with space.
                     push_char(&mut spans, &mut cur_style, &mut cur_text, ' ', bg_fill);
-                    cx += 1;
+                    vx += 1;
                     continue;
                 }
                 push_char(&mut spans, &mut cur_style, &mut cur_text, cell, cell_style);
-                cx += cell_w.max(1);
+                vx += cell_w.max(1);
             }
 
             if let Some(style) = cur_style.take()
@@ -726,10 +740,18 @@ pub struct TestPointsUiState {
     pub placed_nodes: Vec<PlacedTpNode>,
     pub canvas_width: u16,
     pub canvas_height: u16,
-    pub canvas_scroll_x: u16,
-    pub canvas_scroll_y: u16,
+    pub canvas_scroll_x: i32,
+    pub canvas_scroll_y: i32,
     pub canvas_viewport: (u16, u16),
-    pub canvas_drag: Option<(u16, u16, u16, u16)>,
+    /// Outer canvas pane size before scrollbar subtraction, used to detect true pane resizes.
+    pub canvas_pane_size: (u16, u16),
+    pub canvas_drag: Option<(u16, u16, i32, i32)>,
+    /// Full horizontal scrollbar/pan control row rendered below the canvas when wide.
+    pub canvas_hbar_row: Option<ratatui::layout::Rect>,
+    /// Horizontal scrollbar track rectangle rendered below the canvas when wide.
+    pub canvas_hbar_rect: Option<ratatui::layout::Rect>,
+    /// Active drag grab offset inside the horizontal scrollbar thumb.
+    pub canvas_hbar_grab: Option<u16>,
     pub last_click: Option<(String, Instant)>,
     undo_stack: Vec<Vec<TestPoint>>,
     redo_stack: Vec<Vec<TestPoint>>,
@@ -778,7 +800,11 @@ impl TestPointsUiState {
             canvas_scroll_x: 0,
             canvas_scroll_y: 0,
             canvas_viewport: (80, 24),
+            canvas_pane_size: (0, 0),
             canvas_drag: None,
+            canvas_hbar_row: None,
+            canvas_hbar_rect: None,
+            canvas_hbar_grab: None,
             last_click: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1370,33 +1396,128 @@ impl TestPointsUiState {
         let Some(node) = self.selected_node().cloned() else {
             return;
         };
-        let margin_x = 2u16.min(vp_w / 4);
-        let margin_y = 1u16.min(vp_h / 4);
+        let vp_w_i = i32::from(vp_w);
+        let vp_h_i = i32::from(vp_h);
+        let margin_x = i32::from(2u16.min(vp_w / 4));
+        let margin_y = i32::from(1u16.min(vp_h / 4));
+        let nx0 = i32::from(node.x);
+        let nx1 = i32::from(node.x + node.width);
+        let ny0 = i32::from(node.y);
+        let ny1 = i32::from(node.y + node.height);
 
-        if node.x < self.canvas_scroll_x + margin_x {
-            self.canvas_scroll_x = node.x.saturating_sub(margin_x);
-        } else if node.x + node.width + margin_x > self.canvas_scroll_x + vp_w {
-            self.canvas_scroll_x = (node.x + node.width + margin_x).saturating_sub(vp_w);
+        if nx0 < self.canvas_scroll_x + margin_x {
+            self.canvas_scroll_x = nx0 - margin_x;
+        } else if nx1 + margin_x > self.canvas_scroll_x + vp_w_i {
+            self.canvas_scroll_x = nx1 + margin_x - vp_w_i;
         }
 
-        if node.y < self.canvas_scroll_y + margin_y {
-            self.canvas_scroll_y = node.y.saturating_sub(margin_y);
-        } else if node.y + node.height + margin_y > self.canvas_scroll_y + vp_h {
-            self.canvas_scroll_y = (node.y + node.height + margin_y).saturating_sub(vp_h);
+        if ny0 < self.canvas_scroll_y + margin_y {
+            self.canvas_scroll_y = ny0 - margin_y;
+        } else if ny1 + margin_y > self.canvas_scroll_y + vp_h_i {
+            self.canvas_scroll_y = ny1 + margin_y - vp_h_i;
         }
 
-        let max_sx = self.canvas_width.saturating_sub(vp_w);
-        let max_sy = self.canvas_height.saturating_sub(vp_h);
-        self.canvas_scroll_x = self.canvas_scroll_x.min(max_sx);
-        self.canvas_scroll_y = self.canvas_scroll_y.min(max_sy);
+        self.clamp_canvas_scroll();
+    }
+
+    /// Inclusive free-pan bounds `(min_x, max_x)` along the horizontal axis.
+    ///
+    /// Allows overscrolling past all four edges so any node can be dragged to the
+    /// center of the screen while keeping a slice of the MindMap visible so it
+    /// cannot be dragged completely offscreen.
+    pub fn canvas_scroll_bounds_x(&self) -> (i32, i32) {
+        let cw = i32::from(self.canvas_width);
+        let vp_w = i32::from(self.canvas_viewport.0);
+        if cw == 0 || vp_w == 0 {
+            return (0, 0);
+        }
+        let keep = cw.min(vp_w).clamp(1, 12);
+        (-(vp_w - keep), cw - keep)
+    }
+
+    /// Inclusive free-pan bounds `(min_y, max_y)` along the vertical axis.
+    pub fn canvas_scroll_bounds_y(&self) -> (i32, i32) {
+        let ch = i32::from(self.canvas_height);
+        let vp_h = i32::from(self.canvas_viewport.1);
+        if ch == 0 || vp_h == 0 {
+            return (0, 0);
+        }
+        let keep = ch.min(vp_h).clamp(1, 4);
+        (-(vp_h - keep), ch - keep)
+    }
+
+    pub fn clamp_canvas_scroll(&mut self) {
+        let (min_sx, max_sx) = self.canvas_scroll_bounds_x();
+        let (min_sy, max_sy) = self.canvas_scroll_bounds_y();
+        self.canvas_scroll_x = self.canvas_scroll_x.clamp(min_sx, max_sx);
+        self.canvas_scroll_y = self.canvas_scroll_y.clamp(min_sy, max_sy);
+    }
+
+    /// Center the MindMap in the viewport (or center the selected node when the
+    /// MindMap exceeds the viewport along an axis).
+    pub fn center_canvas_view(&mut self) {
+        let cw = i32::from(self.canvas_width);
+        let ch = i32::from(self.canvas_height);
+        let vp_w = i32::from(self.canvas_viewport.0);
+        let vp_h = i32::from(self.canvas_viewport.1);
+        if vp_w == 0 || vp_h == 0 {
+            self.canvas_scroll_x = 0;
+            self.canvas_scroll_y = 0;
+            return;
+        }
+        let selected = self.selected_node().cloned();
+        self.canvas_scroll_x = if cw <= vp_w {
+            -((vp_w - cw) / 2)
+        } else if let Some(node) = &selected {
+            let center = i32::from(node.x) + i32::from(node.width) / 2;
+            (center - vp_w / 2).clamp(0, cw - vp_w)
+        } else {
+            0
+        };
+        self.canvas_scroll_y = if ch <= vp_h {
+            -((vp_h - ch) / 2)
+        } else if let Some(node) = &selected {
+            let center = i32::from(node.y) + i32::from(node.height) / 2;
+            (center - vp_h / 2).clamp(0, ch - vp_h)
+        } else {
+            0
+        };
+        self.clamp_canvas_scroll();
     }
 
     pub fn pan_canvas(&mut self, dx: i32, dy: i32) {
-        let (vp_w, vp_h) = self.canvas_viewport;
-        let max_sx = self.canvas_width.saturating_sub(vp_w) as i32;
-        let max_sy = self.canvas_height.saturating_sub(vp_h) as i32;
-        self.canvas_scroll_x = (self.canvas_scroll_x as i32 + dx).clamp(0, max_sx) as u16;
-        self.canvas_scroll_y = (self.canvas_scroll_y as i32 + dy).clamp(0, max_sy) as u16;
+        let (min_sx, max_sx) = self.canvas_scroll_bounds_x();
+        let (min_sy, max_sy) = self.canvas_scroll_bounds_y();
+        self.canvas_scroll_x = (self.canvas_scroll_x + dx).clamp(min_sx, max_sx);
+        self.canvas_scroll_y = (self.canvas_scroll_y + dy).clamp(min_sy, max_sy);
+    }
+
+    /// Pan the 2D canvas from a wheel or touch-scroll gesture.
+    ///
+    /// Mobile terminals such as Termux map vertical finger swipes to wheel events
+    /// and drop horizontal swipes. When the canvas overflows only horizontally
+    /// (`canvas_height <= vp_h && canvas_width > vp_w`) and its vertical extent
+    /// currently fits inside the viewport (including when centered via `0`),
+    /// plain wheel events fall back to horizontal panning so single-finger swipes
+    /// still move the MindMap.
+    pub fn pan_canvas_from_wheel(&mut self, horizontal: bool, positive: bool, vertical_step: i32) {
+        let content_overflow_x = self.canvas_width > self.canvas_viewport.0;
+        let content_overflow_y = self.canvas_height > self.canvas_viewport.1;
+        let fits_vertically_in_view = self.canvas_scroll_y <= 0
+            && i32::from(self.canvas_height)
+                <= self.canvas_scroll_y + i32::from(self.canvas_viewport.1);
+        if horizontal || (!content_overflow_y && content_overflow_x && fits_vertically_in_view) {
+            self.pan_canvas(if positive { 4 } else { -4 }, 0);
+        } else {
+            self.pan_canvas(
+                0,
+                if positive {
+                    vertical_step
+                } else {
+                    -vertical_step
+                },
+            );
+        }
     }
 
     /// Returns a cached [`TpCanvas`], rebuilding only when layout, hover, inline edit, or background changes.
@@ -2198,6 +2319,7 @@ impl TestPointsUiState {
         self.canvas_scroll_x = 0;
         self.canvas_scroll_y = 0;
         self.canvas_drag = None;
+        self.canvas_hbar_grab = None;
         self.inline_edit = None;
         self.editing = false;
         self.field_dirty = false;
@@ -2235,7 +2357,7 @@ impl TestPointsUiState {
 
     pub fn move_canvas_boundary(&mut self, end: bool) {
         if end {
-            let max_y = self.canvas_height.saturating_sub(self.canvas_viewport.1);
+            let max_y = i32::from(self.canvas_height.saturating_sub(self.canvas_viewport.1));
             self.canvas_scroll_y = max_y;
         } else {
             self.canvas_scroll_x = 0;
@@ -2790,6 +2912,23 @@ mod tests {
         let middle: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(middle.starts_with(' '));
         assert!(middle.contains("文测试"));
+
+        // Negative overscroll pads cleanly on left/top without losing CJK width or bg.
+        let overscrolled = canvas.to_ratatui_lines(-3, -1, 14, 5, theme::SCREEN_BG);
+        assert_eq!(overscrolled.len(), 5);
+        for line in &overscrolled {
+            let line_width: usize = line.spans.iter().map(|s| s.content.width()).sum();
+            assert_eq!(line_width, 14);
+            for span in &line.spans {
+                assert_eq!(span.style.bg, Some(theme::SCREEN_BG));
+            }
+        }
+        let shifted: String = overscrolled[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(shifted.starts_with("    中文测试"));
     }
 
     #[test]

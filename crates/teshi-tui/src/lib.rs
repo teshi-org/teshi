@@ -80,13 +80,10 @@ use ratatui::backend::CrosstermBackend;
 
 /// Enable mouse tracking for in-app selection (click, drag, scroll) using
 /// ANSI escape sequences — basic tracking (`?1000h`) for click/release,
-/// any-event tracking (`?1003h`) for drag and hover detection, RXVT extended
-/// coordinates (`?1015h`) as a compatibility fallback, and SGR extended
-/// coordinates (`?1006h`) as the preferred encoding.
-///
-/// This matches Textual's widely compatible mode sequence. Any-event tracking
-/// already includes button motion, so enabling `?1002h` as well is redundant
-/// and needlessly introduces another tracking-mode transition for multiplexers.
+/// button-event tracking (`?1002h`) for drag in terminals that do not implement
+/// `?1003h` (such as Termux), any-event tracking (`?1003h`) for drag and hover
+/// detection, RXVT extended coordinates (`?1015h`) as a compatibility fallback,
+/// and SGR extended coordinates (`?1006h`) as the preferred encoding.
 ///
 /// Send this only after the Windows console takes VT input
 /// ([`input::EventSource::new`]); until then conhost owns mouse tracking and
@@ -96,7 +93,7 @@ struct EnableAppMouseCapture;
 
 impl Command for EnableAppMouseCapture {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        f.write_str("\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
+        f.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
     }
 
     #[cfg(windows)]
@@ -118,7 +115,7 @@ struct DisableAppMouseCapture;
 
 impl Command for DisableAppMouseCapture {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        f.write_str("\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1000l")
+        f.write_str("\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l")
     }
 
     #[cfg(windows)]
@@ -1321,11 +1318,17 @@ mod tests {
     fn mouse_capture_uses_multiplexer_compatible_modes() {
         let mut enable = String::new();
         EnableAppMouseCapture.write_ansi(&mut enable).unwrap();
-        assert_eq!(enable, "\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h");
+        assert_eq!(
+            enable,
+            "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1015h\x1b[?1006h"
+        );
 
         let mut disable = String::new();
         DisableAppMouseCapture.write_ansi(&mut disable).unwrap();
-        assert_eq!(disable, "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1000l");
+        assert_eq!(
+            disable,
+            "\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+        );
     }
 
     #[test]

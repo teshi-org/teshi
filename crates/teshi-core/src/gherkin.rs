@@ -62,6 +62,15 @@ impl BddFeature {
     pub fn scenario_at(&self, idx: usize) -> Option<&BddScenario> {
         self.all_scenarios().get(idx).copied()
     }
+
+    /// Returns the enclosing `Rule:` block for a scenario, or `None` for top-level scenarios.
+    pub fn rule_for_scenario(&self, scenario: &BddScenario) -> Option<&BddRule> {
+        self.rules.iter().find(|rule| {
+            rule.scenarios
+                .iter()
+                .any(|candidate| candidate.line_number == scenario.line_number)
+        })
+    }
 }
 
 /// `Background:` block — shared steps prepended to every scenario.

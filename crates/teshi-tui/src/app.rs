@@ -3393,6 +3393,18 @@ pub enum ClickableRegion {
         content_width: usize,
         viewport_width: usize,
     },
+    /// Clickable `←` / `→` step-pan control below a 2D Test Points canvas.
+    TestPointsCanvasPan {
+        rect: ratatui::layout::Rect,
+        dx: i16,
+        dy: i16,
+        linked: bool,
+    },
+    /// Clickable/draggable horizontal scrollbar track below a 2D Test Points canvas.
+    TestPointsCanvasHbar {
+        rect: ratatui::layout::Rect,
+        linked: bool,
+    },
     /// Editor panel area — reserved for click-to-focus.
     #[allow(dead_code)]
     EditorPanel,
@@ -20151,6 +20163,15 @@ impl App {
                     self.quit_pending_confirm = false;
                 }
             }
+            Action::TpCenterCanvas => {
+                if self.active_tab == MainTab::Requirements {
+                    self.linked_test_points_ui.center_canvas_view();
+                    self.quit_pending_confirm = false;
+                } else if self.active_tab == MainTab::TestPoints {
+                    self.test_points_ui.center_canvas_view();
+                    self.quit_pending_confirm = false;
+                }
+            }
             Action::TpSelectFe(row) => {
                 if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
@@ -21696,6 +21717,8 @@ impl App {
             self.linked_test_points_ui.selected_test_point_id = None;
             self.linked_test_points_ui.canvas_scroll_x = 0;
             self.linked_test_points_ui.canvas_scroll_y = 0;
+            self.linked_test_points_ui.canvas_drag = None;
+            self.linked_test_points_ui.canvas_hbar_grab = None;
             self.linked_test_points_ui.clear_history();
         }
         let root_label = self
@@ -23208,7 +23231,10 @@ impl App {
             VerticalScrollTarget::ExploreEditor => self.scroll_row,
             VerticalScrollTarget::MindMapTree => self.tree_state.get_offset(),
             VerticalScrollTarget::MindMapPreview => self.preview_scroll_row,
-            VerticalScrollTarget::TestPointsPane(0) => self.test_points_ui.canvas_scroll_y as usize,
+            VerticalScrollTarget::TestPointsPane(0) => {
+                let (min_sy, max_sy) = self.test_points_ui.canvas_scroll_bounds_y();
+                (self.test_points_ui.canvas_scroll_y - min_sy).clamp(0, max_sy - min_sy) as usize
+            }
             VerticalScrollTarget::TestPointsPane(pane) => self
                 .test_points_ui
                 .scroll_offsets
@@ -23257,7 +23283,9 @@ impl App {
                 self.preview_cursor_row = clamped;
             }
             VerticalScrollTarget::TestPointsPane(0) => {
-                self.test_points_ui.canvas_scroll_y = clamped as u16;
+                let (min_sy, max_sy) = self.test_points_ui.canvas_scroll_bounds_y();
+                self.test_points_ui.canvas_scroll_y =
+                    (min_sy + clamped as i32).clamp(min_sy, max_sy);
             }
             VerticalScrollTarget::TestPointsPane(pane) => {
                 if let Some(slot) = self.test_points_ui.scroll_offsets.get_mut(pane) {
@@ -23299,6 +23327,26 @@ impl App {
                 }),
                 _ => None,
             })
+    }
+
+    /// Horizontal scrollbar below the Test Points (or Requirements linked) 2D canvas.
+    fn test_points_canvas_hbar(&self, linked: bool) -> Option<ScrollbarBar> {
+        let ui = if linked {
+            &self.linked_test_points_ui
+        } else {
+            &self.test_points_ui
+        };
+        let rect = ui.canvas_hbar_rect?;
+        let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
+        let span = (max_sx - min_sx).max(0) as usize;
+        if span == 0 || rect.width == 0 {
+            return None;
+        }
+        Some(ScrollbarBar {
+            rect,
+            axis: crate::theme::ScrollAxis::Horizontal,
+            total: span + usize::from(rect.width),
+        })
     }
 
     fn chat_max_scroll(&self) -> Option<usize> {
@@ -25128,7 +25176,9 @@ impl App {
                     region @ (ClickableRegion::ActionButton { .. }
                     | ClickableRegion::ReqSearchTrigger { .. }
                     | ClickableRegion::ReqSearchConfirm { .. }
-                    | ClickableRegion::ReqSearchClear { .. }),
+                    | ClickableRegion::ReqSearchClear { .. }
+                    | ClickableRegion::TestPointsCanvasPan { .. }
+                    | ClickableRegion::TestPointsCanvasHbar { .. }),
                 ) = self.hit_test(&pos).cloned()
             {
                 return self.handle_region_click(&region, &pos);
@@ -25179,6 +25229,31 @@ impl App {
             }
             let on_tree_row =
                 left_click && pane == Some(0) && self.requirement_tree_has_row_at(pos.y);
+            if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
+                self.linked_test_points_ui.canvas_drag = None;
+                self.linked_test_points_ui.canvas_hbar_grab = None;
+            }
+            if matches!(kind, MouseEventKind::Drag(MouseButton::Left)) {
+                if let Some(grab) = self.linked_test_points_ui.canvas_hbar_grab
+                    && let Some(bar) = self.test_points_canvas_hbar(true)
+                {
+                    let pointer = bar.track_pos(pos);
+                    let (min_sx, max_sx) = self.linked_test_points_ui.canvas_scroll_bounds_x();
+                    self.linked_test_points_ui.canvas_scroll_x = (min_sx
+                        + scrollbar_drag_offset(&bar, pointer, grab) as i32)
+                        .clamp(min_sx, max_sx);
+                    return Ok(());
+                }
+                if let Some((sx, sy, ox, oy)) = self.linked_test_points_ui.canvas_drag {
+                    let (min_sx, max_sx) = self.linked_test_points_ui.canvas_scroll_bounds_x();
+                    let (min_sy, max_sy) = self.linked_test_points_ui.canvas_scroll_bounds_y();
+                    let dx = i32::from(sx) - i32::from(col);
+                    let dy = i32::from(sy) - i32::from(row);
+                    self.linked_test_points_ui.canvas_scroll_x = (ox + dx).clamp(min_sx, max_sx);
+                    self.linked_test_points_ui.canvas_scroll_y = (oy + dy).clamp(min_sy, max_sy);
+                    return Ok(());
+                }
+            }
             let ui = &mut self.authoring_ui;
             if matches!(kind, MouseEventKind::Up(MouseButton::Left)) {
                 ui.selection_dragging = false;
@@ -25257,22 +25332,22 @@ impl App {
                         | MouseEventKind::ScrollRight
                 ) {
                     if pane == 2 {
-                        let (dx, dy) = match kind {
-                            MouseEventKind::ScrollUp if modifiers.contains(KeyModifiers::SHIFT) => {
-                                (-4, 0)
-                            }
-                            MouseEventKind::ScrollDown
-                                if modifiers.contains(KeyModifiers::SHIFT) =>
-                            {
-                                (4, 0)
-                            }
-                            MouseEventKind::ScrollLeft => (-4, 0),
-                            MouseEventKind::ScrollRight => (4, 0),
-                            MouseEventKind::ScrollUp => (0, -3),
-                            MouseEventKind::ScrollDown => (0, 3),
-                            _ => (0, 0),
-                        };
-                        self.linked_test_points_ui.pan_canvas(dx, dy);
+                        let on_hbar = self
+                            .linked_test_points_ui
+                            .canvas_hbar_row
+                            .is_some_and(|r| r.contains(pos));
+                        let horiz = on_hbar
+                            || modifiers.contains(KeyModifiers::SHIFT)
+                            || matches!(
+                                kind,
+                                MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                            );
+                        let positive = matches!(
+                            kind,
+                            MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+                        );
+                        self.linked_test_points_ui
+                            .pan_canvas_from_wheel(horiz, positive, 3);
                         return Ok(());
                     }
                     let axis = usize::from(
@@ -25364,13 +25439,25 @@ impl App {
                     }
                 }
                 // Requirements returns before the generic click dispatcher, so
-                // linked-mindmap node hits must be applied here after pane focus.
-                if matches!(kind, MouseEventKind::Down(MouseButton::Left))
-                    && pane == 2
-                    && let Some(region) = self.hit_test(&pos).cloned()
-                    && matches!(region, ClickableRegion::TestPointCanvasNode { .. })
-                {
-                    return self.handle_region_click(&region, &pos);
+                // linked-mindmap node hits and blank-canvas drags must be applied
+                // here after pane focus.
+                if matches!(kind, MouseEventKind::Down(MouseButton::Left)) && pane == 2 {
+                    if let Some(region) = self.hit_test(&pos).cloned()
+                        && matches!(region, ClickableRegion::TestPointCanvasNode { .. })
+                    {
+                        return self.handle_region_click(&region, &pos);
+                    }
+                    if self
+                        .linked_test_points_canvas_rect
+                        .is_some_and(|r| r.contains(pos))
+                    {
+                        self.linked_test_points_ui.canvas_drag = Some((
+                            pos.x,
+                            pos.y,
+                            self.linked_test_points_ui.canvas_scroll_x,
+                            self.linked_test_points_ui.canvas_scroll_y,
+                        ));
+                    }
                 }
                 return Ok(());
             }
@@ -25477,28 +25564,22 @@ impl App {
                 })
         {
             if pane == 0 {
-                let horiz = modifiers.contains(KeyModifiers::SHIFT)
+                let on_hbar = self
+                    .test_points_ui
+                    .canvas_hbar_row
+                    .is_some_and(|r| r.contains(pos));
+                let horiz = on_hbar
+                    || modifiers.contains(KeyModifiers::SHIFT)
                     || matches!(
                         kind,
                         MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
                     );
-                match kind {
-                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => {
-                        if horiz {
-                            self.test_points_ui.pan_canvas(-4, 0);
-                        } else {
-                            self.test_points_ui.pan_canvas(0, -2);
-                        }
-                    }
-                    MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
-                        if horiz {
-                            self.test_points_ui.pan_canvas(4, 0);
-                        } else {
-                            self.test_points_ui.pan_canvas(0, 2);
-                        }
-                    }
-                    _ => {}
-                }
+                let positive = matches!(
+                    kind,
+                    MouseEventKind::ScrollDown | MouseEventKind::ScrollRight
+                );
+                self.test_points_ui
+                    .pan_canvas_from_wheel(horiz, positive, 2);
             } else {
                 let target = if pane == 2 { 2 } else { 1 };
                 match kind {
@@ -25528,16 +25609,13 @@ impl App {
                         .test_points_canvas_rect
                         .filter(|r| r.contains(pos))
                         .and_then(|r| {
-                            let cx = self
-                                .test_points_ui
-                                .canvas_scroll_x
-                                .saturating_add(col - r.x);
-                            let cy = self
-                                .test_points_ui
-                                .canvas_scroll_y
-                                .saturating_add(row - r.y);
+                            let cx = self.test_points_ui.canvas_scroll_x + i32::from(col - r.x);
+                            let cy = self.test_points_ui.canvas_scroll_y + i32::from(row - r.y);
+                            if cx < 0 || cy < 0 {
+                                return None;
+                            }
                             self.test_points_ui
-                                .node_at_canvas(cx, cy)
+                                .node_at_canvas(cx as u16, cy as u16)
                                 .map(|n| n.id.clone())
                         });
                 }
@@ -25589,15 +25667,24 @@ impl App {
             MouseEventKind::Drag(button) => {
                 if button == MouseButton::Left
                     && self.active_tab == MainTab::TestPoints
+                    && let Some(grab) = self.test_points_ui.canvas_hbar_grab
+                    && let Some(bar) = self.test_points_canvas_hbar(false)
+                {
+                    let pointer = bar.track_pos(pos);
+                    let (min_sx, max_sx) = self.test_points_ui.canvas_scroll_bounds_x();
+                    self.test_points_ui.canvas_scroll_x = (min_sx
+                        + scrollbar_drag_offset(&bar, pointer, grab) as i32)
+                        .clamp(min_sx, max_sx);
+                } else if button == MouseButton::Left
+                    && self.active_tab == MainTab::TestPoints
                     && let Some((sx, sy, ox, oy)) = self.test_points_ui.canvas_drag
                 {
-                    let (vp_w, vp_h) = self.test_points_ui.canvas_viewport;
-                    let max_sx = self.test_points_ui.canvas_width.saturating_sub(vp_w) as i32;
-                    let max_sy = self.test_points_ui.canvas_height.saturating_sub(vp_h) as i32;
-                    let dx = sx as i32 - col as i32;
-                    let dy = sy as i32 - row as i32;
-                    self.test_points_ui.canvas_scroll_x = (ox as i32 + dx).clamp(0, max_sx) as u16;
-                    self.test_points_ui.canvas_scroll_y = (oy as i32 + dy).clamp(0, max_sy) as u16;
+                    let (min_sx, max_sx) = self.test_points_ui.canvas_scroll_bounds_x();
+                    let (min_sy, max_sy) = self.test_points_ui.canvas_scroll_bounds_y();
+                    let dx = i32::from(sx) - i32::from(col);
+                    let dy = i32::from(sy) - i32::from(row);
+                    self.test_points_ui.canvas_scroll_x = (ox + dx).clamp(min_sx, max_sx);
+                    self.test_points_ui.canvas_scroll_y = (oy + dy).clamp(min_sy, max_sy);
                 } else if button == MouseButton::Left
                     && let Some((column, grab)) = self.explore_horizontal_scroll_grab
                     && let Some(bar) = self.explore_scrollbar(column)
@@ -25615,6 +25702,9 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 self.explore_horizontal_scroll_grab = None;
                 self.test_points_ui.canvas_drag = None;
+                self.test_points_ui.canvas_hbar_grab = None;
+                self.linked_test_points_ui.canvas_drag = None;
+                self.linked_test_points_ui.canvas_hbar_grab = None;
             }
             MouseEventKind::Up(MouseButton::Right) => {
                 // Inside the composer, right-click copies an active selection
@@ -25948,6 +26038,8 @@ impl App {
                     rect, modal: false, ..
                 }
                 | ClickableRegion::TestPointCanvasNode { rect, .. }
+                | ClickableRegion::TestPointsCanvasPan { rect, .. }
+                | ClickableRegion::TestPointsCanvasHbar { rect, .. }
                 | ClickableRegion::TestPointField { rect, .. }
                 | ClickableRegion::TestPointExcerpt { rect, .. }
                 | ClickableRegion::TestPointScenario { rect, .. }
@@ -25981,6 +26073,8 @@ impl App {
                 ClickableRegion::ActionButton { .. }
                 | ClickableRegion::RequirementFilterOption { .. }
                 | ClickableRegion::TestPointCanvasNode { .. }
+                | ClickableRegion::TestPointsCanvasPan { .. }
+                | ClickableRegion::TestPointsCanvasHbar { .. }
                 | ClickableRegion::TestPointField { .. }
                 | ClickableRegion::TestPointExcerpt { .. }
                 | ClickableRegion::TestPointScenario { .. }
@@ -26325,6 +26419,14 @@ impl App {
                             None => {}
                         }
                     }
+                    if self.linked_test_points_ui.inline_edit.is_none() {
+                        self.linked_test_points_ui.canvas_drag = Some((
+                            pos.x,
+                            pos.y,
+                            self.linked_test_points_ui.canvas_scroll_x,
+                            self.linked_test_points_ui.canvas_scroll_y,
+                        ));
+                    }
                     return Ok(());
                 }
                 self.commit_test_point_field_edit()?;
@@ -26358,6 +26460,14 @@ impl App {
                         }
                         None => {}
                     }
+                }
+                if self.test_points_ui.inline_edit.is_none() {
+                    self.test_points_ui.canvas_drag = Some((
+                        pos.x,
+                        pos.y,
+                        self.test_points_ui.canvas_scroll_x,
+                        self.test_points_ui.canvas_scroll_y,
+                    ));
                 }
             }
             ClickableRegion::TestPointField { rect, field } => {
@@ -26645,6 +26755,51 @@ impl App {
             ClickableRegion::ExploreTagScroll { down, .. } => {
                 let page = self.feature_tags.visible_rows.max(1);
                 self.scroll_feature_tags(*down, page);
+            }
+            ClickableRegion::TestPointsCanvasPan { dx, dy, linked, .. } => {
+                if *linked {
+                    self.authoring_ui.exit_insert_mode();
+                    self.authoring_ui.focus =
+                        crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                    self.linked_test_points_ui
+                        .pan_canvas(i32::from(*dx), i32::from(*dy));
+                } else {
+                    self.focus_test_points_pane(0)?;
+                    self.test_points_ui
+                        .pan_canvas(i32::from(*dx), i32::from(*dy));
+                }
+            }
+            ClickableRegion::TestPointsCanvasHbar { linked, .. } => {
+                if *linked {
+                    self.authoring_ui.exit_insert_mode();
+                    self.authoring_ui.focus =
+                        crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                } else {
+                    self.focus_test_points_pane(0)?;
+                }
+                let Some(bar) = self.test_points_canvas_hbar(*linked) else {
+                    return Ok(());
+                };
+                let ui = if *linked {
+                    &mut self.linked_test_points_ui
+                } else {
+                    &mut self.test_points_ui
+                };
+                let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
+                let start = (ui.canvas_scroll_x - min_sx).clamp(0, max_sx - min_sx) as usize;
+                let page = i32::from(ui.canvas_viewport.0).max(4);
+                match scrollbar_mouse(MouseEventKind::Down(MouseButton::Left), *pos, &bar, start) {
+                    Some(ScrollbarAction::Grab(offset)) => {
+                        ui.canvas_hbar_grab = Some(offset);
+                    }
+                    Some(ScrollbarAction::PageBack) => {
+                        ui.pan_canvas(-page, 0);
+                    }
+                    Some(ScrollbarAction::PageForward) => {
+                        ui.pan_canvas(page, 0);
+                    }
+                    _ => {}
+                }
             }
             ClickableRegion::ExploreHorizontalScrollbar {
                 column,
@@ -42746,6 +42901,550 @@ pub(crate) mod tests {
         assert!(
             screen.contains("Linked point 1"),
             "resized linked mindmap must keep the selected leaf visible:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn test_points_canvas_node_drag_and_horizontal_touch_controls() {
+        let (mut app, project, store) = requirements_test_app();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        points.test_points.push(teshi_core::authoring::TestPoint {
+            id: "tp-wide-1".into(),
+            title: "Deep mobile touch panning leaf".into(),
+            objective: "Verify touch and drag panning".into(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec![
+                "Authentication".into(),
+                "OAuth Login".into(),
+            ]),
+            review_state: teshi_core::authoring::ReviewState::Proposed,
+            requirement_links: Vec::new(),
+            scenario_refs: Vec::new(),
+        });
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+
+        let mut phone = Terminal::new(TestBackend::new(42, 28)).unwrap();
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.test_points_ui.canvas_width > app.test_points_ui.canvas_viewport.0,
+            "deep mindmap must overflow horizontally on a 42-col phone"
+        );
+        assert!(
+            app.test_points_ui.canvas_height <= app.test_points_ui.canvas_viewport.1,
+            "single-leaf mindmap fits vertically on a 28-row phone"
+        );
+
+        // 1. Pressing on a node box (not just blank space) starts a canvas drag.
+        let node_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("canvas renders at least one visible node");
+        app.test_points_ui.canvas_scroll_x = 0;
+        let drag_start_x = node_rect.x + node_rect.width.saturating_sub(1);
+        let drag_y = node_rect.y;
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            drag_start_x,
+            drag_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_drag.is_some(),
+            "pressing a node box must initialize canvas_drag"
+        );
+        let after_down = app.test_points_ui.canvas_scroll_x;
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            drag_start_x.saturating_sub(6),
+            drag_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x > after_down,
+            "dragging left from a node box must pan the canvas right"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            drag_start_x.saturating_sub(6),
+            drag_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_drag.is_none());
+
+        // 2. Termux maps vertical finger swipes to ScrollUp/ScrollDown. When the
+        //    canvas only overflows horizontally, plain wheel falls back to X pan.
+        app.test_points_ui.canvas_scroll_x = 0;
+        app.test_points_ui.canvas_scroll_y = 0;
+        let canvas_rect = app.test_points_canvas_rect.expect("canvas rect set");
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 4);
+        app.handle_mouse_event(
+            MouseEventKind::ScrollUp,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 0);
+
+        // Even after Center (`0`) shifts a short mindmap to negative `canvas_scroll_y`,
+        // plain wheel must still fall back to horizontal panning while the mindmap fits vertically.
+        app.handle_action(Action::TpCenterCanvas).unwrap();
+        let centered_x = app.test_points_ui.canvas_scroll_x;
+        let centered_y = app.test_points_ui.canvas_scroll_y;
+        assert!(
+            centered_y < 0,
+            "centering a short mindmap should place it at negative vertical scroll"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, centered_x + 4);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, centered_y);
+        app.test_points_ui.canvas_scroll_x = 0;
+        app.test_points_ui.canvas_scroll_y = 0;
+
+        // 3. Tapping the rendered `→` and `←` controls pans horizontally.
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let right_pan = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasPan {
+                    rect,
+                    dx,
+                    linked: false,
+                    ..
+                } if *dx > 0 => Some(*rect),
+                _ => None,
+            })
+            .expect("wide canvas must expose clickable right pan button");
+        let left_pan = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasPan {
+                    rect,
+                    dx,
+                    linked: false,
+                    ..
+                } if *dx < 0 => Some(*rect),
+                _ => None,
+            })
+            .expect("wide canvas must expose clickable left pan button");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            right_pan.x + 1,
+            right_pan.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x > 0,
+            "tapping → must pan canvas right"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            left_pan.x + 1,
+            left_pan.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.test_points_ui.canvas_scroll_x, 0,
+            "tapping ← must pan canvas back left"
+        );
+
+        // 4. Tapping and dragging the horizontal scrollbar track pans across the
+        //    full overscroll bounds, and wheel events over the hbar row pan horizontally.
+        let hbar = app
+            .test_points_ui
+            .canvas_hbar_rect
+            .expect("wide canvas must render horizontal scrollbar track");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hbar.right().saturating_sub(1),
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x > 0,
+            "tapping right of horizontal scrollbar thumb must page forward"
+        );
+        let (min_sx, max_sx) = app.test_points_ui.canvas_scroll_bounds_x();
+        app.test_points_ui.canvas_scroll_x = min_sx;
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let hbar = app
+            .test_points_ui
+            .canvas_hbar_rect
+            .expect("horizontal scrollbar track");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            hbar.x,
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_hbar_grab.is_some());
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            hbar.right().saturating_sub(1),
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.test_points_ui.canvas_scroll_x, max_sx,
+            "dragging horizontal thumb to right end must reach max_sx"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            hbar.right().saturating_sub(1),
+            hbar.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_hbar_grab.is_none());
+
+        // Simulate vertical overflow as well: wheel over hbar row still pans horizontally.
+        app.test_points_ui.canvas_height = app.test_points_ui.canvas_viewport.1 + 10;
+        let before_hbar_wheel = app.test_points_ui.canvas_scroll_x;
+        let hbar_row = app
+            .test_points_ui
+            .canvas_hbar_row
+            .expect("hbar row recorded");
+        app.handle_mouse_event(
+            MouseEventKind::ScrollUp,
+            hbar_row.x + 1,
+            hbar_row.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x < before_hbar_wheel,
+            "ScrollUp over hbar row must pan horizontally even when canvas overflows vertically"
+        );
+    }
+
+    #[test]
+    fn test_points_canvas_free_pan_overscroll_and_center() {
+        let (mut app, project, store) = requirements_test_app();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        points.test_points.push(teshi_core::authoring::TestPoint {
+            id: "tp-small-1".into(),
+            title: "Small leaf".into(),
+            objective: "Verify free-canvas overscroll when smaller than viewport".into(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Core".into()]),
+            review_state: teshi_core::authoring::ReviewState::Proposed,
+            requirement_links: Vec::new(),
+            scenario_refs: Vec::new(),
+        });
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+
+        // Large desktop terminal where the small mindmap fits easily inside the canvas.
+        let mut desktop = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(app.test_points_ui.canvas_width < app.test_points_ui.canvas_viewport.0);
+        assert!(app.test_points_ui.canvas_height < app.test_points_ui.canvas_viewport.1);
+
+        let (min_sx, max_sx) = app.test_points_ui.canvas_scroll_bounds_x();
+        let (min_sy, max_sy) = app.test_points_ui.canvas_scroll_bounds_y();
+        assert!(
+            min_sx < 0 && max_sx > 0,
+            "expected generous horizontal overscroll bounds"
+        );
+        assert!(
+            min_sy < 0 && max_sy > 0,
+            "expected generous vertical overscroll bounds"
+        );
+
+        // Dragging right and down pans into negative scroll coordinates (moving mindmap toward center).
+        let canvas = app.test_points_canvas_rect.expect("canvas rect");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            canvas.x + 2,
+            canvas.y + 2,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            canvas.x + 22,
+            canvas.y + 12,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.test_points_ui.canvas_scroll_x < 0 && app.test_points_ui.canvas_scroll_y < 0,
+            "dragging a small mindmap right/down must pan into negative overscroll"
+        );
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            canvas.x + 22,
+            canvas.y + 12,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+
+        // Re-render at negative scroll: hit targets and hover shift with the overscrolled canvas.
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let (node_rect, node_id) = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, node_id } => {
+                    Some((*rect, node_id.clone()))
+                }
+                _ => None,
+            })
+            .expect("overscrolled canvas must still register visible node hitboxes");
+        app.handle_mouse_event(
+            MouseEventKind::Moved,
+            node_rect.x + 1,
+            node_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.test_points_ui.hovered_node_id.as_deref(),
+            Some(node_id.as_str()),
+            "hovering a node at negative scroll must resolve its exact canvas coordinates"
+        );
+
+        // Extreme pan clamps to anti-lost bounds so nodes never disappear completely offscreen.
+        let (min_sx, max_sx) = app.test_points_ui.canvas_scroll_bounds_x();
+        let (min_sy, max_sy) = app.test_points_ui.canvas_scroll_bounds_y();
+        app.test_points_ui.pan_canvas(-10_000, -10_000);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, min_sx);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, min_sy);
+        app.test_points_ui.pan_canvas(10_000, 10_000);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, max_sx);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, max_sy);
+
+        // Center action (`0` / Center chip) centers the small mindmap in the viewport
+        // without spawning spurious scrollbars or shrinking the canvas viewport.
+        let viewport_before_center = app.test_points_ui.canvas_viewport;
+        app.handle_action(Action::TpCenterCanvas).unwrap();
+        let expected_x = -((i32::from(viewport_before_center.0)
+            - i32::from(app.test_points_ui.canvas_width))
+            / 2);
+        let expected_y = -((i32::from(viewport_before_center.1)
+            - i32::from(app.test_points_ui.canvas_height))
+            / 2);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, expected_x);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, expected_y);
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert_eq!(
+            app.test_points_ui.canvas_viewport, viewport_before_center,
+            "centering a fitting mindmap must not shrink the canvas viewport"
+        );
+        assert!(
+            app.test_points_ui.canvas_hbar_rect.is_none(),
+            "centering a fitting mindmap must not spawn a horizontal scrollbar"
+        );
+    }
+
+    #[test]
+    fn test_requirements_linked_mindmap_supports_node_drag_and_hbar_touch_pan() {
+        let (mut app, project, store) = requirements_test_app();
+        let doc_id = app
+            .authoring_ui
+            .selected_document_id
+            .clone()
+            .expect("created document is selected");
+        let body = app.authoring_ui.buffer.as_string();
+        let quote = "Req";
+        let start = body.find(quote).expect("document title is present");
+        let store_id = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .and_then(|artifacts| artifacts.index.store_id.clone())
+            .expect("requirement store is initialized");
+        let revision = app
+            .authoring_ui
+            .current_document_meta()
+            .expect("selected document")
+            .revision
+            .as_str()
+            .to_string();
+        let mut points = teshi_core::authoring::TestPointsFile::default();
+        points.test_points.push(teshi_core::authoring::TestPoint {
+            id: "tp-linked-wide".into(),
+            title: "Linked deep leaf for mobile pan".into(),
+            objective: "Verify linked canvas drag and touch pan".into(),
+            preconditions: None,
+            expected_outcomes: None,
+            hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec![
+                "Payments".into(),
+                "Checkout Flow".into(),
+            ]),
+            review_state: teshi_core::authoring::ReviewState::Proposed,
+            requirement_links: vec![
+                teshi_core::authoring::create_requirement_link(
+                    store_id,
+                    &doc_id,
+                    &revision,
+                    &body,
+                    teshi_core::authoring::TextRange::new(
+                        start as u32,
+                        (start + quote.len()) as u32,
+                    ),
+                )
+                .expect("link seeded point"),
+            ],
+            scenario_refs: Vec::new(),
+        });
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        app.authoring_ui =
+            crate::authoring_tab::AuthoringUiState::load_from_project(project.path(), store.path());
+        app.authoring_ui.select_document_by_id(&doc_id);
+        app.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+        app.active_tab = MainTab::Requirements;
+
+        let mut phone = Terminal::new(TestBackend::new(42, 28)).unwrap();
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui.canvas_width > app.linked_test_points_ui.canvas_viewport.0
+        );
+        app.linked_test_points_ui.canvas_scroll_x = 0;
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        // Tap `→` pan button on linked canvas.
+        let right_pan = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasPan {
+                    rect,
+                    dx,
+                    linked: true,
+                    ..
+                } if *dx > 0 => Some(*rect),
+                _ => None,
+            })
+            .expect("wide linked canvas must expose clickable right pan button");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            right_pan.x + 1,
+            right_pan.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_scroll_x > 0);
+
+        // Drag starting on a linked canvas node pans the linked canvas.
+        app.linked_test_points_ui.canvas_scroll_x = 0;
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let node_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointCanvasNode { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("linked canvas renders at least one visible node");
+        let sx = node_rect.x + node_rect.width.saturating_sub(1);
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            sx,
+            node_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        let after_down = app.linked_test_points_ui.canvas_scroll_x;
+        app.handle_mouse_event(
+            MouseEventKind::Drag(MouseButton::Left),
+            sx.saturating_sub(5),
+            node_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_scroll_x > after_down);
+        app.handle_mouse_event(
+            MouseEventKind::Up(MouseButton::Left),
+            sx.saturating_sub(5),
+            node_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_drag.is_none());
+
+        // On a wide desktop pane where the linked canvas fits without an hbar,
+        // panning it partially offscreen spawns the hbar without snapping scroll back.
+        app.linked_test_points_ui.fullscreen_canvas = true;
+        let mut desktop = Terminal::new(TestBackend::new(160, 36)).unwrap();
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui.canvas_width < app.linked_test_points_ui.canvas_viewport.0
+        );
+        app.linked_test_points_ui.canvas_scroll_x = 0;
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(app.linked_test_points_ui.canvas_hbar_rect.is_none());
+        app.linked_test_points_ui.pan_canvas(25, 0);
+        let panned_x = app.linked_test_points_ui.canvas_scroll_x;
+        assert!(panned_x > 0);
+        desktop
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.linked_test_points_ui.canvas_hbar_rect.is_some(),
+            "clipping the linked canvas by panning must show the horizontal scrollbar"
+        );
+        assert_eq!(
+            app.linked_test_points_ui.canvas_scroll_x, panned_x,
+            "toggling the horizontal scrollbar during pan must not snap scroll back"
         );
     }
 

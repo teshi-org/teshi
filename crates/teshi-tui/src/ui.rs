@@ -17,7 +17,7 @@ use crate::highlight::{
     step_keyword_gutter_pad, step_keyword_gutter_styled_span,
 };
 use crate::keymap::Action;
-use teshi_core::gherkin::{BddFeature, BddScenario, ScenarioKind};
+use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, ScenarioKind};
 use teshi_core::gherkin_lang::{
     GherkinLanguage, GherkinLanguages, StepKeywordType, StructuralType,
 };
@@ -3366,6 +3366,16 @@ fn explore_gherkin_language(app: &App) -> &'static GherkinLanguage {
     GherkinLanguages::global().get(code)
 }
 
+fn is_blank_line(line: &Line<'_>) -> bool {
+    line.spans.iter().all(|span| span.content.trim().is_empty())
+}
+
+fn push_blank_separator(lines: &mut Vec<Line<'static>>) {
+    if !lines.is_empty() && !lines.last().is_some_and(is_blank_line) {
+        lines.push(Line::raw(""));
+    }
+}
+
 fn render_git_diff_line(
     diff_line: &teshi_core::git::GitDiffLine,
     state: &mut StepHighlightState,
@@ -3381,9 +3391,52 @@ fn render_git_diff_lines(
     lang: &GherkinLanguage,
     output: &mut Vec<Line<'static>>,
 ) {
+    let mut pending_blank = false;
+    let start_len = output.len();
     for diff_line in lines {
+        if !state.in_doc_string && diff_line.text.trim().is_empty() {
+            if output.len() > start_len {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if pending_blank {
+            push_blank_separator(output);
+            pending_blank = false;
+        }
         output.push(render_git_diff_line(diff_line, state, lang));
     }
+}
+
+fn render_git_diff_line_refs(
+    lines: &[&teshi_core::git::GitDiffLine],
+    state: &mut StepHighlightState,
+    lang: &GherkinLanguage,
+    output: &mut Vec<Line<'static>>,
+) {
+    let mut pending_blank = false;
+    let start_len = output.len();
+    for diff_line in lines {
+        if !state.in_doc_string && diff_line.text.trim().is_empty() {
+            if output.len() > start_len {
+                pending_blank = true;
+            }
+            continue;
+        }
+        if pending_blank {
+            push_blank_separator(output);
+            pending_blank = false;
+        }
+        output.push(render_git_diff_line(diff_line, state, lang));
+    }
+}
+
+fn is_bare_background_header(text: &str, lang: &GherkinLanguage) -> bool {
+    let trimmed = text.trim();
+    lang.match_structural_prefix(trimmed)
+        .is_some_and(|(kw, st)| {
+            st == StructuralType::Background && trimmed[kw.len()..].trim().is_empty()
+        })
 }
 
 fn feature_background_heading(feature: Option<&BddFeature>) -> String {
@@ -3393,6 +3446,26 @@ fn feature_background_heading(feature: Option<&BddFeature>) -> String {
             format!(" {}", lang.primary_structural(StructuralType::Background))
         })
         .unwrap_or_else(|| crate::i18n::t("explore.background_label").to_string())
+}
+
+fn feature_rule_section_heading(feature: Option<&BddFeature>) -> String {
+    feature
+        .map(|f| {
+            let lang = GherkinLanguages::global().get(&f.language);
+            let kw = lang.primary_structural(StructuralType::Rule);
+            format!(" {}", kw.trim_end_matches(':'))
+        })
+        .unwrap_or_else(|| crate::i18n::t("explore.rule").to_string())
+}
+
+fn feature_rule_heading(feature: &BddFeature, rule: &BddRule) -> String {
+    let lang = GherkinLanguages::global().get(&feature.language);
+    let kw = lang.primary_structural(StructuralType::Rule);
+    if rule.name.is_empty() {
+        format!(" {kw}")
+    } else {
+        format!(" {kw} {}", rule.name)
+    }
 }
 
 /// Renders the feature's `Background:` steps in soft browse-mode style followed
@@ -3409,6 +3482,7 @@ fn push_background_context_lines(
         return 0;
     }
     let start = lines.len();
+    push_blank_separator(lines);
     lines.push(Line::styled(
         feature_background_heading(Some(feature)),
         Style::default()
@@ -3457,19 +3531,138 @@ fn push_background_context_lines(
             );
         }
     }
-    lines.push(Line::raw(""));
+    push_blank_separator(lines);
     lines.len() - start
 }
 
-fn has_explore_background(
+/// Renders the enclosing `Rule:` header, tags, and description in soft
+/// browse-mode style (matching [`push_background_context_lines`]), followed by
+/// a single blank separator line. Returns the number of rows appended.
+fn push_rule_context_lines(
+    lines: &mut Vec<Line<'static>>,
+    feature: &BddFeature,
+    rule: &BddRule,
+    inner: Rect,
+) -> usize {
+    let start = lines.len();
+    push_blank_separator(lines);
+    let mut header_spans = vec![Span::styled(
+        feature_rule_heading(feature, rule),
+        Style::default()
+            .fg(theme::MUTED)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if !rule.tags.is_empty() {
+        header_spans.push(Span::styled(
+            format!("  {}", rule.tags.join(" ")),
+            Style::default().fg(theme::MUTED),
+        ));
+    }
+    lines.push(pad_line_to_width(
+        Line::from(header_spans),
+        inner.width,
+        Style::default(),
+    ));
+    for desc in &rule.description {
+        let trimmed = desc.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines.push(pad_line_to_width(
+            Line::styled(format!("   {trimmed}"), Style::default().fg(theme::MUTED)),
+            inner.width,
+            Style::default(),
+        ));
+    }
+    push_blank_separator(lines);
+    lines.len() - start
+}
+
+fn split_feature_and_rule_diff_lines<'a>(
+    diff_lines: &'a [teshi_core::git::GitDiffLine],
     feature: Option<&BddFeature>,
-    view: Option<&teshi_core::git::FeatureGitView>,
-) -> bool {
-    view.and_then(|v| v.background.as_ref())
-        .is_some_and(|bg| bg.status != teshi_core::git::DiffStatus::Unchanged)
-        || feature
-            .and_then(|f| f.background.as_ref())
-            .is_some_and(|bg| !bg.steps.is_empty())
+    lang: &GherkinLanguage,
+) -> (
+    Vec<&'a teshi_core::git::GitDiffLine>,
+    Vec<&'a teshi_core::git::GitDiffLine>,
+) {
+    let first_rule_line = feature.and_then(|f| f.rules.iter().map(|r| r.line_number).min());
+    let bg_line = feature.and_then(|f| f.background.as_ref().map(|bg| bg.line_number));
+    let mut header_lines = Vec::new();
+    let mut rule_lines = Vec::new();
+    let mut in_rule_section = false;
+    for (idx, line) in diff_lines.iter().enumerate() {
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !in_rule_section {
+            let is_rule_kw = lang
+                .match_structural_prefix(trimmed)
+                .is_some_and(|(_, st)| st == StructuralType::Rule);
+            let is_tag_before_rule = trimmed.starts_with('@')
+                && diff_lines[idx + 1..]
+                    .iter()
+                    .map(|next| next.text.trim())
+                    .find(|next| !next.is_empty() && !next.starts_with('@'))
+                    .is_some_and(|next| {
+                        lang.match_structural_prefix(next)
+                            .is_some_and(|(_, st)| st == StructuralType::Rule)
+                    });
+            let past_rule_start = line.new_line_number.is_some_and(|num| {
+                first_rule_line.is_some_and(|first| num >= first)
+                    || bg_line.is_some_and(|bg| num > bg)
+            });
+            if is_rule_kw || is_tag_before_rule || past_rule_start {
+                in_rule_section = true;
+            }
+        }
+        if in_rule_section {
+            rule_lines.push(line);
+        } else {
+            header_lines.push(line);
+        }
+    }
+    (header_lines, rule_lines)
+}
+
+fn render_git_rule_diff_lines(
+    rule_lines: &[&teshi_core::git::GitDiffLine],
+    highlight: &mut StepHighlightState,
+    lang: &GherkinLanguage,
+    output: &mut Vec<Line<'static>>,
+) {
+    let mut prev: Option<&teshi_core::git::GitDiffLine> = None;
+    for (idx, diff_line) in rule_lines.iter().enumerate() {
+        let trimmed = diff_line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_rule_kw = lang
+            .match_structural_prefix(trimmed)
+            .is_some_and(|(_, st)| st == StructuralType::Rule);
+        let is_tag_before_rule = trimmed.starts_with('@')
+            && rule_lines[idx + 1..]
+                .iter()
+                .map(|next| next.text.trim())
+                .find(|next| !next.is_empty() && !next.starts_with('@'))
+                .is_some_and(|next| {
+                    lang.match_structural_prefix(next)
+                        .is_some_and(|(_, st)| st == StructuralType::Rule)
+                });
+        if (is_rule_kw || is_tag_before_rule)
+            && let Some(prev_line) = prev
+        {
+            let prev_trimmed = prev_line.text.trim();
+            let same_replace_hunk = prev_line.status == teshi_core::git::DiffStatus::Deleted
+                && diff_line.status == teshi_core::git::DiffStatus::Added;
+            if !prev_trimmed.starts_with('@') && !same_replace_hunk {
+                push_blank_separator(output);
+            }
+        }
+        output.push(render_git_diff_line(diff_line, highlight, lang));
+        prev = Some(diff_line);
+    }
 }
 
 fn push_git_background_lines(
@@ -3483,18 +3676,55 @@ fn push_git_background_lines(
     if let Some(background) = view.and_then(|v| v.background.as_ref())
         && background.status != teshi_core::git::DiffStatus::Unchanged
     {
+        push_blank_separator(lines);
         lines.push(Line::styled(
             feature_background_heading(feature),
             Style::default()
                 .fg(theme::WARNING)
                 .add_modifier(Modifier::BOLD),
         ));
-        for diff_line in &background.diff_lines {
-            lines.push(render_git_diff_line(diff_line, highlight, lang));
-        }
-        lines.push(Line::raw(""));
+        let body: Vec<&teshi_core::git::GitDiffLine> = background
+            .diff_lines
+            .iter()
+            .filter(|diff_line| !is_bare_background_header(&diff_line.text, lang))
+            .collect();
+        render_git_diff_line_refs(&body, highlight, lang, lines);
+        push_blank_separator(lines);
     } else if let Some(feature) = feature {
         push_background_context_lines(lines, feature, inner);
+    }
+}
+
+fn push_git_rule_lines(
+    lines: &mut Vec<Line<'static>>,
+    feature: Option<&BddFeature>,
+    scenario: Option<&BddScenario>,
+    rule_diff_lines: &[&teshi_core::git::GitDiffLine],
+    highlight: &mut StepHighlightState,
+    lang: &'static GherkinLanguage,
+    inner: Rect,
+) {
+    let enclosing_rule = feature.and_then(|f| scenario.and_then(|s| f.rule_for_scenario(s)));
+    if !rule_diff_lines.is_empty() {
+        push_blank_separator(lines);
+        lines.push(Line::styled(
+            feature_rule_section_heading(feature),
+            Style::default()
+                .fg(theme::WARNING)
+                .add_modifier(Modifier::BOLD),
+        ));
+        render_git_rule_diff_lines(rule_diff_lines, highlight, lang, lines);
+        push_blank_separator(lines);
+        if let (Some(feat), Some(rule)) = (feature, enclosing_rule) {
+            let rule_already_shown = rule_diff_lines
+                .iter()
+                .any(|line| line.new_line_number == Some(rule.line_number));
+            if !rule_already_shown {
+                push_rule_context_lines(lines, feat, rule, inner);
+            }
+        }
+    } else if let (Some(feat), Some(rule)) = (feature, enclosing_rule) {
+        push_rule_context_lines(lines, feat, rule, inner);
     }
 }
 
@@ -3529,18 +3759,29 @@ fn render_git_steps(
     };
     let mut lines = Vec::new();
     let mut step_rows = Vec::new();
-    if !view.feature_diff_lines.is_empty() {
+    let feature = app.project.features.get(app.explore_selected_feature);
+    let (header_diff_lines, rule_diff_lines) =
+        split_feature_and_rule_diff_lines(&view.feature_diff_lines, feature, lang);
+    if !header_diff_lines.is_empty() {
         lines.push(Line::styled(
             crate::i18n::t("explore.feature"),
             Style::default()
                 .fg(theme::WARNING)
                 .add_modifier(Modifier::BOLD),
         ));
-        render_git_diff_lines(&view.feature_diff_lines, &mut highlight, lang, &mut lines);
-        lines.push(Line::raw(""));
+        render_git_diff_line_refs(&header_diff_lines, &mut highlight, lang, &mut lines);
+        push_blank_separator(&mut lines);
     }
-    let feature = app.project.features.get(app.explore_selected_feature);
     push_git_background_lines(&mut lines, feature, Some(view), &mut highlight, lang, inner);
+    push_git_rule_lines(
+        &mut lines,
+        feature,
+        Some(scenario),
+        &rule_diff_lines,
+        &mut highlight,
+        lang,
+        inner,
+    );
 
     lines.push(Line::styled(
         format!(
@@ -3555,39 +3796,39 @@ fn render_git_steps(
     ));
     if scenario_status != teshi_core::git::DiffStatus::Unchanged {
         let diff_lines = view.scenario_diff_lines(scenario).unwrap_or_default();
-        if diff_lines.is_empty() {
-            if let Some(diff) = &view.diff {
-                for diff_line in &diff.lines {
-                    if is_scenario_header(diff_line) {
-                        continue;
-                    }
-                    let row_y = inner.y + lines.len() as u16;
-                    lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-                    if let Some(new_line) = diff_line.new_line_number
-                        && let Some(step_idx) = scenario
-                            .steps
-                            .iter()
-                            .position(|step| step.line_number == new_line)
-                    {
-                        step_rows.push((step_idx, row_y));
-                    }
-                }
-            }
+        let source_lines: &[teshi_core::git::GitDiffLine] = if diff_lines.is_empty() {
+            view.diff
+                .as_ref()
+                .map(|diff| diff.lines.as_slice())
+                .unwrap_or(&[])
         } else {
-            for diff_line in diff_lines {
-                if is_scenario_header(diff_line) {
-                    continue;
+            diff_lines
+        };
+        let mut pending_blank = false;
+        let body_start = lines.len();
+        for diff_line in source_lines {
+            if is_scenario_header(diff_line) {
+                continue;
+            }
+            if !highlight.in_doc_string && diff_line.text.trim().is_empty() {
+                if lines.len() > body_start {
+                    pending_blank = true;
                 }
-                let row_y = inner.y + lines.len() as u16;
-                lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-                if let Some(new_line) = diff_line.new_line_number
-                    && let Some(step_idx) = scenario
-                        .steps
-                        .iter()
-                        .position(|step| step.line_number == new_line)
-                {
-                    step_rows.push((step_idx, row_y));
-                }
+                continue;
+            }
+            if pending_blank {
+                push_blank_separator(&mut lines);
+                pending_blank = false;
+            }
+            let row_y = inner.y + lines.len() as u16;
+            lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
+            if let Some(new_line) = diff_line.new_line_number
+                && let Some(step_idx) = scenario
+                    .steps
+                    .iter()
+                    .position(|step| step.line_number == new_line)
+            {
+                step_rows.push((step_idx, row_y));
             }
         }
     } else {
@@ -3616,17 +3857,17 @@ fn render_git_steps(
         if deleted.diff_lines.is_empty() {
             continue;
         }
-        lines.push(Line::raw(""));
+        push_blank_separator(&mut lines);
         lines.push(Line::styled(
             format!(" - Scenario: {}", deleted.name),
             git_diff_status_style(teshi_core::git::DiffStatus::Deleted),
         ));
-        for diff_line in &deleted.diff_lines {
-            if diff_line.old_line_number == deleted.old_line_number {
-                continue;
-            }
-            lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-        }
+        let deleted_body: Vec<&teshi_core::git::GitDiffLine> = deleted
+            .diff_lines
+            .iter()
+            .filter(|diff_line| diff_line.old_line_number != deleted.old_line_number)
+            .collect();
+        render_git_diff_line_refs(&deleted_body, &mut highlight, lang, &mut lines);
     }
     render_explore_lines(frame, app, ColumnFocus::Step, inner, lines);
     step_rows
@@ -3689,16 +3930,27 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .is_none()
             .then(|| app.project.features.get(app.explore_selected_feature))
             .flatten();
+        let scenario = feature.and_then(|f| f.scenario_at(app.explore_selected_scenario));
         let mut lines = Vec::new();
         let lang = explore_gherkin_language(app);
         let mut highlight = StepHighlightState::default();
-        if let Some(view) = view {
-            render_git_diff_lines(&view.feature_diff_lines, &mut highlight, lang, &mut lines);
-        }
-        if !lines.is_empty() && has_explore_background(feature, view) {
-            lines.push(Line::raw(""));
+        let (header_diff_lines, rule_diff_lines) = view
+            .map(|v| split_feature_and_rule_diff_lines(&v.feature_diff_lines, feature, lang))
+            .unwrap_or_default();
+        if !header_diff_lines.is_empty() {
+            render_git_diff_line_refs(&header_diff_lines, &mut highlight, lang, &mut lines);
+            push_blank_separator(&mut lines);
         }
         push_git_background_lines(&mut lines, feature, view, &mut highlight, lang, inner);
+        push_git_rule_lines(
+            &mut lines,
+            feature,
+            scenario,
+            &rule_diff_lines,
+            &mut highlight,
+            lang,
+            inner,
+        );
         let prefix_rows = lines.len();
         lines.extend(changes.iter().enumerate().map(|(index, change)| {
             let mut line =
@@ -3815,8 +4067,15 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     let spans = gherkin_syntax_spans(&dl.text, &mut state, lang, None);
                     lines.push(decorate_diff_row(spans, change_status(dl.kind)));
                 }
-                lines.push(Line::raw(""));
+                push_blank_separator(&mut lines);
             }
+        }
+
+        // Preserve the enclosing Rule context above pending scenario diff lines.
+        if let Some(feat) = feature
+            && let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s))
+        {
+            push_rule_context_lines(&mut lines, feat, rule, inner);
         }
 
         // Filter diff lines to those relevant to the current scenario
@@ -3931,6 +4190,9 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let mut prefix_lines: Vec<Line<'static>> = Vec::new();
         if let Some(feat) = feature {
             push_background_context_lines(&mut prefix_lines, feat, inner);
+            if let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s)) {
+                push_rule_context_lines(&mut prefix_lines, feat, rule, inner);
+            }
         }
         if let Some(scenario) = scenario
             && !scenario.tags.is_empty()
@@ -4089,6 +4351,9 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let mut last_major: Option<Color> = None;
         if let Some(feat) = feature {
             line_idx += push_background_context_lines(&mut lines, feat, inner) as u16;
+            if let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s)) {
+                line_idx += push_rule_context_lines(&mut lines, feat, rule, inner) as u16;
+            }
         }
 
         if let Some(scenario) = scenario
@@ -9751,6 +10016,8 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.authoring_ui.pane_bars = [[None; 2]; 3];
     app.authoring_ui.pointer = app.mouse_position;
     app.linked_test_points_canvas_rect = None;
+    app.linked_test_points_ui.canvas_hbar_row = None;
+    app.linked_test_points_ui.canvas_hbar_rect = None;
     if area.width < 20 || area.height < 3 {
         return;
     }
@@ -10977,6 +11244,12 @@ fn render_requirements_linked_mindmap(
                 theme::ActionTone::Neutral,
             ),
             ActionItem::new(
+                crate::i18n::t("tp.btn.center.key"),
+                crate::i18n::t("tp.btn.center"),
+                Action::TpCenterCanvas,
+                theme::ActionTone::Neutral,
+            ),
+            ActionItem::new(
                 crate::i18n::t("editor.btn.normal.key"),
                 crate::i18n::t("tp.insert.normal"),
                 Action::ReqLinkedExitEdit,
@@ -10984,12 +11257,20 @@ fn render_requirements_linked_mindmap(
             ),
         ]
     } else {
-        vec![ActionItem::new(
-            crate::i18n::t("tp.btn.edit.key"),
-            crate::i18n::t("tp.btn.edit"),
-            Action::ReqLinkedEnterEdit,
-            theme::ActionTone::Primary,
-        )]
+        vec![
+            ActionItem::new(
+                crate::i18n::t("tp.btn.edit.key"),
+                crate::i18n::t("tp.btn.edit"),
+                Action::ReqLinkedEnterEdit,
+                theme::ActionTone::Primary,
+            ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.center.key"),
+                crate::i18n::t("tp.btn.center"),
+                Action::TpCenterCanvas,
+                theme::ActionTone::Neutral,
+            ),
+        ]
     };
     let (content_inner, action_area) = split_pane_action_rows(inner, &actions);
 
@@ -11014,20 +11295,28 @@ fn render_requirements_linked_mindmap(
         );
     } else if content_inner.width > 0 && content_inner.height > 0 {
         let ui = &mut app.linked_test_points_ui;
-        let canvas_area = content_inner;
+        let clipped_x = ui.canvas_scroll_x > 0
+            || i32::from(ui.canvas_width) > ui.canvas_scroll_x + i32::from(content_inner.width);
+        let has_hbar = clipped_x && content_inner.height >= 4;
+        let canvas_area = if has_hbar {
+            Rect {
+                height: content_inner.height - 1,
+                ..content_inner
+            }
+        } else {
+            content_inner
+        };
         app.linked_test_points_canvas_rect = Some(canvas_area);
+        let pane_size = (content_inner.width, content_inner.height);
+        let pane_resized = ui.canvas_pane_size != pane_size;
+        ui.canvas_pane_size = pane_size;
         let viewport = (canvas_area.width, canvas_area.height);
-        let viewport_changed = ui.canvas_viewport != viewport;
         ui.canvas_viewport = viewport;
-        ui.canvas_scroll_x = ui
-            .canvas_scroll_x
-            .min(ui.canvas_width.saturating_sub(canvas_area.width));
-        ui.canvas_scroll_y = ui
-            .canvas_scroll_y
-            .min(ui.canvas_height.saturating_sub(canvas_area.height));
+        ui.clamp_canvas_scroll();
         // A 2D map can clip the selected leaf when the pane shrinks. Follow
-        // selection only on a viewport change so manual pan is not undone.
-        if viewport_changed {
+        // selection only on a true pane resize so toggling `has_hbar` during
+        // manual pan does not snap the viewport back.
+        if pane_resized {
             ui.ensure_selected_visible(viewport.0, viewport.1);
         }
 
@@ -11045,25 +11334,38 @@ fn render_requirements_linked_mindmap(
         // Register clickable hit targets for every visible MindMap node box.
         let vx0 = ui.canvas_scroll_x;
         let vy0 = ui.canvas_scroll_y;
-        let vx1 = vx0.saturating_add(canvas_area.width);
-        let vy1 = vy0.saturating_add(canvas_area.height);
+        let vx1 = vx0 + i32::from(canvas_area.width);
+        let vy1 = vy0 + i32::from(canvas_area.height);
         for node in &ui.placed_nodes {
-            let nx0 = node.x.max(vx0);
-            let ny0 = node.y.max(vy0);
-            let nx1 = node.x.saturating_add(node.width).min(vx1);
-            let ny1 = node.y.saturating_add(node.height).min(vy1);
+            let nx0 = i32::from(node.x).max(vx0);
+            let ny0 = i32::from(node.y).max(vy0);
+            let nx1 = i32::from(node.x.saturating_add(node.width)).min(vx1);
+            let ny1 = i32::from(node.y.saturating_add(node.height)).min(vy1);
             if nx0 < nx1 && ny0 < ny1 {
                 app.clickable_regions
                     .push(ClickableRegion::TestPointCanvasNode {
                         rect: Rect::new(
-                            canvas_area.x + (nx0 - vx0),
-                            canvas_area.y + (ny0 - vy0),
-                            nx1 - nx0,
-                            ny1 - ny0,
+                            canvas_area.x + (nx0 - vx0) as u16,
+                            canvas_area.y + (ny0 - vy0) as u16,
+                            (nx1 - nx0) as u16,
+                            (ny1 - ny0) as u16,
                         ),
                         node_id: node.id.clone(),
                     });
             }
+        }
+
+        if has_hbar {
+            let hbar_row = Rect::new(canvas_area.x, canvas_area.bottom(), canvas_area.width, 1);
+            render_canvas_horizontal_bar(
+                frame,
+                &mut app.clickable_regions,
+                app.mouse_position,
+                ui,
+                hbar_row,
+                canvas_area.width,
+                true,
+            );
         }
     }
 
@@ -12762,6 +13064,8 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         area,
     );
     app.test_points_canvas_rect = None;
+    app.test_points_ui.canvas_hbar_row = None;
+    app.test_points_ui.canvas_hbar_rect = None;
 
     let root_name = app
         .project
@@ -13325,6 +13629,110 @@ fn visible_content_rows(inner: Rect, row: usize, count: usize, offset: usize) ->
     })
 }
 
+/// Renders a 1-row horizontal scrollbar below a 2D Test Points canvas, flanked by
+/// clickable `←` / `→` step buttons whenever the row is wide enough so touch-only
+/// terminals (such as Termux) can pan horizontally with simple taps.
+#[allow(clippy::too_many_arguments)]
+fn render_canvas_horizontal_bar(
+    frame: &mut Frame<'_>,
+    clickable_regions: &mut Vec<ClickableRegion>,
+    mouse_position: Option<(u16, u16)>,
+    ui: &mut crate::test_points_tab::TestPointsUiState,
+    hbar_row: Rect,
+    viewport_width: u16,
+    linked: bool,
+) {
+    if hbar_row.is_empty() {
+        return;
+    }
+    let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
+    let span = (max_sx - min_sx).max(0) as usize;
+    if span == 0 {
+        return;
+    }
+    ui.canvas_hbar_row = Some(hbar_row);
+    let step = (viewport_width / 3).max(4) as i16;
+
+    let track_rect = if hbar_row.width >= 10 {
+        let left_rect = Rect::new(hbar_row.x, hbar_row.y, 3, 1);
+        let right_rect = Rect::new(hbar_row.right() - 3, hbar_row.y, 3, 1);
+        let can_left = ui.canvas_scroll_x > min_sx;
+        let can_right = ui.canvas_scroll_x < max_sx;
+        let left_hover = mouse_position
+            .is_some_and(|(x, y)| left_rect.contains(ratatui::layout::Position::new(x, y)));
+        let right_hover = mouse_position
+            .is_some_and(|(x, y)| right_rect.contains(ratatui::layout::Position::new(x, y)));
+
+        let left_style = if can_left {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(if left_hover {
+                    theme::HOVER_BG
+                } else {
+                    theme::FOOTER_BG
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
+        };
+        let right_style = if can_right {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(if right_hover {
+                    theme::HOVER_BG
+                } else {
+                    theme::FOOTER_BG
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
+        };
+
+        frame.render_widget(Paragraph::new(Span::styled(" ← ", left_style)), left_rect);
+        frame.render_widget(Paragraph::new(Span::styled(" → ", right_style)), right_rect);
+        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
+            rect: left_rect,
+            dx: -step,
+            dy: 0,
+            linked,
+        });
+        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
+            rect: right_rect,
+            dx: step,
+            dy: 0,
+            linked,
+        });
+        Rect::new(hbar_row.x + 3, hbar_row.y, hbar_row.width - 6, 1)
+    } else {
+        hbar_row
+    };
+
+    if track_rect.width == 0 {
+        return;
+    }
+    ui.canvas_hbar_rect = Some(track_rect);
+    let bar_total = span + usize::from(track_rect.width);
+    let bar_start = (ui.canvas_scroll_x - min_sx).clamp(0, max_sx - min_sx) as usize;
+    let bar = crate::app::ScrollbarBar {
+        rect: track_rect,
+        axis: theme::ScrollAxis::Horizontal,
+        total: bar_total,
+    };
+    let state = crate::app::scrollbar_state(mouse_position, &bar, ui.canvas_hbar_grab.is_some());
+    theme::paint_scrollbar(
+        frame.buffer_mut(),
+        track_rect,
+        bar_total,
+        bar_start,
+        theme::ScrollAxis::Horizontal,
+        state,
+    );
+    clickable_regions.push(ClickableRegion::TestPointsCanvasHbar {
+        rect: track_rect,
+        linked,
+    });
+}
+
 fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     let filter_label = match app.test_points_ui.review_filter {
         crate::test_points_tab::StatusFilter::All => crate::i18n::t("tp.filter.all"),
@@ -13425,6 +13833,12 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
                 Action::TpToggleFullscreen,
                 theme::ActionTone::Neutral,
             ),
+            ActionItem::new(
+                crate::i18n::t("tp.btn.center.key"),
+                crate::i18n::t("tp.btn.center"),
+                Action::TpCenterCanvas,
+                theme::ActionTone::Neutral,
+            ),
         ]
     };
     let (content_inner, action_area) = split_pane_action_rows(inner, &tp_actions);
@@ -13460,23 +13874,45 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         );
     } else if content_inner.width > 0 && content_inner.height > 0 {
         let ui = &mut app.test_points_ui;
-        let has_vbar = ui.canvas_height > content_inner.height && content_inner.width >= 4;
-        let canvas_area = if has_vbar {
-            Rect {
-                width: content_inner.width - 1,
-                ..content_inner
-            }
+        let clipped_x = |w: u16| {
+            ui.canvas_scroll_x > 0 || i32::from(ui.canvas_width) > ui.canvas_scroll_x + i32::from(w)
+        };
+        let clipped_y = |h: u16| {
+            ui.canvas_scroll_y > 0
+                || i32::from(ui.canvas_height) > ui.canvas_scroll_y + i32::from(h)
+        };
+        let mut has_vbar = clipped_y(content_inner.height) && content_inner.width >= 4;
+        let avail_w = if has_vbar {
+            content_inner.width - 1
         } else {
-            content_inner
+            content_inner.width
+        };
+        let has_hbar = clipped_x(avail_w) && content_inner.height >= 4;
+        let avail_h = if has_hbar {
+            content_inner.height - 1
+        } else {
+            content_inner.height
+        };
+        if !has_vbar && clipped_y(avail_h) && content_inner.width >= 4 {
+            has_vbar = true;
+        }
+        let canvas_area = Rect {
+            width: if has_vbar {
+                content_inner.width - 1
+            } else {
+                content_inner.width
+            },
+            height: if has_hbar {
+                content_inner.height - 1
+            } else {
+                content_inner.height
+            },
+            ..content_inner
         };
         app.test_points_canvas_rect = Some(canvas_area);
+        ui.canvas_pane_size = (content_inner.width, content_inner.height);
         ui.canvas_viewport = (canvas_area.width, canvas_area.height);
-        ui.canvas_scroll_x = ui
-            .canvas_scroll_x
-            .min(ui.canvas_width.saturating_sub(canvas_area.width));
-        ui.canvas_scroll_y = ui
-            .canvas_scroll_y
-            .min(ui.canvas_height.saturating_sub(canvas_area.height));
+        ui.clamp_canvas_scroll();
 
         let scroll_x = ui.canvas_scroll_x;
         let scroll_y = ui.canvas_scroll_y;
@@ -13492,21 +13928,21 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         // Register clickable hit targets for every visible MindMap node box.
         let vx0 = ui.canvas_scroll_x;
         let vy0 = ui.canvas_scroll_y;
-        let vx1 = vx0.saturating_add(canvas_area.width);
-        let vy1 = vy0.saturating_add(canvas_area.height);
+        let vx1 = vx0 + i32::from(canvas_area.width);
+        let vy1 = vy0 + i32::from(canvas_area.height);
         for node in &ui.placed_nodes {
-            let nx0 = node.x.max(vx0);
-            let ny0 = node.y.max(vy0);
-            let nx1 = node.x.saturating_add(node.width).min(vx1);
-            let ny1 = node.y.saturating_add(node.height).min(vy1);
+            let nx0 = i32::from(node.x).max(vx0);
+            let ny0 = i32::from(node.y).max(vy0);
+            let nx1 = i32::from(node.x.saturating_add(node.width)).min(vx1);
+            let ny1 = i32::from(node.y.saturating_add(node.height)).min(vy1);
             if nx0 < nx1 && ny0 < ny1 {
                 app.clickable_regions
                     .push(ClickableRegion::TestPointCanvasNode {
                         rect: Rect::new(
-                            canvas_area.x + (nx0 - vx0),
-                            canvas_area.y + (ny0 - vy0),
-                            nx1 - nx0,
-                            ny1 - ny0,
+                            canvas_area.x + (nx0 - vx0) as u16,
+                            canvas_area.y + (ny0 - vy0) as u16,
+                            (nx1 - nx0) as u16,
+                            (ny1 - ny0) as u16,
                         ),
                         node_id: node.id.clone(),
                     });
@@ -13515,6 +13951,10 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
 
         if has_vbar {
             let vbar = Rect::new(canvas_area.right(), canvas_area.y, 1, canvas_area.height);
+            let (min_sy, max_sy) = ui.canvas_scroll_bounds_y();
+            let vbar_span = (max_sy - min_sy).max(0) as usize;
+            let vbar_total = vbar_span + usize::from(canvas_area.height);
+            let vbar_start = (ui.canvas_scroll_y - min_sy).clamp(0, max_sy - min_sy) as usize;
             render_vertical_scrollbar_into(
                 frame,
                 &mut app.vertical_scrollbars,
@@ -13522,8 +13962,21 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
                 app.vertical_scrollbar_grab,
                 crate::app::VerticalScrollTarget::TestPointsPane(0),
                 vbar,
-                ui.canvas_height as usize,
-                ui.canvas_scroll_y as usize,
+                vbar_total,
+                vbar_start,
+            );
+        }
+
+        if has_hbar {
+            let hbar_row = Rect::new(canvas_area.x, canvas_area.bottom(), canvas_area.width, 1);
+            render_canvas_horizontal_bar(
+                frame,
+                &mut app.clickable_regions,
+                app.mouse_position,
+                ui,
+                hbar_row,
+                canvas_area.width,
+                false,
             );
         }
     }
@@ -17192,6 +17645,256 @@ Feature: Checkout
     }
 
     #[test]
+    fn explore_steps_browse_mode_renders_enclosing_rule_context_and_keeps_hits_aligned() {
+        let source = "\
+Feature: Orders
+  Background:
+    Given the user is signed in
+
+  @pay-rule
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    @smoke
+    Scenario: Pay with balance
+      Given sufficient balance
+      When the user confirms payment
+";
+        let path = PathBuf::from("orders_rule_browse.feature");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(source, path)];
+        app.git_status = Default::default();
+        app.explore_focus = crate::app::ColumnFocus::Step;
+        app.explore_selected_step = 1;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let viewport = &app.explore_viewports[crate::app::ColumnFocus::Step.index()];
+        let pane_lines: Vec<String> = (viewport.rect.y..viewport.rect.bottom())
+            .map(|y| {
+                (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let pane_text = pane_lines.join("\n");
+        let bg_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Background:"))
+            .expect("Background heading");
+        let rule_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Payment rules"))
+            .expect("Rule heading");
+        let desc_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Only verified accounts may pay"))
+            .expect("Rule description");
+        let step_row = pane_lines
+            .iter()
+            .position(|line| line.contains("sufficient balance"))
+            .expect("First step");
+        assert!(
+            bg_row < rule_row && rule_row < desc_row && desc_row < step_row,
+            "{pane_text}"
+        );
+        assert!(pane_lines[rule_row].contains("@pay-rule"), "{pane_text}");
+        for pair in pane_lines[..=step_row].windows(2) {
+            assert!(
+                !(pair[0].trim().is_empty() && pair[1].trim().is_empty()),
+                "must not render consecutive blank lines:\n{pane_text}"
+            );
+        }
+
+        let scenario = app.project.features[0].scenario_at(0).unwrap();
+        let mut matched = 0usize;
+        for region in &app.clickable_regions {
+            if let ClickableRegion::ExploreStep {
+                step_idx, row_y, ..
+            } = region
+            {
+                let row: String = (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, *row_y)].symbol())
+                    .collect();
+                assert!(
+                    row.contains(&scenario.steps[*step_idx].text),
+                    "row {row_y} expected '{}', got '{row}'",
+                    scenario.steps[*step_idx].text
+                );
+                matched += 1;
+            }
+        }
+        assert_eq!(matched, scenario.steps.len());
+    }
+
+    #[test]
+    fn explore_git_diff_renders_clean_feature_background_rule_order_without_blank_plus_rows() {
+        let new = "\
+Feature: Orders
+  Manage checkout
+
+  Background:
+    Given the user is signed in
+
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    @pay
+    Scenario: Pay with balance
+      Given sufficient balance
+      When the user confirms payment
+
+  Rule: Refund rules
+    Refunds within 7 days
+
+    @refund
+    Scenario: Request refund
+      Given a paid order
+";
+        let path = PathBuf::from("orders_added.feature");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(new, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            current: vec![teshi_core::git::map_feature_git_diff(
+                path,
+                teshi_core::git::FileGitStatus::Added,
+                teshi_core::git::GitFileDiff::from_contents(None, Some(new)),
+            )],
+            ..Default::default()
+        };
+        app.explore_focus = crate::app::ColumnFocus::Step;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 28)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let viewport = &app.explore_viewports[crate::app::ColumnFocus::Step.index()];
+        let pane_lines: Vec<String> = (viewport.rect.y..viewport.rect.bottom())
+            .map(|y| {
+                (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let pane_text = pane_lines.join("\n");
+
+        let feat_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Feature: Orders"))
+            .expect("Feature row");
+        let bg_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Background:"))
+            .expect("Background row");
+        let rule_header_row = pane_lines
+            .iter()
+            .position(|line| line.trim() == "Rule")
+            .expect("Rule section heading");
+        let rule1_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Payment rules"))
+            .expect("First rule");
+        let rule2_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Refund rules"))
+            .expect("Second rule");
+        let step_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Given sufficient balance"))
+            .expect("Step row");
+
+        assert!(
+            feat_row < bg_row
+                && bg_row < rule_header_row
+                && rule_header_row < rule1_row
+                && rule1_row < rule2_row
+                && rule2_row < step_row,
+            "sections must appear in Feature -> Background -> Rule -> Steps order:\n{pane_text}"
+        );
+        assert!(
+            !pane_lines
+                .iter()
+                .any(|line| line.trim() == "+" || line.trim() == "-"),
+            "must not render floating '+' or '-' blank diff rows:\n{pane_text}"
+        );
+        assert_eq!(
+            pane_lines
+                .iter()
+                .filter(|line| line.contains("Background:"))
+                .count(),
+            1,
+            "Background heading must not be duplicated:\n{pane_text}"
+        );
+        for pair in pane_lines[..=step_row].windows(2) {
+            assert!(
+                !(pair[0].trim().is_empty() && pair[1].trim().is_empty()),
+                "must not render consecutive blank lines:\n{pane_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn explore_git_diff_preserves_unchanged_rule_context_when_only_step_changes() {
+        let old = "\
+Feature: Orders
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    Scenario: Pay with balance
+      Given old balance
+";
+        let new = "\
+Feature: Orders
+  Rule: Payment rules
+    Only verified accounts may pay
+
+    Scenario: Pay with balance
+      Given updated balance
+";
+        let path = PathBuf::from("orders_rule_unchanged.feature");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(new, path.clone())];
+        app.git_status = teshi_core::git::FeatureGitStatusModel {
+            available: true,
+            current: vec![teshi_core::git::map_feature_git_diff(
+                path,
+                teshi_core::git::FileGitStatus::Modified,
+                teshi_core::git::GitFileDiff::from_contents(Some(old), Some(new)),
+            )],
+            ..Default::default()
+        };
+        app.explore_focus = crate::app::ColumnFocus::Step;
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let viewport = &app.explore_viewports[crate::app::ColumnFocus::Step.index()];
+        let pane_lines: Vec<String> = (viewport.rect.y..viewport.rect.bottom())
+            .map(|y| {
+                (viewport.rect.x..viewport.rect.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let pane_text = pane_lines.join("\n");
+        let rule_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Rule: Payment rules"))
+            .expect("Unchanged Rule heading");
+        let desc_row = pane_lines
+            .iter()
+            .position(|line| line.contains("Only verified accounts may pay"))
+            .expect("Unchanged Rule description");
+        let step_row = pane_lines
+            .iter()
+            .position(|line| line.contains("updated balance"))
+            .expect("Changed step");
+        assert!(rule_row < desc_row && desc_row < step_row, "{pane_text}");
+        assert!(pane_lines[desc_row + 1].trim().is_empty(), "{pane_text}");
+    }
+
+    #[test]
     fn explore_steps_render_deleted_scenario_git_lines() {
         let old = "Feature: Backup\n  Scenario: Keep\n    Given a backup exists\n  Scenario: Removed\n    Given the old flow\n";
         let new = "Feature: Backup\n  Scenario: Keep\n    Given a backup exists\n";
@@ -18596,6 +19299,7 @@ mod test_points_sidebar_tests {
             Action::TpSyncFromFeatures,
             Action::TpReviewFilter,
             Action::TpToggleFullscreen,
+            Action::TpCenterCanvas,
         ] {
             assert!(
                 has_action_button(&app, &expected),
