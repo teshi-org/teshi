@@ -255,6 +255,48 @@ fn truncate_line_to_cols(line: Line<'static>, max_cols: u16) -> Line<'static> {
     out
 }
 
+/// Write already laid-out spans without re-segmenting printable single-cell
+/// runs. Keep Ratatui's grapheme, control and wide-cell behavior for all other
+/// text. Inspect one extra byte so a combining mark just beyond the right
+/// edge cannot be detached from its base character.
+fn paint_text(buf: &mut Buffer, x: u16, y: u16, text: &str, width: u16, style: Style) -> u16 {
+    let n = text
+        .len()
+        .min(usize::from(width.min(buf.area.right().saturating_sub(x))));
+    if n == 0 {
+        return x;
+    }
+    let bytes = text.as_bytes();
+    if !bytes[..text.len().min(n + 1)]
+        .iter()
+        .all(|b| matches!(b, b' '..=b'~'))
+    {
+        return buf.set_stringn(x, y, text, width as usize, style).0;
+    }
+    let start = buf.index_of(x, y);
+    for (cell, &ch) in buf.content[start..start + n].iter_mut().zip(bytes) {
+        cell.set_char(char::from(ch)).set_style(style);
+    }
+    x + n as u16
+}
+
+fn paint_line(buf: &mut Buffer, mut x: u16, y: u16, line: &Line<'_>, width: u16) {
+    let right = x.saturating_add(width).min(buf.area.right());
+    for span in line {
+        if x >= right {
+            break;
+        }
+        x = paint_text(
+            buf,
+            x,
+            y,
+            &span.content,
+            right - x,
+            line.style.patch(span.style),
+        );
+    }
+}
+
 /// Pads a line to `target_cols` display width using a trailing span (Unicode column widths).
 fn pad_line_to_width(mut line: Line<'static>, target_cols: u16, trail: Style) -> Line<'static> {
     let t = target_cols as usize;
@@ -626,6 +668,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     // Refresh editor buffer diagnostics (synchronous for small/medium files,
     // debounced off-thread for large buffers so typing never stalls paint).
     app.refresh_buffer_diagnostics_for_render();
+    app.age_deadline.set(None);
     app.terminal_rows = frame.area().height;
     app.clickable_regions.clear();
     app.vertical_scrollbars.clear();
@@ -2808,11 +2851,13 @@ fn explore_scenario_content_width(
 ) -> usize {
     let mut content_width = 0usize;
     if let Some(feature) = feature {
-        let count = visible.map_or_else(|| feature.scenario_count(), |v| v.len());
+        // Flatten Rule-nested scenarios once for the entire width pass.
+        let scenarios = feature.all_scenarios();
+        let count = visible.map_or_else(|| scenarios.len(), |v| v.len());
         let git_view = app.git_status.current_at(app.explore_selected_feature);
         for pos in 0..count {
             let i = visible.map_or(pos, |v| v[pos]);
-            let Some(scenario) = feature.scenario_at(i) else {
+            let Some(&scenario) = scenarios.get(i) else {
                 continue;
             };
             let git_status = git_view
@@ -3079,7 +3124,12 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         content_width,
         Some(selected_position),
         |app, range| {
-            let feature = app.project.features.get(app.explore_selected_feature);
+            let scenarios = app
+                .project
+                .features
+                .get(app.explore_selected_feature)
+                .map(BddFeature::all_scenarios)
+                .unwrap_or_default();
             let mut lines: Vec<Line> = Vec::with_capacity(range.len());
             for row in range {
                 if row < current_scenario_count {
@@ -3092,7 +3142,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         }
                         None => row,
                     };
-                    let Some(scenario) = feature.and_then(|f| f.scenario_at(i)) else {
+                    let Some(&scenario) = scenarios.get(i) else {
                         continue;
                     };
                     lines.push(explore_scenario_row_line(app, i, scenario, focused));
@@ -4962,7 +5012,7 @@ fn render_mindmap_scenario_preview(
         if y >= text_area.bottom() {
             break;
         }
-        buf.set_line(text_area.x, y, line, text_area.width);
+        paint_line(buf, text_area.x, y, line, text_area.width);
     }
     if has_vbar {
         let vbar = Rect::new(text_area.right(), text_area.y, 1, text_area.height);
@@ -5699,7 +5749,7 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         // cached highlighted `Rc<Line<'static>>` and write directly into `buf`.
         if folded_suffix.is_none() && !has_error_diag && !is_dimmed && !is_cursor_row && !has_sel {
             let cached_line = buffer.cached_highlight_line(row, &mut step_state);
-            buf.set_line(editor_area.x, y, &cached_line, editor_area.width);
+            paint_line(buf, editor_area.x, y, &cached_line, editor_area.width);
             continue;
         }
 
@@ -5840,7 +5890,7 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         };
         styled = truncate_line_to_cols(styled, editor_area.width);
         styled = pad_line_to_width(styled, editor_area.width, pad_trail);
-        buf.set_line(editor_area.x, y, &styled, editor_area.width);
+        paint_line(buf, editor_area.x, y, &styled, editor_area.width);
     }
     if preview {
         app.preview_scroll_row = row_at(scroll_idx).unwrap_or(0);
@@ -6245,7 +6295,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 for (rel_y, row) in (offset..end_row).enumerate() {
                     let y = content_area.y + rel_y as u16;
                     if let Some(prefix_line) = prefix_lines.get(row) {
-                        buf.set_line(content_area.x, y, prefix_line, text_w);
+                        paint_line(buf, content_area.x, y, prefix_line, text_w);
                     } else if log_count == 0 {
                         buf.set_stringn(
                             content_area.x,
@@ -6260,24 +6310,22 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                         let row_style = if selected { sel_style } else { normal_style };
                         if text_w > 0 {
                             buf.set_stringn(content_area.x, y, " ", 1, row_style);
-                            let (end_x, _) = if text_w > 1 {
-                                buf.set_stringn(
-                                    content_area.x + 1,
-                                    y,
-                                    &detail.logs[log_idx],
-                                    (text_w - 1) as usize,
-                                    row_style,
-                                )
-                            } else {
-                                (content_area.x + 1, y)
-                            };
+                            let end_x = paint_text(
+                                buf,
+                                content_area.x + 1,
+                                y,
+                                &detail.logs[log_idx],
+                                text_w - 1,
+                                row_style,
+                            );
                             let right = content_area.x + text_w;
                             if end_x < right {
-                                buf.set_stringn(
+                                paint_text(
+                                    buf,
                                     end_x,
                                     y,
-                                    theme::spaces_cow((right - end_x) as usize),
-                                    (right - end_x) as usize,
+                                    &theme::spaces_cow((right - end_x) as usize),
+                                    right - end_x,
                                     row_style,
                                 );
                             }
@@ -6314,8 +6362,8 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                     prefix_lines.push(pad_detail_line(Line::raw(""), content_area.width));
                 }
                 let prefix_len = prefix_lines.len();
-                let exchanges = app.detail_exchange_refs();
-                if exchanges.is_empty() {
+                let exchanges = app.detail_exchanges();
+                if exchanges.clone().next().is_none() {
                     prefix_lines.push(Line::styled(
                         "  No HTTP exchanges for this step",
                         Style::default().fg(theme::MUTED),
@@ -6331,19 +6379,21 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                         false,
                     )
                 } else {
-                    // First pass: exact row offsets per exchange without allocating Lines
-                    // or serializing JSON bodies for collapsed exchanges.
-                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(exchanges.len());
+                    // Compute scroll geometry without a full-history vector of
+                    // references or row ranges. Cloning this iterator copies
+                    // only its cursor and the borrowed step filter.
+                    let height = |exchange: &DetailExchange| {
+                        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
+                        exchange_row_count(exchange, expanded)
+                    };
                     let mut cursor = prefix_len;
                     let mut selected_line = None;
-                    for (index, exchange) in exchanges.iter().enumerate() {
+                    for (index, exchange) in exchanges.clone().enumerate() {
                         let start = cursor;
                         if index == selection {
                             selected_line = Some(start);
                         }
-                        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
-                        cursor += exchange_row_count(exchange, expanded);
-                        ranges.push((start, cursor));
+                        cursor += height(exchange);
                     }
                     let total_lines = cursor;
                     let max_offset = total_lines.saturating_sub(viewport_height);
@@ -6364,35 +6414,43 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                         content_area.width
                     };
                     let view_end = offset.saturating_add(viewport_height).min(total_lines);
-                    let mut visible = Vec::with_capacity(viewport_height);
+                    let buf = frame.buffer_mut();
                     let mut content = DetailContent {
                         selected_line,
                         ..DetailContent::default()
                     };
+                    let mut y = content_area.y;
                     if offset < prefix_len {
-                        for line in prefix_lines.iter().skip(offset).take(view_end - offset) {
-                            visible.push(truncate_line_to_cols(line.clone(), text_w));
+                        for line in prefix_lines
+                            .into_iter()
+                            .skip(offset)
+                            .take(view_end - offset)
+                        {
+                            let line = truncate_line_to_cols(line, text_w);
+                            paint_line(buf, content_area.x, y, &line, text_w);
+                            y += 1;
                         }
                     }
-                    // Binary search for the first exchange whose end > offset.
-                    let first_ex = ranges.partition_point(|&(_, end)| end <= offset);
-                    let mut scratch = Vec::with_capacity(16);
-                    for (index, &(ex_start, ex_end)) in ranges.iter().enumerate().skip(first_ex) {
+                    let mut ex_end = prefix_len;
+                    for (index, exchange) in exchanges.enumerate() {
+                        let ex_start = ex_end;
                         if ex_start >= view_end {
                             break;
                         }
-                        scratch.clear();
-                        push_single_exchange_rows(
-                            &mut scratch,
-                            app,
-                            exchanges[index],
-                            index == selection,
-                            text_w,
-                        );
-                        let skip = offset.saturating_sub(ex_start);
-                        let take = view_end.min(ex_end).saturating_sub(offset.max(ex_start));
-                        for line in scratch.drain(..).skip(skip).take(take) {
-                            visible.push(truncate_line_to_cols(line, text_w));
+                        ex_end += height(exchange);
+                        if ex_end <= offset {
+                            continue;
+                        }
+                        let layout = exchange.layout(app, text_w);
+                        debug_assert_eq!(layout.rows.len(), ex_end - ex_start);
+                        for row in offset.max(ex_start)..view_end.min(ex_end) {
+                            let line = if index == selection && row == ex_start {
+                                &layout.selected_header
+                            } else {
+                                &layout.rows[row - ex_start]
+                            };
+                            paint_line(buf, content_area.x, y, line, text_w);
+                            y += 1;
                         }
                         content.items.push(DetailItemRange {
                             index,
@@ -6400,7 +6458,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                             end: ex_end,
                         });
                     }
-                    (visible, total_lines, offset, content, true)
+                    (Vec::new(), total_lines, offset, content, true)
                 }
             };
             app.explore_details_reveal = false;
@@ -6495,7 +6553,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 if y >= detail_text_area.bottom() {
                     break;
                 }
-                buf.set_line(detail_text_area.x, y, line, detail_text_area.width);
+                paint_line(buf, detail_text_area.x, y, line, detail_text_area.width);
             }
         }
     } else {
@@ -7085,33 +7143,71 @@ fn push_file_rows(
     content
 }
 
-/// Zero-allocation bounded writer that counts pretty-printed JSON lines up to
-/// `max_lines` and aborts serialization immediately once the cap is exceeded.
-struct BoundedLineCounter {
-    newlines: usize,
-    has_bytes: bool,
-    max_lines: usize,
+/// Keep layout with its immutable payload. Replacement (including a plaintext
+/// response with the same ID) drops both the measurements and styled rows.
+#[derive(Debug, Clone)]
+pub(crate) struct DetailExchange {
+    data: teshi_core::HttpExchange,
+    sizes: std::cell::OnceCell<(usize, usize)>,
+    layout: std::cell::RefCell<Option<ExchangeLayout>>,
 }
 
-impl std::io::Write for BoundedLineCounter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        self.has_bytes = true;
-        for &b in buf {
-            if b == b'\n' {
-                self.newlines += 1;
-                if self.newlines >= self.max_lines {
-                    return Err(std::io::Error::other("line limit"));
-                }
-            }
-        }
-        Ok(buf.len())
-    }
+#[derive(Debug, Clone)]
+struct ExchangeLayout {
+    width: u16,
+    expanded: bool,
+    rows: Vec<Line<'static>>,
+    selected_header: Line<'static>,
+}
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+impl From<teshi_core::HttpExchange> for DetailExchange {
+    fn from(data: teshi_core::HttpExchange) -> Self {
+        Self {
+            data,
+            sizes: Default::default(),
+            layout: Default::default(),
+        }
+    }
+}
+
+impl std::ops::Deref for DetailExchange {
+    type Target = teshi_core::HttpExchange;
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl DetailExchange {
+    fn layout(&self, app: &App, width: u16) -> std::cell::Ref<'_, ExchangeLayout> {
+        let expanded = app.explore_details_expanded.contains(&self.exchange_id);
+        if self
+            .layout
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| old.width != width || old.expanded != expanded)
+        {
+            let mut rows = Vec::with_capacity(exchange_row_count(self, expanded));
+            let sizes = *self.sizes.get_or_init(|| {
+                (
+                    json_bytes(&self.request_body),
+                    json_bytes(&self.response_body),
+                )
+            });
+            push_single_exchange_rows(&mut rows, app, self, false, width, sizes);
+            let selected_header =
+                truncate_line_to_cols(select_detail_line(rows[0].clone(), true, width), width);
+            for line in &mut rows {
+                *line = truncate_line_to_cols(std::mem::take(line), width);
+            }
+            self.layout.replace(Some(ExchangeLayout {
+                width,
+                expanded,
+                rows,
+                selected_header,
+            }));
+        }
+        std::cell::Ref::map(self.layout.borrow(), |slot| slot.as_ref().unwrap())
     }
 }
 
@@ -7119,6 +7215,9 @@ impl std::io::Write for BoundedLineCounter {
 /// and aborts serialization as soon as a `(max_lines + 1)`-th line begins.
 struct BoundedJsonLines {
     buf: Vec<u8>,
+    line_start: usize,
+    ascii: bool,
+    width: usize,
     newlines: usize,
     max_lines: usize,
     truncated: bool,
@@ -7126,15 +7225,33 @@ struct BoundedJsonLines {
 
 impl std::io::Write for BoundedJsonLines {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        for &b in data {
+        // Serde escapes newlines in string values. Long ASCII strings (for
+        // example base64 attachments) need only a viewport-sized prefix.
+        // Preserve complete Unicode lines for display-width truncation.
+        for chunk in data.split_inclusive(|b| *b == b'\n') {
             if self.newlines >= self.max_lines {
                 self.truncated = true;
                 return Err(std::io::Error::other("line limit"));
             }
-            if b == b'\n' {
-                self.newlines += 1;
+            let bytes = chunk.strip_suffix(b"\n").unwrap_or(chunk);
+            let used = self.buf.len() - self.line_start;
+            if !self.ascii || used <= self.width {
+                // Remember a Unicode run across serde writes so escaped
+                // characters never cause rescans of the accumulated line.
+                self.ascii &= bytes.is_ascii();
+                let take = if self.ascii {
+                    bytes.len().min(self.width + 1 - used)
+                } else {
+                    bytes.len()
+                };
+                self.buf.extend_from_slice(&bytes[..take]);
             }
-            self.buf.push(b);
+            if bytes.len() != chunk.len() {
+                self.buf.push(b'\n');
+                self.ascii = true;
+                self.newlines += 1;
+                self.line_start = self.buf.len();
+            }
         }
         Ok(data.len())
     }
@@ -7144,20 +7261,33 @@ impl std::io::Write for BoundedJsonLines {
     }
 }
 
+/// Pretty JSON puts each child on a new line and adds a closing delimiter
+/// for nonempty containers. Strings (including escaped newlines) take one row.
+/// Stop descending as soon as the thirteenth, ellipsis row is certain.
 fn json_preview_line_count(value: &serde_json::Value) -> usize {
-    let mut counter = BoundedLineCounter {
-        newlines: 0,
-        has_bytes: false,
-        max_lines: 12,
-    };
-    let _ = serde_json::to_writer_pretty(&mut counter, value);
-    if !counter.has_bytes {
-        0
-    } else if counter.newlines >= 12 {
-        13
-    } else {
-        counter.newlines + 1
+    fn count(value: &serde_json::Value, remaining: &mut usize) {
+        *remaining -= 1;
+        if *remaining == 0 {
+            return;
+        }
+        let mut children = |items: &mut dyn Iterator<Item = &serde_json::Value>| {
+            *remaining -= 1;
+            for item in items {
+                if *remaining == 0 {
+                    break;
+                }
+                count(item, remaining);
+            }
+        };
+        match value {
+            serde_json::Value::Array(items) if !items.is_empty() => children(&mut items.iter()),
+            serde_json::Value::Object(items) if !items.is_empty() => children(&mut items.values()),
+            _ => {}
+        }
     }
+    let mut remaining = 13;
+    count(value, &mut remaining);
+    13 - remaining
 }
 
 /// Exact row count emitted by [`push_single_exchange_rows`] for one HTTP exchange.
@@ -7187,6 +7317,7 @@ fn push_single_exchange_rows(
     exchange: &teshi_core::HttpExchange,
     selected: bool,
     width: u16,
+    (request_bytes, response_bytes): (usize, usize),
 ) {
     let status = exchange.status;
     let status_style = match status {
@@ -7216,8 +7347,7 @@ fn push_single_exchange_rows(
     if let Some(duration) = exchange.duration_ms {
         meta.push(format!("{duration} ms"));
     }
-    let request_bytes = json_bytes(&exchange.request_body);
-    let response_bytes = json_bytes(&exchange.response_body);
+
     meta.push(format!(
         "req {} · res {}",
         human_bytes(request_bytes as u64),
@@ -7355,7 +7485,17 @@ fn push_exchange_rows(
         if selected {
             content.selected_line = Some(start);
         }
-        push_single_exchange_rows(lines, app, exchange, selected, width);
+        push_single_exchange_rows(
+            lines,
+            app,
+            exchange,
+            selected,
+            width,
+            (
+                json_bytes(&exchange.request_body),
+                json_bytes(&exchange.response_body),
+            ),
+        );
         content.items.push(DetailItemRange {
             index,
             start,
@@ -7433,6 +7573,7 @@ fn push_case_message(lines: &mut Vec<Line<'static>>, detail: &CaseDetail, width:
     else {
         return false;
     };
+    let message = legacy_tui_timeout_summary(message).unwrap_or(message);
     for line in message.lines() {
         lines.extend(chat::wrap_line_to_width(
             Line::styled(format!("  {line}"), theme::status_style(detail.status)),
@@ -7440,6 +7581,31 @@ fn push_case_message(lines: &mut Vec<Line<'static>>, detail: &CaseDetail, width:
         ));
     }
     true
+}
+
+// Older TUI runners appended the failed viewport to the timeout message and
+// also saved it as a text attachment. Keep the summary readable in saved runs.
+fn legacy_tui_timeout_summary(message: &str) -> Option<&str> {
+    let (first_line, _) = message.split_once('\n')?;
+    let step = if let Some(example) = first_line.strip_prefix("Examples row ") {
+        let (row, step) = example.split_once(": ")?;
+        row.parse::<usize>().ok()?;
+        step
+    } else {
+        first_line
+    };
+    let timeout = if let Some((line, timeout)) = step
+        .strip_prefix("TUI step at line ")
+        .and_then(|rest| rest.split_once(": timed out after "))
+    {
+        line.parse::<usize>().ok()?;
+        timeout
+    } else {
+        step.strip_prefix("timed out after ")?
+    };
+    let (duration, _) = timeout.split_once("ms waiting for ")?;
+    duration.parse::<u64>().ok()?;
+    Some(first_line)
 }
 
 fn render_detail_actions(
@@ -7612,6 +7778,9 @@ fn push_fold_row(
 
 fn push_json_lines(lines: &mut Vec<Line<'static>>, value: &serde_json::Value, width: u16) {
     let mut writer = BoundedJsonLines {
+        line_start: 0,
+        ascii: true,
+        width: width as usize,
         buf: Vec::with_capacity(512),
         newlines: 0,
         max_lines: 12,
@@ -8110,7 +8279,21 @@ fn format_session_size(bytes: Option<u64>) -> String {
     }
 }
 
-fn session_relative_age(updated_at: &str) -> String {
+/// Register only the next change in the displayed unit. The main loop checks
+/// this deadline on wakeup, so static panes do not require periodic paints.
+fn schedule_age_change(app: &App, seconds: u64) {
+    let unit = match seconds {
+        0..=3599 => 60,
+        3600..=86_399 => 3600,
+        _ => 86_400,
+    };
+    let next = std::time::Instant::now() + std::time::Duration::from_secs(unit - seconds % unit);
+    if app.age_deadline.get().is_none_or(|old| next < old) {
+        app.age_deadline.set(Some(next));
+    }
+}
+
+fn session_relative_age(app: &App, updated_at: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let Ok(updated) = updated_at.parse::<u64>() else {
         return "—".to_string();
@@ -8120,6 +8303,7 @@ fn session_relative_age(updated_at: &str) -> String {
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(updated);
     let seconds = now.saturating_sub(updated) / 1000;
+    schedule_age_change(app, seconds);
     let (key, value) = match seconds {
         0..=59 => ("age.just_now", None),
         60..=3599 => ("age.minutes", Some(seconds / 60)),
@@ -8292,7 +8476,7 @@ fn render_session_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     crate::i18n::t("sessions.row.meta"),
                     &[
                         ("dir", &dir),
-                        ("age", &session_relative_age(&session.updated_at)),
+                        ("age", &session_relative_age(app, &session.updated_at)),
                         ("model", &model),
                     ],
                 ),
@@ -11014,12 +11198,12 @@ fn render_requirement_preview(
         }
         if let Some(image) = preview.images.get(&index) {
             let label = requirement_image_label(image, viewport.width as usize);
-            buf.set_line(viewport.x, y, &label, viewport.width);
+            paint_line(buf, viewport.x, y, &label, viewport.width);
             continue;
         }
         let line = &preview.lines[index];
         let Some((anchor, sel_end)) = selection else {
-            buf.set_line(viewport.x, y, line, viewport.width);
+            paint_line(buf, viewport.x, y, line, viewport.width);
             continue;
         };
         let (start, finish) = if anchor <= sel_end {
@@ -11028,7 +11212,7 @@ fn render_requirement_preview(
             (sel_end, anchor)
         };
         if index < start.0 || index > finish.0 {
-            buf.set_line(viewport.x, y, line, viewport.width);
+            paint_line(buf, viewport.x, y, line, viewport.width);
             continue;
         }
         let line_len: usize = line
@@ -11055,9 +11239,9 @@ fn render_requirement_preview(
                     .bg(theme::EDITOR_SELECTION_BG)
                     .fg(theme::FG),
             );
-            buf.set_line(viewport.x, y, &highlighted, viewport.width);
+            paint_line(buf, viewport.x, y, &highlighted, viewport.width);
         } else {
-            buf.set_line(viewport.x, y, line, viewport.width);
+            paint_line(buf, viewport.x, y, line, viewport.width);
         }
     }
     if let Some(images) = images {
@@ -14420,6 +14604,105 @@ mod truncate_tests {
     use teshi_core::gherkin;
 
     #[test]
+    fn viewport_painter_matches_ratatui_at_every_clip_boundary() {
+        use ratatui::{
+            buffer::Buffer,
+            layout::Rect,
+            style::{Modifier, Style},
+        };
+        for text in [
+            "ascii",
+            "a\tb\rc",
+            "a\u{301}b",
+            "a界🙂",
+            "👩‍💻",
+            "xy\u{7f}zz",
+            "x\u{fe0f}",
+        ] {
+            let line = Line::from(vec![
+                Span::styled(">", Style::default().fg(crate::theme::ERROR)),
+                Span::raw(text),
+                Span::raw("tail"),
+            ])
+            .style(Style::default().add_modifier(Modifier::BOLD));
+            for width in 0..14 {
+                let mut expected = Buffer::filled(
+                    Rect::new(2, 3, 12, 2),
+                    ratatui::buffer::Cell::new("x")
+                        .set_bg(crate::theme::PRIMARY)
+                        .clone(),
+                );
+                let mut actual = expected.clone();
+                expected.set_line(3, 4, &line, width);
+                super::paint_line(&mut actual, 3, 4, &line, width);
+                assert_eq!(actual, expected, "text={text:?}, width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn exchange_cache_matches_eager_rows_across_resize_selection_and_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        let mut data = app.explore_case_details[&(0, 0)].exchanges[0].data.clone();
+        for body in [
+            serde_json::json!({"blob":"x".repeat(1024*1024),"n":[1,2,3]}),
+            serde_json::json!({"title":"新しい文字列\n👩‍💻", "status":"changed"}),
+        ] {
+            data.response_body = body;
+            app.explore_case_details.get_mut(&(0, 0)).unwrap().exchanges[0] = data.clone().into();
+            for width in [60, 15, 80] {
+                for expanded in [false, true] {
+                    if expanded {
+                        app.explore_details_expanded
+                            .insert(data.exchange_id.clone());
+                    } else {
+                        app.explore_details_expanded.clear();
+                    }
+                    let ex = &app.explore_case_details[&(0, 0)].exchanges[0];
+                    for selected in [true, false] {
+                        let layout = ex.layout(&app, width);
+                        let mut eager = Vec::new();
+                        push_exchange_rows(
+                            &mut eager,
+                            &app,
+                            std::slice::from_ref(&data),
+                            usize::from(!selected),
+                            None,
+                            width,
+                        );
+                        assert_eq!(
+                            layout.rows.len(),
+                            super::exchange_row_count(&data, expanded)
+                        );
+                        assert_eq!(layout.rows.len(), eager.len());
+                        for (index, line) in eager.into_iter().enumerate() {
+                            let actual = if index == 0 && selected {
+                                &layout.selected_header
+                            } else {
+                                &layout.rows[index]
+                            };
+                            assert_eq!(actual, &truncate_line_to_cols(line, width));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_panels_clear_old_age_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        super::schedule_age_change(&app, 59);
+        let first = app.age_deadline.get().unwrap();
+        super::schedule_age_change(&app, 3600);
+        assert_eq!(app.age_deadline.get(), Some(first));
+        draw_detail_screen(&mut app, 120, 40);
+        assert!(app.age_deadline.get().is_none());
+    }
+
+    #[test]
     fn json_bytes_matches_serde_compact_serialization_without_allocating() {
         let samples = [
             serde_json::json!(null),
@@ -15349,7 +15632,10 @@ mod truncate_tests {
                 },
             ],
             logs: (0..3).map(|index| format!("log line {index}")).collect(),
-            exchanges: vec![exchange("e1", 200), exchange("e2", 201)],
+            exchanges: vec![exchange("e1", 200), exchange("e2", 201)]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
             metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1:L4".into(),
@@ -15385,6 +15671,48 @@ mod truncate_tests {
                 }
             })
             .expect("requested Run Details region")
+    }
+
+    #[test]
+    fn explore_timeout_keeps_saved_terminal_snapshot_in_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(root.path());
+        let detail = app.explore_case_details.get_mut(&(0, 0)).unwrap();
+        detail.status = RunStatus::Failed;
+        detail.attachments.push(crate::runner::RunAttachment {
+            kind: "text".into(),
+            path: "screen.txt".into(),
+            step_id: None,
+        });
+        app.explore_details_tab = crate::app::RunDetailTab::Files;
+        app.explore_details_tab_pinned = true;
+        app.explore_focus = ColumnFocus::Details;
+
+        for prefix in [
+            "TUI step at line 14: ",
+            "Examples row 11: TUI step at line 14: ",
+            "",
+            "Examples row 11: ",
+        ] {
+            app.explore_case_details.get_mut(&(0, 0)).unwrap().message = Some(format!(
+                "{prefix}timed out after 15000ms waiting for \"Beta\" visible=true\n\
+                 ╭ ACP settings ╮\nModel: Alpha\nThinking: High"
+            ));
+            for width in [52, 160] {
+                let screen = draw_detail_screen(&mut app, width, 30);
+                assert!(screen.contains("15000ms"), "{screen}");
+                assert!(screen.contains("screen.txt"), "{screen}");
+                assert!(!screen.contains("Model: Alpha"), "{screen}");
+            }
+        }
+
+        app.explore_case_details.get_mut(&(0, 0)).unwrap().message =
+            Some("Assertion failed\nThe expected column was missing".into());
+        let screen = draw_detail_screen(&mut app, 160, 30);
+        assert!(
+            screen.contains("The expected column was missing"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -15759,7 +16087,7 @@ mod truncate_tests {
             stack: None,
             attachments: Vec::new(),
             logs: Vec::new(),
-            exchanges: vec![exchange],
+            exchanges: vec![exchange].into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "f0:s1:L4".into(),
@@ -15902,7 +16230,7 @@ mod truncate_tests {
             stack: None,
             attachments: Vec::new(),
             logs: Vec::new(),
-            exchanges: vec![exchange.clone()],
+            exchanges: vec![exchange.clone()].into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: Vec::new(),
             inspector_plaintext: false,

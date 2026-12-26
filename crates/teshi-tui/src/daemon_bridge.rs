@@ -333,10 +333,10 @@ impl App {
                 }
             }
         } else {
-            self.daemon_has_backlog = false;
+            self.agent_has_backlog = false;
             return false;
         }
-        self.daemon_has_backlog = hit_cap;
+        self.agent_has_backlog = hit_cap;
         self.apply_daemon_notification_batch(notifications)
     }
 

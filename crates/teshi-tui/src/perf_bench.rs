@@ -191,6 +191,11 @@ fn populate_large_chat(app: &mut App, pairs: usize) {
 }
 
 fn populate_large_run_details(app: &mut App, log_lines: usize, exchange_count: usize) {
+    populate_capture(app, log_lines, exchange_count, false);
+}
+
+fn populate_capture(app: &mut App, log_lines: usize, exchange_count: usize, attachment: bool) {
+    app.explore_case_map.insert("case-01".into(), (0, 0));
     let mut logs = Vec::with_capacity(log_lines);
     for i in 0..log_lines {
         logs.push(format!(
@@ -231,7 +236,11 @@ fn populate_large_run_details(app: &mut App, log_lines: usize, exchange_count: u
                 "content-type": "application/json; charset=utf-8",
                 "x-trace-id": format!("trace-{i:06}")
             }),
-            response_body: large_body.clone(),
+            response_body: if attachment {
+                json!({"attachment": "A".repeat(2*1024*1024)})
+            } else {
+                large_body.clone()
+            },
             duration_ms: Some(12 + (i as u64 % 90)),
             extract: json!({"order_id": format!("ORD-{i:04}")}),
             asserts: Vec::new(),
@@ -248,7 +257,7 @@ fn populate_large_run_details(app: &mut App, log_lines: usize, exchange_count: u
             stack: None,
             attachments: Vec::new(),
             logs,
-            exchanges,
+            exchanges: exchanges.into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: Vec::new(),
             inspector_plaintext: false,
@@ -273,6 +282,80 @@ fn make_app_with_feature(feature_src: &str) -> (App, tempfile::TempDir, tempfile
     (app, project, store)
 }
 
+/// Separate event handling from draw, including Ratatui's diff and backend flush.
+/// Preallocate all samples outside the allocation measurement window.
+struct FrameProfile {
+    queue: Vec<u64>,
+    draw: Vec<u64>,
+    backend: Vec<u64>,
+    allocations: AllocSnapshot,
+}
+
+impl FrameProfile {
+    fn new() -> Self {
+        Self {
+            queue: Vec::with_capacity(1000),
+            draw: Vec::with_capacity(1000),
+            backend: Vec::with_capacity(1000),
+            allocations: AllocSnapshot::default(),
+        }
+    }
+
+    fn paint(
+        &mut self,
+        terminal: &mut Terminal<TestBackend>,
+        app: &mut App,
+        ready: Instant,
+        sample: fn() -> AllocSnapshot,
+    ) {
+        let before = sample();
+        let start = Instant::now();
+        let mut render = Duration::ZERO;
+        terminal
+            .draw(|frame| {
+                let t = Instant::now();
+                crate::ui::render(frame, app);
+                render = t.elapsed();
+            })
+            .unwrap();
+        let draw = start.elapsed();
+        let after = sample();
+        self.allocations.allocs += after.allocs - before.allocs;
+        self.allocations.bytes += after.bytes - before.bytes;
+        self.queue.push((start - ready).as_nanos() as u64);
+        self.draw.push(draw.as_nanos() as u64);
+        self.backend
+            .push(draw.saturating_sub(render).as_nanos() as u64);
+    }
+
+    fn record(self, results: &mut Vec<BenchResult>) {
+        let name = results
+            .last()
+            .unwrap()
+            .name
+            .split(':')
+            .next()
+            .unwrap()
+            .to_owned();
+        let queue = summarize(
+            format!("{name} queue"),
+            self.queue,
+            0,
+            0,
+            "ready to draw start, allocations included in total",
+        );
+        let backend = summarize("backend", self.backend, 0, 0, "");
+        results.push(queue);
+        results.push(summarize(
+            format!("{name} draw"),
+            self.draw,
+            self.allocations.allocs,
+            self.allocations.bytes,
+            format!("outside render callback p50={:.1}us", backend.p50_us),
+        ));
+    }
+}
+
 /// Runs the full headless TUI benchmark suite and returns structured metrics.
 ///
 /// `sample_alloc` must return the monotonic cumulative allocation count and
@@ -288,6 +371,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             make_app_with_feature("Feature: Chat Bench\n  Scenario: S\n    Given a\n");
         populate_large_chat(&mut app, 320); // ~10,000+ wrapped lines
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         // Warm up initial layout cache.
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let max_scroll = app.chat_max_scroll.map(|(_, m)| m).unwrap_or(0);
@@ -302,7 +386,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -313,6 +397,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("max_scroll={max_scroll} rows"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -328,6 +413,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.cursor_row = line_count.saturating_sub(1500);
         app.scroll_row = app.cursor_row.saturating_sub(10);
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(1000);
@@ -340,7 +426,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -351,6 +437,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("lines={line_count}"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -365,6 +452,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.explore_details_tab_pinned = true;
         populate_large_run_details(&mut app, 10_000, 0);
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(1000);
@@ -377,7 +465,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -388,6 +476,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             "10,000 log lines",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -401,6 +490,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         let doc = build_large_markdown_doc(850); // ~10,000+ rendered lines
         app.authoring_ui.buffer = crate::editor_buffer::EditorBuffer::from_string(doc);
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         let preview_lines = app.authoring_ui.preview().lines.len();
 
@@ -414,7 +504,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -425,6 +515,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("preview_lines={preview_lines}"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -436,6 +527,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.active_tab = MainTab::Explore;
         app.explore_focus = ColumnFocus::Step;
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(1000);
@@ -448,7 +540,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -459,6 +551,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             "1,000 scenario steps",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -473,6 +566,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.agent_mut().status = AiStatus::Waiting;
         app.agent_mut().task_started = Some(Instant::now());
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let chunks = [
@@ -505,7 +599,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
                 })
                 .unwrap();
             }
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -517,6 +611,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("200 hist msgs, partial={partial_bytes}B"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -539,6 +634,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.agent_mut().daemon_session_id = Some(sid.clone());
         app.agent_mut().status = AiStatus::Waiting;
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         // Production event-loop path: bounded daemon batch (128 max) with
@@ -580,7 +676,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
                 };
                 batch.push(n);
             }
-            app.daemon_has_backlog = !daemon_q.is_empty();
+            app.agent_has_backlog = !daemon_q.is_empty();
             let polled_change = app.apply_daemon_notification_batch(batch);
             let mut needs_redraw = polled_change;
             let mut hover_dirty = false;
@@ -595,7 +691,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             )
             .unwrap();
             if needs_redraw {
-                terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+                profile.paint(&mut terminal, &mut app, key_enqueued_at, sample_alloc);
             }
             latencies.push(key_enqueued_at.elapsed().as_nanos() as u64);
             let a1 = sample_alloc();
@@ -612,6 +708,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             measured_bytes,
             "bounded+coalesced daemon + input-first single draw",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -626,6 +723,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.explore_details_tab_pinned = true;
         populate_large_run_details(&mut app, 2000, 150);
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(200);
@@ -638,7 +736,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -649,6 +747,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             "150 exchanges x ~8KB JSON (collapsed)",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -666,6 +765,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             app.explore_details_expanded.insert(format!("ex-{i:04}"));
         }
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(120);
@@ -678,7 +778,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -689,9 +789,68 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             "150 exchanges, 30 expanded",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
+    // A captured attachment can occupy a single JSON line. Alternate between
+    // the first two headers so the same expanded response remains on screen.
+    {
+        let (mut app, _p, _s) =
+            make_app_with_feature("Feature: Capture\n  Scenario: Net\n    Given a\n");
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Details;
+        app.explore_details_tab = RunDetailTab::Api;
+        app.explore_details_tab_pinned = true;
+        populate_capture(&mut app, 0, 16, true);
+        app.explore_details_expanded.insert("ex-0000".into());
+        let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
+        let cold = Instant::now();
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let first = cold.elapsed();
+        let mut samples = Vec::with_capacity(100);
+        let a0 = sample_alloc();
+        for i in 0..100 {
+            let t0 = Instant::now();
+            app.handle_action(if i % 2 == 0 {
+                Action::MoveDown
+            } else {
+                Action::MoveUp
+            })
+            .unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
+            samples.push(t0.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "B5: Captured JSON attachment",
+            samples,
+            a1.allocs - a0.allocs,
+            a1.bytes - a0.bytes,
+            format!("16 x 2MiB, first expanded, cold={first:?}"),
+        ));
+        profile.record(&mut results);
+
+        // Time the command itself separately from the next render. Repeated
+        // expansion must not copy the other captured request/response bodies.
+        let mut toggles = Vec::with_capacity(50);
+        let a0 = sample_alloc();
+        for _ in 0..50 {
+            let t = Instant::now();
+            app.explore_detail_toggle();
+            toggles.push(t.elapsed().as_nanos() as u64);
+        }
+        let a1 = sample_alloc();
+        results.push(summarize(
+            "B6: Toggle selected exchange",
+            toggles,
+            a1.allocs - a0.allocs,
+            a1.bytes - a0.bytes,
+            "command only, 32MiB capture",
+        ));
+    }
+
     // B3: Streaming long continuous paragraph / code block (no \n\n)
     // ------------------------------------------------------------------
     {
@@ -703,6 +862,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.agent_mut().status = AiStatus::Waiting;
         app.agent_mut().task_started = Some(Instant::now());
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         app.apply_daemon_event(SequencedEvent {
@@ -727,7 +887,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
                     ),
                 },
             });
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -739,6 +899,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("partial={partial_bytes}B"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -759,6 +920,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.explore_details_tab_pinned = true;
         populate_large_run_details(&mut app, 100, 0);
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut latencies = Vec::with_capacity(25);
@@ -782,6 +944,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             let a0 = sample_alloc();
             let t0 = Instant::now();
             let polled = app.poll_runner_events();
+            assert_eq!(app.explore_case_details[&(0, 0)].logs.len(), 200);
             let mut needs_redraw = polled;
             let mut hover_dirty = false;
             crate::drain_terminal_events(
@@ -794,7 +957,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             )
             .unwrap();
             if needs_redraw {
-                terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+                profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             }
             latencies.push(t0.elapsed().as_nanos() as u64);
             let a1 = sample_alloc();
@@ -813,9 +976,71 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             measured_bytes,
             "5,000 queued RunEvent::Log + 1 key",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
+    // Standalone streaming uses a separate backend queue. Time the first
+    // interactive paint, then consume the entire remainder before the next trial.
+    {
+        let (mut app, _p, _s) =
+            make_app_with_feature("Feature: Local\n  Scenario: S\n    Given a\n");
+        populate_large_chat(&mut app, 100);
+        let mut terminal = new_terminal();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.agent_mut().backend = teshi_agent_runtime::backend::AgentBackendRuntime::new(
+            teshi_agent::backend::AgentBackendKind::Native,
+            8,
+        );
+        app.agent_mut()
+            .backend
+            .attach_model_event_receiver_for_tests(rx);
+        app.agent_mut().backend.start().unwrap();
+        app.agent_mut().status = AiStatus::Waiting;
+        terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let mut profile = FrameProfile::new();
+        let mut samples = Vec::with_capacity(50);
+        let mut measured = AllocSnapshot::default();
+        for i in 0..50 {
+            for _ in 0..5000 {
+                tx.send(teshi_engine::llm::LlmEvent::Chunk {
+                    content: "word ".into(),
+                })
+                .unwrap();
+            }
+            let a0 = sample_alloc();
+            let ready = Instant::now();
+            app.poll_llm_events();
+            app.handle_action(if i % 2 == 0 {
+                Action::AiScrollUp
+            } else {
+                Action::AiScrollDown
+            })
+            .unwrap();
+            profile.paint(&mut terminal, &mut app, ready, sample_alloc);
+            samples.push(ready.elapsed().as_nanos() as u64);
+            let a1 = sample_alloc();
+            measured.allocs += a1.allocs - a0.allocs;
+            measured.bytes += a1.bytes - a0.bytes;
+            for _ in 0..100 {
+                if app.agent().partial_response().len() == 25_000 {
+                    break;
+                }
+                app.poll_llm_events();
+            }
+            assert_eq!(app.agent().partial_response().len(), 25_000);
+            app.agent_mut().partial_response_mut().clear();
+        }
+        results.push(summarize(
+            "B7: Standalone 5k chunks + scroll",
+            samples,
+            measured.allocs,
+            measured.bytes,
+            "first paint, drain checked between trials",
+        ));
+        profile.record(&mut results);
+    }
+
     // A6: MindMap Expanded Tree nav (300 keys, ~2,000 visible nodes)
     // ------------------------------------------------------------------
     {
@@ -830,6 +1055,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         }
         let visible_nodes = app.tree_state.flatten(&app.mindmap_index.items).len();
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(200);
@@ -842,7 +1068,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -853,6 +1079,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("visible_nodes={visible_nodes}"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -870,6 +1097,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.scroll_row = app.cursor_row.saturating_sub(10);
         app.cursor_col = 10;
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(50);
@@ -878,7 +1106,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             let ch = (b'a' + (i % 26) as u8) as char;
             let t0 = Instant::now();
             app.handle_action(Action::Insert(ch)).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -889,6 +1117,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("lines={line_count}"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -905,6 +1134,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.authoring_ui.cursor_row = line_count / 2;
         app.authoring_ui.cursor_col = 4;
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(50);
@@ -913,7 +1143,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             let ch = (b'a' + (i % 26) as u8) as char;
             let t0 = Instant::now();
             app.handle_action(Action::Insert(ch)).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -924,6 +1154,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("lines={line_count}"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -939,6 +1170,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.authoring_ui.buffer = crate::editor_buffer::EditorBuffer::from_string(doc);
         app.authoring_ui.cursor_row = line_count.saturating_sub(1500);
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(500);
@@ -951,7 +1183,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -962,6 +1194,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             format!("lines={line_count}"),
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -973,6 +1206,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.active_tab = MainTab::Explore;
         app.explore_focus = ColumnFocus::Scenario;
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(500);
@@ -985,7 +1219,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -996,6 +1230,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             "500 scenarios",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -1007,6 +1242,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.active_tab = MainTab::MindMap;
         app.mindmap_ai_panel_visible = false;
         let mut terminal = new_terminal();
+        let mut profile = FrameProfile::new();
         terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
 
         let mut samples = Vec::with_capacity(300);
@@ -1019,7 +1255,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             };
             let t0 = Instant::now();
             app.handle_action(action).unwrap();
-            terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            profile.paint(&mut terminal, &mut app, t0, sample_alloc);
             samples.push(t0.elapsed().as_nanos() as u64);
         }
         let a1 = sample_alloc();
@@ -1030,6 +1266,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.bytes.saturating_sub(a0.bytes),
             "400 scenarios / 2000+ nodes",
         ));
+        profile.record(&mut results);
     }
 
     // ------------------------------------------------------------------
@@ -1087,19 +1324,65 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             app.poll_status_message_expiry();
             std::thread::sleep(Duration::from_millis(2));
         }
-        let idle_wait = crate::compute_event_wait(
-            &app,
-            false,
-            false,
-            false,
-            Instant::now(),
-            Duration::from_millis(33),
-        );
-        let idle_wakeups_per_10s =
-            (Duration::from_secs(10).as_millis() / idle_wait.as_millis().max(1)) as usize;
+        let (_tx, rx) = std::sync::mpsc::channel::<Event>();
+        let idle_start = Instant::now();
+        let mut idle_wakes = 0;
+        while idle_start.elapsed() < Duration::from_secs(2) {
+            let idle_wait = crate::compute_event_wait(
+                &app,
+                false,
+                false,
+                false,
+                Instant::now(),
+                Duration::from_millis(33),
+            );
+            assert_eq!(
+                rx.recv_timeout(idle_wait),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            idle_wakes += 1;
+        }
 
         // 200 ScrollUp events in one burst -> coalesced into 1 batched scroll!
         let rect = app.chat_history_rect.expect("chat history rect");
+        // Repeated wheel bursts at the live edge leave the viewport unchanged.
+        let mut redundant = 0;
+        let mut times = Vec::with_capacity(200);
+        let start = sample_alloc();
+        for _ in 0..200 {
+            let wheel = Event::Mouse(MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: rect.x + 2,
+                row: rect.y + 2,
+                modifiers: KeyModifiers::NONE,
+            });
+            let mut src = QueueSource(VecDeque::from([wheel.clone(), wheel]));
+            let mut redraw = false;
+            let mut hover = false;
+            let t = Instant::now();
+            crate::drain_terminal_events(
+                &mut app,
+                &mut src,
+                Duration::ZERO,
+                None,
+                &mut redraw,
+                &mut hover,
+            )
+            .unwrap();
+            if redraw || hover {
+                redundant += 1;
+                terminal.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            }
+            times.push(t.elapsed().as_nanos() as u64);
+        }
+        let end = sample_alloc();
+        results.push(summarize(
+            "D3: Wheel at chat tail",
+            times,
+            end.allocs - start.allocs,
+            end.bytes - start.bytes,
+            format!("redraws={redundant}/200"),
+        ));
         let mut scroll_src = QueueSource(
             (0..200)
                 .map(|_| {
@@ -1132,7 +1415,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             a1.allocs.saturating_sub(a0.allocs),
             a1.bytes.saturating_sub(a0.bytes),
             format!(
-                "wasted_release_redraws={release_redraws}/200, idle_wakeups_10s={idle_wakeups_per_10s}, 200-scroll-burst={scroll_burst_us:.1}us"
+                "wasted_release_redraws={release_redraws}/200, idle_timeouts_2s={idle_wakes}, 200-scroll-burst={scroll_burst_us:.1}us"
             ),
         ));
 

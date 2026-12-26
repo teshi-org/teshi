@@ -399,6 +399,17 @@ fn cached_today() -> chrono::NaiveDate {
     })
 }
 
+/// A transcript timestamp can change from a time to a date at local midnight.
+pub(crate) fn transcript_date_changed(app: &App) -> bool {
+    app.chat_history_rect.is_some()
+        && app
+            .chat_layout_cache
+            .borrow()
+            .context
+            .today
+            .is_some_and(|date| date != cached_today())
+}
+
 fn line_text(line: &Line<'_>) -> String {
     line.spans
         .iter()
@@ -2418,7 +2429,7 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         // this row, render the cached `Line<'static>` straight into `buf` with
         // zero intermediate `Vec<Span>` or `Vec<Line>` allocations.
         if selection.is_none() && projected.action.is_none() {
-            buf.set_line(body.x, y, &projected.line, body.width);
+            super::paint_line(buf, body.x, y, &projected.line, body.width);
             continue;
         }
         let mut owned_override: Option<Line<'static>> = None;
@@ -2496,11 +2507,11 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
             });
         }
         if let Some(owned) = owned_override.as_ref() {
-            buf.set_line(body.x, y, owned, body.width);
+            super::paint_line(buf, body.x, y, owned, body.width);
         } else if let Some(selected_line) = borrowed_selection.as_ref() {
-            buf.set_line(body.x, y, selected_line, body.width);
+            super::paint_line(buf, body.x, y, selected_line, body.width);
         } else {
-            buf.set_line(body.x, y, &projected.line, body.width);
+            super::paint_line(buf, body.x, y, &projected.line, body.width);
         }
     }
     place_history_images(frame, app, &projection.lines, body, start);

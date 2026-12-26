@@ -26,6 +26,12 @@ libm.opt-level = 3
 num-traits.opt-level = 3
 ordered-float.opt-level = 3
 ratatui-image.opt-level = 3
+# Local CLI installs use dev. Optimize the per-cell diff, width and grapheme
+# loops even when the application itself is built with debug assertions.
+ratatui.opt-level = 3
+unicode-width.opt-level = 3
+unicode-segmentation.opt-level = 3
+compact_str.opt-level = 3
 base64-simd.opt-level = 3
 # Chat image attachments: clipboard bitmap conversion, content hashing, and
 # base64 for the ACP prompt run on the UI thread or right before a send.

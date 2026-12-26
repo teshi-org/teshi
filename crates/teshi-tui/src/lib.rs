@@ -472,7 +472,6 @@ pub fn run() -> Result<()> {
     // without beating/aliasing against the redraw interval.
     const ANIMATION_INTERVAL: Duration = Duration::from_millis(50);
     const HOVER_THROTTLE: Duration = Duration::from_millis(33);
-    const IDLE_AGE_REFRESH: Duration = Duration::from_secs(30);
 
     let mut needs_redraw = true;
     let mut hover_dirty = false;
@@ -551,7 +550,12 @@ pub fn run() -> Result<()> {
         if hover_dirty && now.duration_since(last_draw) >= HOVER_THROTTLE {
             needs_redraw = true;
         }
-        if now.duration_since(last_draw) >= IDLE_AGE_REFRESH {
+        if app
+            .age_deadline
+            .get()
+            .is_some_and(|deadline| now >= deadline)
+            || ui::chat::transcript_date_changed(&app)
+        {
             needs_redraw = true;
         }
 
@@ -669,7 +673,7 @@ pub(crate) fn compute_event_wait(
 ) -> Duration {
     if streaming_tiles {
         Duration::from_millis(4)
-    } else if app.daemon_has_backlog || app.runner_has_backlog {
+    } else if app.agent_has_backlog || app.runner_has_backlog {
         Duration::ZERO
     } else if hover_dirty {
         hover_throttle
@@ -709,15 +713,16 @@ pub(crate) fn drain_terminal_events(
          pending_scroll: &mut Option<(MouseEventKind, u16, u16, KeyModifiers, usize)>|
          -> Result<()> {
             if let Some((col, row, modifiers)) = pending_move.take() {
+                let before = app.hover_visual_fingerprint();
                 app.handle_mouse_event(MouseEventKind::Moved, col, row, modifiers)?;
+                *needs_redraw |= app.hover_visual_fingerprint() != before;
             }
             if let Some((btn, col, row, modifiers)) = pending_drag.take() {
                 app.handle_mouse_event(MouseEventKind::Drag(btn), col, row, modifiers)?;
                 *needs_redraw = true;
             }
             if let Some((kind, col, row, modifiers, count)) = pending_scroll.take() {
-                app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
-                *needs_redraw = true;
+                *needs_redraw |= app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
             }
             Ok(())
         };
@@ -1253,8 +1258,7 @@ pub(crate) fn drain_terminal_events(
         *needs_redraw = true;
     }
     if let Some((kind, col, row, modifiers, count)) = pending_scroll.take() {
-        app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
-        *needs_redraw = true;
+        *needs_redraw |= app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
     }
     if pending_resize.is_some() {
         *needs_redraw = true;
@@ -1420,6 +1424,70 @@ mod tests {
         .unwrap();
         assert!(needs_redraw);
         assert_eq!(app.agent().input.text(), "hi!");
+    }
+
+    #[test]
+    fn long_input_burst_preserves_all_keys_and_skips_clamped_wheel_redraw() {
+        use crossterm::event::{
+            Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind,
+        };
+        use std::{collections::VecDeque, time::Duration};
+        struct Source(VecDeque<Event>);
+        impl super::TerminalEventSource for Source {
+            fn next_event(&mut self, _: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.pop_front())
+            }
+        }
+        let mut app = crate::app::App::from_args().unwrap();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = true;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let rect = app.chat_history_rect.unwrap();
+        let wheel = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: rect.x + 1,
+            row: rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        let mut events = Source(VecDeque::from([wheel.clone(), wheel]));
+        let mut dirty = false;
+        let mut hover = false;
+        super::drain_terminal_events(
+            &mut app,
+            &mut events,
+            Duration::ZERO,
+            None,
+            &mut dirty,
+            &mut hover,
+        )
+        .unwrap();
+        assert!(!dirty && !hover);
+        let text = "abcd".repeat(256);
+        for ch in text.chars() {
+            events.0.push_back(Event::Resize(120, 40));
+            events.0.push_back(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        while !events.0.is_empty() {
+            dirty = false;
+            super::drain_terminal_events(
+                &mut app,
+                &mut events,
+                Duration::ZERO,
+                None,
+                &mut dirty,
+                &mut hover,
+            )
+            .unwrap();
+            assert!(dirty);
+            term.draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+        }
+        assert_eq!(app.agent().input.text(), text);
     }
 
     #[test]

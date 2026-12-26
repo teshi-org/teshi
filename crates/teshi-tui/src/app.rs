@@ -1649,7 +1649,7 @@ pub struct CaseDetail {
     pub attachments: Vec<runner::RunAttachment>,
     pub logs: Vec<String>,
     /// HTTP exchanges for this case (redacted unless inspector_plaintext).
-    pub exchanges: Vec<teshi_core::HttpExchange>,
+    pub exchanges: Vec<crate::ui::DetailExchange>,
     /// Structured measurements and threshold checks emitted for this case.
     pub metrics: Vec<runner::RunMetric>,
     /// Step start/end records in scenario order.
@@ -1845,7 +1845,7 @@ fn history_to_detail(case: crate::run_history::HistoryCase) -> CaseDetail {
             })
             .collect(),
         logs: case.logs,
-        exchanges: case.exchanges,
+        exchanges: case.exchanges.into_iter().map(Into::into).collect(),
         metrics: case.metrics,
         steps: case
             .steps
@@ -2486,9 +2486,11 @@ pub struct App {
     pub mouse_position: Option<(u16, u16)>,
     /// Screen rectangle of the editor panel, updated each render frame.
     pub editor_panel_rect: Option<ratatui::layout::Rect>,
-    /// Body rectangle of the active chat history, updated each render frame.
+    /// Earliest transition among the relative ages painted in the last frame.
+    pub(crate) age_deadline: std::cell::Cell<Option<Instant>>,
     /// Reusable message layouts for chat rendering and selection.
     pub(crate) chat_layout_cache: std::cell::RefCell<crate::ui::chat::ChatLayoutCache>,
+    /// Body rectangle of the active chat history, updated each render frame.
     pub chat_history_rect: Option<ratatui::layout::Rect>,
     /// Chat scrollbar from the last frame; `None` when the history fits.
     pub(crate) chat_scrollbar: Option<ScrollbarBar>,
@@ -2639,8 +2641,8 @@ pub struct App {
     pub(crate) daemon_client: Option<teshi_agent_daemon::DaemonClient>,
     /// Whether the WebSocket link to the user-level daemon is currently healthy.
     pub(crate) daemon_connected: bool,
-    /// True when a bounded daemon poll left queued notifications for the next tick.
-    pub(crate) daemon_has_backlog: bool,
+    /// Poll immediately after a daemon or standalone backend exhausts its batch.
+    pub(crate) agent_has_backlog: bool,
     /// Persistent non-blocking daemon status notice (e.g., build mismatch).
     pub(crate) daemon_notice: Option<String>,
     /// Session IDs created or opened by this client that should be selected on `SessionCreated`.
@@ -5997,6 +5999,7 @@ impl App {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -6084,7 +6087,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
-            daemon_has_backlog: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6327,7 +6330,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
-            daemon_has_backlog: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6400,6 +6403,7 @@ impl App {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -6644,7 +6648,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
-            daemon_has_backlog: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -6717,6 +6721,7 @@ impl App {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -7243,56 +7248,44 @@ impl App {
             self.runner_has_backlog = false;
             return self.poll_project_switch();
         };
-        let mut changed = false;
+        // Include the old one-event lookahead in this batch. Never read beyond
+        // an exit or reorder adjacent logs across a lifecycle/selection event.
+        let mut processed = 0;
         let mut keep_rx = true;
-        let mut processed = 0usize;
-        let mut hit_cap = false;
-        while processed < Self::MAX_RUNNER_EVENTS_PER_POLL {
-            match rx.try_recv() {
-                Ok(event) => {
-                    changed = true;
-                    processed += 1;
-                    let end = matches!(
-                        event,
-                        RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
-                    );
-                    self.apply_run_event(event);
-                    if end {
-                        keep_rx = false;
-                        break;
-                    }
-                }
+        let mut logs = Vec::new();
+        let mut log_case = None;
+        while processed <= Self::MAX_RUNNER_EVENTS_PER_POLL {
+            let event = match rx.try_recv() {
+                Ok(event) => event,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    changed = true;
+                    keep_rx = false;
+                    break;
+                }
+            };
+            processed += 1;
+            if let RunEvent::Log { case_id, message } = event {
+                if log_case != case_id {
+                    self.flush_runner_logs(&mut log_case, &mut logs);
+                    log_case = case_id;
+                }
+                logs.push(message);
+            } else {
+                self.flush_runner_logs(&mut log_case, &mut logs);
+                let end = matches!(
+                    event,
+                    RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
+                );
+                self.apply_run_event(event);
+                if end {
                     keep_rx = false;
                     break;
                 }
             }
         }
-        if keep_rx && processed >= Self::MAX_RUNNER_EVENTS_PER_POLL {
-            match rx.try_recv() {
-                Ok(event) => {
-                    changed = true;
-                    let end = matches!(
-                        event,
-                        RunEvent::RunnerExit { .. } | RunEvent::RunnerError { .. }
-                    );
-                    self.apply_run_event(event);
-                    if end {
-                        keep_rx = false;
-                    } else {
-                        hit_cap = true;
-                    }
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    changed = true;
-                    keep_rx = false;
-                }
-            }
-        }
-        self.runner_has_backlog = keep_rx && hit_cap;
+        self.flush_runner_logs(&mut log_case, &mut logs);
+        let changed = processed != 0 || !keep_rx;
+        self.runner_has_backlog = keep_rx && processed > Self::MAX_RUNNER_EVENTS_PER_POLL;
         if keep_rx {
             self.runner_rx = Some(rx);
         } else {
@@ -10801,6 +10794,7 @@ impl App {
             return self.poll_daemon_events();
         }
         let mut changed = false;
+        self.agent_has_backlog = false;
         self.poll_closed_agent_backends();
         for agent in &mut self.agents {
             agent.poll_shutdown();
@@ -10823,7 +10817,16 @@ impl App {
             if self.poll_acp_host_tools(i) {
                 changed = true;
             }
+            // Yield to terminal input even if a standalone producer never
+            // stops writing. Count ignored events too and give each agent a
+            // turn. Leave the next event in its channel until the next poll.
+            let mut remaining = Self::MAX_DAEMON_EVENTS_PER_POLL;
             loop {
+                if remaining == 0 {
+                    self.agent_has_backlog = true;
+                    break;
+                }
+                remaining -= 1;
                 let next_event = match self.agents[i].backend.try_next_event() {
                     Ok(None) | Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Ok(Some(AgentBackendEvent::Ignored)) => continue,
@@ -14817,6 +14820,35 @@ impl App {
         self.quit_pending_confirm = false;
     }
 
+    // Apply the first log through the normal state machine (including pinned
+    // history, historical replacement and quit confirmation). The rest can
+    // only append to this case, so trim the 200-line window in one move.
+    fn flush_runner_logs(&mut self, case: &mut Option<String>, logs: &mut Vec<String>) {
+        if logs.is_empty() {
+            return;
+        }
+        let case_id = case.take();
+        let key = case_id
+            .as_ref()
+            .and_then(|id| self.explore_case_map.get(id))
+            .copied();
+        let mut batch = logs.drain(..);
+        self.apply_run_event(RunEvent::Log {
+            case_id,
+            message: batch.next().unwrap(),
+        });
+        if let Some(key) = key
+            && !self.explore_history.pinned(key)
+            && let Some(detail) = self.explore_case_details.get_mut(&key)
+        {
+            let evict = (detail.logs.len() + batch.len())
+                .saturating_sub(200)
+                .min(batch.len());
+            detail.logs.drain(..evict);
+            detail.logs.extend(batch);
+        }
+    }
+
     fn apply_run_event(&mut self, event: RunEvent) {
         // Pinned history rows are read-only; live events must not overwrite them.
         if let Some(case_id) = case_id_of(&event)
@@ -15091,7 +15123,7 @@ impl App {
                         .explore_case_details
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(case_id));
-                    detail.exchanges.push(*exchange);
+                    detail.exchanges.push((*exchange).into());
                 }
             }
             RunEvent::RunnerExit { success, .. } => {
@@ -15678,51 +15710,29 @@ impl App {
         }
     }
 
-    /// Exchange rows for the selected step, case-level rows included.
-    /// Borrows visible HTTP exchanges for the selected step without cloning payloads.
-    pub(crate) fn detail_exchange_refs(&self) -> Vec<&teshi_core::HttpExchange> {
-        let Some(detail) = self.current_detail() else {
-            return Vec::new();
-        };
-        let current = self
-            .current_run_step(detail)
+    /// Borrow step-visible exchanges in display order, including case-level
+    /// evidence. Selection and copy/open commands need only one ID or URL.
+    pub(crate) fn detail_exchanges(
+        &self,
+    ) -> impl Iterator<Item = &crate::ui::DetailExchange> + Clone {
+        let detail = self.current_detail();
+        let current = detail
+            .and_then(|d| self.current_run_step(d))
             .map(|step| step.step_id.as_str());
         detail
-            .exchanges
-            .iter()
-            .filter(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
-            .collect()
+            .into_iter()
+            .flat_map(|d| &d.exchanges)
+            .filter(move |exchange| {
+                Self::step_evidence_visible(exchange.step_id.as_deref(), current)
+            })
     }
 
     pub(crate) fn has_detail_exchanges(&self) -> bool {
-        let Some(detail) = self.current_detail() else {
-            return false;
-        };
-        let current = self
-            .current_run_step(detail)
-            .map(|step| step.step_id.as_str());
-        detail
-            .exchanges
-            .iter()
-            .any(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
+        self.detail_exchanges().next().is_some()
     }
 
     pub(crate) fn detail_exchange_count(&self) -> usize {
-        let Some(detail) = self.current_detail() else {
-            return 0;
-        };
-        let current = self
-            .current_run_step(detail)
-            .map(|step| step.step_id.as_str());
-        detail
-            .exchanges
-            .iter()
-            .filter(|exchange| Self::step_evidence_visible(exchange.step_id.as_deref(), current))
-            .count()
-    }
-
-    pub(crate) fn detail_exchanges(&self) -> Vec<teshi_core::HttpExchange> {
-        self.detail_exchange_refs().into_iter().cloned().collect()
+        self.detail_exchanges().count()
     }
 
     /// Image artifacts and replay captures for the selected step.
@@ -15992,10 +16002,13 @@ impl App {
         let selection = self.explore_details_selection;
         match self.active_detail_tab() {
             Some(RunDetailTab::Api) => {
-                let Some(exchange) = self.detail_exchanges().get(selection).cloned() else {
+                let Some(id) = self
+                    .detail_exchanges()
+                    .nth(selection)
+                    .map(|ex| ex.exchange_id.clone())
+                else {
                     return;
                 };
-                let id = exchange.exchange_id;
                 if !self.explore_details_expanded.remove(&id) {
                     self.explore_details_expanded.insert(id);
                 }
@@ -16090,10 +16103,14 @@ impl App {
                 }
             }
             Some(RunDetailTab::Api) => {
-                if let Some(exchange) = self.detail_exchanges().get(selection)
-                    && is_web_url(&exchange.url)
+                let url = self
+                    .detail_exchanges()
+                    .nth(selection)
+                    .map(|ex| ex.url.clone());
+                if let Some(url) = url
+                    && is_web_url(&url)
                 {
-                    self.open_detail_file(Path::new(&exchange.url));
+                    self.open_detail_file(Path::new(&url));
                 }
             }
             Some(RunDetailTab::Logs | RunDetailTab::Metrics) | None => {
@@ -16123,7 +16140,7 @@ impl App {
             }),
             Some(RunDetailTab::Api) => self
                 .detail_exchanges()
-                .get(selection)
+                .nth(selection)
                 .map(|exchange| exchange.url.clone()),
             Some(RunDetailTab::Metrics) => self
                 .detail_metrics()
@@ -16271,7 +16288,7 @@ impl App {
                             .get_mut(&key)
                             .and_then(|d| d.exchanges.get_mut(index))
                     {
-                        *slot = parsed;
+                        *slot = parsed.into();
                     }
                 }
                 Err(err) => {
@@ -24089,6 +24106,8 @@ impl App {
             BddFocusSlot::Keyword => {
                 self.clear_step_input_state();
                 if let Some(idx) = current_step_keyword_index(&line, self.buffer.language()) {
+                    // A click in a previous picker cannot start a double-click here.
+                    self.last_click = None;
                     self.step_keyword_picker = Some(StepKeywordPicker {
                         buffer_row: self.cursor_row,
                         selected: idx,
@@ -24538,11 +24557,7 @@ impl App {
         self.buffer.text_range(anchor, end)
     }
 
-    /// Handle a mouse event from crossterm.
-    ///
-    /// Dispatches to clickable UI regions first, then falls back to
-    /// editor text-selection and AI-chat scroll behaviour.
-    /// Handles `count` coalesced identical wheel scroll events at `(col, row)`.
+    /// Handles coalesced wheel events. Returns false only for a proven no-op.
     ///
     /// Preserves exact total scroll distance while avoiding redundant hit-tests
     /// and focus bookkeeping during rapid trackpad/wheel bursts.
@@ -24553,12 +24568,13 @@ impl App {
         row: u16,
         modifiers: KeyModifiers,
         count: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if count == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if count == 1 {
-            return self.handle_mouse_event(kind, col, row, modifiers);
+            self.handle_mouse_event(kind, col, row, modifiers)?;
+            return Ok(true);
         }
         let pos = ratatui::layout::Position::new(col, row);
         let has_blocking_panel = self.screenshot.visible
@@ -24606,6 +24622,15 @@ impl App {
         {
             let prev_agent = (self.selected_agent, self.agent().id);
             let prev_focus = self.ai_focus_snapshot();
+            let position = |agent: &AgentThread| {
+                (
+                    agent.scroll_anchor_top,
+                    agent.scroll_offset,
+                    agent.horizontal_scroll,
+                    agent.unseen_completion,
+                )
+            };
+            let before = position(self.agent());
             let horizontal = modifiers.contains(KeyModifiers::SHIFT)
                 || matches!(
                     kind,
@@ -24629,12 +24654,12 @@ impl App {
                 }
             }
             self.acknowledge_completion_on_focus_change(prev_agent, prev_focus);
-            return Ok(());
+            return Ok(position(self.agent()) != before);
         }
         for _ in 0..count {
             self.handle_mouse_event(kind, col, row, modifiers)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn handle_mouse_event(
@@ -29730,6 +29755,8 @@ impl App {
             AgentThread::from_saved_session(id, session, selection_root, &self.project.root_dir);
         let settled = restored.settled;
         *self.agent_mut() = restored;
+        // The same agent ID and message revision can now name different text.
+        *self.chat_layout_cache.get_mut() = Default::default();
         self.ai_chat_empty = false;
         if settled {
             self.ai_sidebar_settled_expanded = true;
@@ -35450,6 +35477,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn restoring_same_length_history_replaces_cached_rows() {
+        let (mut app, project, _other, _store) = project_switch_app();
+        app.active_tab = MainTab::Ai;
+        for text in ["original history", "replaced history"] {
+            let mut session = crate::session::Session::from_messages(
+                vec![AiChatMessage {
+                    role: AiRole::User,
+                    content: text.into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    source: None,
+                    activity: None,
+                    timestamp_ms: None,
+                }],
+                None,
+            );
+            session.project_root = Some(project.path().to_path_buf());
+            assert!(app.restore_session(session, false));
+            assert!(render_rows(&mut app, 120).join("\n").contains(text));
+        }
+    }
+
+    #[test]
     fn session_restore_enforces_ownership_and_explicit_legacy_access() {
         let (mut app, project_a, project_b, _store) = project_switch_app();
         let mut session = crate::session::Session::from_messages(
@@ -37812,6 +37863,84 @@ pub(crate) mod tests {
             teshi_agent::backend::AgentBackendKind::Acp
         );
         assert!(!app.agent_profile_panel_active);
+    }
+
+    #[test]
+    fn runner_log_batches_preserve_per_case_order_and_retention_across_polls() {
+        let (mut app, _project, _store) = slash_test_app();
+        let (tx, rx) = mpsc::channel();
+        app.runner_rx = Some(rx);
+        let mut expected = [Vec::new(), Vec::new()];
+        for index in 0..1025 {
+            let case = (index / 175) % 2;
+            app.explore_case_map.insert(case.to_string(), (0, case));
+            expected[case].push(index.to_string());
+            tx.send(crate::runner::RunEvent::Log {
+                case_id: Some(case.to_string()),
+                message: index.to_string(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        assert!(app.poll_runner_events());
+        assert!(app.runner_has_backlog);
+        assert_eq!(
+            app.explore_case_details[&(0, 0)].logs.len(),
+            App::MAX_RUNNER_EVENTS_PER_POLL + 1
+        );
+        while app.runner_rx.is_some() {
+            app.poll_runner_events();
+        }
+        assert!(!app.runner_has_backlog);
+        for (case, all) in expected.iter().enumerate() {
+            assert_eq!(
+                app.explore_case_details[&(0, case)].logs,
+                all[all.len() - 200..]
+            );
+        }
+    }
+
+    #[test]
+    fn native_flood_yields_to_input_then_drains_in_order() {
+        let (mut app, _project, _store) = slash_test_app();
+        let (tx, rx) = mpsc::channel();
+        app.agent_mut()
+            .backend
+            .attach_model_event_receiver_for_tests(rx);
+        app.agent_mut().backend.start().unwrap();
+        app.agent_mut().status = AiStatus::Waiting;
+        let text = "abcdefghij".repeat(500);
+        for ch in text.chars() {
+            tx.send(crate::llm::LlmEvent::Chunk {
+                content: ch.to_string(),
+            })
+            .unwrap();
+        }
+        assert!(app.poll_llm_events());
+        assert!(app.agent_has_backlog);
+        assert_eq!(
+            app.agent().partial_response().len(),
+            App::MAX_DAEMON_EVENTS_PER_POLL
+        );
+        assert!(
+            crate::compute_event_wait(
+                &app,
+                false,
+                false,
+                true,
+                Instant::now(),
+                Duration::from_millis(33)
+            )
+            .is_zero()
+        );
+        for _ in 0..50 {
+            if !app.agent_has_backlog {
+                break;
+            }
+            app.poll_llm_events();
+        }
+        assert!(!app.agent_has_backlog);
+        assert_eq!(app.agent().partial_response(), text);
     }
 
     #[test]
@@ -41832,6 +41961,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn keyword_double_click_is_scoped_to_one_picker() {
+        let mut app = editor_test_app();
+        app.buffer = EditorBuffer::from_string("Given hello".to_string());
+        app.sync_cursor_to_first_node();
+        app.focus_slot = BddFocusSlot::Keyword;
+        for _ in 0..2 {
+            app.handle_action(Action::ActivateStepInput).unwrap();
+            assert!(!app.register_click(super::ClickTarget::StepKeywordRow(1)));
+            app.handle_action(Action::StepKeywordPickerCancel).unwrap();
+        }
+    }
+
+    #[test]
     fn test_step_keyword_picker_cancel_leaves_buffer() {
         let mut app = editor_test_app();
         app.buffer = EditorBuffer::from_string("Given hello".to_string());
@@ -44227,6 +44369,7 @@ pub(crate) mod tests {
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -44309,7 +44452,7 @@ pub(crate) mod tests {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
-            daemon_has_backlog: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -44542,6 +44685,7 @@ Feature: B
             selection_end: None,
             mouse_position: None,
             editor_panel_rect: None,
+            age_deadline: Default::default(),
             chat_layout_cache: Default::default(),
             chat_history_rect: None,
             chat_scrollbar: None,
@@ -44624,7 +44768,7 @@ Feature: B
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
-            daemon_has_backlog: false,
+            agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
             daemon_pending_prompt_reqs: std::collections::HashMap::new(),
@@ -45442,22 +45586,23 @@ Feature: B
                 "status": 200
             }))
             .expect("case exchange"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         app.explore_case_details.insert((0, 0), detail);
 
         app.explore_selected_step = 0;
         let first: Vec<_> = app
             .detail_exchanges()
-            .into_iter()
-            .map(|exchange| exchange.exchange_id)
+            .map(|exchange| exchange.exchange_id.clone())
             .collect();
         assert_eq!(first, vec!["step-one", "case-wide"]);
 
         app.explore_selected_step = 1;
         let second: Vec<_> = app
             .detail_exchanges()
-            .into_iter()
-            .map(|exchange| exchange.exchange_id)
+            .map(|exchange| exchange.exchange_id.clone())
             .collect();
         assert_eq!(
             second,
@@ -45516,7 +45661,10 @@ Feature: B
                 "status": 200
             }))
             .expect("exchange"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         app.explore_case_details.insert((0, 0), detail);
         app.explore_focus = ColumnFocus::Details;
 
@@ -45669,7 +45817,10 @@ Feature: B
                 "status": 500
             }))
             .expect("exchange"),
-        ];
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
         app.explore_case_details.insert((0, 0), detail);
         app.explore_selected_step = 1;
 
