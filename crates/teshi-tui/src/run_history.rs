@@ -105,11 +105,48 @@ impl ScenarioHistory {
         }
     }
 
+    /// Uses a precomputed, newest-first candidate list (e.g. from the inverted index)
+    /// without enumerating the replay history directory on the UI thread.
+    pub(crate) fn with_candidates(
+        project: &Path,
+        feature: &str,
+        scenario: &str,
+        lines: Option<(u64, u64)>,
+        candidates: Vec<String>,
+    ) -> Self {
+        Self {
+            project: project.to_path_buf(),
+            feature: feature.to_string(),
+            scenario: scenario.to_string(),
+            lines,
+            candidates,
+            cursor: 0,
+            matches: Vec::new(),
+        }
+    }
+
+    /// Ensures `matches[index]` has been loaded when enough candidates exist.
+    pub(crate) fn ensure_loaded(&mut self, index: usize) {
+        while self.matches.len() <= index && self.cursor < self.candidates.len() {
+            self.scan_next();
+        }
+    }
+
     /// Discovers every match so the pane can show `position / total`.
     pub(crate) fn scan_all(&mut self) {
         while self.cursor < self.candidates.len() {
             self.scan_next();
         }
+    }
+
+    /// Upper bound on matching runs (exact when backed by the inverted index).
+    pub(crate) fn candidate_count(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// True once every candidate run has been inspected.
+    pub(crate) fn exhausted(&self) -> bool {
+        self.cursor >= self.candidates.len()
     }
 
     fn scan_next(&mut self) {

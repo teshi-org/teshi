@@ -19525,6 +19525,10 @@ mod test_points_sidebar_tests {
                 "locale {locale:?}: # ACP chip must remain clickable at 40 cols"
             );
             assert!(
+                has_action_button(&app, &Action::AiSendChar('$')),
+                "locale {locale:?}: $ Model chip must remain clickable at 40 cols"
+            );
+            assert!(
                 has_action_button(&app, &Action::AiSendChar('/')),
                 "locale {locale:?}: / Command chip must remain clickable at 40 cols"
             );

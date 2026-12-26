@@ -40,6 +40,10 @@ clipboard-win.opt-level = 3
 sha2.opt-level = 3
 block-buffer.opt-level = 3
 base64.opt-level = 3
+# Replay run manifests (multi-MB JSON) are parsed off-thread when browsing
+# Explore/MindMap history; keep serde/serde_json optimized in dev installs too.
+serde.opt-level = 3
+serde_json.opt-level = 3
 
 [workspace]
 resolver = "3"

@@ -51,6 +51,155 @@ impl ReplayRunSnapshot {
     }
 }
 
+/// Lightweight, index-friendly summary persisted alongside `run.json`.
+///
+/// Readers use `summary.json` to build capture markers and the
+/// `(feature, scenario) -> run_id` inverted index without decoding full event logs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplayRunSummary {
+    /// Schema version copied from the run manifest.
+    #[serde(default)]
+    pub schema_version: u32,
+    /// Opaque run identifier.
+    pub id: String,
+    /// UTC creation time.
+    pub started_at: String,
+    /// Running or terminal outcome.
+    #[serde(default)]
+    pub status: String,
+    /// Per-scenario (or per-`step_line` when scenario name is missing) capture counts.
+    #[serde(default)]
+    pub scenarios: Vec<ReplayRunScenarioSummary>,
+}
+
+/// Capture summary for one scenario (or unresolved step line) inside a run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplayRunScenarioSummary {
+    /// Feature path as recorded by the runner.
+    pub feature: String,
+    /// Scenario name when recorded; empty when callers must resolve via `step_line`.
+    #[serde(default)]
+    pub scenario: String,
+    /// Step line used to resolve `scenario` when `scenario` is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_line: Option<u64>,
+    /// Number of available step screenshots in this run.
+    #[serde(default)]
+    pub capture_count: usize,
+    /// Per-step available screenshot counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_counts: Vec<(String, usize)>,
+}
+
+/// Builds a [`ReplayRunSummary`] from a full [`ReplayRunSnapshot`].
+pub fn summarize_run_snapshot(snapshot: &ReplayRunSnapshot) -> ReplayRunSummary {
+    use std::collections::HashMap;
+
+    let mut features_by_case: HashMap<&str, (&str, &str, Option<u64>)> = HashMap::new();
+    for event in &snapshot.events {
+        let kind = event["type"].as_str().unwrap_or_default();
+        if !matches!(kind, "step_screenshot" | "planned_step") {
+            continue;
+        }
+        let Some(case_id) = event["case_id"].as_str() else {
+            continue;
+        };
+        let feature = event["feature"].as_str().unwrap_or_default();
+        if feature.is_empty() {
+            continue;
+        }
+        let scenario = event["scenario"].as_str().unwrap_or_default();
+        let step_line = event["step_line"].as_u64();
+        features_by_case
+            .entry(case_id)
+            .or_insert((feature, scenario, step_line));
+    }
+
+    let mut entries: HashMap<(String, String, Option<u64>), ReplayRunScenarioSummary> =
+        HashMap::new();
+    for event in &snapshot.events {
+        let kind = event["type"].as_str().unwrap_or_default();
+        if kind == "start_case" {
+            let mut feature = event["feature"].as_str().unwrap_or_default();
+            let mut scenario = event["name"].as_str().unwrap_or_default();
+            let mut step_line = None;
+            if let Some((known_feature, known_scenario, known_line)) = event["case_id"]
+                .as_str()
+                .and_then(|id| features_by_case.get(id).copied())
+            {
+                if feature.is_empty() {
+                    feature = known_feature;
+                }
+                if scenario.is_empty() {
+                    scenario = known_scenario;
+                    if scenario.is_empty() {
+                        step_line = known_line;
+                    }
+                }
+            }
+            if !scenario.is_empty() || (!feature.is_empty() && step_line.is_some()) {
+                let key = (feature.to_string(), scenario.to_string(), step_line);
+                entries
+                    .entry(key)
+                    .or_insert_with(|| ReplayRunScenarioSummary {
+                        feature: feature.to_string(),
+                        scenario: scenario.to_string(),
+                        step_line,
+                        capture_count: 0,
+                        step_counts: Vec::new(),
+                    });
+            }
+            continue;
+        }
+        if kind != "step_screenshot" || event["capture_status"] != "available" {
+            continue;
+        }
+        let feature = event["feature"].as_str().unwrap_or_default();
+        if feature.is_empty() {
+            continue;
+        }
+        let scenario = event["scenario"].as_str().unwrap_or_default();
+        let step_line = if scenario.is_empty() {
+            event["step_line"].as_u64()
+        } else {
+            None
+        };
+        let key = (feature.to_string(), scenario.to_string(), step_line);
+        let entry = entries
+            .entry(key)
+            .or_insert_with(|| ReplayRunScenarioSummary {
+                feature: feature.to_string(),
+                scenario: scenario.to_string(),
+                step_line,
+                capture_count: 0,
+                step_counts: Vec::new(),
+            });
+        entry.capture_count += 1;
+        let step = event["step_text"].as_str().unwrap_or_default().trim();
+        if !step.is_empty() {
+            match entry.step_counts.iter_mut().find(|(text, _)| text == step) {
+                Some((_, count)) => *count += 1,
+                None => entry.step_counts.push((step.to_string(), 1)),
+            }
+        }
+    }
+
+    let mut scenarios: Vec<ReplayRunScenarioSummary> = entries.into_values().collect();
+    scenarios.sort_by(|a, b| {
+        a.feature
+            .cmp(&b.feature)
+            .then_with(|| a.scenario.cmp(&b.scenario))
+            .then_with(|| a.step_line.cmp(&b.step_line))
+    });
+    ReplayRunSummary {
+        schema_version: snapshot.schema_version,
+        id: snapshot.id.clone(),
+        started_at: snapshot.started_at.clone(),
+        status: snapshot.status.clone(),
+        scenarios,
+    }
+}
+
 /// Single writer for one immutable run directory.
 pub struct ReplayEvidenceRun {
     directory: PathBuf,
@@ -154,7 +303,11 @@ impl ReplayEvidenceRun {
     }
 
     fn save(&self) -> Result<()> {
-        write_atomic(&self.directory.join("run.json"), &self.snapshot)
+        write_atomic(&self.directory.join("run.json"), &self.snapshot)?;
+        write_atomic(
+            &self.directory.join("summary.json"),
+            &summarize_run_snapshot(&self.snapshot),
+        )
     }
 
     /// Persist an event before exposing it to observers.
@@ -440,6 +593,10 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
                     json!({"type":"end_run","status":"interrupted", "reason":"writer_exited"}),
                 );
                 write_atomic(&path, &snapshot)?;
+                let _ = write_atomic(
+                    &path.with_file_name("summary.json"),
+                    &summarize_run_snapshot(&snapshot),
+                );
                 let index_path = path.with_file_name("index.json");
                 if let Ok(bytes) = fs::read(&index_path) {
                     if let Ok(mut index) = serde_json::from_slice::<Value>(&bytes) {
@@ -912,5 +1069,16 @@ mod tests {
         let persisted: ReplayRunSnapshot =
             serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(persisted.status, "interrupted");
+        let summary: ReplayRunSummary = serde_json::from_slice(
+            &fs::read(
+                run_directory(project.path(), &id)
+                    .unwrap()
+                    .join("summary.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(summary.status, "interrupted");
+        assert_eq!(summary.id, id);
     }
 }

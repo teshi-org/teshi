@@ -5524,10 +5524,11 @@ fn composer_button_width(inner_width: u16) -> u16 {
 }
 
 /// Trigger chips and newline hint shown only while the draft text is empty.
-fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap::Action); 2] {
+fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap::Action); 3] {
     if compact {
         [
             (" # ", crate::keymap::Action::AiSendChar('#')),
+            (" $ ", crate::keymap::Action::AiSendChar('$')),
             (" / ", crate::keymap::Action::AiSendChar('/')),
         ]
     } else {
@@ -5537,6 +5538,10 @@ fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap
                 crate::keymap::Action::AiSendChar('#'),
             ),
             (
+                crate::i18n::t("chat.composer.trigger.model"),
+                crate::keymap::Action::AiSendChar('$'),
+            ),
+            (
                 crate::i18n::t("chat.composer.trigger.slash"),
                 crate::keymap::Action::AiSendChar('/'),
             ),
@@ -5544,7 +5549,7 @@ fn composer_empty_trigger_labels(compact: bool) -> [(&'static str, crate::keymap
     }
 }
 
-/// Columns reserved on the empty first row for `#`/`/` chips and the newline hint.
+/// Columns reserved on the empty first row for `#`/`$`/`/` chips and the newline hint.
 ///
 /// The compact composer keeps only the short trigger chips. Other layouts
 /// drop the newline hint and shorten the chip labels as space runs out.
@@ -5579,7 +5584,9 @@ fn composer_empty_affordance_width(
         .iter()
         .map(|(label, _)| label.width() as u16)
         .sum::<u16>()
-        .saturating_add(compact_gap);
+        .saturating_add(
+            compact_gap.saturating_mul(compact_triggers.len().saturating_sub(1) as u16),
+        );
     let with_compact = base + compact_chips_w + u16::from(button_width > 0) + button_width;
     if inner_width >= with_compact {
         return (compact_chips_w, true, true, false);
@@ -5651,7 +5658,7 @@ fn composer_text_width_for_state(
         .max(1)
 }
 
-/// Draws the empty-composer discovery row: muted placeholder, `#`/`/` chips,
+/// Draws the empty-composer discovery row: muted placeholder, `#`/`$`/`/` chips,
 /// and an optional newline hint before the Send button.
 #[allow(clippy::too_many_arguments)]
 fn render_empty_composer_affordances(
@@ -9164,6 +9171,10 @@ mod tests {
             "empty composer shows # ACP chip: {joined}"
         );
         assert!(
+            joined.contains(crate::i18n::t("chat.composer.trigger.model")),
+            "empty composer shows $ Model chip: {joined}"
+        );
+        assert!(
             joined.contains(crate::i18n::t("chat.composer.trigger.slash")),
             "empty composer shows / Command chip: {joined}"
         );
@@ -9183,6 +9194,10 @@ mod tests {
         assert!(
             chip_actions.contains(&crate::keymap::Action::AiSendChar('#')),
             "empty # chip is clickable: {chip_actions:?}"
+        );
+        assert!(
+            chip_actions.contains(&crate::keymap::Action::AiSendChar('$')),
+            "empty $ chip is clickable: {chip_actions:?}"
         );
         assert!(
             chip_actions.contains(&crate::keymap::Action::AiSendChar('/')),

@@ -490,6 +490,8 @@ pub fn run() -> Result<()> {
             polled_change = true;
         }
         polled_change |= app.poll_lazy_features();
+        polled_change |= app.poll_history_index();
+        polled_change |= app.poll_requirement_link_scan();
         polled_change |= app.poll_git_status();
         polled_change |= app.poll_feature_browser_search();
         polled_change |= app.poll_requirement_search();

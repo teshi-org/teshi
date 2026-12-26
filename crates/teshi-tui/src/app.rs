@@ -1530,6 +1530,100 @@ pub(crate) struct ExploreRunMenu {
     pub(crate) selection: usize,
 }
 
+/// Cached result of scanning lazy project features for requirement linkage.
+struct RequirementLinkCache {
+    point_ids: Vec<String>,
+    refs_key: Vec<(String, Option<usize>, Option<String>)>,
+    catalog_revision: u64,
+    loaded_paths: Vec<PathBuf>,
+    matching: HashMap<PathBuf, HashSet<usize>>,
+    sources: Vec<gherkin::BddFeature>,
+}
+
+/// Completed background requirement-linkage scan.
+struct RequirementLinkScanResult {
+    request_id: u64,
+    point_ids: Vec<String>,
+    refs_key: Vec<(String, Option<usize>, Option<String>)>,
+    catalog_revision: u64,
+    loaded_paths: Vec<PathBuf>,
+    matching: HashMap<PathBuf, HashSet<usize>>,
+    sources: Vec<gherkin::BddFeature>,
+    target_tab: MainTab,
+}
+
+fn match_feature_scenarios(
+    root_dir: &Path,
+    feature: &gherkin::BddFeature,
+    point_ids: &HashSet<String>,
+    point_refs: &[(String, Option<usize>, Option<String>)],
+) -> HashSet<usize> {
+    let path = teshi_engine::path_util::display_relative(root_dir, &feature.file_path);
+    feature
+        .all_scenarios()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, scenario)| {
+            let tags = teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags);
+            tags.iter().any(|id| point_ids.contains(id))
+                || (tags.is_empty()
+                    && point_refs.iter().any(|(ref_path, ref_line, ref_name)| {
+                        teshi_engine::path_util::logical_keys_match(ref_path, &path)
+                            && (*ref_line == Some(scenario.line_number)
+                                || ref_name.as_deref() == Some(&scenario.name))
+                    }))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn scan_requirement_link_features_in_memory(
+    root_dir: &Path,
+    features: &[gherkin::BddFeature],
+    point_ids: &HashSet<String>,
+    point_refs: &[(String, Option<usize>, Option<String>)],
+) -> (HashMap<PathBuf, HashSet<usize>>, Vec<gherkin::BddFeature>) {
+    let mut matching = HashMap::new();
+    for feature in features {
+        let scenarios = match_feature_scenarios(root_dir, feature, point_ids, point_refs);
+        if !scenarios.is_empty() {
+            matching.insert(feature.file_path.clone(), scenarios);
+        }
+    }
+    (matching, Vec::new())
+}
+
+fn scan_requirement_link_features(
+    root_dir: &Path,
+    catalog_paths: &[PathBuf],
+    loaded_features: &[gherkin::BddFeature],
+    point_ids: &HashSet<String>,
+    point_refs: &[(String, Option<usize>, Option<String>)],
+) -> (HashMap<PathBuf, HashSet<usize>>, Vec<gherkin::BddFeature>) {
+    let mut matching = HashMap::new();
+    let mut sources = Vec::new();
+    for path in catalog_paths {
+        let loaded = loaded_features.iter().find(|f| &f.file_path == path);
+        let parsed;
+        let feature = match loaded {
+            Some(feature) => feature,
+            None => {
+                let Ok((feature, _)) = crate::lazy_features::read_content(path) else {
+                    continue;
+                };
+                parsed = feature;
+                &parsed
+            }
+        };
+        let scenarios = match_feature_scenarios(root_dir, feature, point_ids, point_refs);
+        if !scenarios.is_empty() {
+            matching.insert(feature.file_path.clone(), scenarios);
+            sources.push(feature.clone());
+        }
+    }
+    (matching, sources)
+}
+
 /// Lazily loaded replay history for the Explore Run Details pane.
 #[derive(Default)]
 pub(crate) struct ExploreHistory {
@@ -2538,6 +2632,18 @@ pub struct App {
     /// Which scenarios have saved captures, for tree markers and the fallback
     /// list.
     pub capture_index: crate::image_view::CaptureIndex,
+    /// Inverted index mapping scenarios to newest-first candidate run IDs.
+    pub(crate) scenario_run_index: crate::image_view::ScenarioRunIndex,
+    /// True once the background history indexer has finished at least one pass.
+    pub(crate) history_index_ready: bool,
+    /// Incremental background worker refreshing `capture_index` and `scenario_run_index`.
+    history_index_worker: Option<crate::image_view::HistoryIndexWorker>,
+    /// Cached requirement-linkage scan result for lazy projects.
+    requirement_link_cache: Option<RequirementLinkCache>,
+    /// Pending background requirement-linkage scan for lazy projects.
+    requirement_link_rx: Option<Receiver<RequirementLinkScanResult>>,
+    /// Monotonic token discarding stale requirement-linkage scan completions.
+    requirement_link_request_id: u64,
     /// Newest capture of each parsed scenario, for Explore capture markers.
     pub(crate) explore_captures: HashMap<(usize, usize), crate::image_view::CaptureEntry>,
     undo_stack: Vec<(EditorBuffer, usize, usize)>,
@@ -3695,6 +3801,14 @@ impl App {
         self.git_status_deadline_clear();
         self.git_status_revision = 0;
         self.step_index = prepared.step_index;
+        self.capture_index = Default::default();
+        self.scenario_run_index.clear();
+        self.history_index_ready = false;
+        self.history_index_worker = None;
+        self.requirement_link_cache = None;
+        self.requirement_link_rx = None;
+        self.requirement_link_request_id = self.requirement_link_request_id.wrapping_add(1);
+        self.explore_captures.clear();
         self.mindmap_index = prepared.mindmap_index;
         self.mindmap_location_selection.clear();
         self.buffers = prepared.buffers;
@@ -5714,6 +5828,11 @@ impl App {
             || self.buffer_diagnostics_rx.is_some()
             || self.git_status_rx.is_some()
             || self.git_status_refresh_requested
+            || self
+                .history_index_worker
+                .as_ref()
+                .is_some_and(crate::image_view::HistoryIndexWorker::is_loading)
+            || self.requirement_link_rx.is_some()
             || self.agents.iter().any(|agent| agent.title_job.is_some())
             || self.pending_session_restore.is_some()
     }
@@ -6024,6 +6143,12 @@ impl App {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -6428,6 +6553,12 @@ impl App {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -6746,6 +6877,12 @@ impl App {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -13318,8 +13455,9 @@ impl App {
         self.bump_git_status_revision();
         self.rebuild_project_views(None);
         self.refresh_git_status();
-        // Captures belong to this Feature now; the Explore markers would
-        // otherwise wait for the next viewer open.
+        // Captures belong to this Feature now; remap from the cached index
+        // immediately and enqueue a non-blocking refresh for line-based entries.
+        self.apply_capture_index();
         self.refresh_capture_index();
         self.status =
             crate::i18n::t("status.feature_loaded_ast_and_mindmap_scope_current_feature").into();
@@ -15515,7 +15653,8 @@ impl App {
         Some((relative, scenario.name.clone(), lines))
     }
 
-    /// Loads a scenario's full run list without replacing the current detail.
+    /// Loads a scenario's run list using the inverted index when available,
+    /// parsing only the newest matching run on initial selection.
     fn ensure_history_for(&mut self, key: (usize, usize)) {
         if self.explore_history.scenarios.contains_key(&key) {
             return;
@@ -15524,10 +15663,27 @@ impl App {
             return;
         };
         let project = self.project.root_dir.clone();
-        let mut history =
-            crate::run_history::ScenarioHistory::open(&project, &feature, &scenario, lines);
-        history.scan_all();
-        let total = history.total();
+        let mut history = if self.history_index_ready {
+            let candidates = self.scenario_run_index.candidates_for(&feature, &scenario);
+            let mut h = crate::run_history::ScenarioHistory::with_candidates(
+                &project, &feature, &scenario, lines, candidates,
+            );
+            h.ensure_loaded(0);
+            h
+        } else if self.history_index_worker.is_some() {
+            // Initial background scan is still running; do not stall the UI thread.
+            return;
+        } else {
+            let mut h =
+                crate::run_history::ScenarioHistory::open(&project, &feature, &scenario, lines);
+            h.scan_all();
+            h
+        };
+        let total = if history.exhausted() {
+            history.total()
+        } else {
+            history.candidate_count()
+        };
         // Keep the displayed historical run selected when it is still present.
         let started = self
             .explore_case_details
@@ -15536,13 +15692,19 @@ impl App {
         let index = started
             .as_deref()
             .and_then(|started| {
-                (0..total).find(|index| {
+                history.scan_all();
+                (0..history.total()).find(|index| {
                     history
                         .case_at(*index)
                         .is_some_and(|case| case.started_at == started)
                 })
             })
             .unwrap_or(0);
+        let total = if history.exhausted() {
+            history.total()
+        } else {
+            total
+        };
         self.explore_history.scenarios.insert(key, history);
         self.explore_history.totals.insert(key, total);
         self.explore_history.selected.entry(key).or_insert(index);
@@ -15550,15 +15712,20 @@ impl App {
 
     fn load_history_case(&mut self, key: (usize, usize), index: usize) -> bool {
         self.ensure_history_for(key);
-        let Some(history) = self.explore_history.scenarios.get(&key) else {
+        let Some(history) = self.explore_history.scenarios.get_mut(&key) else {
             return false;
         };
+        history.ensure_loaded(index);
         let case = history.case_at(index).cloned();
-        let total = history.total();
+        let total = if history.exhausted() {
+            history.total()
+        } else {
+            history.candidate_count()
+        };
+        self.explore_history.totals.insert(key, total);
         let Some(case) = case else {
             return false;
         };
-        self.explore_history.totals.insert(key, total);
         self.install_history_case(key, index, case);
         true
     }
@@ -15571,6 +15738,10 @@ impl App {
         }
         let key = self.current_detail_key();
         self.ensure_history_for(key);
+        if let Some(history) = self.explore_history.scenarios.get_mut(&key) {
+            history.scan_all();
+            self.explore_history.totals.insert(key, history.total());
+        }
         let total = self.explore_history.total(key);
         if total == 0 {
             self.status = "No run history for this scenario".into();
@@ -17093,17 +17264,65 @@ impl App {
         }
     }
 
-    /// Rescans replay history for tree markers and the fallback list.
+    /// Requests an asynchronous, incremental replay-history index refresh.
     ///
-    /// Losing the markers when the project is rebuilt would silently hide
-    /// every capture, so the tree is updated on each refresh; the marker state
-    /// itself decides whether a rebuild is needed.
+    /// Existing capture markers remain visible while the worker runs, so tab
+    /// switches never block the UI thread on manifest I/O.
     fn refresh_capture_index(&mut self) {
-        self.capture_index = crate::image_view::CaptureIndex::scan(&self.project);
+        if self.history_index_worker.is_none() {
+            self.history_index_worker = crate::image_view::HistoryIndexWorker::new();
+        }
+        let line_map = crate::image_view::build_feature_line_map(&self.project);
+        if let Some(worker) = self.history_index_worker.as_ref() {
+            worker.request_refresh(self.project.root_dir.clone(), line_map);
+        }
+    }
+
+    /// Applies any completed background replay-history index snapshot.
+    ///
+    /// Returns `true` when visible markers or Explore history changed.
+    pub(crate) fn poll_history_index(&mut self) -> bool {
+        let Some(snapshot) = self
+            .history_index_worker
+            .as_ref()
+            .and_then(crate::image_view::HistoryIndexWorker::poll)
+        else {
+            return false;
+        };
+        let had_ready = self.history_index_ready;
+        let runs_changed = snapshot.scenario_runs != self.scenario_run_index;
+        let entries_changed = snapshot.capture_index.entries != self.capture_index.entries;
+        self.capture_index = snapshot.capture_index;
+        self.scenario_run_index = snapshot.scenario_runs;
+        self.history_index_ready = true;
+        if entries_changed || !had_ready {
+            self.apply_capture_index();
+        }
+        if runs_changed || !had_ready {
+            // A new run appeared (or the initial index just landed); let
+            // Explore rebuild per-scenario history from the fresh inverted index.
+            self.explore_history.invalidate();
+            if self.active_tab == MainTab::Explore {
+                // If a live run ended before its manifest became visible, upgrade
+                // the live detail now that the background scan observed it.
+                if self.runner_rx.is_none()
+                    && self
+                        .current_detail()
+                        .is_some_and(|detail| !detail.historical)
+                {
+                    self.reload_finished_run();
+                }
+                self.ensure_explore_detail();
+            }
+        }
+        entries_changed || runs_changed || !had_ready
+    }
+
+    /// Recomputes Explore and MindMap markers from the cached `capture_index`
+    /// without touching the filesystem.
+    fn apply_capture_index(&mut self) {
         self.explore_captures = self.captured_scenarios(&self.project);
         self.update_mindmap_captures();
-        // A new run can change the captures and the runs backing Run Details.
-        self.explore_history.invalidate();
     }
 
     fn update_mindmap_captures(&mut self) {
@@ -17133,12 +17352,21 @@ impl App {
         let Some(run_id) = self.explore_history.active_run_id.clone() else {
             return;
         };
-        self.ensure_history_for(key);
-        let case = self
-            .explore_history
-            .scenarios
-            .get(&key)
-            .and_then(|history| history.case_at(0))
+        let Some((feature, scenario, lines)) = self.history_target(key) else {
+            return;
+        };
+        // Load the just-finished manifest directly instead of relying on the
+        // asynchronous history indexer, which may still hold the pre-run index.
+        let mut single = crate::run_history::ScenarioHistory::with_candidates(
+            &self.project.root_dir,
+            &feature,
+            &scenario,
+            lines,
+            vec![run_id.clone()],
+        );
+        single.ensure_loaded(0);
+        let case = single
+            .case_at(0)
             .filter(|case| {
                 case.run_id == run_id
                     && self.explore_case_status.get(&key).is_some_and(|status| {
@@ -17147,6 +17375,7 @@ impl App {
             })
             .cloned();
         if let Some(case) = case {
+            self.explore_history.invalidate();
             self.install_history_case(key, 0, case);
         }
     }
@@ -20479,14 +20708,15 @@ impl App {
             }
             Action::AiSendChar(ch) => {
                 self.focus_ai_input();
-                // `#` (or its full-width form) typed on an empty composer opens
-                // the installed ACP agents panel, mirroring `/acp`. Anywhere
-                // else `#` stays literal text.
-                let opens_acp_panel = matches!(ch, '#' | '＃')
-                    && self.composer_editor.is_none()
-                    && self.agent().input.text().is_empty();
-                if opens_acp_panel {
+                // `#` / `＃` opens installed ACP agents and `$` / `＄` opens the
+                // model picker when typed on an empty composer. Anywhere else
+                // they stay literal text.
+                let empty_composer =
+                    self.composer_editor.is_none() && self.agent().input.text().is_empty();
+                if empty_composer && matches!(ch, '#' | '＃') {
                     self.open_agent_backend_panel(AgentPanelMode::InstalledAcp);
+                } else if empty_composer && matches!(ch, '$' | '＄') {
+                    self.cmd_models()?;
                 } else {
                     self.active_composer_mut().insert_char(ch);
                     if self.composer_editor.is_none() {
@@ -22767,45 +22997,159 @@ impl App {
         if !matches!(self.active_tab, MainTab::Explore | MainTab::MindMap) {
             return;
         }
-        let point_ids: HashSet<_> = points.iter().map(|point| point.id.as_str()).collect();
-        let mut matching = HashMap::new();
-        let mut sources = Vec::new();
-        if !points.is_empty() {
-            for feature in self.feature_scope(None).filter_map(Result::ok) {
-                let path = teshi_engine::path_util::display_relative(
-                    &self.project.root_dir,
-                    &feature.file_path,
-                );
-                let scenarios: HashSet<_> = feature
-                    .all_scenarios()
-                    .into_iter()
-                    .enumerate()
-                    .filter(|(_, scenario)| {
-                        let tags = teshi_core::authoring::parse_teshi_tp_tags(&scenario.tags);
-                        tags.iter().any(|id| point_ids.contains(id.as_str()))
-                            || (tags.is_empty()
-                                && points.iter().any(|point| {
-                                    point.scenario_refs.iter().any(|reference| {
-                                        teshi_engine::path_util::logical_keys_match(
-                                            &reference.feature_path,
-                                            &path,
-                                        ) && (reference.scenario_line == Some(scenario.line_number)
-                                            || reference.scenario_name.as_deref()
-                                                == Some(&scenario.name))
-                                    })
-                                }))
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                if !scenarios.is_empty() {
-                    matching.insert(feature.file_path.clone(), scenarios);
-                    if self.active_tab == MainTab::MindMap && self.lazy_features.is_some() {
-                        sources.push(feature.into_owned());
-                    }
-                }
-            }
+        let mut point_ids: Vec<String> = points.iter().map(|point| point.id.clone()).collect();
+        point_ids.sort();
+        let mut refs_key: Vec<(String, Option<usize>, Option<String>)> = points
+            .iter()
+            .flat_map(|point| {
+                point.scenario_refs.iter().map(|reference| {
+                    (
+                        reference.feature_path.clone(),
+                        reference.scenario_line,
+                        reference.scenario_name.clone(),
+                    )
+                })
+            })
+            .collect();
+        refs_key.sort();
+
+        if points.is_empty() {
+            self.requirement_link_rx = None;
+            self.apply_requirement_link_match(HashMap::new(), Vec::new());
+            return;
         }
+
+        if let Some(catalog) = &self.lazy_features {
+            if !catalog.ready {
+                return;
+            }
+            let loaded_paths: Vec<PathBuf> = self
+                .project
+                .features
+                .iter()
+                .map(|f| f.file_path.clone())
+                .collect();
+            let has_dirty = self.buffer_dirty.iter().any(|dirty| *dirty);
+            if !has_dirty
+                && let Some(cache) = &self.requirement_link_cache
+                && cache.point_ids == point_ids
+                && cache.refs_key == refs_key
+                && cache.catalog_revision == catalog.revision
+                && cache.loaded_paths == loaded_paths
+            {
+                let matching = cache.matching.clone();
+                let sources = if self.active_tab == MainTab::MindMap {
+                    cache.sources.clone()
+                } else {
+                    Vec::new()
+                };
+                self.requirement_link_rx = None;
+                self.apply_requirement_link_match(matching, sources);
+                return;
+            }
+
+            // Scan unloaded lazy `.feature` files off the UI thread so tab
+            // switches stay instantaneous even on large repositories.
+            let request_id = self.requirement_link_request_id.wrapping_add(1);
+            self.requirement_link_request_id = request_id;
+            let catalog_revision = catalog.revision;
+            let catalog_paths = catalog.paths.clone();
+            let root_dir = self.project.root_dir.clone();
+            let loaded_features = self.project.features.clone();
+            let target_tab = self.active_tab;
+            let point_id_set: HashSet<String> = point_ids.iter().cloned().collect();
+            let point_refs = refs_key.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let spawned = std::thread::Builder::new()
+                .name("req-link-scan".into())
+                .spawn(move || {
+                    let (matching, sources) = scan_requirement_link_features(
+                        &root_dir,
+                        &catalog_paths,
+                        &loaded_features,
+                        &point_id_set,
+                        &point_refs,
+                    );
+                    let _ = tx.send(RequirementLinkScanResult {
+                        request_id,
+                        point_ids,
+                        refs_key,
+                        catalog_revision,
+                        loaded_paths,
+                        matching,
+                        sources,
+                        target_tab,
+                    });
+                });
+            if spawned.is_ok() {
+                self.requirement_link_rx = Some(rx);
+            }
+            return;
+        }
+
+        let point_id_set: HashSet<String> = point_ids.into_iter().collect();
+        let (matching, sources) = scan_requirement_link_features_in_memory(
+            &self.project.root_dir,
+            &self.project.features,
+            &point_id_set,
+            &refs_key,
+        );
+        let _ = sources;
+        self.apply_requirement_link_match(matching, Vec::new());
+    }
+
+    /// Applies any finished background requirement-linkage scan.
+    pub(crate) fn poll_requirement_link_scan(&mut self) -> bool {
+        let Some(rx) = self.requirement_link_rx.as_ref() else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.requirement_link_rx = None;
+                return false;
+            }
+        };
+        self.requirement_link_rx = None;
+        if result.request_id != self.requirement_link_request_id {
+            return false;
+        }
+        self.requirement_link_cache = Some(RequirementLinkCache {
+            point_ids: result.point_ids,
+            refs_key: result.refs_key,
+            catalog_revision: result.catalog_revision,
+            loaded_paths: result.loaded_paths,
+            matching: result.matching.clone(),
+            sources: result.sources.clone(),
+        });
+        if !self.is_requirement_linked()
+            || !matches!(self.active_tab, MainTab::Explore | MainTab::MindMap)
+        {
+            return false;
+        }
+        let sources =
+            if self.active_tab == MainTab::MindMap || result.target_tab == MainTab::MindMap {
+                result.sources
+            } else {
+                Vec::new()
+            };
+        self.apply_requirement_link_match(result.matching, sources);
+        true
+    }
+
+    fn apply_requirement_link_match(
+        &mut self,
+        matching: HashMap<PathBuf, HashSet<usize>>,
+        sources: Vec<gherkin::BddFeature>,
+    ) {
         self.authoring_ui.requirement_filter = Some(matching);
+        // Invalidate the Feature browser row cache in case an intermediate frame
+        // cached unfiltered rows while the background scan was in flight.
+        self.authoring_ui.requirement_filter_revision = self
+            .authoring_ui
+            .requirement_filter_revision
+            .wrapping_add(1);
         if self.active_tab == MainTab::MindMap {
             self.authoring_ui.mindmap_source = self.lazy_features.is_some().then(|| BddProject {
                 root_dir: self.project.root_dir.clone(),
@@ -22828,6 +23172,33 @@ impl App {
             self.ensure_selected_feature();
         }
         self.normalize_explore_selection();
+    }
+
+    #[cfg(test)]
+    fn wait_for_requirement_link_scan(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.requirement_link_rx.is_some() && Instant::now() < deadline {
+            if self.poll_requirement_link_scan() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_history_index(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            self.poll_history_index();
+            let loading = self
+                .history_index_worker
+                .as_ref()
+                .is_some_and(crate::image_view::HistoryIndexWorker::is_loading);
+            if self.history_index_ready && !loading {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub(crate) fn mindmap_project(&self) -> &BddProject {
@@ -27777,6 +28148,12 @@ impl App {
         self.external_change_prompt = None;
         self.scenario_fold.clear();
         self.capture_index = Default::default();
+        self.scenario_run_index.clear();
+        self.history_index_ready = false;
+        self.history_index_worker = None;
+        self.requirement_link_cache = None;
+        self.requirement_link_rx = None;
+        self.requirement_link_request_id = self.requirement_link_request_id.wrapping_add(1);
         self.explore_captures.clear();
         self.normalize_explore_selection();
         self.status = crate::i18n::fill(
@@ -29518,7 +29895,7 @@ impl App {
                 .config
                 .options
                 .iter()
-                .find(|o| o.category.as_deref() == Some("model"))
+                .find(|o| o.category.as_deref() == Some("model") || o.id == "model")
                 .map(|o| o.id.clone());
             self.open_acp_controls(id);
             return Ok(());
@@ -37268,14 +37645,111 @@ pub(crate) mod tests {
         app.handle_action(Action::AiSendChar('！')).unwrap();
         assert_eq!(app.agent().input.text(), "!");
 
-        // A full-width `＃` normalizes to `#` at the caret of a non-empty
-        // draft; on an empty draft it opens the ACP panel instead (see
-        // `hash_on_empty_composer_opens_installed_acp_agents_panel`).
+        // A full-width `＃` normalizes to `#` and `＄` normalizes to `$` at
+        // the caret of a non-empty draft; on an empty draft they open the ACP
+        // agents / model picker instead (see
+        // `hash_on_empty_composer_opens_installed_acp_agents_panel` and
+        // `dollar_on_empty_composer_opens_model_picker`).
         app.agent_mut().input.set_text("abc".to_string());
         app.agent_mut().input.set_cursor(0);
         app.handle_action(Action::AiSendChar('＃')).unwrap();
         assert_eq!(app.agent().input.text(), "#abc");
         assert!(!app.agent_profile_panel_active);
+
+        app.agent_mut().input.set_text("abc".to_string());
+        app.agent_mut().input.set_cursor(0);
+        app.handle_action(Action::AiSendChar('＄')).unwrap();
+        assert_eq!(app.agent().input.text(), "$abc");
+        assert!(!app.model_panel_active);
+    }
+
+    #[test]
+    fn dollar_on_empty_composer_opens_model_picker() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+        app.agent_mut().input.set_text(String::new());
+
+        // Native mode opens the model profile panel without inserting `$`.
+        app.handle_action(Action::AiSendChar('$')).unwrap();
+        assert!(app.model_panel_active);
+        assert_eq!(app.agent().input.text(), "");
+        app.handle_action(Action::ModelPanelClose).unwrap();
+        assert!(!app.model_panel_active);
+
+        // Full-width `＄` behaves identically on an empty draft.
+        app.handle_action(Action::AiSendChar('＄')).unwrap();
+        assert!(app.model_panel_active);
+        assert_eq!(app.agent().input.text(), "");
+        app.handle_action(Action::ModelPanelClose).unwrap();
+
+        // Non-empty draft keeps `$` literal.
+        app.agent_mut().input.set_text("echo ".to_string());
+        app.handle_action(Action::AiSendChar('$')).unwrap();
+        assert!(!app.model_panel_active);
+        assert_eq!(app.agent().input.text(), "echo $");
+
+        // ACP mode jumps straight to the model option picker (matching by id or category).
+        let acp_id = app.next_agent_id;
+        app.next_agent_id += 1;
+        let mut acp_agent = AgentThread::new_with_backend(
+            acp_id,
+            "ACP",
+            teshi_agent::backend::AgentBackendKind::Acp,
+        );
+        acp_agent.daemon_session_id = Some("test-acp-session".into());
+        acp_agent.mirrored_acp_controls = Some(teshi_agent_runtime::AcpControls {
+            ready: true,
+            config: teshi_acp::session_config::SessionConfig {
+                options: vec![teshi_acp::session_config::ConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    description: None,
+                    category: None,
+                    kind: "select".into(),
+                    current: serde_json::json!("alpha"),
+                    choices: vec![
+                        teshi_acp::session_config::ConfigChoice {
+                            value: serde_json::json!("alpha"),
+                            name: "Alpha".into(),
+                            description: None,
+                            group: None,
+                        },
+                        teshi_acp::session_config::ConfigChoice {
+                            value: serde_json::json!("beta"),
+                            name: "Beta".into(),
+                            description: None,
+                            group: None,
+                        },
+                    ],
+                    route: teshi_acp::session_config::ConfigRoute::Model,
+                }],
+            },
+            ..Default::default()
+        });
+        app.agents[0] = acp_agent;
+        app.selected_agent = 0;
+        app.agent_mut().input.set_text(String::new());
+
+        app.handle_action(Action::AiSendChar('$')).unwrap();
+        assert!(app.agent().acp_controls_ui.picker_active());
+        assert_eq!(app.agent().input.text(), "");
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::acp_controls::render_picker(frame, &mut app))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(
+            screen.contains("Alpha") && screen.contains("Beta"),
+            "{screen}"
+        );
     }
 
     #[test]
@@ -42684,6 +43158,10 @@ pub(crate) mod tests {
             Some("linked")
         );
         app.select_tab(MainTab::Explore);
+        // Simulate a frame rendering before the background scan finishes so the
+        // row cache holds unfiltered rows and must be invalidated on completion.
+        let _ = app.feature_browser_rows();
+        app.wait_for_requirement_link_scan();
         assert_eq!(app.project.features.len(), if lazy { 1 } else { 3 });
         assert_eq!(app.explore_visible_scenario_indices(), vec![0]);
         app.explore_focus = ColumnFocus::Feature;
@@ -42703,6 +43181,7 @@ pub(crate) mod tests {
         );
 
         app.select_tab(MainTab::MindMap);
+        app.wait_for_requirement_link_scan();
         let labels = &app.mindmap_index.node_labels;
         for label in ["first step", "second step"] {
             assert!(
@@ -44394,6 +44873,12 @@ pub(crate) mod tests {
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -44710,6 +45195,12 @@ Feature: B
             chat_attachments: Default::default(),
             standalone_fallback_operation: None,
             capture_index: Default::default(),
+            scenario_run_index: Default::default(),
+            history_index_ready: false,
+            history_index_worker: None,
+            requirement_link_cache: None,
+            requirement_link_rx: None,
+            requirement_link_request_id: 0,
             explore_captures: HashMap::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -45521,6 +46012,7 @@ Feature: B
         )
         .unwrap();
         app.active_tab = MainTab::Explore;
+        app.wait_for_history_index();
         (app, project, store)
     }
 
@@ -45849,6 +46341,9 @@ Feature: B
         // A newer run that logged but captured nothing wins the default.
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
         let (logs, screenshots) = {
             let detail = app.current_detail().expect("history detail");
@@ -45871,10 +46366,42 @@ Feature: B
     }
 
     #[test]
+    fn reload_finished_run_upgrades_live_detail_before_async_index_catches_up() {
+        let (mut app, project, _store) = explore_capture_test_app();
+        assert!(app.history_index_ready);
+        // Simulate a finished live run whose manifest is on disk while the
+        // background history index still holds only the older pre-run snapshot.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_log_run(project.path(), "Detail", "persisted after end_run");
+        let run_id = "22222222-2222-4222-8222-222222222222".to_string();
+        let key = (0, 0);
+        app.explore_history.active_run_id = Some(run_id);
+        app.explore_case_status.insert(key, RunStatus::Passed);
+        let mut live_detail = super::empty_running_detail("f0:s0".into());
+        live_detail.status = RunStatus::Passed;
+        live_detail.logs = vec!["live stream line".into()];
+        app.explore_case_details.insert(key, live_detail);
+
+        // Even before `poll_history_index()` delivers the new index, EndRun's
+        // `reload_finished_run()` must immediately upgrade the live detail.
+        app.refresh_capture_index();
+        app.reload_finished_run();
+        let detail = app.current_detail().expect("reloaded persisted detail");
+        assert!(
+            detail.historical,
+            "live detail must be upgraded to persisted"
+        );
+        assert_eq!(detail.logs, vec!["persisted after end_run"]);
+    }
+
+    #[test]
     fn run_details_header_shows_the_latest_run_selector() {
         let (mut app, project, _store) = explore_capture_test_app();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
 
         let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
@@ -45896,6 +46423,9 @@ Feature: B
         let (mut app, project, _store) = explore_capture_test_app();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
 
         let h_key = KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT);
@@ -45916,6 +46446,9 @@ Feature: B
         let (mut app, project, _store) = explore_capture_test_app();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_log_run(project.path(), "Detail", "newest run line");
+        app.explore_case_details.clear();
+        app.refresh_capture_index();
+        app.wait_for_history_index();
         app.ensure_explore_detail();
         app.toggle_run_menu();
 
@@ -48943,6 +49476,7 @@ Feature: B
         .unwrap();
         app.explore_selected_feature = 0;
         app.explore_selected_scenario = 2;
+        app.wait_for_history_index();
         // Cold scan: every run manifest is parsed on the first selection.
         let start = Instant::now();
         app.ensure_history_for((0, 2));
