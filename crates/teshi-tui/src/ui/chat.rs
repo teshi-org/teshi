@@ -24,6 +24,9 @@ const RAIL: &str = "▌ ";
 /// Guide for thinking, tool details and replies that have not finished; the same two-cell
 /// source offset.
 const QUIET_RAIL: &str = "▎ ";
+/// Secondary vertical guide drawn beneath `▾` for expanded thinking and tool blocks,
+/// aligning body text with the header label just like iCode's nested fold guides.
+const INNER_GUIDE: &str = "│ ";
 /// Indent from the guide to a tool result's text, keeping it a step inside the call row.
 const TOOL_RESULT_INDENT: &str = "  ";
 /// Fallback cursor glyph appended to a streaming response.
@@ -52,6 +55,9 @@ struct ChatProjectedLine {
     line: Line<'static>,
     source: Option<ChatSourceRange>,
     action: Option<crate::keymap::Action>,
+    /// Optional fold-toggle action bound only to the 2-cell inner vertical guide
+    /// (`│ `) of an expanded thinking or tool block, keeping body text selectable.
+    guide_action: Option<crate::keymap::Action>,
     image: Option<ImageRow>,
 }
 
@@ -729,6 +735,7 @@ fn append_unselectable(out: &mut Vec<std::rc::Rc<ChatProjectedLine>>, lines: Vec
             line,
             source: None,
             action: None,
+            guide_action: None,
             image: None,
         })
     }));
@@ -918,6 +925,7 @@ fn append_message_images(
                 line,
                 source: None,
                 action: None,
+                guide_action: None,
                 image: None,
             })
         }));
@@ -948,6 +956,7 @@ fn append_message_images(
                 line,
                 source: None,
                 action: exists.then(|| crate::keymap::Action::OpenImageViewer((*path).clone())),
+                guide_action: None,
                 image,
             })
         }));
@@ -959,6 +968,7 @@ fn append_blank(out: &mut Vec<std::rc::Rc<ChatProjectedLine>>) {
         line: Line::default(),
         source: None,
         action: None,
+        guide_action: None,
         image: None,
     }));
 }
@@ -992,6 +1002,7 @@ fn carry_rail_through_gaps(out: &mut [std::rc::Rc<ChatProjectedLine>]) {
                 line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
                 source: None,
                 action: None,
+                guide_action: None,
                 image: None,
             });
         }
@@ -1003,6 +1014,16 @@ fn starts_with_agent_rail(row: &ChatProjectedLine) -> bool {
         .spans
         .first()
         .is_some_and(|span| span.content == QUIET_RAIL)
+}
+
+fn starts_with_inner_guide(line: &Line<'_>) -> bool {
+    line.spans
+        .first()
+        .is_some_and(|span| span.content == QUIET_RAIL)
+        && line
+            .spans
+            .get(1)
+            .is_some_and(|span| span.content == INNER_GUIDE)
 }
 
 /// Add rendered rows and map visible body text to a width-independent block,
@@ -1021,11 +1042,15 @@ fn append_selectable_lines_with_offset(
     let mut source_chars_lazy: Option<Vec<char>> = None;
     for line in lines {
         let full_text = line_text(&line);
-        let (display_start, selectable) = if let Some(body) = full_text
+        let (display_start, selectable) = if let Some(after_rail) = full_text
             .strip_prefix(RAIL)
             .or_else(|| full_text.strip_prefix(QUIET_RAIL))
         {
-            (RAIL.chars().count(), body)
+            if let Some(body) = after_rail.strip_prefix(INNER_GUIDE) {
+                (RAIL.chars().count() + INNER_GUIDE.chars().count(), body)
+            } else {
+                (RAIL.chars().count(), after_rail)
+            }
         } else {
             (0, full_text.as_str())
         };
@@ -1076,6 +1101,7 @@ fn append_selectable_lines_with_offset(
             line,
             source,
             action: None,
+            guide_action: None,
             image: None,
         }));
     }
@@ -2422,6 +2448,33 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     let copy_width = (crate::markdown::CODE_COPY_LABEL.width() as u16).min(body.width);
     let end = start.saturating_add(height).min(total);
     let mouse_pos = app.mouse_position;
+    let guide_x_start = body.x.saturating_add(QUIET_RAIL.width() as u16);
+    let guide_x_end = guide_x_start
+        .saturating_add(INNER_GUIDE.width() as u16)
+        .min(body.right());
+    let hovered_toggle_action = mouse_pos.and_then(|(mx, my)| {
+        if my < body.y || my >= body.y.saturating_add((end - start) as u16) {
+            return None;
+        }
+        let index = start + usize::from(my - body.y);
+        let projected = &projection.lines[index];
+        if let Some(action) = projected
+            .action
+            .as_ref()
+            .filter(|action| is_fold_toggle_action(action))
+            && mx >= body.x
+            && mx < body.right()
+        {
+            return Some(action.clone());
+        }
+        if let Some(action) = projected.guide_action.as_ref()
+            && mx >= guide_x_start
+            && mx < guide_x_end
+        {
+            return Some(action.clone());
+        }
+        None
+    });
     let buf = frame.buffer_mut();
     for (row, index) in (start..end).enumerate() {
         let y = body.y + row as u16;
@@ -2429,7 +2482,7 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         // Fast path: when no text selection and no interactive action overlays
         // this row, render the cached `Line<'static>` straight into `buf` with
         // zero intermediate `Vec<Span>` or `Vec<Line>` allocations.
-        if selection.is_none() && projected.action.is_none() {
+        if selection.is_none() && projected.action.is_none() && projected.guide_action.is_none() {
             super::paint_line(buf, body.x, y, &projected.line, body.width);
             continue;
         }
@@ -2443,6 +2496,7 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
             let copy_block = matches!(action, crate::keymap::Action::AiCopyCodeBlock { .. });
             let copy_message = matches!(action, crate::keymap::Action::AiCopyMessage(_));
             let continue_button = matches!(action, crate::keymap::Action::AiContinueTask);
+            let fold_toggle = is_fold_toggle_action(action);
             let mut inline_copy_x = None;
             let rect = if copy_block {
                 Rect::new(body.right().saturating_sub(copy_width), y, copy_width, 1)
@@ -2500,12 +2554,37 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                         .add_modifier(Modifier::BOLD);
                 }
                 owned_override = Some(owned);
+            } else if fold_toggle && hovered_toggle_action.as_ref() == Some(action) {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
+                apply_toggle_header_hover(&mut owned, body.width, action);
+                owned_override = Some(owned);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
                 action: action.clone(),
                 modal: false,
             });
+        }
+        if let Some(guide_action) = &projected.guide_action {
+            let guide_w = guide_x_end.saturating_sub(guide_x_start);
+            if guide_w > 0 {
+                app.clickable_regions.push(ClickableRegion::ActionButton {
+                    rect: Rect::new(guide_x_start, y, guide_w, 1),
+                    action: guide_action.clone(),
+                    modal: false,
+                });
+            }
+            if hovered_toggle_action.as_ref() == Some(guide_action) {
+                let mut owned = owned_override
+                    .take()
+                    .or_else(|| borrowed_selection.take().map(to_static_line))
+                    .unwrap_or_else(|| projected.line.clone());
+                apply_inner_guide_hover(&mut owned, guide_action);
+                owned_override = Some(owned);
+            }
         }
         if let Some(owned) = owned_override.as_ref() {
             super::paint_line(buf, body.x, y, owned, body.width);
@@ -2963,6 +3042,65 @@ fn turn_process_summary(messages: &[AiChatMessage], turn: &crate::chat_state::Tu
     }
 }
 
+fn is_fold_toggle_action(action: &crate::keymap::Action) -> bool {
+    matches!(
+        action,
+        crate::keymap::Action::AiToggleTurn(_)
+            | crate::keymap::Action::AiToggleThought(_)
+            | crate::keymap::Action::AiToggleTools(_)
+    )
+}
+
+fn toggle_accent_color(action: &crate::keymap::Action) -> ratatui::style::Color {
+    match action {
+        crate::keymap::Action::AiToggleTools(_) => theme::WARNING,
+        _ => theme::PRIMARY,
+    }
+}
+
+fn apply_toggle_header_hover(
+    line: &mut Line<'static>,
+    body_width: u16,
+    action: &crate::keymap::Action,
+) {
+    let accent = toggle_accent_color(action);
+    let skip_rail = usize::from(
+        line.spans
+            .first()
+            .is_some_and(|span| span.content == QUIET_RAIL || span.content == RAIL),
+    );
+    for (idx, span) in line.spans.iter_mut().enumerate().skip(skip_rail) {
+        span.style = span.style.bg(theme::HOVER_BG);
+        if idx == skip_rail && (span.content.starts_with('▸') || span.content.starts_with('▾'))
+        {
+            span.style = span.style.fg(accent);
+        }
+    }
+    let current_w = line.width();
+    let target_w = usize::from(body_width);
+    if current_w < target_w {
+        line.spans.push(Span::styled(
+            " ".repeat(target_w - current_w),
+            Style::default().bg(theme::HOVER_BG),
+        ));
+    }
+}
+
+fn apply_inner_guide_hover(line: &mut Line<'static>, action: &crate::keymap::Action) {
+    if let Some(guide) = line.spans.get_mut(1)
+        && guide.content == INNER_GUIDE
+    {
+        guide.style = fg(toggle_accent_color(action));
+    }
+}
+
+fn is_foldable_process_item(msg: &AiChatMessage) -> bool {
+    matches!(
+        msg.source.as_deref(),
+        Some("acp_activity" | "acp_reasoning")
+    )
+}
+
 fn push_turn_header(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
     expanded: bool,
@@ -2970,15 +3108,20 @@ fn push_turn_header(
     turn_start: usize,
     width: usize,
 ) {
-    let prefix = if expanded { "▾ " } else { "▸ " };
-    let label = fit_activity_header(prefix, summary, rail_body_width(width) as usize);
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let mut spans = vec![Span::styled(QUIET_RAIL, fg(theme::BORDER))];
+    spans.extend(fit_activity_header_spans(
+        arrow,
+        summary,
+        None,
+        rail_body_width(width) as usize,
+        muted(),
+    ));
     out.push(std::rc::Rc::new(ChatProjectedLine {
-        line: Line::from(vec![
-            Span::styled(QUIET_RAIL, fg(theme::BORDER)),
-            Span::styled(label, muted()),
-        ]),
+        line: Line::from(spans),
         source: None,
         action: Some(crate::keymap::Action::AiToggleTurn(turn_start)),
+        guide_action: None,
         image: None,
     }));
     append_blank(out);
@@ -3211,6 +3354,9 @@ fn build_chat_projection(
                 let group_expanded =
                     agent.activity_details_expanded || agent.chat.groups.contains(&message_index);
                 let animation = if animated { tool_spinner_frame() } else { "" };
+                let next_is_fold_row = messages
+                    .get(group_end)
+                    .is_some_and(is_foldable_process_item);
                 if let Some((
                     previous,
                     previous_active,
@@ -3233,13 +3379,23 @@ fn build_chat_projection(
                 {
                     out.extend(projection.lines.iter().cloned());
                     blocks.extend(projection.blocks.iter().cloned());
+                    if group_expanded || !next_is_fold_row {
+                        append_blank(&mut out);
+                    }
                     message_index = group_end;
                     continue;
                 }
                 let line_start = out.len();
                 let block_start = blocks.len();
                 let mut chunk = Vec::new();
-                push_activity_group(&mut chunk, &group, width, group_expanded, active);
+                push_activity_group(
+                    &mut chunk,
+                    &group,
+                    width,
+                    group_expanded,
+                    active,
+                    Some(app.project.root_dir.as_path()),
+                );
                 let source = group
                     .iter()
                     .map(|message| plain_markdown_text(&message.content))
@@ -3252,6 +3408,7 @@ fn build_chat_projection(
                         line: header,
                         source: None,
                         action: Some(crate::keymap::Action::AiToggleTools(message_index)),
+                        guide_action: None,
                         image: None,
                     }));
                 }
@@ -3262,7 +3419,14 @@ fn build_chat_projection(
                     message_index,
                     source,
                 );
-                append_blank(&mut out);
+                if group_expanded {
+                    for row in out[line_start + 1..].iter_mut() {
+                        if starts_with_inner_guide(&row.line) {
+                            std::rc::Rc::make_mut(row).guide_action =
+                                Some(crate::keymap::Action::AiToggleTools(message_index));
+                        }
+                    }
+                }
                 cache.activities.insert(
                     message_index,
                     (
@@ -3285,6 +3449,9 @@ fn build_chat_projection(
                         },
                     ),
                 );
+                if group_expanded || !next_is_fold_row {
+                    append_blank(&mut out);
+                }
                 message_index = group_end;
                 continue;
             }
@@ -3318,6 +3485,11 @@ fn build_chat_projection(
                     timestamp: format_message_timestamp(msg.timestamp_ms, today),
                 });
             }
+            let is_collapsed_thought =
+                msg.source.as_deref() == Some("acp_reasoning") && !entry_expanded;
+            let next_is_fold_row = messages
+                .get(message_index + 1)
+                .is_some_and(is_foldable_process_item);
             let cacheable = !live_thought && tool_outcomes.is_some();
             if cacheable
                 && let Some(outcomes) = tool_outcomes.as_deref()
@@ -3336,6 +3508,9 @@ fn build_chat_projection(
             {
                 out.extend(cached.projection.lines.iter().cloned());
                 blocks.extend(cached.projection.blocks.iter().cloned());
+                if !is_collapsed_thought || !next_is_fold_row {
+                    append_blank(&mut out);
+                }
                 message_index += 1;
                 continue;
             }
@@ -3372,7 +3547,30 @@ fn build_chat_projection(
             } else {
                 block_text_for_message(msg, &app.project.root_dir)
             };
-            append_selectable_chunk(&mut out, &mut blocks, chunk, message_index, block_text);
+            let has_thought_header = entry_show_reasoning
+                && (msg.source.as_deref() == Some("acp_reasoning")
+                    || msg
+                        .reasoning_content
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty()))
+                && msg.source.as_deref() != Some("acp_activity");
+            let mut chunk_rows = chunk.into_iter();
+            if has_thought_header && let Some(header) = chunk_rows.next() {
+                out.push(std::rc::Rc::new(ChatProjectedLine {
+                    line: header,
+                    source: None,
+                    action: Some(crate::keymap::Action::AiToggleThought(message_index)),
+                    guide_action: None,
+                    image: None,
+                }));
+            }
+            append_selectable_chunk(
+                &mut out,
+                &mut blocks,
+                chunk_rows.collect(),
+                message_index,
+                block_text,
+            );
             if let Some(header_row) = header_copy_row
                 && let Some(line) = out.get_mut(line_start + header_row)
             {
@@ -3391,19 +3589,16 @@ fn build_chat_projection(
             if shows_transcript_images(msg) {
                 append_message_images(&mut out, app, &msg.content, width, msg.role);
             }
-            if entry_show_reasoning
-                && (msg.source.as_deref() == Some("acp_reasoning")
-                    || msg
-                        .reasoning_content
-                        .as_ref()
-                        .is_some_and(|s| !s.is_empty()))
-                && msg.source.as_deref() != Some("acp_activity")
-                && let Some(row) = out.get_mut(line_start)
-            {
-                std::rc::Rc::make_mut(row).action =
-                    Some(crate::keymap::Action::AiToggleThought(message_index));
+            if has_thought_header && entry_expanded {
+                for body_row in out[line_start + 1..].iter_mut() {
+                    if starts_with_inner_guide(&body_row.line) {
+                        std::rc::Rc::make_mut(body_row).guide_action =
+                            Some(crate::keymap::Action::AiToggleThought(message_index));
+                    } else {
+                        break;
+                    }
+                }
             }
-            append_blank(&mut out);
             if let Some(tool_outcomes) = tool_outcomes
                 && cacheable
             {
@@ -3423,6 +3618,9 @@ fn build_chat_projection(
                 );
             } else {
                 cache.entries.remove(&message_index);
+            }
+            if !is_collapsed_thought || !next_is_fold_row {
+                append_blank(&mut out);
             }
             message_index += 1;
         }
@@ -3478,11 +3676,13 @@ fn build_chat_projection(
                 &tail_tool_results,
                 width,
                 now,
+                Some(app.project.root_dir.as_path()),
             );
             tail_pre.push(std::rc::Rc::new(ChatProjectedLine {
                 line,
                 source: None,
                 action: Some(crate::keymap::Action::AiToggleTurn(start)),
+                guide_action: None,
                 image: None,
             }));
             append_blank(&mut tail_pre);
@@ -3510,11 +3710,13 @@ fn build_chat_projection(
                 now,
             )
         });
+        let reasoning_expanded =
+            agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX);
         push_thinking_state(
             &mut reasoning,
             agent.effective_partial_reasoning(),
             width,
-            agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX),
+            reasoning_expanded,
             live,
         );
         let first = tail_pre.len();
@@ -3522,8 +3724,16 @@ fn build_chat_projection(
         if let Some(row) = tail_pre.get_mut(first) {
             std::rc::Rc::make_mut(row).action =
                 Some(crate::keymap::Action::AiToggleThought(usize::MAX));
+            if reasoning_expanded {
+                for body_row in tail_pre[first + 1..].iter_mut() {
+                    if starts_with_inner_guide(&body_row.line) {
+                        std::rc::Rc::make_mut(body_row).guide_action =
+                            Some(crate::keymap::Action::AiToggleThought(usize::MAX));
+                    }
+                }
+            }
         }
-        if agent.partial_response().is_empty() {
+        if agent.partial_response().is_empty() || reasoning_expanded {
             append_blank(&mut tail_pre);
         }
     }
@@ -4095,6 +4305,7 @@ fn build_chat_projection(
             ]),
             source: None,
             action: Some(crate::keymap::Action::AiContinueTask),
+            guide_action: None,
             image: None,
         }));
         append_blank(&mut tail_post);
@@ -4126,6 +4337,7 @@ fn build_chat_projection(
                     line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
                     source: None,
                     action: None,
+                    guide_action: None,
                     image: None,
                 });
             }
@@ -4160,6 +4372,7 @@ fn build_chat_projection(
         line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
         source: None,
         action: None,
+        guide_action: None,
         image: None,
     });
     let projection = std::rc::Rc::new(ChatProjection {
@@ -4225,6 +4438,12 @@ pub(crate) fn selected_chat_text(app: &App) -> Option<String> {
 
 fn rail_body_width(width: usize) -> u16 {
     width.saturating_sub(RAIL.width()).min(u16::MAX as usize) as u16
+}
+
+fn inner_rail_body_width(width: usize) -> u16 {
+    width
+        .saturating_sub(QUIET_RAIL.width() + INNER_GUIDE.width())
+        .min(u16::MAX as usize) as u16
 }
 
 /// Formats a message's Unix millisecond timestamp in local time: `HH:MM` for
@@ -4325,6 +4544,33 @@ fn push_railed(
     starts
 }
 
+/// Wraps `lines` inside both the outer turn rail (`▎ `) and an expanded block's
+/// inner vertical guide (`│ `), aligning body text directly under the header label.
+fn push_inner_railed(out: &mut Vec<Line<'static>>, lines: Vec<Line<'static>>, width: usize) {
+    let body_width = inner_rail_body_width(width) as usize;
+    let outer = Span::styled(QUIET_RAIL, fg(theme::BORDER));
+    let inner = Span::styled(INNER_GUIDE, fg(theme::BORDER));
+    for line in lines {
+        for row in wrap_line_to_width(line, body_width) {
+            let mut spans = Vec::with_capacity(row.spans.len() + 2);
+            spans.push(outer.clone());
+            spans.push(inner.clone());
+            spans.extend(row.spans);
+            out.push(Line::from(spans));
+        }
+    }
+}
+
+/// Tone down regular markdown foreground to `MUTED` for expanded thinking while
+/// keeping syntax accents (inline code, headings, emphasis) intact.
+fn quiet_markdown_style(style: Style) -> Style {
+    let mut out = muted().patch(style);
+    if out.fg == Some(theme::FG) {
+        out.fg = Some(theme::MUTED);
+    }
+    out
+}
+
 /// Live estimated token count and throughput for a streaming reasoning or reply block.
 #[derive(Clone, Copy, Default)]
 struct StreamProgress {
@@ -4421,6 +4667,7 @@ fn build_live_process_line(
     tool_results: &std::collections::HashMap<&str, bool>,
     width: usize,
     now: std::time::Instant,
+    workspace_root: Option<&std::path::Path>,
 ) -> Line<'static> {
     let available = rail_body_width(width) as usize;
     let partial_reasoning = agent.effective_partial_reasoning();
@@ -4476,22 +4723,28 @@ fn build_live_process_line(
     }
 
     if let Some(msg) = running_acp_tool {
-        let summary = crate::chat_state::external_summary(msg);
+        let (summary, subject) = crate::chat_state::external_summary_in(msg, workspace_root);
         let prefix = format!("▸ {} ", tool_spinner_frame());
         let room = available.saturating_sub(prefix.width());
-        spans.push(Span::styled(prefix, fg(theme::WARNING)));
+        let fitted = fit_summary_with_subject(&summary, subject.as_deref(), room);
+        spans.push(Span::styled("▸ ", muted()));
         spans.push(Span::styled(
-            activity_summary(&summary, room),
+            format!("{} ", tool_spinner_frame()),
             fg(theme::WARNING),
         ));
+        spans.push(Span::styled(fitted, fg(theme::WARNING)));
         return Line::from(spans);
     }
 
     if let Some(call) = running_native_tool {
-        let summary = crate::chat_state::native_summary(call);
+        let summary = crate::chat_state::native_summary_in(call, workspace_root);
         let prefix = format!("▸ {} ", tool_spinner_frame());
         let room = available.saturating_sub(prefix.width());
-        spans.push(Span::styled(prefix, fg(theme::WARNING)));
+        spans.push(Span::styled("▸ ", muted()));
+        spans.push(Span::styled(
+            format!("{} ", tool_spinner_frame()),
+            fg(theme::WARNING),
+        ));
         spans.push(Span::styled(
             activity_summary(&summary, room),
             fg(theme::WARNING),
@@ -4545,14 +4798,18 @@ fn build_live_process_line(
     if pulsing {
         let prefix = format!("▸ {} ", thinking_pulse_frame());
         let room = available.saturating_sub(prefix.width());
-        spans.push(Span::styled(prefix, fg(theme::PRIMARY)));
+        spans.push(Span::styled("▸ ", muted()));
         spans.push(Span::styled(
-            fit_activity_header("", &summary, room),
-            muted(),
+            format!("{} ", thinking_pulse_frame()),
+            fg(theme::PRIMARY),
         ));
+        spans.extend(fit_activity_header_spans("", &summary, None, room, muted()));
     } else {
-        spans.push(Span::styled(
-            fit_activity_header("▸ ", &summary, available),
+        spans.extend(fit_activity_header_spans(
+            "▸ ",
+            &summary,
+            None,
+            available,
             muted(),
         ));
     }
@@ -4639,6 +4896,9 @@ fn push_message(
         && display.show_reasoning
     {
         push_thinking_state(out, reasoning, width, display.expanded, display.live);
+        if display.expanded {
+            out.push(Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))));
+        }
     }
     let progress = msg.source.as_deref() == Some("agent_progress")
         || msg
@@ -5032,25 +5292,143 @@ fn render_queue_dock(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
+/// Fit a single summary string into `width` cells, middle-cutting `subject`
+/// (a display path) first so the filename stays visible before tail truncation.
+fn fit_summary_with_subject(summary: &str, subject: Option<&str>, width: usize) -> String {
+    let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.width() <= width {
+        return normalized;
+    }
+    if let Some(path) = subject
+        && !path.is_empty()
+        && let Some(pos) = normalized.rfind(path)
+    {
+        let over = normalized.width().saturating_sub(width);
+        let target = path.width().saturating_sub(over);
+        if let Some(cut) = crate::chat_state::middle_cut_path(path, target) {
+            let mut replaced = String::with_capacity(normalized.len());
+            replaced.push_str(&normalized[..pos]);
+            replaced.push_str(&cut);
+            replaced.push_str(&normalized[pos + path.len()..]);
+            return activity_summary(&replaced, width);
+        }
+    }
+    activity_summary(&normalized, width)
+}
+
 /// Keep failure and interruption outcomes visible before clipping less useful details.
+#[cfg(test)]
 fn fit_activity_header(prefix: &str, summary: &str, width: usize) -> String {
-    let (body, tail) = summary.split(" · ").fold(
-        (String::new(), String::new()),
-        |(mut body, mut tail), part| {
-            if part.ends_with(" failed") || part.ends_with(" interrupted") || part == "Failed" {
-                tail.push_str(&format!(" · {part}"));
+    let spans = fit_activity_header_spans(prefix, summary, None, width, muted());
+    spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+fn outcome_style(part: &str) -> Option<Style> {
+    if part.ends_with(" failed") || part == "Failed" {
+        Some(fg(theme::ERROR))
+    } else if part.ends_with(" interrupted") || part == "Interrupted" {
+        Some(fg(theme::WARNING))
+    } else if matches!(part, "Pending" | "Unconfirmed") {
+        Some(muted())
+    } else {
+        None
+    }
+}
+
+/// Styled fold-row header matching iCode's `fit_fold_row`: arrow and ` · ` separators
+/// stay muted, body clauses take `body_style`, and failure/interruption outcomes keep
+/// their semantic colours and survive narrow widths.
+fn fit_activity_header_spans(
+    arrow: &str,
+    summary: &str,
+    subject: Option<&str>,
+    width: usize,
+    body_style: Style,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut body_parts: Vec<&str> = Vec::new();
+    let mut tail_parts: Vec<(&str, Style)> = Vec::new();
+    for part in summary.split(" · ") {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(style) = outcome_style(trimmed) {
+            tail_parts.push((trimmed, style));
+        } else {
+            body_parts.push(trimmed);
+        }
+    }
+
+    let tail_width: usize = tail_parts
+        .iter()
+        .enumerate()
+        .map(|(idx, (part, _))| {
+            let sep_w = if !body_parts.is_empty() || idx > 0 {
+                " · ".width()
             } else {
-                if !body.is_empty() {
-                    body.push_str(" · ");
+                0
+            };
+            sep_w + part.width()
+        })
+        .sum();
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let arrow_w = arrow.width();
+    if arrow_w >= width {
+        return vec![Span::styled(activity_summary(arrow, width), muted())];
+    }
+    if !arrow.is_empty() {
+        spans.push(Span::styled(arrow.to_owned(), muted()));
+    }
+
+    let after_arrow = width.saturating_sub(arrow_w);
+    if tail_width >= after_arrow && !tail_parts.is_empty() {
+        // Extremely narrow width: prioritize the outcome text itself.
+        let tail_text = tail_parts
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let tail_style = tail_parts[0].1;
+        spans.push(Span::styled(
+            activity_summary(&tail_text, after_arrow),
+            tail_style,
+        ));
+        return spans;
+    }
+
+    let body_room = after_arrow.saturating_sub(tail_width);
+    if !body_parts.is_empty() && body_room > 0 {
+        let full_body = body_parts.join(" · ");
+        if full_body.width() <= body_room {
+            for (idx, part) in body_parts.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", muted()));
                 }
-                body.push_str(part);
+                spans.push(Span::styled((*part).to_owned(), body_style));
             }
-            (body, tail)
-        },
-    );
-    let room = width.saturating_sub(tail.width());
-    let head = activity_summary(&format!("{prefix}{body}"), room);
-    activity_summary(&format!("{head}{tail}"), width)
+        } else {
+            let fitted = fit_summary_with_subject(&full_body, subject, body_room);
+            for (idx, part) in fitted.split(" · ").enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", muted()));
+                }
+                spans.push(Span::styled(part.to_owned(), body_style));
+            }
+        }
+    }
+
+    for (idx, (part, style)) in tail_parts.iter().enumerate() {
+        if !body_parts.is_empty() || idx > 0 {
+            spans.push(Span::styled(" · ", muted()));
+        }
+        spans.push(Span::styled((*part).to_owned(), *style));
+    }
+
+    spans
 }
 
 #[cfg(test)]
@@ -5072,13 +5450,47 @@ fn push_thinking_state(
         } else {
             crate::i18n::t("chat.thought")
         };
-        let header = format!("▾ {label}");
-        let mut body = vec![Line::styled(activity_summary(&header, available), muted())];
-        body.extend(
+        let suffix = live.map(stream_progress_suffix).unwrap_or_default();
+        let arrow = "▾ ";
+        let mut header_spans = Vec::new();
+        if arrow.width() + label.width() <= available {
+            header_spans.push(Span::styled(arrow, muted()));
+            header_spans.push(Span::styled(label.to_owned(), fg(theme::PRIMARY)));
+            let room = available.saturating_sub(arrow.width() + label.width());
+            if !suffix.is_empty() && room > 0 {
+                header_spans.push(Span::styled(activity_summary(&suffix, room), muted()));
+            }
+        } else {
+            header_spans.push(Span::styled(
+                activity_summary(&format!("{arrow}{label}{suffix}"), available),
+                fg(theme::PRIMARY),
+            ));
+        }
+        push_railed(out, vec![Line::from(header_spans)], RailKind::Guide, width);
+
+        let inner_width = inner_rail_body_width(width);
+        let rendered = render_markdown_width(text, inner_width);
+        let body: Vec<Line<'static>> = if rendered.is_empty() {
             text.lines()
-                .map(|line| Line::styled(line.to_owned(), muted())),
-        );
-        push_railed(out, body, RailKind::Guide, width);
+                .map(|line| Line::styled(line.to_owned(), muted()))
+                .collect()
+        } else {
+            rendered
+                .into_iter()
+                .map(|line| {
+                    Line::from(
+                        line.spans
+                            .into_iter()
+                            .map(|span| {
+                                let style = quiet_markdown_style(span.style);
+                                span.style(style)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        };
+        push_inner_railed(out, body, width);
         return;
     }
     if let Some(progress) = live {
@@ -5092,19 +5504,29 @@ fn push_thinking_state(
         push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
         return;
     }
-    // Completed thought: show a bounded static preview of the opening text.
-    let header = format!("▸ {}: ", crate::i18n::t("chat.thought"));
+    // Completed thought: lavender label (`PRIMARY`) + muted one-line preview,
+    // matching iCode's `ThinkingMessage` folded row.
+    let arrow = "▸ ";
+    let label = format!("{}:", crate::i18n::t("chat.thought"));
     let preview: String = text.chars().take(512).collect();
-    let room = available.saturating_sub(header.width());
     let normalized = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview = activity_summary(&normalized, room);
-    let mut heading = activity_summary(&header, available);
-    if !preview.is_empty() {
-        heading.push(' ');
-    }
-    let mut spans = vec![Span::styled(heading, muted())];
-    if !preview.is_empty() {
-        spans.push(Span::styled(preview, muted()));
+    let mut spans = Vec::new();
+    let head_width = arrow.width() + label.width();
+    if head_width > available {
+        spans.push(Span::styled(
+            activity_summary(&format!("{arrow}{label}"), available),
+            fg(theme::PRIMARY),
+        ));
+    } else {
+        spans.push(Span::styled(arrow, muted()));
+        spans.push(Span::styled(label, fg(theme::PRIMARY)));
+        let rest = available.saturating_sub(head_width);
+        if !normalized.is_empty() && rest > 1 {
+            spans.push(Span::styled(
+                format!(" {}", activity_summary(&normalized, rest - 1)),
+                muted(),
+            ));
+        }
     }
     push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
 }
@@ -5115,42 +5537,78 @@ fn push_activity_group(
     width: usize,
     expanded: bool,
     active: bool,
+    workspace_root: Option<&std::path::Path>,
 ) {
-    let done = group
-        .iter()
-        .filter(|m| matches!(m.reasoning_content.as_deref(), Some("completed" | "failed")))
-        .count();
-    let failed = group
-        .iter()
-        .any(|m| m.reasoning_content.as_deref() == Some("failed"));
-    let color = if failed {
-        theme::ERROR
-    } else if done == group.len() || !active {
-        theme::MUTED
-    } else {
-        theme::WARNING
-    };
-    let summary = if group.len() == 1 {
+    let available = rail_body_width(width) as usize;
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let header_line = if group.len() == 1 {
         let message = group[0];
-        let state = match message.reasoning_content.as_deref() {
-            Some("completed") => "Done",
-            Some("failed") => "Failed",
-            Some("in_progress") if active => "Running",
-            _ if !active => "Unconfirmed",
-            _ => "Pending",
-        };
-        format!("{state}  {}", crate::chat_state::external_summary(message))
+        let (summary, subject) = crate::chat_state::external_summary_in(message, workspace_root);
+        match message.reasoning_content.as_deref() {
+            Some("completed") => Line::from(fit_activity_header_spans(
+                arrow,
+                &summary,
+                subject.as_deref(),
+                available,
+                fg(theme::WARNING),
+            )),
+            Some("failed") => {
+                let with_status = format!("{summary} · Failed");
+                Line::from(fit_activity_header_spans(
+                    arrow,
+                    &with_status,
+                    subject.as_deref(),
+                    available,
+                    fg(theme::WARNING),
+                ))
+            }
+            Some("cancelled" | "canceled") => {
+                let with_status = format!("{summary} · Interrupted");
+                Line::from(fit_activity_header_spans(
+                    arrow,
+                    &with_status,
+                    subject.as_deref(),
+                    available,
+                    muted(),
+                ))
+            }
+            Some("in_progress") if active => {
+                let spinner = format!("{} ", tool_spinner_frame());
+                let room = available.saturating_sub(arrow.width() + spinner.width());
+                let fitted = fit_summary_with_subject(&summary, subject.as_deref(), room);
+                Line::from(vec![
+                    Span::styled(arrow, muted()),
+                    Span::styled(spinner, fg(theme::WARNING)),
+                    Span::styled(fitted, fg(theme::WARNING)),
+                ])
+            }
+            _ => {
+                let tail = if active { "Pending" } else { "Unconfirmed" };
+                let with_status = format!("{summary} · {tail}");
+                Line::from(fit_activity_header_spans(
+                    arrow,
+                    &with_status,
+                    subject.as_deref(),
+                    available,
+                    muted(),
+                ))
+            }
+        }
     } else {
-        crate::chat_state::process_summary(&group.iter().map(|m| (*m).clone()).collect::<Vec<_>>())
-    };
-    let mut body = vec![Line::styled(
-        fit_activity_header(
-            if expanded { "▾ " } else { "▸ " },
+        let summary = crate::chat_state::process_summary(
+            &group.iter().map(|m| (*m).clone()).collect::<Vec<_>>(),
+        );
+        Line::from(fit_activity_header_spans(
+            arrow,
             &summary,
-            rail_body_width(width) as usize,
-        ),
-        fg(color),
-    )];
+            None,
+            available,
+            fg(theme::WARNING),
+        ))
+    };
+
+    push_railed(out, vec![header_line], RailKind::Guide, width);
+
     if !expanded {
         if active
             && group.len() > 1
@@ -5161,48 +5619,109 @@ fn push_activity_group(
                 )
             })
         {
-            body.push(Line::styled(
-                activity_summary(
-                    &format!(
-                        "{} {}",
-                        tool_spinner_frame(),
-                        crate::chat_state::external_summary(message)
-                    ),
-                    rail_body_width(width) as usize,
-                ),
-                fg(theme::WARNING),
-            ));
-        }
-        push_railed(out, body, RailKind::Guide, width);
-        return;
-    }
-    for msg in group {
-        let (icon, status, tint) = match msg.reasoning_content.as_deref() {
-            Some("completed") => ("✓", "Done", theme::SUCCESS),
-            Some("failed") => ("✗", "Failed", theme::ERROR),
-            Some("in_progress") if active => (tool_spinner_frame(), "Running", theme::WARNING),
-            _ if !active => ("○", "Unconfirmed", theme::MUTED),
-            _ => ("○", "Pending", theme::MUTED),
-        };
-        let prefix = format!("{icon} {status}  ");
-        let label = activity_summary(
-            &crate::chat_state::external_summary(msg),
-            (rail_body_width(width) as usize).saturating_sub(prefix.width()),
-        );
-        let show_full_title = expanded && (msg.content.contains('\n') || label != msg.content);
-        body.push(Line::from(vec![
-            Span::styled(prefix, fg(tint)),
-            Span::styled(label, muted()),
-        ]));
-        if show_full_title {
-            body.extend(
-                msg.content
-                    .lines()
-                    .map(|line| Line::styled(format!("    {line}"), muted())),
+            let (running_summary, subject) =
+                crate::chat_state::external_summary_in(message, workspace_root);
+            let spinner = format!("  {} ", tool_spinner_frame());
+            let room = available.saturating_sub(spinner.width());
+            let fitted = fit_summary_with_subject(&running_summary, subject.as_deref(), room);
+            push_railed(
+                out,
+                vec![Line::from(vec![
+                    Span::styled(spinner, fg(theme::WARNING)),
+                    Span::styled(fitted, muted()),
+                ])],
+                RailKind::Guide,
+                width,
             );
         }
+        return;
     }
-    push_railed(out, body, RailKind::Guide, width);
+
+    let mut body: Vec<Line<'static>> = Vec::new();
+    let single = group.len() == 1;
+    for msg in group {
+        let (icon, status_tail, tint) = match msg.reasoning_content.as_deref() {
+            Some("completed") => ("✓", None, theme::SUCCESS),
+            Some("failed") => ("✗", Some(("failed", theme::ERROR)), theme::ERROR),
+            Some("cancelled" | "canceled") => {
+                ("■", Some(("interrupted", theme::WARNING)), theme::WARNING)
+            }
+            Some("in_progress") if active => (
+                tool_spinner_frame(),
+                Some(("running", theme::WARNING)),
+                theme::WARNING,
+            ),
+            _ if !active => ("○", Some(("unconfirmed", theme::MUTED)), theme::MUTED),
+            _ => ("○", Some(("pending", theme::MUTED)), theme::MUTED),
+        };
+        let (summary, _) = crate::chat_state::external_summary_in(msg, workspace_root);
+        let details = crate::chat_state::external_tool_details(msg, workspace_root);
+
+        if single && !details.fields.is_empty() {
+            // Single structured tool: avoid repeating the header summary; show the
+            // tool name + status and clean key-value parameter lines under the inner guide.
+            let title = details.tool_name.as_deref().unwrap_or(summary.as_str());
+            let mut top = vec![
+                Span::styled(format!("{icon} "), fg(tint).add_modifier(Modifier::BOLD)),
+                Span::styled(title.to_owned(), fg(theme::FG).add_modifier(Modifier::BOLD)),
+            ];
+            if let Some((label, color)) = status_tail {
+                top.push(Span::styled(" · ", muted()));
+                top.push(Span::styled(label, fg(color)));
+            }
+            body.push(Line::from(top));
+            for (key, value) in &details.fields {
+                body.push(Line::from(vec![
+                    Span::styled(format!("  {key}: "), muted()),
+                    Span::styled(value.clone(), fg(theme::FG)),
+                ]));
+            }
+            for raw in &details.raw_lines {
+                body.push(Line::styled(format!("  {raw}"), muted()));
+            }
+        } else if single {
+            // Single unstructured tool: display the full untruncated content cleanly.
+            let primary = details
+                .raw_lines
+                .first()
+                .map(String::as_str)
+                .unwrap_or(summary.as_str());
+            let mut top = vec![
+                Span::styled(format!("{icon} "), fg(tint).add_modifier(Modifier::BOLD)),
+                Span::styled(primary.to_owned(), fg(theme::FG)),
+            ];
+            if let Some((label, color)) = status_tail {
+                top.push(Span::styled(" · ", muted()));
+                top.push(Span::styled(label, fg(color)));
+            }
+            body.push(Line::from(top));
+            for extra in details.raw_lines.iter().skip(1) {
+                body.push(Line::styled(format!("  {extra}"), muted()));
+            }
+        } else {
+            // Multi-tool group: one crisp scannable row per call without redundant `Done`.
+            let mut row = vec![
+                Span::styled(format!("{icon} "), fg(tint).add_modifier(Modifier::BOLD)),
+                Span::styled(summary.clone(), fg(theme::FG)),
+            ];
+            if let Some(name) = details.tool_name.as_deref()
+                && !summary.contains(name)
+            {
+                row.push(Span::styled(format!(" · {name}"), muted()));
+            }
+            if let Some((label, color)) = status_tail {
+                row.push(Span::styled(" · ", muted()));
+                row.push(Span::styled(label, fg(color)));
+            }
+            body.push(Line::from(row));
+            if msg.content.contains('\n') {
+                for extra in &details.raw_lines {
+                    body.push(Line::styled(format!("  {extra}"), muted()));
+                }
+            }
+        }
+    }
+    push_inner_railed(out, body, width);
 }
 
 /// One status row per requested tool call, derived from the follow-up tool
@@ -5225,12 +5744,10 @@ fn tool_call_line(
         None if is_pending => ("◆", theme::WARNING),
         None => (tool_spinner_frame(), theme::WARNING),
     };
+    let summary = crate::chat_state::native_summary_in(tc, Some(app.project.root_dir.as_path()));
     let mut spans = vec![
         Span::styled(icon, fg(color).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!(" {}", crate::chat_state::native_summary(tc)),
-            muted(),
-        ),
+        Span::styled(format!(" {summary}"), muted()),
     ];
     if let Some(ms) = tc.execution_duration_ms {
         let duration = if ms >= 1000 {
@@ -9684,7 +10201,7 @@ mod tests {
                     .unwrap();
                 let tool = rows
                     .iter()
-                    .position(|row| row.contains("Done Read project"))
+                    .position(|row| row.contains("▸ Read project"))
                     .unwrap();
                 assert!(progress < tool, "{rows:?}");
                 assert_eq!(
@@ -9913,7 +10430,7 @@ mod tests {
         for expected in [
             "Thought: Inspecting the project",
             "Answer",
-            "Done Read project",
+            "▸ Read project",
             "Thinking (8 tokens)",
         ] {
             assert!(screen.contains(expected), "Missing {expected}: {screen}");
@@ -10028,28 +10545,288 @@ mod tests {
             timestamp_ms: None,
         };
         let mut compact = Vec::new();
-        push_activity_group(&mut compact, &[&tool], 34, false, false);
+        push_activity_group(&mut compact, &[&tool], 34, false, false, None);
         let compact_text = row_texts(&compact).join("\n");
         assert!(compact_text.contains("Failed"));
         assert!(compact_text.contains('…'));
         assert!(!compact_text.contains("all its arguments"));
         assert!(compact.iter().all(|line| line.width() <= 34));
         let mut expanded = Vec::new();
-        push_activity_group(&mut expanded, &[&tool], 100, true, false);
-        assert!(row_texts(&expanded).join("\n").contains(title));
+        push_activity_group(&mut expanded, &[&tool], 100, true, false, None);
+        let expanded_text = row_texts(&expanded).join("\n");
+        assert!(expanded_text.contains(title), "{expanded_text}");
+        assert!(
+            expanded.iter().skip(1).all(starts_with_inner_guide),
+            "expanded tool rows carry the inner guide: {expanded_text}"
+        );
         let mut thoughts = Vec::new();
         push_thinking(&mut thoughts, "First line\nSecond line", 72, false);
         assert_eq!(thoughts.len(), 1);
-        assert!(
-            thoughts
-                .iter()
-                .flat_map(|line| line.spans.iter().skip(1))
-                .all(|span| span.style.fg == Some(theme::MUTED))
-        );
         assert_eq!(thoughts[0].spans[0].style.fg, Some(theme::BORDER));
+        assert_eq!(thoughts[0].spans[1].style.fg, Some(theme::MUTED));
+        assert_eq!(thoughts[0].spans[2].style.fg, Some(theme::PRIMARY));
+        assert_eq!(thoughts[0].spans[3].style.fg, Some(theme::MUTED));
         thoughts.clear();
         push_thinking(&mut thoughts, "First line\nSecond line", 72, true);
         assert_eq!(thoughts.len(), 3);
+        assert_eq!(thoughts[0].spans[2].style.fg, Some(theme::PRIMARY));
+        assert!(thoughts.iter().skip(1).all(starts_with_inner_guide));
+    }
+
+    #[test]
+    fn expanded_single_tool_avoids_duplicate_header_and_orphan_tool_name() {
+        let (mut app, project, _store) = activity_test_app();
+        let root = project.path();
+        let abs_file = root.join("crates/teshi-tui/src/ui/chat.rs");
+
+        let mut search = message(AiRole::Assistant, "grep", Some("acp_activity"));
+        search.reasoning_content = Some("completed".into());
+        search.activity = Some(teshi_agent::backend::ToolActivityInfo {
+            kind: Some("search".into()),
+            input: Some(serde_json::json!({
+                "pattern": "fn push_railed|fn wrap_line_to_width|fn push_wrapped"
+            })),
+            locations: vec![],
+        });
+
+        let mut read = message(AiRole::Assistant, "read", Some("acp_activity"));
+        read.reasoning_content = Some("completed".into());
+        read.activity = Some(teshi_agent::backend::ToolActivityInfo {
+            kind: Some("read".into()),
+            input: Some(serde_json::json!({
+                "path": abs_file.to_string_lossy().to_string()
+            })),
+            locations: vec![abs_file.to_string_lossy().to_string()],
+        });
+
+        // Collapsed single search: warm WARNING summary, no redundant `Done ` prefix.
+        let mut collapsed = Vec::new();
+        push_activity_group(&mut collapsed, &[&search], 80, false, false, Some(root));
+        assert_eq!(collapsed.len(), 1);
+        let collapsed_text = row_texts(&collapsed).join("\n");
+        assert!(collapsed_text.contains("▸ Searched for fn push_railed"));
+        assert!(!collapsed_text.contains("Done "));
+        assert!(
+            collapsed[0]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("Searched for")
+                    && span.style.fg == Some(theme::WARNING)),
+            "tool summary should use WARNING accent: {:?}",
+            collapsed[0].spans
+        );
+
+        // Expanded single search: inner guide + tool name + structured pattern field, no duplicate header.
+        let mut expanded = Vec::new();
+        push_activity_group(&mut expanded, &[&search], 80, true, false, Some(root));
+        let expanded_rows = row_texts(&expanded);
+        assert!(expanded_rows[0].starts_with("▎ ▾ Searched for "));
+        assert!(
+            expanded_rows[1..].iter().all(|row| row.starts_with("▎ │ ")),
+            "expanded rows must carry inner guide: {expanded_rows:?}"
+        );
+        assert!(
+            expanded_rows[1].contains("✓ grep"),
+            "tool badge should appear cleanly on row 1: {expanded_rows:?}"
+        );
+        assert!(
+            expanded_rows
+                .iter()
+                .any(|row| row.contains("pattern: fn push_railed")),
+            "structured pattern field should render cleanly: {expanded_rows:?}"
+        );
+        assert_eq!(
+            expanded_rows
+                .iter()
+                .filter(|row| row.contains("Searched for"))
+                .count(),
+            1,
+            "expanded single tool must not duplicate the summary line: {expanded_rows:?}"
+        );
+        assert!(
+            !expanded_rows.iter().any(|row| row.contains("Done")),
+            "expanded single tool must not repeat Done: {expanded_rows:?}"
+        );
+
+        // Collapsed single read at narrow width: relative path + middle-cut preserves `chat.rs`.
+        let mut narrow_read = Vec::new();
+        push_activity_group(&mut narrow_read, &[&read], 32, false, false, Some(root));
+        let narrow_text = row_texts(&narrow_read).join("\n");
+        assert!(
+            narrow_text.contains("chat.rs"),
+            "middle-cut path must keep filename visible: {narrow_text}"
+        );
+        assert!(
+            !narrow_text.contains(&root.to_string_lossy().to_string()),
+            "workspace root prefix should be relativized: {narrow_text}"
+        );
+
+        // Consecutive folded thoughts and tool groups stack tightly without blank rows,
+        // while expanding one adds a trailing rail-carried separator row.
+        let mut thought_a = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought_a.reasoning_content = Some("First reasoning step with `inline_code`.".into());
+        let mut thought_b = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought_b.reasoning_content = Some("Second reasoning step.".into());
+
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Check pipeline", None),
+            thought_a,
+            read,
+            thought_b,
+            search,
+            message(AiRole::Assistant, "All checked.", None),
+        ]);
+        app.agents[0].chat.turns.insert(0, true);
+
+        let compact_rows = row_texts(&build_chat_lines(&app, 96, 40, ChatPlacement::Tab));
+        let idx_t1 = compact_rows
+            .iter()
+            .position(|row| row.contains("First reasoning step"))
+            .expect("first thought");
+        let idx_r1 = compact_rows
+            .iter()
+            .position(|row| row.contains("Read crates/teshi-tui/src/ui/chat.rs"))
+            .expect("relative read row");
+        let idx_t2 = compact_rows
+            .iter()
+            .position(|row| row.contains("Second reasoning step"))
+            .expect("second thought");
+        let idx_s1 = compact_rows
+            .iter()
+            .position(|row| row.contains("Searched for fn push_railed"))
+            .expect("search row");
+        assert_eq!(
+            idx_r1,
+            idx_t1 + 1,
+            "folded rows stack tightly: {compact_rows:?}"
+        );
+        assert_eq!(
+            idx_t2,
+            idx_r1 + 1,
+            "folded rows stack tightly: {compact_rows:?}"
+        );
+        assert_eq!(
+            idx_s1,
+            idx_t2 + 1,
+            "folded rows stack tightly: {compact_rows:?}"
+        );
+
+        // Expanding thought 1 adds an inner-guided body and a breathing gap before `read`.
+        app.agents[0].chat.thoughts.insert(1);
+        let open_rows = row_texts(&build_chat_lines(&app, 96, 40, ChatPlacement::Tab));
+        let open_hdr = open_rows
+            .iter()
+            .position(|row| row.starts_with("▎ ▾ Thought"))
+            .expect("expanded thought header");
+        assert!(
+            open_rows[open_hdr + 1].starts_with("▎ │ "),
+            "expanded thought body uses inner guide: {open_rows:?}"
+        );
+        let open_r1 = open_rows
+            .iter()
+            .position(|row| row.contains("Read crates/teshi-tui/src/ui/chat.rs"))
+            .expect("read row after expanded thought");
+        assert_eq!(
+            open_rows[open_r1 - 1],
+            QUIET_RAIL,
+            "expanded thought ends with a rail-carried breathing gap: {open_rows:?}"
+        );
+    }
+
+    #[test]
+    fn fold_header_hover_and_inner_guide_click_toggle_blocks() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        let mut thought = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought.reasoning_content = Some("Line one of thought\nLine two of thought".into());
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Inspect", None),
+            thought,
+            message(AiRole::Assistant, "Done.", None),
+        ]);
+        app.agents[0].chat.turns.insert(0, true);
+        app.agents[0].chat.thoughts.insert(1);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let body = app.chat_history_rect.expect("chat history rect");
+        let buf = terminal.backend().buffer();
+        let header_y = (body.y..body.bottom())
+            .find(|&y| {
+                let row: String = (body.x..body.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                row.contains("▾ Thought")
+            })
+            .expect("expanded thought header row");
+        let body_y = header_y + 1;
+
+        // Hovering the inner guide on a body row lights up the guide in PRIMARY and tints the header.
+        let guide_x = body.x + QUIET_RAIL.width() as u16;
+        app.mouse_position = Some((guide_x, body_y));
+        terminal
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(
+            buf[(guide_x, body_y)].fg,
+            theme::PRIMARY,
+            "hovering inner guide must highlight it in PRIMARY"
+        );
+        assert_eq!(
+            buf[(guide_x, header_y)].bg,
+            theme::HOVER_BG,
+            "hovering inner guide must highlight its fold header with HOVER_BG"
+        );
+
+        // Clicking the inner guide column collapses the thought; body text stays outside that hitbox.
+        let guide_hit = app.clickable_regions.iter().find(|region| {
+            matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiToggleThought(1),
+                    ..
+                } if rect.y == body_y && rect.x == guide_x && rect.width == 2
+            )
+        });
+        assert!(
+            guide_hit.is_some(),
+            "expanded thought body must expose a 2-cell inner-guide toggle hitbox"
+        );
+
+        // Body text to the right of the inner guide remains selectable and copies without rail chrome.
+        let text_x = guide_x + INNER_GUIDE.width() as u16;
+        let anchor_start = chat_anchor_at(&app, text_x, body_y)
+            .expect("thought body text to the right of the inner guide must stay selectable");
+        let anchor_end = chat_anchor_at(&app, text_x + "Line one of thought".len() as u16, body_y)
+            .expect("thought body end anchor must resolve");
+        app.chat_selection = Some(ChatSelection {
+            agent_id: app.selected_agent,
+            anchor: anchor_start,
+            focus: anchor_end,
+        });
+        assert_eq!(
+            selected_chat_text(&app).as_deref(),
+            Some("Line one of thought")
+        );
+
+        // Triggering the inner guide action folds the thought back to its one-line preview.
+        app.handle_action(crate::keymap::Action::AiToggleThought(1))
+            .unwrap();
+        assert!(!app.agents[0].chat.thoughts.contains(&1));
+
+        // Verify folded/expanded rendering stays within column bounds at 80, 96, 120, and 160 cols.
+        for width in [80usize, 96, 120, 160] {
+            let rows = build_chat_lines(&app, width, 30, ChatPlacement::Tab);
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "folded transcript must fit within {width} columns"
+            );
+        }
     }
 
     #[test]

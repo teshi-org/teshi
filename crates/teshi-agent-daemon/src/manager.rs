@@ -3319,11 +3319,8 @@ impl SessionManager {
                     status,
                     ..
                 } => {
-                    let status_text = match status.as_deref() {
-                        Some(st) if !st.is_empty() => format!("{title} ({st})"),
-                        _ => title,
-                    };
-                    self.sessions[idx].tool_status = Some(status_text);
+                    self.sessions[idx].tool_status =
+                        external_tool_status_label(title, status.as_deref());
                     // If an existing ACP activity message was updated in place, emit `MessageUpdated`.
                     if let Some(call_id) = tool_call_id
                         && let Some((msg_idx, msg)) = self.sessions[idx]
@@ -3732,6 +3729,24 @@ fn session_bound_project_root(
     project_root.or(member_dir).map(Path::to_path_buf)
 }
 
+/// Format the transient live `tool_status` banner for an external (ACP) tool update.
+///
+/// Mirrors standalone TUI handling (`crates/teshi-tui/src/app.rs`): terminal tool states
+/// clear the banner so completed tools do not linger with a wait spinner while the model
+/// prepares its next step.
+fn external_tool_status_label(title: String, status: Option<&str>) -> Option<String> {
+    if matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "canceled")
+    ) {
+        return None;
+    }
+    Some(match status {
+        Some(st) if !st.is_empty() => format!("{title} ({st})"),
+        _ => title,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4103,5 +4118,24 @@ mod tests {
             assert_eq!(events[2].title, "Teshi - 需要审批");
             assert_eq!(events[2].body, "重构登录: 请求权限");
         });
+    }
+
+    #[test]
+    fn test_external_tool_status_label_clears_on_terminal_states() {
+        for terminal in ["completed", "failed", "cancelled", "canceled"] {
+            assert_eq!(
+                external_tool_status_label("ACP agent tool".into(), Some(terminal)),
+                None,
+                "terminal status {terminal} must clear tool_status"
+            );
+        }
+        assert_eq!(
+            external_tool_status_label("grep".into(), Some("in_progress")),
+            Some("grep (in_progress)".into())
+        );
+        assert_eq!(
+            external_tool_status_label("read".into(), None),
+            Some("read".into())
+        );
     }
 }
