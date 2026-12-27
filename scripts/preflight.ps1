@@ -173,6 +173,7 @@ Invoke-Gate @('cargo', 'fmt', '--manifest-path', 'crates/teshi-tui-runner/Cargo.
 # Fast contract, static lint, and partition gates catch regressions in seconds.
 Invoke-Gate ($pythonCmd + @('scripts/check-feature-e2e-catalog.py'))
 Invoke-Gate ($pythonCmd + @('scripts/check-ui-status-gates.py'))
+Invoke-Gate ($pythonCmd + @('scripts/check-app-data-isolation.py'))
 Invoke-Gate ($pythonCmd + @('scripts/check-daemon-session-gates.py'))
 Invoke-Gate ($pythonCmd + @('scripts/check-acp-gates.py'))
 Invoke-Gate ($pythonCmd + @('scripts/check-private-terms.py'))

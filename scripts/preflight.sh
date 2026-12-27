@@ -116,6 +116,7 @@ run cargo fmt --manifest-path crates/teshi-tui-runner/Cargo.toml --check
 # Fast contract, static lint, and partition gates catch regressions in seconds.
 run "$PYTHON_BIN" scripts/check-feature-e2e-catalog.py
 run "$PYTHON_BIN" scripts/check-ui-status-gates.py
+run "$PYTHON_BIN" scripts/check-app-data-isolation.py
 run "$PYTHON_BIN" scripts/check-daemon-session-gates.py
 run "$PYTHON_BIN" scripts/check-acp-gates.py
 run "$PYTHON_BIN" scripts/check-private-terms.py

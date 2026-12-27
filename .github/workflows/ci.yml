@@ -193,6 +193,10 @@ jobs:
         if: env.REUSED != 'true'
         run: python scripts/check-ui-status-gates.py
 
+      - name: Check app-data isolation gates
+        if: env.REUSED != 'true'
+        run: python scripts/check-app-data-isolation.py
+
       - name: Check daemon session parity gates
         if: env.REUSED != 'true'
         run: python scripts/check-daemon-session-gates.py

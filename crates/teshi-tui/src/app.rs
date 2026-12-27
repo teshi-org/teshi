@@ -28742,9 +28742,8 @@ impl App {
         let next = teshi_engine::next_ai_sidebar_group_limit(self.ai_sidebar_group_limit());
         self.set_ai_sidebar_group_limit(next);
         let value = next.to_string();
-        let result = teshi_engine::load_settings().and_then(|mut settings| {
+        let result = teshi_engine::update_settings(|settings| {
             settings.ai_sidebar_group_limit = next;
-            teshi_engine::save_settings(&settings)
         });
         match result {
             Ok(()) => {
@@ -28769,9 +28768,8 @@ impl App {
             self.authoring_ui.requirement_link_manual = false;
         }
         self.follow_requirement_selection();
-        if let Err(error) = teshi_engine::load_settings().and_then(|mut settings| {
+        if let Err(error) = teshi_engine::update_settings(|settings| {
             settings.requirement_linkage = self.requirement_linkage;
-            teshi_engine::save_settings(&settings)
         }) {
             self.status = crate::i18n::fill(
                 crate::i18n::t("status.settings_applied_but_not_saved"),
@@ -28814,9 +28812,8 @@ impl App {
         } else {
             crate::i18n::t("settings.status.inject_off").into()
         };
-        let result = teshi_engine::load_settings().and_then(|mut settings| {
+        let result = teshi_engine::update_settings(|settings| {
             settings.inject_prompt_sections = enabled;
-            teshi_engine::save_settings(&settings)
         });
         if let Err(error) = result {
             self.status = crate::i18n::fill(
@@ -28837,9 +28834,8 @@ impl App {
         let next = self.ui_locale.next();
         self.set_ui_locale(next);
         let label = crate::i18n::preference_label(next);
-        let result = teshi_engine::load_settings().and_then(|mut settings| {
+        let result = teshi_engine::update_settings(|settings| {
             settings.ui_locale = next;
-            teshi_engine::save_settings(&settings)
         });
         match result {
             Ok(()) => {
@@ -47548,33 +47544,35 @@ Feature: B
 
     #[test]
     fn requirement_folders_refresh_while_an_external_change_prompt_is_open() {
-        use teshi_engine::organization::*;
-        let (mut app, project, store) = requirements_test_app();
-        let identity = teshi_engine::ensure_requirement_project(project.path()).unwrap();
-        app.authoring_ui.set_project_filter(
-            teshi_core::authoring::RequirementProjectFilter::Project(identity.id.clone()),
-        );
-        assert!(app.authoring_ui.folders_view_active());
-        app.external_change_prompt = Some(super::ExternalChangePrompt {
-            feature_idx: 0,
-            path: project.path().join("sample.feature"),
-            disk_stamp: None,
+        with_app_data_dir(|_| {
+            use teshi_engine::organization::*;
+            let (mut app, project, store) = requirements_test_app();
+            let identity = teshi_engine::ensure_requirement_project(project.path()).unwrap();
+            app.authoring_ui.set_project_filter(
+                teshi_core::authoring::RequirementProjectFilter::Project(identity.id.clone()),
+            );
+            assert!(app.authoring_ui.folders_view_active());
+            app.external_change_prompt = Some(super::ExternalChangePrompt {
+                feature_idx: 0,
+                path: project.path().join("sample.feature"),
+                disk_stamp: None,
+            });
+
+            let mut org = RequirementOrganization::default();
+            let folder = org.ensure_folder("External").unwrap();
+            save_requirement_organization(store.path(), &identity.id, &org).unwrap();
+
+            app.last_external_check = Instant::now() - Duration::from_secs(2);
+            app.poll_external_feature_changes();
+
+            assert!(
+                app.authoring_ui
+                    .tree_labels
+                    .contains_key(&format!("req-dir:collection:{folder}")),
+                "folder changes must sync while the Feature prompt is open"
+            );
+            assert!(app.external_change_prompt.is_some());
         });
-
-        let mut org = RequirementOrganization::default();
-        let folder = org.ensure_folder("External").unwrap();
-        save_requirement_organization(store.path(), &identity.id, &org).unwrap();
-
-        app.last_external_check = Instant::now() - Duration::from_secs(2);
-        app.poll_external_feature_changes();
-
-        assert!(
-            app.authoring_ui
-                .tree_labels
-                .contains_key(&format!("req-dir:collection:{folder}")),
-            "folder changes must sync while the Feature prompt is open"
-        );
-        assert!(app.external_change_prompt.is_some());
     }
 
     #[test]

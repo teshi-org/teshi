@@ -168,6 +168,8 @@ def check_quality_parity(
     # 6. Hooks must enforce fast static string/ACP/privacy checks and delegate pre-push to preflight.
     if "scripts/check-tui-runner-strings.py" not in pre_commit_text:
         errors.append(f"{PRE_COMMIT_REL}: must run `scripts/check-tui-runner-strings.py`")
+    if "scripts/check-app-data-isolation.py" not in pre_commit_text:
+        errors.append(f"{PRE_COMMIT_REL}: must run `scripts/check-app-data-isolation.py`")
     if "scripts/check-acp-gates.py" not in pre_commit_text:
         errors.append(f"{PRE_COMMIT_REL}: must run `scripts/check-acp-gates.py`")
     if "scripts/check-private-terms.py" not in pre_commit_text:

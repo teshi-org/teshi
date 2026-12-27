@@ -205,7 +205,7 @@ the release-tag gate.
   - Step navigation and keyword replacement (`crates/teshi-tui/src/bdd_nav.rs`)
   - App integration (navigation, editing, focus, undo, copy/paste) (`crates/teshi-tui/src/app.rs`)
 
-Requirement documents used by the TUI live in the user-level store (`<app_data>/requirements`, overridable with `TESHI_REQUIREMENTS_DIR` or `--requirements-root`). Tests that touch settings or the requirement library should set `TESHI_APP_DATA_DIR` to a temp directory. Legacy `<project>/requirements/` fixtures are only for `teshi requirements import-project` migration tests.
+Requirement documents used by the TUI live in the user-level store (`<app_data>/requirements`, overridable with `TESHI_REQUIREMENTS_DIR` or `--requirements-root`). Tests that touch settings or the requirement library must set `TESHI_APP_DATA_DIR` to a temp directory (`with_isolated_app_data` / `with_app_data_dir` / `with_isolated_env`). `save_settings` panics in Cargo test binaries when that override is missing, and `scripts/check-app-data-isolation.py` (pre-commit, preflight, and CI) rejects unisolated persist calls. Legacy `<project>/requirements/` fixtures are only for `teshi requirements import-project` migration tests.
 
 ## Running `teshi web`
 
