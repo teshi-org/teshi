@@ -221,6 +221,9 @@ impl ManagedSession {
 
     fn from_persisted(session: Session) -> Self {
         let backend_kind = session.backend_kind.unwrap_or(AgentBackendKind::Native);
+        let acp_approval = session
+            .acp_approval
+            .or_else(|| remembered_acp_approval(backend_kind, session.acp_agent_id.as_deref()));
         let mut backend =
             AgentBackendRuntime::new(backend_kind, teshi_agent_runtime::max_agent_iterations());
         *backend.messages_mut() = session.messages.clone();
@@ -247,7 +250,7 @@ impl ManagedSession {
             acp_session_id: session.acp_session_id,
             acp_model: session.acp_model,
             profile_id: None,
-            acp_approval: None,
+            acp_approval,
             approval_mode: ApprovalMode::Manual,
             inject_prompt_sections: true,
             host_tools_catalog: Vec::new(),
@@ -308,6 +311,9 @@ impl ManagedSession {
     fn from_pending_acp_tab(tab: PendingAcpWorkspaceTab) -> Self {
         let now = Self::now_ms();
         let ts = now.to_string();
+        let acp_approval = tab.acp_approval.or_else(|| {
+            remembered_acp_approval(AgentBackendKind::Acp, tab.acp_agent_id.as_deref())
+        });
         Self {
             id: Self::new_id(),
             created_at: ts,
@@ -326,7 +332,7 @@ impl ManagedSession {
             acp_session_id: Some(tab.acp_session_id),
             acp_model: tab.acp_model,
             profile_id: None,
-            acp_approval: None,
+            acp_approval,
             approval_mode: ApprovalMode::Manual,
             inject_prompt_sections: true,
             host_tools_catalog: Vec::new(),
@@ -585,6 +591,8 @@ impl ManagedSession {
             acp_agent_id: self.selected_acp_id.clone(),
             acp_session_id,
             acp_model: self.effective_acp_model(),
+            acp_approval: (self.backend_kind == AgentBackendKind::Acp)
+                .then(|| self.effective_approval_mode()),
             member_dir: if self.unassigned_dir {
                 None
             } else {
@@ -612,6 +620,7 @@ impl ManagedSession {
             acp_agent_id: self.selected_acp_id.clone(),
             acp_session_id,
             acp_model: self.effective_acp_model(),
+            acp_approval: Some(self.effective_approval_mode()),
             member_dir: if self.unassigned_dir {
                 None
             } else {
@@ -771,6 +780,32 @@ fn acp_preference_path(agent_id: Option<&str>, kind: &str) -> Result<Option<Path
     let root = teshi_acp::profile::store_dir()?;
     let key: String = id.bytes().map(|b| format!("{b:02x}")).collect();
     Ok(Some(root.join(kind).join(format!("{key}.json"))))
+}
+
+fn remembered_acp_approval(
+    backend_kind: AgentBackendKind,
+    agent_id: Option<&str>,
+) -> Option<ApprovalMode> {
+    if backend_kind != AgentBackendKind::Acp {
+        return None;
+    }
+    let read = || -> Result<Option<ApprovalMode>> {
+        let Some(path) = acp_preference_path(agent_id, "approval-preferences")? else {
+            return Ok(None);
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    match read() {
+        Ok(mode) => mode,
+        Err(error) => {
+            tracing::warn!(?agent_id, %error, "could not load remembered ACP approval mode");
+            None
+        }
+    }
 }
 
 fn resolve_acp_command(agent_id: Option<&str>, cwd: PathBuf) -> Result<AcpAgentCommand> {
@@ -1269,6 +1304,7 @@ impl SessionManager {
                 }
                 let now = ManagedSession::now_ms();
                 let ts = now.to_string();
+                let acp_approval = remembered_acp_approval(backend_kind, acp_agent_id.as_deref());
                 let session = ManagedSession {
                     id: id.clone(),
                     created_at: ts,
@@ -1283,7 +1319,7 @@ impl SessionManager {
                     acp_session_id: None,
                     acp_model: None,
                     profile_id,
-                    acp_approval: None,
+                    acp_approval,
                     approval_mode: ApprovalMode::Manual,
                     inject_prompt_sections: true,
                     host_tools_catalog: Vec::new(),
@@ -1507,6 +1543,10 @@ impl SessionManager {
                 let acp_pool = Arc::clone(&self.acp_pool);
                 let session = &mut self.sessions[idx];
                 session.backend_selected = true;
+                if session.backend_kind != backend_kind || session.selected_acp_id != acp_agent_id {
+                    session.acp_approval =
+                        remembered_acp_approval(backend_kind, acp_agent_id.as_deref());
+                }
                 session.selected_acp_id = acp_agent_id;
                 session.acp_session_id = None;
                 session.acp_model = None;

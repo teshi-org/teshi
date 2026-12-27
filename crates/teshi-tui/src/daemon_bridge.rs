@@ -1555,7 +1555,7 @@ impl App {
         else {
             return false;
         };
-        let approval_mode = self.thread_approval_mode(agent_idx);
+        let approval_mode = self.approval_mode;
         let host_tools = self.agent_tools(agent_idx);
         if let Some(client) = &self.daemon_client {
             client.send_command(DaemonCommand::SwitchBackend {

@@ -451,6 +451,119 @@ fn test_acp_session_persists_across_client_detach_and_permission_takeover() {
     assert!(matches!(completed, DaemonEvent::TurnCompleted { .. }));
 }
 
+#[test]
+fn test_saved_auto_approval_finishes_without_a_pending_permission_event() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().to_path_buf();
+    let acp_store = project.join("acp");
+    let sessions = project.join("sessions");
+    let agent_id = "saved-auto-test";
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../teshi-agent-runtime/tests/fixtures/fake_acp_agent.py");
+    teshi_acp::profile::upsert(
+        &acp_store,
+        teshi_acp::AcpAgentProfile {
+            id: agent_id.into(),
+            name: "Saved Auto Test".into(),
+            program: PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+            args: vec![
+                script.to_string_lossy().into_owned(),
+                "permission_then_exit".into(),
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let key: String = agent_id.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let preference = acp_store
+        .join("approval-preferences")
+        .join(format!("{key}.json"));
+    teshi_engine::write_atomic(&preference, &ApprovalMode::Auto).unwrap();
+
+    // SAFETY: storage and ACP environment overrides are serialized by ENV_LOCK.
+    unsafe {
+        std::env::set_var("TESHI_SESSION_DIR", &sessions);
+        std::env::set_var("TESHI_ACP_STORE_DIR", &acp_store);
+        std::env::set_var("TESHI_NO_CHAT_TITLES", "1");
+    }
+
+    let session_id = "saved-auto";
+    let server = TestServer::start();
+    let client = DaemonClient::connect(server.manifest.clone(), Some(project.clone())).unwrap();
+    let _ = wait_for_snapshot(&client);
+    client.send_command(DaemonCommand::CreateSession {
+        session_id: Some(session_id.into()),
+        project_root: Some(project.clone()),
+        member_dir: None,
+        workspace_id: None,
+        unassigned_dir: false,
+        backend_kind: AgentBackendKind::Acp,
+        backend_selected: true,
+        acp_agent_id: Some(agent_id.into()),
+        profile_id: None,
+    });
+    let created = wait_for_event(
+        &client,
+        |event| matches!(event, DaemonEvent::SessionCreated { session } if session.id == session_id),
+    );
+    let DaemonEvent::SessionCreated { session } = created else {
+        unreachable!()
+    };
+    assert_eq!(session.acp_approval, Some(ApprovalMode::Auto));
+
+    client.send_command(DaemonCommand::SendPrompt {
+        session_id: session_id.into(),
+        display_text: "Ask for permission".into(),
+        system_prompt: None,
+        messages: Vec::new(),
+        tools: Vec::new(),
+        project_root: Some(project.clone()),
+        approval_mode: ApprovalMode::Manual,
+        inject_prompt_sections: false,
+        interrupt: false,
+    });
+    let finished = wait_for_event(&client, |event| {
+        matches!(event,
+            DaemonEvent::PermissionRequested { session_id: id, .. }
+            | DaemonEvent::TurnCompleted { session_id: id, .. }
+            | DaemonEvent::TurnFailed { session_id: id, .. }
+            if id == session_id
+        )
+    });
+    assert!(
+        matches!(
+            finished,
+            DaemonEvent::TurnCompleted {
+                completed_answer_index: Some(_),
+                ..
+            }
+        ),
+        "saved auto approval should complete the turn without requesting manual approval: {finished:?}"
+    );
+    drop(client);
+    drop(server);
+
+    // Changing the default for new conversations must not alter this conversation on restore.
+    teshi_engine::write_atomic(&preference, &ApprovalMode::Manual).unwrap();
+    let server = TestServer::start();
+    let client = DaemonClient::connect(server.manifest.clone(), Some(project)).unwrap();
+    let (_, restored) = wait_for_snapshot(&client);
+    let session = restored
+        .iter()
+        .find(|session| session.id == session_id)
+        .unwrap();
+    assert_eq!(session.acp_approval, Some(ApprovalMode::Auto));
+    drop(client);
+    drop(server);
+    // SAFETY: serialized by ENV_LOCK after the daemon has shut down.
+    unsafe {
+        std::env::remove_var("TESHI_SESSION_DIR");
+        std::env::remove_var("TESHI_ACP_STORE_DIR");
+        std::env::remove_var("TESHI_NO_CHAT_TITLES");
+    }
+}
+
 fn write_mcp_fake_acp_script(dir: &std::path::Path) -> PathBuf {
     let script_path = dir.join("fake_mcp_acp_agent.py");
     let script = r#"
