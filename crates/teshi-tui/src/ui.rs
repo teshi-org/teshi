@@ -9159,15 +9159,35 @@ fn render_interrupt_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
+/// Localized display label for Teshi's host-level [`ApprovalMode`].
+pub(super) fn approval_mode_label(mode: teshi_agent::approval::ApprovalMode) -> &'static str {
+    use teshi_agent::approval::ApprovalMode;
+    match mode {
+        ApprovalMode::Manual => crate::i18n::t("approval.mode.manual"),
+        ApprovalMode::Auto => crate::i18n::t("approval.mode.auto"),
+        ApprovalMode::Bypass => crate::i18n::t("approval.mode.bypass"),
+    }
+}
+
+/// Localized description for Teshi's host-level [`ApprovalMode`].
+pub(super) fn approval_mode_description(mode: teshi_agent::approval::ApprovalMode) -> &'static str {
+    use teshi_agent::approval::ApprovalMode;
+    match mode {
+        ApprovalMode::Manual => crate::i18n::t("approval.desc.manual"),
+        ApprovalMode::Auto => crate::i18n::t("approval.desc.auto"),
+        ApprovalMode::Bypass => crate::i18n::t("approval.desc.bypass"),
+    }
+}
+
 /// Render the approval mode selection popup panel.
 fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     use teshi_agent::approval::ApprovalMode;
 
     let modes = ApprovalMode::ALL;
-    let panel_w = area.width.min(56);
-    // Layout: top border + 3 items × (title + desc) + separator line + bottom border
-    let item_rows: u16 = (modes.len() * 2 + 1) as u16; // +1 for separator
-    let panel_h = (item_rows + 4).min(area.height);
+    let panel_w = area.width.min(60);
+    // Layout: top/bottom borders (2) + footer (1) + per-mode title/desc with blank separators between modes.
+    let item_rows: u16 = (modes.len() * 3).saturating_sub(1) as u16;
+    let panel_h = (item_rows + 3).min(area.height);
     let panel_x = area.x + (area.width.saturating_sub(panel_w)) / 2;
     let panel_y = area.y + (area.height.saturating_sub(panel_h)) / 2;
     let panel_area = Rect::new(panel_x, panel_y, panel_w, panel_h);
@@ -9175,9 +9195,7 @@ fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     frame.render_widget(Clear, panel_area);
 
-    let overridden = app.agent().effective_acp_controls().is_some()
-        && std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto");
-    let block = theme::popup_block(if overridden {
+    let block = theme::popup_block(if app.is_acp_policy_env_overridden() {
         crate::i18n::t("approval.title_override")
     } else {
         crate::i18n::t("approval.title")
@@ -9193,18 +9211,16 @@ fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     for (i, mode) in modes.iter().enumerate() {
         let is_current = *mode == app.effective_approval_mode();
         let is_selected = i == app.approval_panel_selection;
-        let label = mode.display_name();
-        let desc = mode.description();
+        let label = approval_mode_label(*mode);
+        let desc = approval_mode_description(*mode);
 
         // ── Title line ──
         let (main_fg, desc_fg, marker) = if is_selected {
-            // Selected item: always yellow with arrow, regardless of current
             (theme::WARNING, theme::MUTED, "\u{25b6}")
         } else if is_current {
-            // Current but not selected: dimmed with circle
-            (theme::MUTED, theme::MUTED, "\u{25cb}")
+            (theme::PRIMARY, theme::MUTED, "\u{25cb}")
         } else {
-            (theme::FG, theme::TAB_INACTIVE, "  ")
+            (theme::FG, theme::TAB_INACTIVE, " ")
         };
         let title = format!(" {} {}", marker, label);
         let mut title_style =
@@ -9218,16 +9234,10 @@ fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         if is_selected {
             title_style = theme::selected_row(true);
         }
-        // Hover effect: reverse video to indicate clickability
-        let is_hovered = app
-            .mouse_position
-            .is_some_and(|(mx, my)| my == row_offset && mx >= inner.x && mx < inner.right());
-        if is_hovered {
-            title_style = title_style.add_modifier(Modifier::REVERSED);
-        }
         lines.push(Line::styled(title, title_style));
 
-        // Register clickable region for this option's title row
+        // Register clickable region for this option's title row. Hover tinting is
+        // painted once globally by `render_pointer_feedback`.
         app.clickable_regions.push(ClickableRegion::ApprovalOption {
             option_idx: i,
             row_y: row_offset,
@@ -9239,6 +9249,12 @@ fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         // ── Description line ──
         let desc_text = format!("   {}", desc);
         lines.push(Line::styled(desc_text, Style::default().fg(desc_fg)));
+        app.clickable_regions.push(ClickableRegion::ApprovalOption {
+            option_idx: i,
+            row_y: row_offset,
+            col_x: inner.x,
+            col_right: inner.right(),
+        });
         row_offset += 1;
 
         // ── Separator ──

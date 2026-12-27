@@ -40013,10 +40013,12 @@ pub(crate) mod tests {
         let rows = render_rows(&mut app, 120);
         let row = rows
             .iter()
-            .find(|row| row.contains("AI Chat"))
+            .find(|row| row.contains("Fix login timeout"))
             .expect("header row");
-        assert!(row.contains("Fix login timeout"), "{row}");
+        assert!(row.contains("Chats"), "{row}");
         assert!(row.contains("Session:"), "{row}");
+        assert!(row.contains("Approval: Manual ▾"), "{row}");
+        assert!(!row.contains("AI Chat"), "{row}");
     }
 
     #[test]

@@ -1449,6 +1449,7 @@ pub(super) fn render_chat_panel(
         let block = theme::panel_block(Line::raw(""), false);
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        render_chats_chip(frame, app, area, placement);
         render_pick_session_hint(frame, inner);
         app.mention_popup_clipped = false;
         return;
@@ -1467,8 +1468,8 @@ pub(super) fn render_chat_panel(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     render_chat_title_rename_overlay(frame, app, area, placement);
-    render_approval_badge(frame, app, area);
     render_chats_chip(frame, app, area, placement);
+    render_approval_badge(frame, app, area, placement);
     if inner.width == 0 || inner.height == 0 {
         if placement == ChatPlacement::Tab {
             app.mention_popup_clipped = app.mention_popup.is_open();
@@ -1736,65 +1737,85 @@ fn render_context_capsule_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) 
 
 /// Builds the top-border title and registers the session ID as a copy target.
 ///
-/// Segments are admitted in priority order and only when they fit before the
-/// approval badge, so the session ID outlives the agent name and sidebar hint
-/// on narrow panels instead of being clipped mid-ID.
+/// The Chats toggle sits at the top-left (painted over the leading reserved cells),
+/// the conversation title and session ID follow directly without a redundant
+/// "AI Chat" prefix, and Teshi's host-level approval badge owns the top-right.
 fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line<'static> {
-    // Block titles start after the left corner. Each chip reserve already keeps
-    // its own gap, so do not subtract a second shared gap or the session ID
-    // loses its last column on a 40-wide panel beside Manual.
     let title_x = area.x + 1;
-    let approval_reserve = approval_badge_label(app)
-        .map(|label| label.width() as u16 + 2)
-        .unwrap_or(0);
+    let approval_reserve = approval_badge_reserve(app, area, placement);
     let chats_reserve = chats_chip_reserve(app, area, placement);
-    let room = area
-        .width
-        .saturating_sub(2 + approval_reserve + chats_reserve) as usize;
+    // `title` starts at `area.x + 1` and includes the leading space reserved for
+    // the top-left Chats chip; stop before the top-right approval badge.
+    let room = area.width.saturating_sub(2 + approval_reserve) as usize;
 
-    let panel_heading = if area.width < 48 {
-        "AI "
-    } else {
-        crate::i18n::t("chat.panel.title")
-    };
-    let mut title = Line::from(Span::styled(
-        panel_heading,
-        fg(theme::FG).add_modifier(Modifier::BOLD),
-    ));
+    let mut title = Line::default();
+    if chats_reserve > 0 {
+        let pad = (chats_reserve as usize).min(room);
+        if pad > 0 {
+            title.push_span(Span::raw(" ".repeat(pad)));
+        }
+    } else if room > 0 {
+        title.push_span(Span::raw(" "));
+    }
+
     // The conversation title is the panel's identity, but the session ID must
     // stay copyable on narrow panels: reserve its room before fitting the
     // title, and truncate the title with an ellipsis when they compete.
     let conversation = app.agent().title.clone();
+    let has_session_id = app.agent().session_id().is_some();
     let id_reserve = app
         .agent()
         .session_id()
         .map(|id| id.width() + " · ".width() + 1)
         .unwrap_or(0)
-        .min(room);
+        .min(room.saturating_sub(title.width()));
     let title_room = room.saturating_sub(title.width() + id_reserve);
-    if !conversation.is_empty() && title_room > " · …".width() {
-        let text = super::truncate_str(&conversation, title_room - " · ".width());
-        let text_start = title_x + (title.width() + "· ".width()) as u16;
-        let text_width = text.width() as u16;
-        let title_rect = Rect::new(text_start, area.y, text_width.max(1), 1);
-        let hovered = app
-            .mouse_position
-            .is_some_and(|(x, y)| title_rect.contains(ratatui::layout::Position::new(x, y)));
-        let title_style = if hovered {
-            fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
-        } else {
-            fg(theme::FG)
-        };
-        app.clickable_regions
-            .push(ClickableRegion::ChatPanelTitle { rect: title_rect });
-        title.push_span(Span::styled("· ", muted()));
-        title.push_span(Span::styled(text, title_style));
-        title.push_span(Span::raw(" "));
+    let mut showed_conversation = false;
+    if !conversation.is_empty() && title_room >= 2 {
+        let text = super::truncate_str(&conversation, title_room.saturating_sub(1));
+        if !text.is_empty() {
+            let text_start = title_x + title.width() as u16;
+            let text_width = text.width() as u16;
+            let title_rect = Rect::new(text_start, area.y, text_width.max(1), 1);
+            let hovered = app
+                .mouse_position
+                .is_some_and(|(x, y)| title_rect.contains(ratatui::layout::Position::new(x, y)));
+            let title_style = if hovered {
+                fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+            } else {
+                fg(theme::FG).add_modifier(Modifier::BOLD)
+            };
+            app.clickable_regions
+                .push(ClickableRegion::ChatPanelTitle { rect: title_rect });
+            title.push_span(Span::styled(text, title_style));
+            title.push_span(Span::raw(" "));
+            showed_conversation = true;
+        }
+    } else if conversation.is_empty()
+        && placement == ChatPlacement::Embedded
+        && !has_session_id
+        && title_room >= 2
+    {
+        let fallback = crate::i18n::t("chat.panel.title").trim();
+        let text = super::truncate_str(fallback, title_room.saturating_sub(1));
+        if !text.is_empty() {
+            title.push_span(Span::styled(
+                text,
+                fg(theme::FG).add_modifier(Modifier::BOLD),
+            ));
+            title.push_span(Span::raw(" "));
+            showed_conversation = true;
+        }
     }
     if let Some(id) = app.agent().session_id().map(str::to_owned) {
         let used = title.width();
         let id_with_gap = id.width() + " ".width();
-        let prefix = [crate::i18n::t("chat.session.prefix"), "· "]
+        let prefixes: [&str; 2] = if showed_conversation {
+            [crate::i18n::t("chat.session.prefix"), "· "]
+        } else {
+            [crate::i18n::t("chat.session.prefix"), ""]
+        };
+        let prefix = prefixes
             .into_iter()
             .find(|prefix| used + prefix.width() + id_with_gap <= room);
         if let Some(prefix) = prefix {
@@ -1809,14 +1830,16 @@ fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line
                 .mouse_position
                 .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)))
             {
-                id_style = id_style.add_modifier(Modifier::REVERSED);
+                id_style = id_style.bg(theme::HOVER_BG);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
                 action: crate::keymap::Action::AiCopySessionId,
                 modal: false,
             });
-            title.push_span(Span::styled(prefix, muted()));
+            if !prefix.is_empty() {
+                title.push_span(Span::styled(prefix, muted()));
+            }
             title.push_span(Span::styled(id, id_style));
             title.push_span(Span::raw(" "));
         }
@@ -1914,15 +1937,11 @@ fn render_chat_title_rename_overlay(
         return;
     };
     let title_x = area.x + 1;
-    let prefix_w = crate::i18n::t("chat.panel.title").width() + "· ".width();
-    let approval_reserve = approval_badge_label(app)
-        .map(|label| label.width() as u16 + 2)
-        .unwrap_or(0);
     let chats_reserve = chats_chip_reserve(app, area, placement);
-    let max_right = area
-        .right()
-        .saturating_sub(1 + approval_reserve + chats_reserve);
-    let edit_x = title_x.saturating_add(prefix_w as u16);
+    let left_offset = if chats_reserve > 0 { chats_reserve } else { 1 };
+    let approval_reserve = approval_badge_reserve(app, area, placement);
+    let max_right = area.right().saturating_sub(1 + approval_reserve);
+    let edit_x = title_x.saturating_add(left_offset);
     let avail = max_right.saturating_sub(edit_x);
     if avail < 4 {
         return;
@@ -2078,30 +2097,88 @@ fn render_native_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
-/// ACP agents own their approval policy, so only built-in backends show the chip.
-fn approval_badge_label(app: &App) -> Option<String> {
-    (app.agent().backend.kind() != teshi_agent::backend::AgentBackendKind::Acp)
-        .then(|| format!(" {} ", app.effective_approval_mode().display_name()))
+/// Structured segments of Teshi's top-right host-level approval chip.
+///
+/// Shown for BOTH Native and ACP backends so Teshi's own approval policy always
+/// takes visual precedence over backend-specific controls in the bottom bar.
+struct ApprovalBadgeParts {
+    prefix: String,
+    value: String,
+    chevron: &'static str,
 }
 
-/// Draws the approval-mode chip on the panel's top border and registers it as
-/// a click target that opens the approval picker.
-fn render_approval_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some(label) = approval_badge_label(app) else {
+impl ApprovalBadgeParts {
+    fn total_width(&self) -> usize {
+        // Leading pad + prefix + value + chevron + trailing pad.
+        1 + self.prefix.width() + self.value.width() + self.chevron.width() + 1
+    }
+}
+
+fn approval_badge_parts(
+    app: &App,
+    area: Rect,
+    placement: ChatPlacement,
+) -> Option<ApprovalBadgeParts> {
+    if area.width < 14 {
+        return None;
+    }
+    let overridden = app.is_acp_policy_env_overridden();
+    let mode = app.effective_approval_mode();
+    let mode_label = super::approval_mode_label(mode);
+    let value = if overridden {
+        format!("{mode_label} ({})", crate::i18n::t("approval.badge.env"))
+    } else {
+        mode_label.to_owned()
+    };
+    let chats_reserve = chats_chip_reserve(app, area, placement);
+    let available = area.width.saturating_sub(chats_reserve + 4) as usize;
+    let full = ApprovalBadgeParts {
+        prefix: crate::i18n::t("approval.badge.prefix").to_owned(),
+        value: value.clone(),
+        chevron: " ▾",
+    };
+    if area.width >= 56 && full.total_width() <= available {
+        return Some(full);
+    }
+    let compact = ApprovalBadgeParts {
+        prefix: String::new(),
+        value: value.clone(),
+        chevron: " ▾",
+    };
+    if area.width >= 24 && compact.total_width() <= available {
+        return Some(compact);
+    }
+    let minimal = ApprovalBadgeParts {
+        prefix: String::new(),
+        value,
+        chevron: "",
+    };
+    (minimal.total_width() <= available).then_some(minimal)
+}
+
+/// Columns reserved on the top border for the top-right approval badge and its border gap.
+fn approval_badge_reserve(app: &App, area: Rect, placement: ChatPlacement) -> u16 {
+    approval_badge_parts(app, area, placement)
+        .map(|parts| parts.total_width() as u16 + 2)
+        .unwrap_or(0)
+}
+
+/// Draws Teshi's host-level approval-mode pill on the panel's top-right border
+/// and registers it as a click target that opens the approval picker.
+fn render_approval_badge(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    placement: ChatPlacement,
+) {
+    let Some(parts) = approval_badge_parts(app, area, placement) else {
         return;
     };
-    let mode = app.effective_approval_mode();
-    let chip_bg = if mode.requires_manual_approval() {
-        theme::PRIMARY
-    } else if mode.auto_accepts() {
-        theme::WARNING
-    } else {
-        theme::ERROR
-    };
-    let width = label.width() as u16;
-    // Keep one border cell plus one gap cell to the right of the chip.
+    let width = parts.total_width() as u16;
+    // Keep one border cell plus one corner cell to the right of the pill.
     let badge_x = area.right().saturating_sub(width + 2);
-    if badge_x <= area.x {
+    let left_floor = area.x + 1 + chats_chip_reserve(app, area, placement);
+    if badge_x <= left_floor {
         return;
     }
     let col_right = badge_x + width;
@@ -2111,21 +2188,47 @@ fn render_approval_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         col_right,
     });
 
-    let mut style = if mode.requires_manual_approval() {
-        muted().bg(theme::BLOCK_BG)
+    let mode = app.effective_approval_mode();
+    // Pointer hover is painted once globally by `ui::render_pointer_feedback`
+    // for `ClickableRegion::ApprovalBadge`, so render the resting pill here.
+    let line = if mode.requires_manual_approval() {
+        let bg = theme::CHAT_CHIP_BG;
+        let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
+        if !parts.prefix.is_empty() {
+            spans.push(Span::styled(
+                parts.prefix,
+                Style::default().fg(theme::MUTED).bg(bg),
+            ));
+        }
+        spans.push(Span::styled(
+            parts.value,
+            Style::default()
+                .fg(theme::FG)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !parts.chevron.is_empty() {
+            spans.push(Span::styled(
+                parts.chevron,
+                Style::default().fg(theme::MUTED).bg(bg),
+            ));
+        }
+        spans.push(Span::styled(" ", Style::default().bg(bg)));
+        Line::from(spans)
     } else {
-        theme::chip(label.as_str(), chip_bg).style
+        let bg = if mode.auto_accepts() {
+            theme::WARNING
+        } else {
+            theme::ERROR
+        };
+        let text = format!(" {}{}{} ", parts.prefix, parts.value, parts.chevron);
+        let style = Style::default()
+            .fg(theme::CHIP_FG)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        Line::from(Span::styled(text, style))
     };
-    if app
-        .mouse_position
-        .is_some_and(|(mx, my)| my == area.y && mx >= badge_x && mx < col_right)
-    {
-        style = style.add_modifier(Modifier::REVERSED);
-    }
-    frame.render_widget(
-        Paragraph::new(Line::styled(label, style)),
-        Rect::new(badge_x, area.y, width, 1),
-    );
+    frame.render_widget(Paragraph::new(line), Rect::new(badge_x, area.y, width, 1));
 }
 
 /// Builds the title-bar Chats chip label, adding a compact background-activity
@@ -2204,9 +2307,9 @@ fn render_pick_session_hint(frame: &mut Frame<'_>, inner: Rect) {
 
 /// Title-bar toggle for the agent sidebar on the AI tab.
 ///
-/// Sits immediately left of the approval badge (or at the right edge when the
-/// badge is absent). Always shown on the AI tab — on narrow screens (< 92 cols)
-/// it opens the full-width Chats drawer so mobile users can still switch chats.
+/// Sits at the top-left of the chat border right beside the sidebar it controls.
+/// Always shown on the AI tab — on narrow screens (< 92 cols) it opens the
+/// full-width Chats drawer so mobile users can still switch chats.
 fn render_chats_chip(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement: ChatPlacement) {
     let Some(label) = chats_chip_label(app, area, placement) else {
         return;
@@ -2215,11 +2318,8 @@ fn render_chats_chip(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement
     if width == 0 {
         return;
     }
-    let approval_width = approval_badge_label(app)
-        .map(|badge| badge.width() as u16 + 2)
-        .unwrap_or(0);
-    let chip_x = area.right().saturating_sub(approval_width + width + 1);
-    if chip_x <= area.x + 1 {
+    let chip_x = area.x + 1;
+    if chip_x.saturating_add(width) >= area.right() {
         return;
     }
     let rect = Rect::new(chip_x, area.y, width, 1);
@@ -8705,24 +8805,261 @@ mod tests {
 
     use super::*;
 
+    fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        let mut out = String::new();
+        let mut x = buf.area.x;
+        while x < buf.area.right() {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x = x.saturating_add(sym.width().max(1) as u16);
+        }
+        out
+    }
+
     #[test]
     fn chat_panel_title_follows_the_ui_locale() {
-        let mut app = App::from_args().expect("app init");
-        let area = Rect::new(0, 0, 120, 1);
+        let _guard = crate::i18n::effective_locale();
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].title = "Login Flow".into();
+        let area = Rect::new(0, 0, 120, 12);
+
         crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
-        let title: String = chat_panel_title(&mut app, area, ChatPlacement::Tab)
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(title.contains("AI 对话"), "{title}");
+        let mut zh_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        zh_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let zh_top = buffer_row_text(zh_term.backend().buffer(), 0);
+        assert!(
+            !zh_top.contains("AI 对话"),
+            "AI 对话 prefix removed: {zh_top}"
+        );
+        assert!(zh_top.contains("会话"), "left Chats chip in zh: {zh_top}");
+        assert!(
+            zh_top.contains("Login Flow"),
+            "conversation title shown: {zh_top}"
+        );
+        assert!(
+            zh_top.contains("审批: 手动 ▾"),
+            "right approval badge in zh: {zh_top}"
+        );
+        assert!(
+            zh_top.find("会话").unwrap() < zh_top.find("Login Flow").unwrap()
+                && zh_top.find("Login Flow").unwrap() < zh_top.find("审批: 手动 ▾").unwrap(),
+            "order must be Chats (left) -> title -> Approval (right): {zh_top}"
+        );
+
         crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::En);
-        let english: String = chat_panel_title(&mut app, area, ChatPlacement::Tab)
-            .spans
+        let mut en_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        en_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let en_top = buffer_row_text(en_term.backend().buffer(), 0);
+        assert!(
+            !en_top.contains("AI Chat"),
+            "AI Chat prefix removed: {en_top}"
+        );
+        assert!(en_top.contains("Chats"), "left Chats chip in en: {en_top}");
+        assert!(
+            en_top.contains("Approval: Manual ▾"),
+            "right approval badge in en: {en_top}"
+        );
+        assert!(
+            en_top.find("Chats").unwrap() < en_top.find("Login Flow").unwrap()
+                && en_top.find("Login Flow").unwrap() < en_top.find("Approval: Manual ▾").unwrap(),
+            "order must be Chats (left) -> title -> Approval (right): {en_top}"
+        );
+        crate::i18n::set_effective_locale(_guard);
+    }
+
+    #[test]
+    fn top_right_approval_badge_renders_for_acp_and_native_with_semantic_tiers_and_click() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        use teshi_agent::approval::ApprovalMode;
+        use teshi_agent::backend::AgentBackendKind;
+        use teshi_agent_runtime::backend::AgentBackendRuntime;
+
+        let previous = crate::i18n::effective_locale();
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agents[0].title = "ACP Debug".into();
+        app.agents[0].backend = AgentBackendRuntime::new(AgentBackendKind::Acp, 1);
+
+        // 1. ACP mode still displays Teshi's own approval badge in the top-right corner.
+        crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
+        for (mode, expected_label, expected_bg) in [
+            (ApprovalMode::Manual, "审批: 手动 ▾", theme::CHAT_CHIP_BG),
+            (ApprovalMode::Auto, "审批: 自动 ▾", theme::WARNING),
+            (ApprovalMode::Bypass, "审批: 免审批 ▾", theme::ERROR),
+        ] {
+            app.clickable_regions.clear();
+            app.agents[0].acp_approval = Some(mode);
+            let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+            terminal
+                .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let top_row = buffer_row_text(buf, 0);
+            assert!(
+                top_row.contains(expected_label),
+                "ACP top border must show {expected_label}: {top_row}"
+            );
+            let badge_hit = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ApprovalBadge {
+                        row_y,
+                        col_x,
+                        col_right,
+                    } => Some((*row_y, *col_x, *col_right)),
+                    _ => None,
+                })
+                .expect("ACP top border must register ApprovalBadge hitbox");
+            assert_eq!(badge_hit.0, 0);
+            assert_eq!(buf[(badge_hit.1, 0)].bg, expected_bg);
+
+            // Top-left Chats chip must never collide with the top-right approval badge.
+            let chats_hit = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AiToggleSidebar,
+                        ..
+                    } => Some(*rect),
+                    _ => None,
+                })
+                .expect("Chats chip must register AiToggleSidebar hitbox");
+            assert_eq!(chats_hit.x, 1, "Chats chip sits at top-left border");
+            assert!(
+                chats_hit.right() < badge_hit.1,
+                "Chats chip and ApprovalBadge must not overlap"
+            );
+        }
+
+        // 2. Clicking the top-right approval badge in ACP mode opens Teshi's approval picker.
+        let (row_y, col_x, _) = app
+            .clickable_regions
             .iter()
-            .map(|span| span.content.as_ref())
+            .find_map(|region| match region {
+                ClickableRegion::ApprovalBadge {
+                    row_y,
+                    col_x,
+                    col_right,
+                } => Some((*row_y, *col_x, *col_right)),
+                _ => None,
+            })
+            .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            col_x + 1,
+            row_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.approval_panel_active,
+            "clicking top-right approval badge must open Teshi's approval modal"
+        );
+
+        // 3. Narrow panels step down gracefully to compact labels without overlapping.
+        app.approval_panel_active = false;
+        app.agents[0].acp_approval = Some(ApprovalMode::Auto);
+        for width in [50u16, 38u16] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+            terminal
+                .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+                .unwrap();
+            let top_row = buffer_row_text(terminal.backend().buffer(), 0);
+            assert!(
+                top_row.contains("自动 ▾"),
+                "narrow width {width} must keep compact approval badge: {top_row}"
+            );
+            assert!(
+                !top_row.contains("审批: 自动"),
+                "narrow width {width} should drop prefix to save space: {top_row}"
+            );
+        }
+
+        // 4. Embedded placement (MindMap side panel) omits the Chats toggle while keeping
+        //    the conversation title (or fallback when empty) and the top-right approval badge.
+        app.agents[0].title = "Embedded Thread".into();
+        let mut emb_term = Terminal::new(TestBackend::new(72, 14)).unwrap();
+        emb_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Embedded))
+            .unwrap();
+        let emb_top = buffer_row_text(emb_term.backend().buffer(), 0);
+        assert!(
+            !emb_top.contains("会话"),
+            "embedded omits Chats chip: {emb_top}"
+        );
+        assert!(emb_top.contains("Embedded Thread"), "{emb_top}");
+        assert!(emb_top.contains("审批: 自动 ▾"), "{emb_top}");
+
+        app.agents[0].title.clear();
+        emb_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Embedded))
+            .unwrap();
+        let emb_empty_top = buffer_row_text(emb_term.backend().buffer(), 0);
+        assert!(
+            emb_empty_top.contains("AI 对话"),
+            "empty embedded panel falls back to localized panel title: {emb_empty_top}"
+        );
+
+        // 5. Approval modal renders localized options with aligned labels and clickable descriptions.
+        app.approval_panel_active = true;
+        app.approval_panel_selection = 0;
+        let mut modal_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        modal_term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let modal_rows: Vec<String> = (0..24)
+            .map(|y| buffer_row_text(modal_term.backend().buffer(), y))
             .collect();
-        assert!(english.contains("AI Chat"), "{english}");
+        let modal_text = modal_rows.join("\n");
+        for expected in [
+            "审批模式",
+            "▶ 手动",
+            "○ 自动",
+            "  免审批",
+            "修改入队并等待用户确认（Y/N）",
+            "跳过全部审批——立即执行并应用修改",
+        ] {
+            assert!(
+                modal_text.contains(expected),
+                "approval modal missing `{expected}`:\n{modal_text}"
+            );
+        }
+        // Clicking the description row of option 2 (Bypass) selects Bypass immediately.
+        let bypass_desc_row = app
+            .clickable_regions
+            .iter()
+            .filter_map(|region| match region {
+                ClickableRegion::ApprovalOption {
+                    option_idx: 2,
+                    row_y,
+                    col_x,
+                    ..
+                } => Some((*row_y, *col_x)),
+                _ => None,
+            })
+            .nth(1)
+            .expect("description row must also expose ApprovalOption hitbox");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            bypass_desc_row.1 + 2,
+            bypass_desc_row.0,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.approval_panel_active);
+        assert_eq!(app.effective_approval_mode(), ApprovalMode::Bypass);
+
+        crate::i18n::set_effective_locale(previous);
     }
 
     fn activity_test_app() -> (App, tempfile::TempDir, tempfile::TempDir) {
