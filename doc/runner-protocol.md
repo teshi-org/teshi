@@ -75,7 +75,7 @@ reported as **blocked**, never as a failure:
 | `replay_plan_unavailable` | — | The selected replay plan could not be loaded |
 
 Once steps run, any error is a failure. Each scenario keeps its own replay
-evidence run under `.teshi/logs/replay-screenshots/`.
+evidence run under `.teshi/runs/`.
 
 ### Project root
 
@@ -134,7 +134,7 @@ read or parsed still blocks opening the project.
 Teshi writes one JSON line to the runner's stdin:
 
 ```json
-{"command":"run","protocol_version":1,"cases":[{"id":"f0:s1","feature_path":"/abs/login.feature","scenario":"Successful login","line_number":12,"until_line":15}],"meta":{"project_root":"/abs","runner_name":"backend","evidence_run_directory":"/abs/.teshi/logs/replay-screenshots/<run>"}}
+{"command":"run","protocol_version":1,"cases":[{"id":"f0:s1","feature_path":"/abs/login.feature","scenario":"Successful login","line_number":12,"until_line":15}],"meta":{"project_root":"/abs","runner_name":"backend","evidence_run_directory":"/abs/.teshi/runs/<run>"}}
 ```
 
 `case.id` is opaque; echo it back unchanged.
@@ -155,6 +155,7 @@ version and the optional event families the runner will emit:
 | `blocked` | `case_blocked` |
 | `http_exchange` | `http_exchange` |
 | `metrics` | `metric` |
+| `evidence` | `evidence` |
 
 Unknown capability names are ignored. A runner without optional events
 declares `"capabilities": []`.
@@ -166,8 +167,9 @@ A run is rejected as a **protocol violation** when:
 
 - the first protocol event is not `start_run`,
 - `protocol_version` is missing or not `1`,
-- `capabilities` is missing, or
-- an event from an undeclared family is emitted.
+- `capabilities` is missing,
+- an event from an undeclared family is emitted, or
+- an `evidence` event fails the validation rules below.
 
 On a violation Teshi records a `protocol_error`, stops the runner process tree
 and ignores its remaining output. A runner that exits without any handshake is
@@ -179,7 +181,7 @@ reported the same way.
 {"type":"start_case","case_id":"f0:s1","name":"Successful login"}
 {"type":"start_step","case_id":"f0:s1","step_id":"f0:s1:L13","text":"I log in"}
 {"type":"end_step","case_id":"f0:s1","step_id":"f0:s1:L13","status":"passed"}
-{"type":"artifact","case_id":"f0:s1","step_id":"f0:s1:L13","kind":"screenshot","path":"/abs/.teshi/logs/replay-screenshots/<run>/after-login.png"}
+{"type":"artifact","case_id":"f0:s1","step_id":"f0:s1:L13","kind":"screenshot","path":"/abs/.teshi/runs/<run>/after-login.png"}
 {"type":"metric","case_id":"f0:s1","step_id":"f0:s1:L13","name":"realized_containers","value":36,"unit":"cards","expected":"<= 48","passed":true}
 {"type":"http_exchange","exchange_id":"e1","case_id":"f0:s1","step_id":"f0:s1:L14","template":"login.json.j2","method":"POST","url":"https://example.test/login","status":200}
 {"type":"case_passed","case_id":"f0:s1","duration_ms":1234}
@@ -192,11 +194,25 @@ reported the same way.
 
 ### Evidence correlation
 
-`artifact`, `metric`, and `http_exchange` accept an optional `step_id`. When it
+`evidence`, `artifact`, `metric`, `log`, and `http_exchange` accept an optional `step_id`. When it
 is absent, the evidence belongs to the case: Explore Run Details shows it on
 every step of that case. When it is present, the row is shown only on the
 matching step. `case_failed.error.attachments[]` accepts the same optional
 `step_id`.
+
+For each `http_exchange`, provide a unique `exchange_id` and the matching
+`case_id`. Run Details displays `method`, `url`, `status`, `duration_ms`,
+`request_headers`, `request_body`, `response_headers`, `response_body`,
+`asserts`, `extract` and `template` when supplied. Header maps are JSON objects.
+An assertion may include `expected` and `actual` alongside `name`, `passed`
+and a legacy `value`. Teshi displays that value separately, since it can
+represent the result of evaluating an expression.
+
+External runners must mask sensitive data **before** writing any events,
+logs or artifacts. Raw process output is recorded. The `redacted` flag describes
+the supplied data and does not apply masking. The TUI includes only HTTP
+summaries explicitly marked `redacted: true` in failure context for AI. Headers
+and bodies stay out of that summary.
 
 `metric` requires `name` and `value`; `unit`, `expected` (alias `threshold`),
 and `passed` (`true`/`false`) are optional. Metrics appear in `--progress`,
@@ -204,8 +220,55 @@ and `passed` (`true`/`false`) are optional. Metrics appear in `--progress`,
 
 Artifact paths may be absolute or relative to the project root, but the UI
 opens them only when they resolve under
-`.teshi/logs/replay-screenshots/<run>/`. Run Details displays them relative to
+`.teshi/runs/<run>/`. Run Details displays them relative to
 the project root.
+
+### Structured evidence for external programs
+
+Declare the optional `evidence` capability in the v1 handshake. Each event
+describes one operation. A new `kind` creates a filter in TUI Run Details.
+Sections use built-in renderers and never load code from the runner.
+
+```json
+{"type":"evidence","id":"cmd-1","case_id":"f0:s1","step_id":"f0:s1:L13","kind":"cli","title":"Collect records","duration_ms":27,"redacted":true,"sections":[{"title":"Exit","format":"assertions","data":[{"name":"exit code","passed":true,"expected":0,"actual":0}]},{"title":"Output","format":"json","source":{"type":"file","path":"payloads/records.json","size_bytes":23}}]}
+```
+
+- Supply a stable `id`, `case_id`, `kind`, `title`, `redacted: true` and 1–64
+  sections. Optional fields include `step_id`, `summary`, `duration_ms` and
+  `status`. Use single-line, nonempty labels of up to 512 UTF-8 bytes
+  (64 bytes for `kind`). Use the same step ID as the corresponding step events.
+- Each section requires a `title`, a `format` and exactly one of `data` or
+  `source`. Public inline data stays in the manifest and CLI report.
+- A `failed` or `error` status or a failed inline metric or assertion marks
+  the row failed. Continue to emit step and case outcomes. Teshi never reads a
+  file to infer a test result.
+- Mask secrets before writing stdout, stderr or any file. The marker is the
+  producer's declaration. Invalid evidence triggers a protocol error and is
+  replaced by a placeholder in the stdout archive. A runner can still leak
+  secrets through diagnostic output or an incorrectly marked payload.
+
+| Format | Value |
+| --- | --- |
+| `text`, `code` | String, or UTF-8 file content |
+| `json` | Any JSON value |
+| `key_value` | JSON object |
+| `assertions` | Array of checks with `name`, boolean `passed` and optional `expected`, `actual`, `value` |
+| `metric` | Object with the same fields as a metric event |
+| `image`, `file` | File reference only |
+| Other | Plain string or formatted JSON for inline values, plain UTF-8 for files |
+
+Write public files under `meta.evidence_run_directory` before emitting the
+event. Use `source.type = "file"` with a slash-separated path under
+`payloads/`, `images/`, `logs/` or `files/`. The optional `size_bytes`
+is a display hint. Absolute paths, traversal and links outside the run are
+forbidden. The host owns the run ID and ignores nested `run_evidence` markers. The TUI reads text sections on demand
+up to 8 MiB and offers `o` for image sections. Generic files remain references.
+GPUI shows inline sections and reference metadata. AI failure context uses
+redacted titles and failed inline assertion comparisons, never file contents.
+
+See [the command runner](../demo/runner-evidence/README.md) for a runnable
+example. The CLI includes the owning project-relative `directory` on each
+record in `cases[].evidence` in the JSON report.
 
 ### Blocked
 
@@ -242,7 +305,7 @@ Exit codes:
 ## Evidence
 
 Each external batch writes its own run under
-`.teshi/logs/replay-screenshots/<run>/` with `stdout.ndjson`, `stderr.txt`
+`.teshi/runs/<run>/` with `stdout.ndjson`, `stderr.txt`
 and the recorded events, including `runner_handshake` and any
 `protocol_error`. Generic external `cmd` runners speaking protocol v1 do not
 require per-step `step_screenshot` captures to pass acceptance; visual replay

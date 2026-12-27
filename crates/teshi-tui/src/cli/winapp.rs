@@ -537,7 +537,7 @@ fn replay_steps_with_feature(
     let directory = external_dir
         .clone()
         .or_else(|| run.as_ref().map(|run| run.directory().to_path_buf()))
-        .unwrap_or_else(|| project_root.join(".teshi/logs/replay-screenshots"));
+        .unwrap_or_else(|| project_root.join(".teshi/runs"));
     let mut index = load_or_create_index(&directory, feature);
     save_index(&directory, &index)?;
     let mut failed_line = None;

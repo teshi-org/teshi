@@ -899,7 +899,7 @@ fn normal_tabs_place_navigation_left_and_details_vertically_right() {
         (
             "2",
             "Test Points MindMap (all)",
-            "Inspector [NORMAL]",
+            "Inspector",
             "Direct children:",
             false,
         ),

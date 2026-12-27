@@ -418,6 +418,7 @@ pub fn try_parse_project_with_depth(
 
 /// Discovers sorted Feature paths without reading or parsing file contents.
 /// Directory aliases are visited once, and recursion follows the requested scope.
+/// Dangling symlinks without a `.feature` extension are skipped.
 ///
 /// # Errors
 /// Returns traversal and metadata errors with the affected path.
@@ -445,12 +446,26 @@ pub fn discover_feature_paths(
         entries.sort_by_key(|entry| entry.path());
         for entry in entries {
             let path = entry.path();
-            let metadata = std::fs::metadata(&path).map_err(|error| at(&path, error))?;
+            let is_feature = path.extension().is_some_and(|ext| ext == "feature");
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && !is_feature
+                        && entry
+                            .file_type()
+                            .map_err(|error| at(&path, error))?
+                            .is_symlink() =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(at(&path, error)),
+            };
             if metadata.is_dir() {
                 if recursive {
                     collect(&path, recursive, visited, paths)?;
                 }
-            } else if path.extension().is_some_and(|ext| ext == "feature") {
+            } else if is_feature {
                 paths.push(path);
             }
         }
@@ -770,6 +785,24 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_discovery_skips_unrelated_dangling_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let feature = root.path().join("sample.feature");
+        std::fs::write(&feature, "Feature: Sample\n").unwrap();
+        std::os::unix::fs::symlink("missing", root.path().join(".steampath")).unwrap();
+        assert_eq!(
+            super::discover_feature_paths(root.path(), true).unwrap(),
+            [feature]
+        );
+
+        std::os::unix::fs::symlink("missing", root.path().join("broken.feature")).unwrap();
+        let error = super::discover_feature_paths(root.path(), true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("broken.feature"));
     }
 
     use super::*;

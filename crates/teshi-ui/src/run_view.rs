@@ -10,6 +10,7 @@ use gpui::{
     img, prelude::FluentBuilder, px, rgb,
 };
 use serde_json::Value;
+use teshi_core::evidence::{Evidence, RunMetric, visible_on_step};
 
 use crate::backend::{ApiRunEventDto, ApiScenarioSnapshot, SharedApiRunBackend};
 
@@ -36,9 +37,13 @@ pub struct ApiRunView {
     scenarios: Vec<ApiScenarioSnapshot>,
     selected: usize,
     events: Vec<ApiRunEventDto>,
+    evidence_filter: Option<String>,
     status: SharedString,
     expand_plaintext: bool,
-    expanded_exchange: Option<Value>,
+    expanded_exchange: Option<SharedString>,
+    inspected_event: Option<usize>,
+    reveal_generation: u64,
+    started_here: bool,
     history: Vec<Value>,
     active_run: Option<String>,
     selected_step: Option<String>,
@@ -62,9 +67,13 @@ impl ApiRunView {
             scenarios: Vec::new(),
             selected: 0,
             events: Vec::new(),
+            evidence_filter: None,
             status: "Select a scenario and press Run.".into(),
             expand_plaintext: false,
             expanded_exchange: None,
+            inspected_event: None,
+            reveal_generation: 0,
+            started_here: false,
             history: Vec::new(),
             active_run: None,
             selected_step: None,
@@ -204,10 +213,13 @@ impl ApiRunView {
     }
 
     fn reload_scenarios(&mut self, cx: &mut Context<Self>) {
+        self.reset_inspection();
+        self.started_here = false;
         self.revision += 1;
         let revision = self.revision;
         self.active_run = None;
         self.events.clear();
+        self.evidence_filter = None;
         self.history.clear();
         self.selected_step = None;
         self.selected_capture_key = None;
@@ -289,6 +301,8 @@ impl ApiRunView {
     }
 
     fn run_selected(&mut self, cx: &mut Context<Self>) {
+        self.reset_inspection();
+        self.started_here = false;
         let Some(scenario) = self.scenarios.get(self.selected) else {
             self.status = "No scenario selected".into();
             cx.notify();
@@ -299,6 +313,7 @@ impl ApiRunView {
             self.revision += 1;
             let revision = self.revision;
             self.events.clear();
+            self.evidence_filter = None;
             self.active_run = None;
             self.selected_step = None;
             self.selected_capture_key = None;
@@ -315,7 +330,10 @@ impl ApiRunView {
                         return;
                     }
                     match result {
-                        Ok(id) => view.open_run(id, cx),
+                        Ok(id) => {
+                            view.open_run(id, cx);
+                            view.started_here = true;
+                        }
                         Err(error) => view.status = format!("Cannot start run: {error}").into(),
                     }
                     cx.notify();
@@ -326,15 +344,22 @@ impl ApiRunView {
             return;
         }
         let backend = self.backend.clone();
+        self.revision += 1;
+        let revision = self.revision;
         self.status = format!("Running {}…", scenario.name).into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = backend.start_run(&[id]).await;
             let _ = this.update(cx, |view, cx| {
+                if view.revision != revision {
+                    return;
+                }
                 match result {
                     Ok(events) => {
+                        view.reset_inspection();
+                        view.started_here = true;
                         view.events = events;
-                        view.expanded_exchange = None;
+                        view.evidence_filter = None;
                         view.status = format!("Run finished ({} events)", view.events.len()).into();
                     }
                     Err(error) => view.status = format!("Run failed: {error}").into(),
@@ -353,11 +378,13 @@ impl ApiRunView {
         {
             self.pending_link = None;
         }
+        self.reset_inspection();
+        self.started_here = false;
         self.revision += 1;
         let revision = self.revision;
         self.active_run = Some(id.clone());
         self.events.clear();
-        self.expanded_exchange = None;
+        self.evidence_filter = None;
         self.selected_step = None;
         self.selected_capture_key = None;
         self.evidence_summary.clear();
@@ -419,7 +446,9 @@ impl ApiRunView {
                                 view.selected_capture_key = None;
                                 view.evidence_summary.clear();
                                 view.enlarged = false;
+                                view.reset_inspection();
                                 view.events.clear();
+                                view.evidence_filter=None;
                                 view.screenshot_detail =
                                     "This run is unavailable in the current project.".into();
                                 view.status = format!("Cannot load run: {error}").into();
@@ -446,6 +475,7 @@ impl ApiRunView {
         let Some(step_id) = event["step_id"].as_str().map(str::to_owned) else {
             return;
         };
+        self.reset_inspection();
         let key = capture_key(&event);
         self.selected_capture_key = Some(key.clone());
         self.selected_step = Some(step_id.clone());
@@ -538,59 +568,152 @@ impl ApiRunView {
         cx.notify();
     }
 
+    fn reset_inspection(&mut self) {
+        self.reveal_generation += 1;
+        self.expand_plaintext = false;
+        self.expanded_exchange = None;
+        self.inspected_event = None;
+    }
+
+    fn inspect_event(&mut self, index: usize, cx: &mut Context<Self>) {
+        let close = self.inspected_event == Some(index) && !self.expand_plaintext;
+        self.reset_inspection();
+        if !close && let Some(event) = self.events.get(index) {
+            self.inspected_event = Some(index);
+            let text = if event.type_name == "evidence" {
+                teshi_core::evidence::RunnerEvidence::from_event(&event.payload)
+                    .map(|item| Self::section_details(Evidence::custom(&item)))
+                    .unwrap_or_else(|| "Evidence unavailable".into())
+            } else {
+                Self::exchange_details(&event.payload)
+            };
+            self.expanded_exchange = Some(text.into());
+        }
+        cx.notify();
+    }
+
+    fn exchange_details(payload: &Value) -> String {
+        let Ok(exchange) = teshi_core::HttpExchange::from_value(payload) else {
+            return "Exchange unavailable".into();
+        };
+        Self::section_details(Evidence::http(&exchange))
+    }
+
+    fn section_details(evidence: Evidence<'_>) -> String {
+        let mut text = evidence.title;
+        for section in evidence.sections {
+            text.push_str(&format!("\n\n{}\n{}", section.title, section.text()));
+        }
+        text
+    }
+
     fn toggle_expand(&mut self, cx: &mut Context<Self>) {
-        self.expand_plaintext = !self.expand_plaintext;
-        if !self.expand_plaintext {
-            self.expanded_exchange = None;
+        if self.expand_plaintext {
+            self.reset_inspection();
             self.status = "Showing redacted exchanges".into();
             cx.notify();
             return;
         }
-        let Some(id) = self.events.iter().rev().find_map(|event| {
-            if event.type_name == "http_exchange" {
-                event
-                    .payload
-                    .get("exchange_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            } else {
-                None
-            }
-        }) else {
+        let Some(index) = self
+            .inspected_event
+            .filter(|i| {
+                self.events
+                    .get(*i)
+                    .is_some_and(|e| e.type_name == "http_exchange")
+            })
+            .or_else(|| {
+                self.events.iter().rposition(|e| {
+                    e.type_name == "http_exchange"
+                        && visible_on_step(
+                            e.payload["step_id"].as_str(),
+                            self.selected_step.as_deref(),
+                        )
+                })
+            })
+        else {
             self.status = "No HTTP exchange to expand".into();
-            self.expand_plaintext = false;
             cx.notify();
             return;
         };
+        if !self.started_here {
+            self.inspect_event(index, cx);
+            return;
+        }
+        let Some(id) = self
+            .events
+            .get(index)
+            .and_then(|e| e.payload["exchange_id"].as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.reset_inspection();
+        self.inspected_event = Some(index);
+        self.expand_plaintext = true;
+        let generation = self.reveal_generation;
         let backend = self.backend.clone();
+        let executor = cx.background_executor().clone();
         self.status = "Loading exchange details…".into();
         cx.spawn(async move |this, cx| {
             let result = backend.get_exchange(&id, false).await;
-            let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(value) => {
-                        view.expanded_exchange = Some(value);
-                        let redacted = view
-                            .expanded_exchange
-                            .as_ref()
-                            .and_then(|value| value.get("redacted"))
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        view.status = if redacted {
-                            "Showing redacted details for latest exchange".into()
-                        } else {
-                            "Showing plaintext for latest exchange".into()
-                        };
+            let shown = this
+                .update(cx, |view, cx| {
+                    if view.reveal_generation != generation {
+                        return false;
                     }
-                    Err(error) => {
-                        view.expand_plaintext = false;
-                        view.status = format!("Expand failed: {error}").into();
+                    let Some(response) = result.ok() else {
+                        view.reset_inspection();
+                        view.status = "Exchange unavailable".into();
+                        cx.notify();
+                        return false;
+                    };
+                    let value = response.get("exchange").unwrap_or(&response);
+                    let Some(original) = view.events.get(index).map(|e| &e.payload) else {
+                        view.reset_inspection();
+                        cx.notify();
+                        return false;
+                    };
+                    if value["exchange_id"] != id
+                        || original["exchange_id"] != id
+                        || value["case_id"] != original["case_id"]
+                        || value["step_id"] != original["step_id"]
+                        || !value["redacted"].is_boolean()
+                    {
+                        view.reset_inspection();
+                        view.status = "Exchange unavailable".into();
+                        cx.notify();
+                        return false;
                     }
-                }
-                cx.notify();
-            });
+                    view.expanded_exchange = Some(Self::exchange_details(value).into());
+                    view.status = if value["redacted"] == true {
+                        "Showing redacted details".into()
+                    } else {
+                        "Showing plaintext for 30 seconds".into()
+                    };
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if shown {
+                executor.timer(Duration::from_secs(30)).await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.reveal_generation == generation {
+                        view.reset_inspection();
+                        view.status = "Exchange details closed".into();
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
+        cx.notify();
+    }
+
+    fn custom_kind(event: &ApiRunEventDto) -> Option<&str> {
+        if event.type_name != "evidence" || event.payload["redacted"] != true {
+            return None;
+        }
+        event.payload["kind"].as_str()
     }
 
     fn render_event_summary(event: &ApiRunEventDto) -> String {
@@ -628,6 +751,12 @@ impl ApiRunView {
                     .as_str()
                     .unwrap_or("unavailable")
             ),
+            "evidence" => teshi_core::evidence::RunnerEvidence::from_event(&event.payload)
+                .map(|item| {
+                    let view = Evidence::custom(&item);
+                    format!("{}{}", if view.failed { "✗ " } else { "" }, view.title)
+                })
+                .unwrap_or_else(|| "Evidence unavailable".into()),
             "http_exchange" => {
                 let method = event
                     .payload
@@ -644,8 +773,34 @@ impl ApiRunView {
                     .get("redacted")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                format!("    {method} {url}  redacted={redacted}")
+                let mut summary = format!("    {method} {url}  redacted={redacted}");
+                if let Some(status) = event.payload["status"].as_u64() {
+                    summary.push_str(&format!(" · {status}"));
+                }
+                if let Some(ms) = event.payload["duration_ms"].as_u64() {
+                    summary.push_str(&format!(" · {ms} ms"));
+                }
+                summary
             }
+            "metric" => RunMetric::from_event(&event.payload).map_or_else(
+                || "metric".into(),
+                |metric| {
+                    let view = Evidence::metric(&metric);
+                    format!("{}{}", if view.failed { "✗ " } else { "" }, view.title)
+                },
+            ),
+            "artifact" => {
+                let view = Evidence::attachment(
+                    event.payload["step_id"].as_str(),
+                    event.payload["kind"].as_str().unwrap_or("File"),
+                    event.payload["path"].as_str().unwrap_or_default(),
+                );
+                format!("{} · {}", view.title, view.sections[0].text())
+            }
+            "log" => event.payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             "case_passed" => format!(
                 "case tests passed · evidence {} · acceptance {}",
                 event.payload["evidence_status"]
@@ -708,6 +863,14 @@ impl Render for ApiRunView {
                 .into_any_element();
         }
         let selected = self.selected;
+        let mut seen = std::collections::HashSet::new();
+        let kinds = self
+            .events
+            .iter()
+            .filter_map(Self::custom_kind)
+            .filter(|kind| seen.insert(*kind))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         div()
             .size_full()
             .flex()
@@ -767,7 +930,13 @@ impl Render for ApiRunView {
                                     .rounded(px(6.))
                                     .bg(rgb(0x313244))
                                     .cursor_pointer()
-                                    .child("Expand secrets")
+                                    .child(if self.expand_plaintext {
+                                        "Hide details"
+                                    } else if !self.started_here {
+                                        "Inspect HTTP"
+                                    } else {
+                                        "Expand secrets"
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, _, cx| {
@@ -803,6 +972,7 @@ impl Render for ApiRunView {
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
+                                                this.reset_inspection();
                                                 this.selected = index;
                                                 cx.notify();
                                             }),
@@ -861,46 +1031,118 @@ impl Render for ApiRunView {
                             .text_color(rgb(0xa6adc8))
                             .child("Events (read-only inspect — no Gherkin editor)"),
                     )
+                    .when(!kinds.is_empty(), |events| {
+                        let choices = std::iter::once(None).chain(kinds.into_iter().map(Some));
+                        events.child(
+                            div()
+                                .id("run-evidence-filters")
+                                .flex()
+                                .gap(px(6.))
+                                .overflow_x_scroll()
+                                .children(choices.enumerate().map(|(index, kind)| {
+                                    let active = self.evidence_filter == kind;
+                                    div()
+                                        .id(("run-evidence-filter", index))
+                                        .flex_shrink_0()
+                                        .text_sm()
+                                        .rounded(px(4.))
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .cursor_pointer()
+                                        .bg(rgb(if active { 0x585b70 } else { 0x313244 }))
+                                        .child(kind.clone().unwrap_or_else(|| "All".into()))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.reset_inspection();
+                                                this.evidence_filter = kind.clone();
+                                                cx.notify();
+                                            }),
+                                        )
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("replay-events")
                             .flex_1()
                             .min_h(px(0.))
                             .overflow_y_scroll()
-                            .children(self.events.iter().enumerate().map(|(index, event)| {
-                                let payload = event.payload.clone();
-                                div()
-                                    .id(("replay-event", index))
-                                    .text_sm()
-                                    .p(px(4.))
-                                    .child(Self::render_event_summary(event))
-                                    .when(event.type_name == "step_screenshot", |element| {
-                                        element
-                                            .cursor_pointer()
-                                            .bg(
-                                                if self.selected_capture_key.as_deref()
-                                                    == Some(capture_key(&event.payload).as_str())
-                                                {
-                                                    rgb(0x45475a)
-                                                } else {
-                                                    rgb(0x313244)
+                            .children(
+                                self.events
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, event)| {
+                                        self.evidence_filter.as_deref().is_none_or(|kind| {
+                                            Self::custom_kind(event) == Some(kind)
+                                        })
+                                    })
+                                    .map(|(index, event)| {
+                                        div()
+                                            .id(("replay-event", index))
+                                            .text_sm()
+                                            .p(px(4.))
+                                            .child(Self::render_event_summary(event))
+                                            .when(
+                                                matches!(
+                                                    event.type_name.as_str(),
+                                                    "http_exchange" | "evidence"
+                                                ),
+                                                |element| {
+                                                    element
+                                                        .cursor_pointer()
+                                                        .bg(
+                                                            if self.inspected_event == Some(index) {
+                                                                rgb(0x45475a)
+                                                            } else {
+                                                                rgb(0x313244)
+                                                            },
+                                                        )
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.inspect_event(index, cx)
+                                                            }),
+                                                        )
                                                 },
                                             )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.select_screenshot(payload.clone(), cx)
-                                                }),
-                                            )
-                                    })
-                            })),
+                                            .when(event.type_name == "step_screenshot", |element| {
+                                                let payload = event.payload.clone();
+                                                element
+                                                    .cursor_pointer()
+                                                    .bg(
+                                                        if self.selected_capture_key.as_deref()
+                                                            == Some(
+                                                                capture_key(&event.payload)
+                                                                    .as_str(),
+                                                            )
+                                                        {
+                                                            rgb(0x45475a)
+                                                        } else {
+                                                            rgb(0x313244)
+                                                        },
+                                                    )
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.select_screenshot(
+                                                                payload.clone(),
+                                                                cx,
+                                                            )
+                                                        }),
+                                                    )
+                                            })
+                                    }),
+                            ),
                     )
                     .when_some(self.expanded_exchange.clone(), |this, value| {
                         this.child(
                             div()
                                 .text_sm()
-                                .text_color(rgb(0xf38ba8))
-                                .child(value.to_string()),
+                                .id("inspected-sections")
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .child(value),
                         )
                     }),
             )
@@ -946,7 +1188,7 @@ impl Render for ApiRunView {
 /// Redacted inspector smoke: never prints live secret material from a fixture.
 #[cfg(test)]
 mod tests {
-    use super::ApiRunView;
+    use super::{ApiRunView, Evidence};
     use crate::backend::ApiRunEventDto;
     use serde_json::json;
 
@@ -1183,6 +1425,46 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.read(|cx| view.read(cx).screenshot_state())["run_id"].is_null());
         cx.quit();
+    }
+
+    #[test]
+    fn exchange_inspection_shows_sections_from_the_selected_record() {
+        let text = ApiRunView::exchange_details(&json!({"exchange_id":"e","redacted":true,
+            "request_headers":{"Authorization":"***"},"status":401,
+            "asserts":[{"name":"status","passed":false,"expected":200,"actual":401}]}));
+        for expected in [
+            "Request headers",
+            "Authorization",
+            "***",
+            "Response body",
+            "expected 200 · actual 401",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn custom_event_inspects_inline_sections_and_leaves_files_as_metadata() {
+        let mut event = ApiRunEventDto {
+            type_name: "evidence".into(),
+            payload: serde_json::json!({
+                "type":"evidence","redacted":true,"kind":"cli","id":"x","case_id":"c","title":"Check",
+                "sections":[{"title":"Output","format":"text","data":"passed"},
+                    {"title":"Report","format":"file","source":{"type":"file","path":"files/result.xml"}}]
+            }),
+        };
+        assert_eq!(ApiRunView::custom_kind(&event), Some("cli"));
+        assert_eq!(ApiRunView::render_event_summary(&event), "cli · Check");
+        let item = teshi_core::evidence::RunnerEvidence::from_event(&event.payload).unwrap();
+        let text = ApiRunView::section_details(Evidence::custom(&item));
+        assert!(text.contains("Output\npassed"));
+        assert!(text.contains("Report\nfiles/result.xml"));
+        event.payload["redacted"] = serde_json::json!(false);
+        assert_eq!(ApiRunView::custom_kind(&event), None);
+        assert_eq!(
+            ApiRunView::render_event_summary(&event),
+            "Evidence unavailable"
+        );
     }
 
     #[test]

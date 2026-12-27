@@ -644,10 +644,7 @@ impl CaptureEntry {
     }
 }
 
-/// Directory holding one project's replay history.
-fn history_root(project: &Path) -> PathBuf {
-    project.join(".teshi/logs/replay-screenshots")
-}
+use teshi_engine::replay_evidence::{history_entries, history_root};
 
 /// Lightweight snapshot of parsed feature scenarios used off-thread to resolve
 /// captures that recorded a `step_line` without a scenario name.
@@ -920,7 +917,7 @@ impl ScenarioRunIndex {
     }
 }
 
-/// Output produced by one incremental scan of `.teshi/logs/replay-screenshots`.
+/// Output produced by one incremental scan of both history stores.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HistoryIndexSnapshot {
     pub(crate) capture_index: CaptureIndex,
@@ -949,20 +946,17 @@ impl HistoryIndexCache {
         const MAX_INDEXED_RUNS: usize = 200;
         const MAX_ENTRIES: usize = 500;
 
-        let history_dir = history_root(root);
         let mut candidates: Vec<(String, PathBuf, RunFileStamp)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&history_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name == "legacy" {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(stamp) = RunFileStamp::capture(&path) else {
-                    continue;
-                };
-                candidates.push((name, path, stamp));
+        for entry in history_entries(root) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "legacy" {
+                continue;
             }
+            let path = entry.path();
+            let Some(stamp) = RunFileStamp::capture(&path) else {
+                continue;
+            };
+            candidates.push((name, path, stamp));
         }
         // Sort BEFORE reading any JSON file bodies.
         candidates.sort_by(|a, b| {
@@ -1182,20 +1176,17 @@ struct Manifest {
 
 /// Newest manifests first, bounded by `max` (sorted and truncated before parsing).
 fn manifests(project: &Path, max: usize) -> Vec<Manifest> {
-    let root = history_root(project);
     let mut candidates: Vec<(String, PathBuf, Option<SystemTime>)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "legacy" {
-                continue;
-            }
-            let path = entry.path().join("run.json");
-            let Ok(meta) = std::fs::metadata(&path) else {
-                continue;
-            };
-            candidates.push((name, path, meta.modified().ok()));
+    for entry in history_entries(project) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "legacy" {
+            continue;
         }
+        let path = entry.path().join("run.json");
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        candidates.push((name, path, meta.modified().ok()));
     }
     candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)));
     candidates.truncate(max);
@@ -1390,7 +1381,7 @@ fn checked_capture_path(project: &Path, shot: &ScreenshotRef) -> Result<PathBuf>
             == Some(shot.file.as_str()),
         "invalid screenshot name"
     );
-    let root = history_root(project)
+    let root = history_root(project, &shot.run_id)
         .canonicalize()
         .context("replay history unavailable")?;
     let parent = if shot.run_id == "legacy" {
@@ -1425,7 +1416,7 @@ pub fn capture_path(project: &Path, shot: &ScreenshotRef) -> PathBuf {
     if let Some(path) = &shot.image_path {
         return path.clone();
     }
-    let root = project.join(".teshi/logs/replay-screenshots");
+    let root = history_root(project, &shot.run_id);
     if shot.run_id == "legacy" {
         return root.join(&shot.file);
     }
@@ -2252,7 +2243,7 @@ mod tests {
         let path = capture_path(Path::new("proj"), &shot);
         assert_eq!(
             path,
-            Path::new("proj/.teshi/logs/replay-screenshots")
+            Path::new("proj/.teshi/runs")
                 .join(&shot.run_id)
                 .join("frame.png")
         );

@@ -96,6 +96,15 @@ For merged nodes, background wins; otherwise use the first source location.
 Explicit highlight rules and relationship categories override these base roles.
 Keep existing node text, shape, IDs, navigation, and grouping unchanged.
 
+## Explore execution and evidence
+
+Keep the outcome readable without color. The Scenarios strip states the scope
+of `r`. Run Details keeps the HTTP status and primary action visible before
+metadata or secondary controls. Drop tab counts before dropping evidence
+families. The fullscreen inspector uses the shared footer and only advertises
+actions relevant to its current section. Its click targets match the painted
+key hints. See the [review and terminal comparisons](tui-failure-review.md).
+
 ## Overlay sizing
 
 Every modal card takes its bounds from `ui/overlay.rs`, which encodes iCode's
@@ -128,7 +137,7 @@ stay next to their anchor instead of centering.
 
 | Purpose | Glyphs |
 |---|---|
-| Status | `● ○ ◆ ✓ ✗` |
+| Explore status | `○` idle, `◦` queued, `●` running, `✓` passed, `✗` failed, `◆` blocked, `!` not started, `–` skipped, `■` cancelled |
 | Spinner | `◐◓◑◒` |
 | Rail | User `▌` accent, finished answer `▌` green, activity `│` quiet |
 | Composer | Prompt `›`, submit `↵`, stop `■`, continue `▶`, jump to bottom `↓` |

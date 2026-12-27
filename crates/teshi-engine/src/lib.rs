@@ -161,8 +161,9 @@ pub use sidecar::{
 pub use terminal::{resize_terminal, spawn_terminal, stop_terminal, write_terminal, TerminalState};
 pub use teshi_core::locator::{StepBindingAttach, StepBindingTarget};
 pub use ui_locale::{
-    effective_from_system_locale, resolve_effective_ui_locale, resolve_feature_discovery_locale,
-    EffectiveUiLocale, UiLocalePreference, TESHI_FEATURE_LANGUAGE_ENV, TESHI_LOCALE_ENV,
+    effective_from_system_locale, notification_copy, resolve_effective_ui_locale,
+    resolve_feature_discovery_locale, EffectiveUiLocale, NotificationCopy, UiLocalePreference,
+    TESHI_FEATURE_LANGUAGE_ENV, TESHI_LOCALE_ENV,
 };
 pub use validation::{
     discover_feature_files, display_feature_path, resolve_feature_path, validate_feature_scope,

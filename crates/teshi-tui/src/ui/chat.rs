@@ -1632,6 +1632,7 @@ fn context_source_color(source: crate::ai_context::ContextSource) -> ratatui::st
         crate::ai_context::ContextSource::Issues => theme::INFO,
         crate::ai_context::ContextSource::Explore => theme::WARNING,
         crate::ai_context::ContextSource::TestPoints => theme::PRIMARY,
+        crate::ai_context::ContextSource::MindMap => theme::ACCENT,
         crate::ai_context::ContextSource::Feature => theme::SUCCESS,
     }
 }

@@ -3,7 +3,7 @@
 
 Teshi sends one `run` request on stdin. This runner emits a deterministic set of
 events and writes synthetic evidence into `meta.evidence_run_directory`, which
-is always under `.teshi/logs/replay-screenshots/<run>/`.
+is always under `.teshi/runs/<run>/`.
 
 The demo is intentionally self-contained: no network access, no third-party
 runtime dependencies. Pillow is used for nicer screenshots when available; a
@@ -195,7 +195,7 @@ def exchange(case_id: str, step_id: str, status: int, failed: bool, body: dict) 
         "response_body": {"error": "bad credentials"} if failed else {"session": "8f2c…a91"},
         "duration_ms": 128 if failed else 212,
         "extract": {"session": "8f2c…a91"},
-        "asserts": [{"name": "status_ok", "passed": not failed, "value": status}],
+        "asserts": [{"name": "status_ok", "passed": not failed, "expected": 200, "actual": status}],
         "redacted": True,
     }
 
@@ -257,6 +257,7 @@ def run_case(case: dict, directory: Path, project_root: Path) -> tuple[str, int]
                 {
                     "type": "log",
                     "case_id": case_id,
+                    "step_id": step_id,
                     "message": f"[{case_name}] step {index + 1}.{log_index + 1} {text[:48]}",
                 }
             )
@@ -353,7 +354,7 @@ def main() -> int:
     request = json.loads(line)
     meta = request.get("meta", {})
     project_root = Path(meta.get("project_root", ".")).resolve()
-    directory = Path(meta.get("evidence_run_directory", project_root / ".teshi/logs/replay-screenshots/demo"))
+    directory = Path(meta.get("evidence_run_directory", project_root / ".teshi/runs/demo"))
     directory.mkdir(parents=True, exist_ok=True)
     cases = request.get("cases", [])
 

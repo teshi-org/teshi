@@ -370,10 +370,7 @@ fn teardown_step_keeps_the_real_terminal_frame_before_sending_exit() {
         .iter()
         .find(|e| e["capture_timing"] == "before_close")
         .unwrap();
-    let directory = project
-        .path()
-        .join(".teshi/logs/replay-screenshots")
-        .join(&snapshot.id);
+    let directory = project.path().join(".teshi/runs").join(&snapshot.id);
     let text =
         std::fs::read_to_string(directory.join(closing["text_file"].as_str().unwrap())).unwrap();
     assert!(text.contains("fixture-ready"));

@@ -253,12 +253,12 @@ pub enum RequirementsFocus {
 /// Interactive mode for the embedded Linked Test Points mindmap pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LinkedMindMapMode {
-    /// Default non-editable view; mindmap shortcuts are not independently routed.
+    /// Preview with direct add, center and edit shortcuts.
     #[default]
     Readonly,
     /// Interactive mindmap mode entered with `e`; supports 2D navigation and CRUD.
     Edit,
-    /// Inline text editing inside a mindmap node box.
+    /// Inline text editing for a mindmap node.
     InlineEdit,
 }
 
@@ -2376,6 +2376,19 @@ impl AuthoringUiState {
             a.index.documents.iter().any(|m| m.id == *doc_id)
                 && !a.documents.iter().any(|d| d.meta.id == *doc_id)
         })
+    }
+
+    /// A new link must refer to a saved document revision.
+    pub(crate) fn linked_point_blocker(&self) -> Option<&'static str> {
+        if self.current_document_meta().is_none() {
+            Some(crate::i18n::t("req.linked.select"))
+        } else if self.current_document_missing() {
+            Some(crate::i18n::t("req.linked.restore"))
+        } else if self.buffer_dirty {
+            Some(crate::i18n::t("req.linked.save_first"))
+        } else {
+            None
+        }
     }
 
     /// All test points linked to the current document (any link on that document).

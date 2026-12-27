@@ -1475,6 +1475,10 @@ impl ColumnFocus {
 /// Content families shown as inner tabs in Run Details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunDetailTab {
+    /// Interleaved events in arrival order.
+    All,
+    /// Index of the first visible example of an external kind.
+    Custom(usize),
     /// Step screenshots, with an inline preview when the terminal draws pixels.
     #[default]
     Screenshots,
@@ -1482,7 +1486,7 @@ pub enum RunDetailTab {
     Api,
     /// Structured measurements and threshold checks (`metric` events).
     Metrics,
-    /// Runner log lines, always case-level.
+    /// Runner log lines scoped to a case or step.
     Logs,
     /// Recordings and unknown artifact kinds.
     Files,
@@ -1493,6 +1497,8 @@ impl RunDetailTab {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Screenshots => "Screenshots",
+            Self::All => "All",
+            Self::Custom(_) => "Evidence",
             Self::Api => "API",
             Self::Metrics => "Metrics",
             Self::Logs => "Logs",
@@ -1741,21 +1747,20 @@ pub struct CaseDetail {
     pub message: Option<String>,
     pub stack: Option<String>,
     pub attachments: Vec<runner::RunAttachment>,
-    pub logs: Vec<String>,
-    /// HTTP exchanges for this case (redacted unless inspector_plaintext).
+    pub logs: Vec<runner::RunLog>,
+    /// Runner events only. A temporary reveal never replaces these records.
     pub exchanges: Vec<crate::ui::DetailExchange>,
     /// Structured measurements and threshold checks emitted for this case.
     pub metrics: Vec<runner::RunMetric>,
     /// Step start/end records in scenario order.
     pub steps: Vec<StepRunRecord>,
-    /// When true, Explore fetches plaintext exchanges from the API sidecar.
-    pub inspector_plaintext: bool,
     /// RFC 3339 start time of the evidence run.
     pub started_at: Option<String>,
     /// Captures recorded by this run for the scenario, in run order.
     pub screenshots: Vec<crate::image_view::ScreenshotRef>,
     /// True when the pane is showing a persisted run rather than live events.
     pub historical: bool,
+    pub(crate) timeline: crate::run_timeline::Timeline,
 }
 
 /// One Gherkin step observed during an Explore run.
@@ -1951,10 +1956,10 @@ fn history_to_detail(case: crate::run_history::HistoryCase) -> CaseDetail {
                 message: step.message,
             })
             .collect(),
-        inspector_plaintext: false,
         started_at: Some(case.started_at),
         screenshots: case.screenshots,
         historical: true,
+        timeline: case.timeline,
     }
 }
 
@@ -1985,10 +1990,10 @@ fn empty_running_detail(case_id: String) -> CaseDetail {
         exchanges: Vec::new(),
         metrics: Vec::new(),
         steps: Vec::new(),
-        inspector_plaintext: false,
         started_at: None,
         screenshots: Vec::new(),
         historical: false,
+        timeline: Default::default(),
     }
 }
 
@@ -2495,10 +2500,26 @@ pub struct ActionOverflowMenu {
     pub selection: usize,
 }
 
+struct WorkspaceLock {
+    directory: PathBuf,
+    location: Option<(String, Option<String>)>,
+}
+
+/// Cached full-project feature snapshot for Test Points in lazy-catalog mode.
+///
+/// Loaded features occupy indices `0..loaded_len` so `(feature_idx, scenario_idx)`
+/// keys stay aligned with `explore_case_status` and `explore_case_details`.
+pub(crate) struct TpFeatureSnapshot {
+    pub(crate) key: u64,
+    pub(crate) project: BddProject,
+}
+
 pub struct App {
     // ── Multi-file project ──────────────────────────────────────────
     pub project: BddProject,
-    /// Workspace membership of `project.root_dir`, cached per directory and
+    /// Pin the displayed workspace and prevent chat navigation from switching projects.
+    workspace_lock: Option<WorkspaceLock>,
+    /// Workspace membership of the selected chat's directory, cached per directory and
     /// registry version.
     workspace_context: Option<(
         WorkspaceContextKey,
@@ -2661,6 +2682,9 @@ pub struct App {
     feature_locale_follows_ui: bool,
     feature_discovery_worker: Option<crate::feature_discovery::BackgroundDiscovery>,
     pub(crate) lazy_features: Option<crate::lazy_features::LazyFeatures>,
+    /// Cached project view (loaded + unloaded lazy `.feature` files) for Test Points
+    /// live coverage, Gherkin step previews, scaffolding, and reverse sync.
+    pub(crate) tp_feature_snapshot: Option<TpFeatureSnapshot>,
     external_change_prompt: Option<ExternalChangePrompt>,
     /// Pending text modifications requested by AI agent tools, awaiting user confirmation.
     pub pending_agent_changes: Vec<AgentPendingChange>,
@@ -2719,8 +2743,9 @@ pub struct App {
     /// PageUp/PageDown scroll without moving the selection, so they clear this
     /// instead of letting the renderer snap back to the selected row.
     pub explore_details_reveal: bool,
-    /// Exchange ids whose folded HTTP bodies are rendered.
-    pub explore_details_expanded: HashSet<String>,
+    /// Open section bits per exchange, indexed in Evidence::http_sections order.
+    pub explore_details_expanded: HashMap<String, u8>,
+    pub(crate) run_inspector: Option<crate::run_inspector::Inspector>,
     /// Whether the Explore Run Details pane is collapsed.
     pub explore_details_collapsed: bool,
     /// Whether the Explore Features column is hidden (`Ctrl+G`).
@@ -3513,6 +3538,11 @@ pub enum ClickableRegion {
         rect: ratatui::layout::Rect,
         linked: bool,
     },
+    /// Clickable `↕` / `↔` swipe/wheel axis toggle below a 2D Test Points canvas.
+    TestPointsCanvasWheelAxis {
+        rect: ratatui::layout::Rect,
+        linked: bool,
+    },
     /// Editor panel area — reserved for click-to-focus.
     #[allow(dead_code)]
     EditorPanel,
@@ -3656,6 +3686,11 @@ impl App {
             self.set_status_message(self.status.clone());
             return Ok(());
         }
+        if self.workspace_lock.is_some() && origin == ProjectSwitchOrigin::ChatDirectory {
+            self.select_chat_directory(target.root());
+            self.set_status_message(self.status.clone());
+            return Ok(());
+        }
         let dirty = self.project_dirty_objects();
         let busy = self.project_tasks_busy();
         let decision = self.project_switch.begin(target.clone(), dirty, busy);
@@ -3795,6 +3830,7 @@ impl App {
         self.feature_locale_follows_ui = prepared.feature_locale_follows_ui;
         self.feature_discovery_worker = None;
         self.lazy_features = prepared.lazy_features;
+        self.tp_feature_snapshot = None;
         self.git_status = prepared.git_status;
         self.git_status_rx = None;
         self.git_status_refresh_requested = false;
@@ -3920,6 +3956,12 @@ impl App {
         self.session_panel_selection = 0;
         self.clear_chat_selection();
         self.invalidate_workspace_caches();
+        if self.workspace_lock.is_some() {
+            self.workspace_lock = Some(WorkspaceLock {
+                directory: self.project.root_dir.clone(),
+                location: self.project_topbar_workspace_location(),
+            });
+        }
         self.active_model_label = None;
         self.ai_input_focused = false;
         self.history_search = None;
@@ -5364,29 +5406,44 @@ impl App {
 
     /// Workspace and last two directory components for the current tab's top bar.
     pub(crate) fn topbar_workspace_location(&mut self) -> Option<(String, Option<String>)> {
-        let (name, dir) = if let Some(agent) = self.active_ai_chat() {
+        if let Some(lock) = &self.workspace_lock {
+            return lock.location.clone();
+        }
+        if let Some(agent) = self.workspace_follow_chat() {
             if agent.unassigned_dir {
                 return None;
             }
             let context = self.workspace_context()?;
-            (context.workspace_name.clone(), context.member_path.clone())
+            Some((
+                context.workspace_name.clone(),
+                Self::workspace_directory_suffix(&context.member_path),
+            ))
         } else {
-            self.ensure_sidebar_registry_cached();
-            let cache = self.sidebar_workspace_cache.borrow();
-            let cached = cache.as_ref()?;
-            let (workspace_idx, member_idx) = cached.active_member?;
-            let workspace = cached.registry.as_ref()?.workspaces.get(workspace_idx)?;
-            let member = workspace.members.get(member_idx)?;
-            (workspace.name.clone(), member.path.clone())
-        };
-        let suffix = dir.file_name().map(|leaf| {
+            self.project_topbar_workspace_location()
+        }
+    }
+
+    fn project_topbar_workspace_location(&self) -> Option<(String, Option<String>)> {
+        self.ensure_sidebar_registry_cached();
+        let cache = self.sidebar_workspace_cache.borrow();
+        let cached = cache.as_ref()?;
+        let (workspace_idx, member_idx) = cached.active_member?;
+        let workspace = cached.registry.as_ref()?.workspaces.get(workspace_idx)?;
+        let member = workspace.members.get(member_idx)?;
+        Some((
+            workspace.name.clone(),
+            Self::workspace_directory_suffix(&member.path),
+        ))
+    }
+
+    fn workspace_directory_suffix(dir: &Path) -> Option<String> {
+        dir.file_name().map(|leaf| {
             let leaf = leaf.to_string_lossy();
             match dir.parent().and_then(Path::file_name) {
                 Some(parent) => format!("{}/{leaf}", parent.to_string_lossy()),
                 None => leaf.into_owned(),
             }
-        });
-        Some((name, suffix))
+        })
     }
 
     fn ensure_sidebar_registry_cached(&self) {
@@ -5948,6 +6005,10 @@ impl App {
         // Install catalogs before construction so the startup status is localized.
         // Interactive startup still re-applies via `load_app_preferences`.
         crate::i18n::apply_preference(preference);
+        let lazy_features = Some(crate::lazy_features::LazyFeatures::new(
+            discovery_root.clone(),
+            scan_recursively,
+        ));
         let mut app = Self::from_loaded_directory(
             root,
             &discovery_root,
@@ -5955,8 +6016,9 @@ impl App {
             scan_recursively,
             requirements_root,
             project,
+            lazy_features,
         )?;
-        app.feature_discovery_root = Some(discovery_root.clone());
+        app.feature_discovery_root = Some(discovery_root);
         // `-R` keeps the whole project root; otherwise locale changes may retarget
         // features/<locale>/ without reopening the project.
         app.feature_locale_follows_ui = !recursive;
@@ -5968,10 +6030,6 @@ impl App {
         } else {
             teshi_core::git::GitProjectScope::CurrentFiles
         };
-        app.lazy_features = Some(crate::lazy_features::LazyFeatures::new(
-            discovery_root,
-            scan_recursively,
-        ));
         // Preserve library browsing only when launching bare outside any workspace or project identity.
         if library_view {
             let has_workspace = teshi_engine::workspace::project_identity(root)
@@ -6021,6 +6079,7 @@ impl App {
             recursive,
             requirements_root,
             project,
+            None,
         )
     }
 
@@ -6031,6 +6090,7 @@ impl App {
         recursive: bool,
         requirements_root: PathBuf,
         mut project: BddProject,
+        lazy_features: Option<crate::lazy_features::LazyFeatures>,
     ) -> Result<Self> {
         project.root_dir = dir.to_path_buf();
         let git_scope = if dir != discovery_root {
@@ -6068,6 +6128,7 @@ impl App {
             )
         };
         let mut app = Self {
+            workspace_lock: None,
             workspace_context: None,
             sidebar_workspace_cache: std::cell::RefCell::new(None),
             missing_ref_warning: None,
@@ -6161,6 +6222,7 @@ impl App {
             feature_locale_follows_ui: false,
             feature_discovery_worker: None,
             lazy_features: None,
+            tp_feature_snapshot: None,
             external_change_prompt: None,
             pending_agent_changes: Vec::new(),
             pending_change_diffs: Vec::new(),
@@ -6191,7 +6253,8 @@ impl App {
             explore_details_selection: 0,
             explore_details_scroll: 0,
             explore_details_reveal: false,
-            explore_details_expanded: HashSet::new(),
+            explore_details_expanded: HashMap::new(),
+            run_inspector: None,
             explore_details_collapsed: false,
             explore_features_collapsed: false,
             explore_run_summary: None,
@@ -6358,6 +6421,7 @@ impl App {
             dir_picker: Default::default(),
             workspace_init_rx: Vec::new(),
         };
+        app.lazy_features = lazy_features;
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
         app.restore_sidebar_workspace();
@@ -6405,6 +6469,7 @@ impl App {
         let project_identity = teshi_engine::ProjectIdentity::new(&project_root)
             .context("resolve project identity")?;
         let mut app = Self {
+            workspace_lock: None,
             workspace_context: None,
             sidebar_workspace_cache: std::cell::RefCell::new(None),
             missing_ref_warning: None,
@@ -6571,6 +6636,7 @@ impl App {
             feature_locale_follows_ui: false,
             feature_discovery_worker: None,
             lazy_features: None,
+            tp_feature_snapshot: None,
             external_change_prompt: None,
             pending_agent_changes: Vec::new(),
             pending_change_diffs: Vec::new(),
@@ -6601,7 +6667,8 @@ impl App {
             explore_details_selection: 0,
             explore_details_scroll: 0,
             explore_details_reveal: false,
-            explore_details_expanded: HashSet::new(),
+            explore_details_expanded: HashMap::new(),
+            run_inspector: None,
             explore_details_collapsed: false,
             explore_features_collapsed: false,
             explore_run_summary: None,
@@ -6729,6 +6796,7 @@ impl App {
         let mut mindmap_index = mindmap::build_index(&project);
         let tree_state = mindmap::init_tree_state(&mut mindmap_index);
         let mut app = Self {
+            workspace_lock: None,
             workspace_context: None,
             sidebar_workspace_cache: std::cell::RefCell::new(None),
             missing_ref_warning: None,
@@ -6895,6 +6963,7 @@ impl App {
             feature_locale_follows_ui: false,
             feature_discovery_worker: None,
             lazy_features: None,
+            tp_feature_snapshot: None,
             external_change_prompt: None,
             pending_agent_changes: Vec::new(),
             pending_change_diffs: Vec::new(),
@@ -6925,7 +6994,8 @@ impl App {
             explore_details_selection: 0,
             explore_details_scroll: 0,
             explore_details_reveal: false,
-            explore_details_expanded: HashSet::new(),
+            explore_details_expanded: HashMap::new(),
+            run_inspector: None,
             explore_details_collapsed: false,
             explore_features_collapsed: false,
             explore_run_summary: None,
@@ -7401,12 +7471,17 @@ impl App {
                 }
             };
             processed += 1;
-            if let RunEvent::Log { case_id, message } = event {
+            if let RunEvent::Log {
+                case_id,
+                step_id,
+                message,
+            } = event
+            {
                 if log_case != case_id {
                     self.flush_runner_logs(&mut log_case, &mut logs);
                     log_case = case_id;
                 }
-                logs.push(message);
+                logs.push(runner::RunLog { step_id, message });
             } else {
                 self.flush_runner_logs(&mut log_case, &mut logs);
                 let end = matches!(
@@ -13400,6 +13475,10 @@ impl App {
             return true;
         }
         self.install_lazy_feature(feature, source);
+        if self.active_tab == MainTab::MindMap {
+            self.rebuild_project_views(None);
+            self.expand_mindmap_root_to_first_step();
+        }
         // Preserve the revision actually read. Recapturing it during installation
         // could acknowledge an intervening disk write without loading its content.
         self.disk_stamps = vec![Some(FileStamp {
@@ -13414,6 +13493,7 @@ impl App {
 
     fn install_lazy_feature(&mut self, feature: gherkin::BddFeature, source: String) {
         self.git_status_rx = None;
+        self.tp_feature_snapshot = None;
         self.project.features = vec![feature];
         self.buffers = vec![EditorBuffer::from_string(source)];
         self.buffer_dirty = vec![false];
@@ -14873,14 +14953,87 @@ impl App {
         }
     }
 
-    /// Rebuilds test-point → scenario refs from `@teshi-tp:*` tags without changing review state.
-    fn sync_test_point_scenario_refs(&mut self) {
-        let Some(artifacts) = self.authoring_ui.artifacts.as_mut() else {
+    /// Rebuilds the cached Test Points feature snapshot when lazy discovery or
+    /// the active loaded buffer changes.
+    pub(crate) fn refresh_tp_feature_snapshot(&mut self) {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let Some(catalog) = self.lazy_features.as_ref() else {
+            self.tp_feature_snapshot = None;
             return;
         };
-        if self.lazy_features.is_some() {
-            let loaded: HashSet<_> = self
-                .project
+        let mut hasher = DefaultHasher::new();
+        catalog.revision.hash(&mut hasher);
+        catalog.ready.hash(&mut hasher);
+        catalog.paths.len().hash(&mut hasher);
+        self.project.features.len().hash(&mut hasher);
+        for feature in &self.project.features {
+            feature.file_path.hash(&mut hasher);
+            feature.name.hash(&mut hasher);
+            let count = feature.scenario_count();
+            count.hash(&mut hasher);
+            for si in 0..count {
+                if let Some(sc) = feature.scenario_at(si) {
+                    sc.name.hash(&mut hasher);
+                    sc.line_number.hash(&mut hasher);
+                    sc.tags.hash(&mut hasher);
+                    sc.steps.len().hash(&mut hasher);
+                }
+            }
+        }
+        let key = hasher.finish();
+        if self
+            .tp_feature_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.key == key)
+        {
+            return;
+        }
+
+        let mut features = self.project.features.clone();
+        if catalog.ready {
+            for path in &catalog.paths {
+                let already_loaded = self.project.features.iter().any(|loaded| {
+                    loaded.file_path == *path
+                        || teshi_engine::path_util::paths_match(&loaded.file_path, path)
+                });
+                if !already_loaded
+                    && let Ok((feature, _)) = crate::lazy_features::read_content(path)
+                {
+                    features.push(feature);
+                }
+            }
+        }
+        self.tp_feature_snapshot = Some(TpFeatureSnapshot {
+            key,
+            project: BddProject {
+                root_dir: self.project.root_dir.clone(),
+                features,
+            },
+        });
+    }
+
+    /// Returns the full project view (loaded + lazy catalog) for Test Points.
+    pub(crate) fn tp_project(&self) -> &BddProject {
+        self.tp_feature_snapshot
+            .as_ref()
+            .map_or(&self.project, |snapshot| &snapshot.project)
+    }
+
+    /// Rebuilds test-point → scenario refs from `@teshi-tp:*` tags without changing review state.
+    fn sync_test_point_scenario_refs(&mut self) {
+        if self.authoring_ui.artifacts.is_none() {
+            return;
+        }
+        if let Some(catalog) = self.lazy_features.as_ref() {
+            if !catalog.ready && self.project.features.is_empty() {
+                // Catalog discovery has not finished yet; never clear persisted refs.
+                return;
+            }
+            self.refresh_tp_feature_snapshot();
+            let snapshot_project = self.tp_project().clone();
+            let scanned: HashSet<_> = snapshot_project
                 .features
                 .iter()
                 .map(|feature| {
@@ -14890,6 +15043,9 @@ impl App {
                     )
                 })
                 .collect();
+            let Some(artifacts) = self.authoring_ui.artifacts.as_mut() else {
+                return;
+            };
             let retained: Vec<_> = artifacts
                 .test_points
                 .test_points
@@ -14898,19 +15054,19 @@ impl App {
                     point
                         .scenario_refs
                         .iter()
-                        .filter(|r| !loaded.contains(&r.feature_path))
+                        .filter(|r| !scanned.contains(&r.feature_path))
                         .cloned()
                         .collect::<Vec<_>>()
                 })
                 .collect();
             teshi_core::authoring::sync_scenario_refs_from_project(
-                &self.project,
+                &snapshot_project,
                 &mut artifacts.test_points.test_points,
             );
             for (point, refs) in artifacts.test_points.test_points.iter_mut().zip(retained) {
                 point.scenario_refs.extend(refs);
             }
-        } else {
+        } else if let Some(artifacts) = self.authoring_ui.artifacts.as_mut() {
             teshi_core::authoring::sync_scenario_refs_from_project(
                 &self.project,
                 &mut artifacts.test_points.test_points,
@@ -14961,7 +15117,7 @@ impl App {
     // Apply the first log through the normal state machine (including pinned
     // history, historical replacement and quit confirmation). The rest can
     // only append to this case, so trim the 200-line window in one move.
-    fn flush_runner_logs(&mut self, case: &mut Option<String>, logs: &mut Vec<String>) {
+    fn flush_runner_logs(&mut self, case: &mut Option<String>, logs: &mut Vec<runner::RunLog>) {
         if logs.is_empty() {
             return;
         }
@@ -14971,9 +15127,11 @@ impl App {
             .and_then(|id| self.explore_case_map.get(id))
             .copied();
         let mut batch = logs.drain(..);
+        let first = batch.next().unwrap();
         self.apply_run_event(RunEvent::Log {
             case_id,
-            message: batch.next().unwrap(),
+            step_id: first.step_id,
+            message: first.message,
         });
         if let Some(key) = key
             && !self.explore_history.pinned(key)
@@ -14983,6 +15141,7 @@ impl App {
                 .saturating_sub(200)
                 .min(batch.len());
             detail.logs.drain(..evict);
+            detail.timeline.logs(evict, detail.logs.len(), batch.len());
             detail.logs.extend(batch);
         }
     }
@@ -15071,10 +15230,31 @@ impl App {
                     detail.message = Some(error.message);
                     detail.stack = error.stack;
                     if !error.attachments.is_empty() {
+                        detail.timeline.order.extend(
+                            (detail.attachments.len()
+                                ..detail.attachments.len() + error.attachments.len())
+                                .map(crate::run_timeline::Row::Artifact),
+                        );
                         detail.attachments.extend(error.attachments);
                     }
                     if let Some(summary) = self.explore_run_summary.as_mut() {
                         summary.failed = summary.failed.saturating_add(1);
+                    }
+                    // Some runners publish skipped steps after the failure. Only
+                    // correct the live cursor if it followed those skipped steps.
+                    if key == self.current_detail_key()
+                        && !self.explore_details_tab_pinned
+                        && self.detail_selection_status() == RunStatus::Skipped
+                        && let Some(failed) = self.current_detail().and_then(|detail| {
+                            detail
+                                .steps
+                                .iter()
+                                .find(|step| step.status.as_deref() == Some("failed"))
+                                .cloned()
+                        })
+                    {
+                        self.follow_live_step(Some(&failed.text), Some(&failed.step_id));
+                        self.reset_detail_selection();
                     }
                 }
             }
@@ -15117,7 +15297,11 @@ impl App {
                     }
                 }
             }
-            RunEvent::Log { case_id, message } => {
+            RunEvent::Log {
+                case_id,
+                step_id,
+                message,
+            } => {
                 if let Some(case_id) = case_id
                     && let Some(key) = self.explore_case_map.get(&case_id).copied()
                 {
@@ -15125,10 +15309,12 @@ impl App {
                         .explore_case_details
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(case_id.clone()));
-                    if detail.logs.len() >= 200 {
+                    let evict = usize::from(detail.logs.len() >= 200);
+                    if evict > 0 {
                         detail.logs.remove(0);
                     }
-                    detail.logs.push(message);
+                    detail.timeline.logs(evict, detail.logs.len(), 1);
+                    detail.logs.push(runner::RunLog { step_id, message });
                 }
             }
             RunEvent::Artifact {
@@ -15144,6 +15330,10 @@ impl App {
                         .explore_case_details
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(case_id.clone()));
+                    detail
+                        .timeline
+                        .order
+                        .push(crate::run_timeline::Row::Artifact(detail.attachments.len()));
                     detail.attachments.push(runner::RunAttachment {
                         kind,
                         path,
@@ -15159,6 +15349,10 @@ impl App {
                         .explore_case_details
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(case_id.clone()));
+                    detail
+                        .timeline
+                        .order
+                        .push(crate::run_timeline::Row::Metric(detail.metrics.len()));
                     detail.metrics.push(metric);
                 }
             }
@@ -15261,6 +15455,10 @@ impl App {
                         .explore_case_details
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(case_id));
+                    detail
+                        .timeline
+                        .order
+                        .push(crate::run_timeline::Row::Http(detail.exchanges.len()));
                     detail.exchanges.push((*exchange).into());
                 }
             }
@@ -15294,8 +15492,13 @@ impl App {
     }
 
     pub(crate) fn refresh_test_points_exec_statuses(&mut self) {
+        self.refresh_tp_feature_snapshot();
+        let project = self
+            .tp_feature_snapshot
+            .as_ref()
+            .map_or(&self.project, |snapshot| &snapshot.project);
         self.test_points_ui.compute_exec_statuses(
-            &self.project,
+            project,
             &self.explore_case_status,
             self.runner_rx.is_some(),
             self.authoring_ui.artifacts.as_ref(),
@@ -15318,27 +15521,72 @@ impl App {
 
     /// Selects the Gherkin step a live event belongs to.
     fn follow_live_step(&mut self, text: Option<&str>, step_id: Option<&str>) {
-        let Some(feature) = self.project.features.get(self.explore_selected_feature) else {
-            return;
-        };
-        let Some(scenario) = feature.scenario_at(self.explore_selected_scenario) else {
-            return;
-        };
+        if let Some(index) = self.run_step_index(text, step_id) {
+            self.explore_selected_step = index;
+            self.explore_details_reveal = true;
+        }
+    }
+
+    fn run_step_index(&self, text: Option<&str>, step_id: Option<&str>) -> Option<usize> {
+        let feature = self.project.features.get(self.explore_selected_feature)?;
+        let scenario = feature.scenario_at(self.explore_selected_scenario)?;
         let line = step_id.and_then(step_id_line);
         let wanted = text.map(normalize_step_text).unwrap_or_default();
-        let Some(index) = scenario.steps.iter().position(|step| {
-            line.is_some_and(|line| step.line_number == line)
-                || (!wanted.is_empty() && normalize_step_text(&step.text) == wanted)
-        }) else {
-            return;
-        };
-        self.explore_selected_step = index;
-        self.explore_details_reveal = true;
+        line.and_then(|line| {
+            scenario
+                .steps
+                .iter()
+                .position(|step| step.line_number == line)
+        })
+        .or_else(|| {
+            scenario
+                .steps
+                .iter()
+                .position(|step| !wanted.is_empty() && normalize_step_text(&step.text) == wanted)
+        })
+    }
+
+    // Use the same source-line and opaque-id fallback as live following.
+    // An explicit step choice survives revisiting the case or loading history.
+    fn initial_scenario_step(&self) -> usize {
+        self.explore_scenario_step_memory
+            .get(&self.current_detail_key())
+            .copied()
+            .or_else(|| {
+                let detail = self.current_detail()?;
+                if detail.status != RunStatus::Failed {
+                    return None;
+                }
+                detail
+                    .steps
+                    .iter()
+                    .filter(|step| step.status.as_deref() == Some("failed"))
+                    .find_map(|step| self.run_step_index(Some(&step.text), Some(&step.step_id)))
+            })
+            .unwrap_or(0)
+    }
+
+    /// A second run cannot start until the active runner exits.
+    pub(crate) fn explore_run_active(&self) -> bool {
+        self.runner_rx.is_some()
     }
 
     /// Records a capture that arrived as an unparsed protocol event.
     fn apply_other_run_event(&mut self, value: serde_json::Value) {
         match value["type"].as_str() {
+            Some("evidence") => {
+                if let Some(item) = teshi_core::evidence::RunnerEvidence::from_event(&value)
+                    && let Some(key) = self.explore_case_map.get(&item.case_id).copied()
+                {
+                    let detail = self
+                        .explore_case_details
+                        .entry(key)
+                        .or_insert_with(|| empty_running_detail(item.case_id.clone()));
+                    detail.timeline.run_id = self.explore_history.active_run_id.clone();
+                    detail.timeline.push(item);
+                }
+                return;
+            }
             Some("run_evidence") => {
                 self.explore_history.active_run_id = value["run_id"].as_str().map(str::to_string);
                 return;
@@ -15431,6 +15679,13 @@ impl App {
             .iter()
             .any(|shot| shot.file == capture.file)
         {
+            detail
+                .timeline
+                .order
+                .push(crate::run_timeline::Row::Capture(
+                    detail.screenshots.len(),
+                    value["step_id"].as_str().map(str::to_owned),
+                ));
             detail.screenshots.push(capture);
         }
         if self.current_detail_key() == key {
@@ -15446,6 +15701,8 @@ impl App {
     }
 
     fn reset_explore_run_state(&mut self) {
+        self.run_inspector = None;
+        self.explore_details_expanded.clear();
         self.explore_case_map.clear();
         self.explore_case_status.clear();
         self.explore_case_details.clear();
@@ -15615,7 +15872,15 @@ impl App {
         {
             return;
         }
-        self.load_history_case(key, 0);
+        if self.load_history_case(key, 0)
+            && matches!(
+                self.explore_focus,
+                ColumnFocus::Feature | ColumnFocus::Scenario
+            )
+            && self.explore_selected_step == 0
+        {
+            self.explore_selected_step = self.initial_scenario_step();
+        }
     }
 
     /// Moves the pane to an older (`delta > 0`) or newer run.
@@ -15820,6 +16085,7 @@ impl App {
         self.explore_case_details
             .insert(key, history_to_detail(case));
         self.explore_history.selected.insert(key, index);
+        self.explore_details_expanded.clear();
         self.reset_detail_selection();
     }
 
@@ -15853,7 +16119,7 @@ impl App {
     /// Runner step ids usually embed the source line (`f0:s1:L13`), which is
     /// the primary key; text matching is the fallback for runners that use
     /// opaque ids.
-    fn current_run_step<'a>(&self, detail: &'a CaseDetail) -> Option<&'a StepRunRecord> {
+    pub(crate) fn current_run_step<'a>(&self, detail: &'a CaseDetail) -> Option<&'a StepRunRecord> {
         let line = self.explore_selected_step_line();
         if let Some(line) = line
             && let Some(step) = detail
@@ -15874,11 +16140,18 @@ impl App {
     /// Evidence with no `step_id` belongs to the case and stays visible on
     /// every step; evidence with one is shown only for its own step.
     fn step_evidence_visible(step_id: Option<&str>, current: Option<&str>) -> bool {
-        match (step_id, current) {
-            (None, _) => true,
-            (Some(_), None) => true,
-            (Some(id), Some(current)) => id == current,
-        }
+        teshi_core::evidence::visible_on_step(step_id, current)
+    }
+
+    pub(crate) fn detail_logs(&self) -> impl Iterator<Item = &runner::RunLog> + Clone {
+        let detail = self.current_detail();
+        let current = detail
+            .and_then(|d| self.current_run_step(d))
+            .map(|s| s.step_id.as_str());
+        detail
+            .into_iter()
+            .flat_map(|d| &d.logs)
+            .filter(move |log| Self::step_evidence_visible(log.step_id.as_deref(), current))
     }
 
     /// Borrow step-visible exchanges in display order, including case-level
@@ -16054,22 +16327,19 @@ impl App {
         if self.has_detail_metrics() {
             tabs.push(RunDetailTab::Metrics);
         }
-        if self
-            .current_detail()
-            .is_some_and(|detail| !detail.logs.is_empty())
-        {
+        if self.detail_logs().next().is_some() {
             tabs.push(RunDetailTab::Logs);
         }
         if !self.detail_files().is_empty() {
             tabs.push(RunDetailTab::Files);
         }
+        self.add_timeline_tabs(&mut tabs);
         tabs
     }
 
     /// The stored inner tab when it still has content, otherwise the first.
     ///
-    /// A failed step defaults to the API summary unless the user explicitly
-    /// pinned another tab for this step.
+    /// Prefer explicit failed checks and respect a tab pinned by the user.
     pub(crate) fn active_detail_tab(&self) -> Option<RunDetailTab> {
         let tabs = self.detail_tabs();
         self.active_detail_tab_from(&tabs)
@@ -16078,6 +16348,24 @@ impl App {
     pub(crate) fn active_detail_tab_from(&self, tabs: &[RunDetailTab]) -> Option<RunDetailTab> {
         if tabs.is_empty() {
             None
+        } else if !self.explore_details_tab_pinned
+            && tabs.contains(&RunDetailTab::All)
+            && self.selected_step_failed()
+            && let Some(failed) = self.failed_evidence_tab(tabs)
+        {
+            Some(failed)
+        } else if !self.explore_details_tab_pinned
+            && self.selected_step_failed()
+            && tabs.contains(&RunDetailTab::Metrics)
+            && self
+                .detail_metric_refs()
+                .iter()
+                .any(|metric| metric.passed == Some(false))
+            && !self
+                .detail_exchanges()
+                .any(|ex| ex.asserts.iter().any(|a| !a.passed))
+        {
+            Some(RunDetailTab::Metrics)
         } else if !self.explore_details_tab_pinned
             && self.selected_step_failed()
             && tabs.contains(&RunDetailTab::Api)
@@ -16094,10 +16382,10 @@ impl App {
         let Some(detail) = self.current_detail() else {
             return false;
         };
-        detail.status == RunStatus::Failed
-            || self
-                .current_run_step(detail)
-                .is_some_and(|step| step.status.as_deref() == Some("failed"))
+        self.current_run_step(detail)
+            .map_or(detail.status == RunStatus::Failed, |step| {
+                step.status.as_deref() == Some("failed")
+            })
     }
 
     fn normalize_detail_tab(&mut self) {
@@ -16116,8 +16404,11 @@ impl App {
             Some(RunDetailTab::Screenshots) => self.detail_screenshots().len(),
             Some(RunDetailTab::Api) => self.detail_exchange_count(),
             Some(RunDetailTab::Metrics) => self.detail_metric_count(),
-            Some(RunDetailTab::Logs) => self.current_detail().map_or(0, |detail| detail.logs.len()),
+            Some(RunDetailTab::Logs) => self.detail_logs().count(),
             Some(RunDetailTab::Files) => self.detail_files().len(),
+            Some(tab @ (RunDetailTab::All | RunDetailTab::Custom(_))) => {
+                self.timeline_rows(tab).count()
+            }
             None => 0,
         }
     }
@@ -16168,6 +16459,48 @@ impl App {
         self.explore_details_reveal = true;
     }
 
+    fn copy_http_example(&mut self) {
+        if self.active_detail_tab() != Some(RunDetailTab::Api) {
+            return;
+        }
+        let example = self
+            .detail_exchanges()
+            .nth(self.explore_details_selection)
+            .and_then(|ex| crate::run_inspector::curl_example(ex));
+        let Some(example) = example else {
+            self.set_status_message(
+                "Copy as cURL requires a redacted HTTP request with an absolute URL".into(),
+            );
+            return;
+        };
+        let write = self.try_copy_to_clipboard(&example);
+        if write.ok() {
+            self.set_copy_status(write, "Copied redacted cURL example (POSIX shell)".into());
+        }
+    }
+
+    fn toggle_http_section(&mut self, index: u8) {
+        if self.active_detail_tab() != Some(RunDetailTab::Api) {
+            return;
+        }
+        let id = self
+            .detail_exchanges()
+            .nth(self.explore_details_selection)
+            .filter(|ex| {
+                teshi_core::evidence::Evidence::http_sections(ex)
+                    .nth(index as usize)
+                    .is_some()
+            })
+            .map(|ex| ex.exchange_id.clone());
+        if let Some(id) = id {
+            let mask = self.explore_details_expanded.entry(id.clone()).or_default();
+            *mask ^= 1 << index;
+            if *mask == 0 {
+                self.explore_details_expanded.remove(&id);
+            }
+        }
+    }
+
     pub(crate) fn explore_detail_toggle(&mut self) {
         self.normalize_detail_tab();
         let selection = self.explore_details_selection;
@@ -16180,10 +16513,11 @@ impl App {
                 else {
                     return;
                 };
-                if !self.explore_details_expanded.remove(&id) {
-                    self.explore_details_expanded.insert(id);
+                if self.explore_details_expanded.remove(&id).is_none() {
+                    self.explore_details_expanded.insert(id, u8::MAX);
                 }
             }
+            Some(RunDetailTab::All | RunDetailTab::Custom(_)) => self.explore_detail_primary(),
             Some(RunDetailTab::Screenshots | RunDetailTab::Files | RunDetailTab::Metrics) => {
                 self.status = "This artifact has no folded detail".into();
             }
@@ -16191,7 +16525,12 @@ impl App {
                 self.status = "Run logs are already expanded".into();
             }
             None => {
-                self.status = "No run details for this step".into();
+                self.status = crate::i18n::t(if self.current_detail().is_none() {
+                    "explore.empty.run"
+                } else {
+                    "explore.empty.step"
+                })
+                .into();
             }
         }
     }
@@ -16201,6 +16540,13 @@ impl App {
         self.normalize_detail_tab();
         let selection = self.explore_details_selection;
         match self.active_detail_tab() {
+            Some(tab @ (RunDetailTab::All | RunDetailTab::Custom(_))) => {
+                let inspector = self
+                    .timeline_rows(tab)
+                    .nth(selection)
+                    .map(|(d, r)| crate::run_inspector::Inspector::new(self, r.view(d), false));
+                self.run_inspector = inspector;
+            }
             Some(RunDetailTab::Screenshots) => {
                 let Some(shot) = self.detail_screenshots().get(selection).cloned() else {
                     return;
@@ -16235,7 +16581,16 @@ impl App {
                     self.status = format!("Cannot open {}", shot.reported);
                 }
             }
-            Some(RunDetailTab::Api) => self.explore_detail_toggle(),
+            Some(RunDetailTab::Api) => {
+                let view = self.detail_exchanges().nth(selection).map(|ex| {
+                    crate::run_inspector::Inspector::new(
+                        self,
+                        teshi_core::evidence::Evidence::http(ex),
+                        false,
+                    )
+                });
+                self.run_inspector = view;
+            }
             Some(RunDetailTab::Files) => {
                 let Some(file) = self.detail_files().get(selection).cloned() else {
                     return;
@@ -16245,9 +16600,32 @@ impl App {
                     None => self.status = format!("Cannot open {}", file.reported),
                 }
             }
-            Some(RunDetailTab::Logs | RunDetailTab::Metrics) => self.explore_detail_copy_path(),
+            Some(RunDetailTab::Logs) => {
+                let view = self.detail_logs().nth(selection).map(|log| {
+                    crate::run_inspector::Inspector::new(
+                        self,
+                        teshi_core::evidence::Evidence::log(log.step_id.as_deref(), &log.message),
+                        false,
+                    )
+                });
+                self.run_inspector = view;
+            }
+            Some(RunDetailTab::Metrics) => {
+                self.run_inspector = self.detail_metric_refs().get(selection).map(|m| {
+                    crate::run_inspector::Inspector::new(
+                        self,
+                        teshi_core::evidence::Evidence::metric(m),
+                        false,
+                    )
+                });
+            }
             None => {
-                self.status = "No run details for this step".into();
+                self.status = crate::i18n::t(if self.current_detail().is_none() {
+                    "explore.empty.run"
+                } else {
+                    "explore.empty.step"
+                })
+                .into();
             }
         }
     }
@@ -16284,7 +16662,13 @@ impl App {
                     self.open_detail_file(Path::new(&url));
                 }
             }
-            Some(RunDetailTab::Logs | RunDetailTab::Metrics) | None => {
+            Some(
+                RunDetailTab::All
+                | RunDetailTab::Custom(_)
+                | RunDetailTab::Logs
+                | RunDetailTab::Metrics,
+            )
+            | None => {
                 self.status = "Nothing to open here".into();
             }
         }
@@ -16317,9 +16701,14 @@ impl App {
                 .detail_metrics()
                 .get(selection)
                 .map(runner::RunMetric::format_summary),
+            Some(tab @ (RunDetailTab::All | RunDetailTab::Custom(_))) => self
+                .timeline_rows(tab)
+                .nth(selection)
+                .map(|(d, r)| r.view(d).title),
             Some(RunDetailTab::Logs) => self
-                .current_detail()
-                .and_then(|detail| detail.logs.get(selection).cloned()),
+                .detail_logs()
+                .nth(selection)
+                .map(|log| log.message.clone()),
             None => None,
         }) else {
             self.status = "Nothing to copy here".into();
@@ -16331,16 +16720,29 @@ impl App {
         }
     }
 
-    fn open_detail_image(&mut self, path: PathBuf) {
-        // Mirror the opener's containment check before the viewer reads pixels.
-        let root = self.project.root_dir.join(".teshi/logs/replay-screenshots");
-        if let Ok(root) = root.canonicalize()
-            && !path
-                .canonicalize()
-                .is_ok_and(|resolved| resolved.starts_with(&root))
-        {
-            self.status = format!("Refusing to open {}", self.project_display_path(&path));
-            self.set_status_message(self.status.clone());
+    fn trusted_artifact(&self, path: &Path) -> bool {
+        let Ok(project) = self.project.root_dir.canonicalize() else {
+            return false;
+        };
+        let Ok(resolved) = path.canonicalize() else {
+            return false;
+        };
+        [
+            teshi_engine::replay_evidence::RUN_ROOT,
+            teshi_engine::replay_evidence::LEGACY_ROOT,
+        ]
+        .iter()
+        .any(|root| {
+            resolved.starts_with(teshi_engine::replay_evidence::join_relative(&project, root))
+        })
+    }
+
+    pub(crate) fn open_detail_image(&mut self, path: PathBuf) {
+        if !self.trusted_artifact(&path) {
+            self.set_status_message(format!(
+                "Refusing to open {}",
+                self.project_display_path(&path)
+            ));
             return;
         }
         self.open_image_viewer(path);
@@ -16350,18 +16752,12 @@ impl App {
         // A symlink under the evidence root could point elsewhere; verify the
         // resolved file stays inside it before handing it to the OS opener.
         let text = path.to_string_lossy();
-        if !is_web_url(&text) {
-            let root = self.project.root_dir.join(".teshi/logs/replay-screenshots");
-            if let Ok(root) = root.canonicalize() {
-                let inside = path
-                    .canonicalize()
-                    .is_ok_and(|resolved| resolved.starts_with(&root));
-                if !inside {
-                    self.status = format!("Refusing to open {}", self.project_display_path(path));
-                    self.set_status_message(self.status.clone());
-                    return;
-                }
-            }
+        if !is_web_url(&text) && !self.trusted_artifact(path) {
+            self.set_status_message(format!(
+                "Refusing to open {}",
+                self.project_display_path(path)
+            ));
+            return;
         }
         match crate::image_view::open_path_externally(path) {
             Ok(()) => {
@@ -16378,20 +16774,32 @@ impl App {
     /// Resolves a runner-reported artifact path under the replay evidence root.
     ///
     /// Absolute and relative reports are accepted only when they stay inside
-    /// `.teshi/logs/replay-screenshots`; anything else is displayed but never
+    /// the current or legacy store. Everything else is displayed but never
     /// opened.
     fn artifact_path(&self, reported: &str) -> Option<PathBuf> {
         let reported = reported.trim();
         if reported.is_empty() {
             return None;
         }
-        let root = simplify_path(&self.project.root_dir.join(".teshi/logs/replay-screenshots"));
         let candidate = simplify_path(&if Path::new(reported).is_absolute() {
             PathBuf::from(reported)
         } else {
             self.project.root_dir.join(reported)
         });
-        let relative = teshi_engine::path_util::strip_under_root(&root, &candidate)?;
+        let relative = [
+            teshi_engine::replay_evidence::RUN_ROOT,
+            teshi_engine::replay_evidence::LEGACY_ROOT,
+        ]
+        .into_iter()
+        .find_map(|name| {
+            teshi_engine::path_util::strip_under_root(
+                &simplify_path(&teshi_engine::replay_evidence::join_relative(
+                    &self.project.root_dir,
+                    name,
+                )),
+                &candidate,
+            )
+        })?;
         if relative.as_os_str().is_empty()
             || relative.components().any(|component| {
                 matches!(
@@ -16417,64 +16825,56 @@ impl App {
         self.ensure_explore_detail();
     }
 
+    pub(crate) fn copy_inspector_section(&mut self, text: &str) {
+        let ok = self.try_copy_to_clipboard(text).ok();
+        self.copy_notice(ok);
+    }
+
     fn toggle_inspector_plaintext(&mut self) {
-        let key = self.current_detail_key();
-        let Some(detail) = self.explore_case_details.get_mut(&key) else {
-            self.status = "No run details for this step".into();
+        if self.inspector_private() {
+            self.run_inspector = None;
+            return;
+        }
+        if self.active_detail_tab() != Some(RunDetailTab::Api) {
+            return;
+        }
+        if self.current_detail().is_none_or(|detail| detail.historical) {
+            self.set_status_message("Plaintext is unavailable for historical runs".into());
+            return;
+        }
+        let Some((id, case, step)) = self
+            .detail_exchanges()
+            .nth(self.explore_details_selection)
+            .map(|ex| {
+                (
+                    ex.exchange_id.clone(),
+                    ex.case_id.clone(),
+                    ex.step_id.clone(),
+                )
+            })
+        else {
             return;
         };
-        if detail.historical {
-            self.status = "Historical runs do not include plaintext exchanges".into();
+        let command = serde_json::json!({"cmd":"get_exchange","request_id":"explore-expand","exchange_id":id,"redact":false});
+        let result = teshi_engine::send_api_command(
+            &self.project.root_dir,
+            command,
+            std::time::Duration::from_secs(5),
+        );
+        let Some(ex) = result
+            .ok()
+            .filter(|r| r["ok"] == true && r["exchange"]["redacted"] == false)
+            .and_then(|r| teshi_core::HttpExchange::from_value(&r["exchange"]).ok())
+            .filter(|ex| ex.exchange_id == id && ex.case_id == case && ex.step_id == step)
+        else {
+            self.set_status_message("Plaintext unavailable for this exchange".into());
             return;
-        }
-        if detail.inspector_plaintext {
-            detail.inspector_plaintext = false;
-            self.status = crate::i18n::t("status.hiding_plaintext_secrets").into();
-            return;
-        }
-        let root = self.project.root_dir.clone();
-        let ids: Vec<String> = detail
-            .exchanges
-            .iter()
-            .map(|exchange| exchange.exchange_id.clone())
-            .collect();
-        if ids.is_empty() {
-            self.status = crate::i18n::t("status.no_http_exchanges_to_expand").into();
-            return;
-        }
-        for (index, id) in ids.iter().enumerate() {
-            let command = serde_json::json!({
-                "cmd": "get_exchange",
-                "request_id": "explore-expand",
-                "exchange_id": id,
-                "redact": false,
-            });
-            match teshi_engine::send_api_command(&root, command, std::time::Duration::from_secs(5))
-            {
-                Ok(response) => {
-                    if let Some(value) = response.get("exchange")
-                        && let Ok(parsed) = teshi_core::HttpExchange::from_value(value)
-                        && let Some(slot) = self
-                            .explore_case_details
-                            .get_mut(&key)
-                            .and_then(|d| d.exchanges.get_mut(index))
-                    {
-                        *slot = parsed.into();
-                    }
-                }
-                Err(err) => {
-                    self.status = crate::i18n::fill(
-                        crate::i18n::t("status.plaintext_expand_needs_a_running_api_sidecar"),
-                        &[("err", &crate::i18n::arg(&err))],
-                    );
-                    return;
-                }
-            }
-        }
-        if let Some(detail) = self.explore_case_details.get_mut(&key) {
-            detail.inspector_plaintext = true;
-        }
-        self.status = crate::i18n::t("status.showing_plaintext_secrets_p_to_hide").into();
+        };
+        self.run_inspector = Some(crate::run_inspector::Inspector::new(
+            self,
+            teshi_core::evidence::Evidence::http(&ex),
+            true,
+        ));
     }
 
     fn persist_explore_memory(&mut self) {
@@ -16500,14 +16900,7 @@ impl App {
         } else {
             self.explore_selected_scenario = 0;
         }
-        if let Some(&step_idx) = self.explore_scenario_step_memory.get(&(
-            self.explore_selected_feature,
-            self.explore_selected_scenario,
-        )) {
-            self.explore_selected_step = step_idx;
-        } else {
-            self.explore_selected_step = 0;
-        }
+        self.explore_selected_step = self.initial_scenario_step();
         self.normalize_explore_selection();
     }
 
@@ -16541,14 +16934,7 @@ impl App {
         self.persist_explore_memory();
         self.explore_history.close_menu();
         self.explore_selected_scenario = idx;
-        if let Some(&step_idx) = self.explore_scenario_step_memory.get(&(
-            self.explore_selected_feature,
-            self.explore_selected_scenario,
-        )) {
-            self.explore_selected_step = step_idx;
-        } else {
-            self.explore_selected_step = 0;
-        }
+        self.explore_selected_step = self.initial_scenario_step();
         self.normalize_explore_selection();
         self.reset_detail_selection();
     }
@@ -16891,6 +17277,7 @@ impl App {
     }
 
     fn reset_detail_selection(&mut self) {
+        self.run_inspector = None;
         self.explore_details_selection = 0;
         self.explore_details_scroll = 0;
         self.explore_details_tab_pinned = false;
@@ -17179,9 +17566,218 @@ impl App {
 
     fn set_empty_preview(&mut self) {
         self.preview_buffer = Some(EditorBuffer::from_string(String::new()));
-        self.preview_title = "Preview".to_string();
+        self.preview_title.clear();
         self.preview_cursor_row = 0;
         self.preview_scroll_row = 0;
+    }
+
+    /// Whether the MindMap step trie has at least one step node under the root.
+    pub(crate) fn mindmap_has_steps(&self) -> bool {
+        self.mindmap_index
+            .items
+            .first()
+            .is_some_and(|root| !root.children().is_empty())
+    }
+
+    /// Whether the currently selected MindMap tree node has collapsible child steps.
+    pub(crate) fn mindmap_selected_has_children(&self) -> bool {
+        let path = self.tree_state.selected();
+        if path.is_empty() {
+            return false;
+        }
+        let mut items = self.mindmap_index.items.as_slice();
+        let mut current = None;
+        for segment in path {
+            let Some(found) = items.iter().find(|item| item.identifier() == segment) else {
+                return false;
+            };
+            current = Some(found);
+            items = found.children();
+        }
+        current.is_some_and(|item| !item.children().is_empty())
+    }
+
+    /// Number of `.feature` scenario/background locations backing the selected MindMap node.
+    pub(crate) fn mindmap_selected_location_count(&self) -> usize {
+        mindmap::selected_node_id(&self.tree_state)
+            .and_then(|id| self.mindmap_index.locations_for(id))
+            .map_or(0, |locs| locs.len())
+    }
+
+    /// Expands the MindMap root and selects the first step on entry so users
+    /// immediately see step structure and a live scenario preview without extra keys.
+    pub(crate) fn expand_mindmap_root_to_first_step(&mut self) {
+        if !self.tree_state.opened().is_empty() {
+            return;
+        }
+        let first_child_id = self
+            .mindmap_index
+            .items
+            .first()
+            .and_then(|root| root.children().first())
+            .map(|child| child.identifier().clone());
+        let Some(child_id) = first_child_id else {
+            return;
+        };
+        self.tree_state.open(vec!["root".to_string()]);
+        self.tree_state
+            .select(vec!["root".to_string(), child_id.clone()]);
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
+        self.mindmap_index.apply_highlight_categories(&child_id);
+        self.rebuild_preview();
+    }
+
+    /// Builds an AI context capsule for the selected MindMap step, if one is selected.
+    fn mindmap_selected_capsule(&self) -> Option<crate::ai_context::ContextCapsule> {
+        let id = mindmap::selected_node_id(&self.tree_state)?;
+        if id == "root" {
+            return None;
+        }
+        let ctx = crate::mindmap::selected_node_context(&self.tree_state, &self.mindmap_index)?;
+        if ctx.location_count == 0 {
+            return None;
+        }
+        let scenario_title =
+            (!self.preview_title.is_empty()).then_some(self.preview_title.as_str());
+        let preview_text = self
+            .preview_buffer
+            .as_ref()
+            .map(EditorBuffer::as_string)
+            .filter(|s| !s.trim().is_empty());
+        Some(crate::ai_context::capsule_from_mindmap(
+            id,
+            &ctx.step_text,
+            &ctx.path_labels,
+            ctx.location_count,
+            scenario_title,
+            preview_text.as_deref(),
+        ))
+    }
+
+    /// Attaches the selected MindMap step + scenario preview to the AI composer as
+    /// a removable context capsule and editable draft (never auto-submitting).
+    fn prepare_mindmap_ai_draft(&mut self) {
+        let Some(capsule) = self.mindmap_selected_capsule() else {
+            self.set_status_message(crate::i18n::t("mindmap.ai.select").into());
+            return;
+        };
+        if !self.agent_matches_active_project(self.selected_agent) {
+            self.set_status_message(crate::i18n::t("explore.ai.project").into());
+            return;
+        }
+        self.select_tab(MainTab::Ai);
+        self.ai_chat_empty = false;
+        self.ai_composer_button_focused = false;
+        self.ai_narrow_sidebar_open = false;
+        self.mount_context_capsule(capsule);
+        if self.agent().input.is_empty() && self.agent().input_images.is_empty() {
+            self.insert_ai_text(crate::i18n::t("mindmap.ai.review"));
+        }
+    }
+
+    /// Jumps from the active MindMap step location directly to Explore on the
+    /// corresponding Feature, Scenario, and Step.
+    fn open_mindmap_selection_in_explore(&mut self) -> Result<()> {
+        let target = (|| {
+            let id = mindmap::selected_node_id(&self.tree_state)?;
+            let locations = self.mindmap_index.locations_for(id)?;
+            if locations.is_empty() {
+                return None;
+            }
+            let idx = self
+                .mindmap_location_selection
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+                .min(locations.len() - 1);
+            let loc = locations[idx];
+            let feature = self.mindmap_project().features.get(loc.feature_idx)?;
+            let rel = teshi_engine::path_util::display_relative(
+                &self.project.root_dir,
+                &feature.file_path,
+            );
+            let scenario_name = match loc.context {
+                mindmap::LocationContext::Scenario(sci) => {
+                    feature.scenario_at(sci).map(|s| s.name.clone())
+                }
+                mindmap::LocationContext::Background => None,
+            };
+            Some((rel, loc.context, loc.line_number, scenario_name))
+        })();
+
+        let Some((rel, context, line_number, scenario_name)) = target else {
+            self.set_status_message(crate::i18n::t("mindmap.status.select_step").into());
+            return Ok(());
+        };
+
+        if self.find_feature_idx_for_file(&rel).is_none()
+            && self.lazy_features.is_some()
+            && let Err(err) = self.ensure_tool_feature(&rel)
+        {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("tp.status.load_feature_failed"),
+                &[("file", &rel), ("err", &err.to_string())],
+            );
+            return Ok(());
+        }
+        let Some(feature_idx) = self.find_feature_idx_for_file(&rel) else {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("tp.status.feature_not_found"),
+                &[("file", &rel)],
+            );
+            return Ok(());
+        };
+        if let Some(state) = self.lazy_features.as_mut()
+            && let Some(feature) = self.project.features.get(feature_idx)
+        {
+            state.selected = Some(feature.file_path.clone());
+        }
+        self.scenario_dropdown_open = false;
+        self.active_tab = MainTab::Explore;
+        self.explore_set_feature(feature_idx);
+
+        let mut opened_label = scenario_name
+            .clone()
+            .unwrap_or_else(|| crate::i18n::t("mindmap.dropdown.background").to_string());
+        if let mindmap::LocationContext::Scenario(sci) = context {
+            let resolved_idx = scenario_name
+                .as_deref()
+                .and_then(|name| {
+                    self.project
+                        .features
+                        .get(feature_idx)
+                        .and_then(|f| f.all_scenarios().into_iter().position(|s| s.name == name))
+                })
+                .unwrap_or(sci);
+            self.explore_set_scenario(resolved_idx);
+            if let Some(sc) = self
+                .project
+                .features
+                .get(feature_idx)
+                .and_then(|f| f.scenario_at(resolved_idx))
+            {
+                opened_label = sc.name.clone();
+                if let Some(step_idx) = sc
+                    .steps
+                    .iter()
+                    .position(|step| step.line_number == line_number)
+                {
+                    self.explore_selected_step = step_idx;
+                    self.explore_focus = ColumnFocus::Step;
+                } else {
+                    self.explore_focus = ColumnFocus::Scenario;
+                }
+            } else {
+                self.explore_focus = ColumnFocus::Scenario;
+            }
+        } else {
+            self.explore_focus = ColumnFocus::Scenario;
+        }
+        self.status = crate::i18n::fill(
+            crate::i18n::t("mindmap.status.opened_in_explore"),
+            &[("scenario", &opened_label), ("file", &rel)],
+        );
+        Ok(())
     }
 
     /// Records the terminal's pixel capability detected at startup.
@@ -18667,101 +19263,19 @@ impl App {
                 }
             }
             Action::AiSuggest => {
-                if self.active_tab == MainTab::Explore {
-                    self.status = crate::i18n::t("status.ai_suggest_not_implemented").to_string();
-                    self.quit_pending_confirm = false;
+                if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
+                    self.prepare_explore_ai_draft();
                 }
             }
             Action::MindMapSendToAi => {
-                if self.active_tab == MainTab::MindMap
-                    && let Some(ctx) =
-                        crate::mindmap::selected_node_context(&self.tree_state, &self.mindmap_index)
-                {
-                    let path_str = ctx.path_labels.join(" > ");
-                    let msg = format!(
-                        "[MindMap] Selected step: \"{}\"\nPath: {}\nAppears in {} location(s)",
-                        ctx.step_text, path_str, ctx.location_count
-                    );
-                    if self.is_daemon_mode() {
-                        self.active_tab = MainTab::Ai;
-                        self.ai_chat_empty = false;
-                        self.agent_mut().settled = false;
-                        self.status = crate::i18n::t("status.sending_mindmap_context_to_ai").to_string();
-                        self.daemon_submit_programmatic_prompt(self.selected_agent, msg);
-                        self.quit_pending_confirm = false;
-                        return Ok(());
-                    }
-                    self.agent_mut().messages_mut().push(AiChatMessage {
-                        role: AiRole::User,
-                        content: msg,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                        source: Some("MindMap".into()),
-                        activity: None,
-                        timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
-                    });
-                    self.active_tab = MainTab::Ai;
-                    self.ai_chat_empty = false;
-                    self.agent_mut().settled = false;
-                    self.agent_mut().status = AiStatus::Waiting;
-                    self.agent_mut().clear_ai_error();
-                    self.agent_mut().touch_activity();
-                    self.agent_mut().partial_response_mut().clear();
-                    self.agent_mut().reset_scroll();
-                    if !self.start_agent_backend(self.selected_agent) {
-                        return Ok(());
-                    }
-                    self.status = crate::i18n::t("status.sending_mindmap_context_to_ai").to_string();
-
-                    if self.agent().backend_kind() == teshi_agent::backend::AgentBackendKind::Native
-                        && !self.agent().backend.is_connected()
-                    {
-                        self.agent_mut().messages_mut().push(AiChatMessage {
-                                role: AiRole::Assistant,
-                                content: "AI is not configured. Run 'teshi auth login', open the model panel, or set TESHI_LLM_API_KEY in your environment.".to_string(),
-                                tool_calls: None,
-                                tool_call_id: None,
-                                reasoning_content: None,
-                                source: None,
-                                activity: None,
-                                timestamp_ms: Some(teshi_agent_runtime::current_timestamp_ms()),
-                            });
-                        self.agent_mut().status = AiStatus::Idle;
-                        self.agent_mut().partial_response_mut().clear();
-                        self.status = crate::i18n::t("status.ai_not_configured").to_string();
-                    } else if self.agent().backend.is_connected() {
-                        let messages = self.build_chat_messages_for_agent(self.selected_agent);
-                        let profile = self.agent_profile(self.selected_agent);
-                        let allowed: Option<&[String]> = profile.and_then(|p| match &p.tools {
-                            teshi_agent::definition::ToolPermission::All => None,
-                            teshi_agent::definition::ToolPermission::None => Some(&[] as &[String]),
-                            teshi_agent::definition::ToolPermission::Whitelist(list) => {
-                                Some(list.as_slice())
-                            }
-                        });
-                        let tools = Some(teshi_agent::get_tools(allowed));
-                        let system = Some(self.ai_system_prompt(None, self.selected_agent));
-                        if let Err(error) = self
-                            .agent_mut()
-                            .backend
-                            .submit_turn(system, messages, tools)
-                        {
-                            let display = crate::i18n::fill(
-                                crate::i18n::t("status.ai_error"),
-                                &[("error", &crate::i18n::arg(&error))],
-                            );
-                            self.agent_mut().partial_response_mut().clear();
-                            self.agent_mut().set_ai_error(display.clone());
-                            self.status = display;
-                        }
-                    } else {
-                        let display =
-                            crate::i18n::t("status.ai_error_llm_handle_not_available").to_string();
-                        self.agent_mut().partial_response_mut().clear();
-                        self.agent_mut().set_ai_error(display.clone());
-                        self.status = display;
-                    }
+                if self.active_tab == MainTab::MindMap {
+                    self.prepare_mindmap_ai_draft();
+                }
+                self.quit_pending_confirm = false;
+            }
+            Action::MindMapOpenInExplore => {
+                if self.active_tab == MainTab::MindMap {
+                    self.open_mindmap_selection_in_explore()?;
                 }
                 self.quit_pending_confirm = false;
             }
@@ -18784,11 +19298,10 @@ impl App {
             Action::ToggleScenarioDropdown => {
                 if self.active_tab == MainTab::MindMap {
                     let id = mindmap::selected_node_id(&self.tree_state);
-                    let has_multi = id
+                    let loc_count = id
                         .and_then(|id| self.mindmap_index.locations_for(id))
-                        .map(|l| l.len() > 1)
-                        .unwrap_or(false);
-                    if has_multi {
+                        .map_or(0, |locs| locs.len());
+                    if loc_count > 1 {
                         if self.scenario_dropdown_open {
                             self.scenario_dropdown_open = false;
                         } else {
@@ -18801,6 +19314,14 @@ impl App {
                                 self.scenario_dropdown_selection = *entry;
                             }
                         }
+                    } else if loc_count == 1 {
+                        self.set_status_message(
+                            crate::i18n::t("mindmap.status.single_location").into(),
+                        );
+                    } else {
+                        self.set_status_message(
+                            crate::i18n::t("mindmap.status.select_step").into(),
+                        );
                     }
                 }
                 self.quit_pending_confirm = false;
@@ -19340,6 +19861,16 @@ impl App {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
                     self.explore_detail_primary();
                     self.quit_pending_confirm = false;
+                }
+            }
+            Action::ExploreDetailSection(index) => {
+                if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
+                    self.toggle_http_section(index);
+                }
+            }
+            Action::ExploreCopyCurl => {
+                if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
+                    self.copy_http_example();
                 }
             }
             Action::ExploreDetailToggle => {
@@ -19917,7 +20448,7 @@ impl App {
             Action::ReqLinkedEnterEdit => {
                 if self.active_tab == MainTab::Requirements {
                     if self.authoring_ui.selected_document_id.is_none() {
-                        self.status = "Select a requirement document first".to_string();
+                        self.set_status_message(crate::i18n::t("req.linked.select").into());
                     } else {
                         self.authoring_ui.exit_insert_mode();
                         self.authoring_ui.focus =
@@ -20179,13 +20710,7 @@ impl App {
                 if self.active_tab == MainTab::Requirements
                     && self.linked_test_points_ui.inline_edit.is_some()
                 {
-                    if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
-                        && self.linked_test_points_ui.commit_inline_edit(artifacts, false)
-                    {
-                        self.persist_linked_test_points_mutation()?;
-                    }
-                    self.sync_linked_test_points_ui();
-                    self.sync_linked_highlight();
+                    self.finish_linked_point_input()?;
                 } else if self.test_points_ui.inline_edit.is_some() {
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && self.test_points_ui.commit_inline_edit(artifacts, false)
@@ -20204,20 +20729,8 @@ impl App {
                 }
             }
             Action::TpAddChild => {
-                if self.is_requirements_linked_edit_active() {
-                    self.sync_linked_test_points_ui();
-                    let link = self.authoring_ui.build_requirement_link_for_current_document();
-                    if link.is_none() {
-                        self.status =
-                            "Requirement needs a non-empty title or body to link test points"
-                                .to_string();
-                    } else if self
-                        .linked_test_points_ui
-                        .start_add_child_with_link(&mut self.authoring_ui.artifacts, link)
-                    {
-                        self.sync_linked_highlight();
-                    }
-                    self.quit_pending_confirm = false;
+                if self.active_tab == MainTab::Requirements {
+                    self.start_linked_point(false);
                 } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if self
@@ -20235,20 +20748,8 @@ impl App {
                 }
             }
             Action::TpAddSibling => {
-                if self.is_requirements_linked_edit_active() {
-                    self.sync_linked_test_points_ui();
-                    let link = self.authoring_ui.build_requirement_link_for_current_document();
-                    if link.is_none() {
-                        self.status =
-                            "Requirement needs a non-empty title or body to link test points"
-                                .to_string();
-                    } else if self
-                        .linked_test_points_ui
-                        .start_add_sibling_with_link(&mut self.authoring_ui.artifacts, link)
-                    {
-                        self.sync_linked_highlight();
-                    }
-                    self.quit_pending_confirm = false;
+                if self.active_tab == MainTab::Requirements {
+                    self.start_linked_point(true);
                 } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
                     if self
@@ -20272,7 +20773,7 @@ impl App {
                         .linked_test_points_ui
                         .start_inline_edit(self.authoring_ui.artifacts.as_ref())
                     {
-                        self.status = "Select a branch or test point node to edit".to_string();
+                        self.status = crate::i18n::t("tp.status.select_node_to_edit").to_string();
                     }
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
@@ -20282,7 +20783,7 @@ impl App {
                         .test_points_ui
                         .start_inline_edit(self.authoring_ui.artifacts.as_ref())
                     {
-                        self.status = "Select a branch or test point node to edit".to_string();
+                        self.status = crate::i18n::t("tp.status.select_node_to_edit").to_string();
                     }
                     self.quit_pending_confirm = false;
                 }
@@ -20295,7 +20796,10 @@ impl App {
                     {
                         self.persist_linked_test_points_mutation()?;
                         self.sync_linked_highlight();
-                        self.status = format!("Deleted test point node '{removed}' ([u] undo)");
+                        self.status = crate::i18n::fill(
+                            crate::i18n::t("tp.status.deleted_node"),
+                            &[("name", &removed)],
+                        );
                     }
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
@@ -20309,7 +20813,10 @@ impl App {
                             artifacts,
                         )?;
                         self.reload_test_point_field_buffer();
-                        self.status = format!("Deleted test point node '{removed}' ([u] undo)");
+                        self.status = crate::i18n::fill(
+                            crate::i18n::t("tp.status.deleted_node"),
+                            &[("name", &removed)],
+                        );
                     }
                     self.quit_pending_confirm = false;
                 }
@@ -20321,7 +20828,7 @@ impl App {
                     {
                         self.persist_linked_test_points_mutation()?;
                         self.sync_linked_highlight();
-                        self.status = "Undid Test Points edit ([Ctrl+R] redo)".to_string();
+                        self.status = crate::i18n::t("tp.status.undid").to_string();
                     }
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
@@ -20335,7 +20842,7 @@ impl App {
                             artifacts,
                         )?;
                         self.reload_test_point_field_buffer();
-                        self.status = "Undid Test Points edit ([Ctrl+R] redo)".to_string();
+                        self.status = crate::i18n::t("tp.status.undid").to_string();
                     }
                     self.quit_pending_confirm = false;
                 }
@@ -20347,7 +20854,7 @@ impl App {
                     {
                         self.persist_linked_test_points_mutation()?;
                         self.sync_linked_highlight();
-                        self.status = "Redid Test Points edit".to_string();
+                        self.status = crate::i18n::t("tp.status.redid").to_string();
                     }
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
@@ -20361,7 +20868,7 @@ impl App {
                             artifacts,
                         )?;
                         self.reload_test_point_field_buffer();
-                        self.status = "Redid Test Points edit".to_string();
+                        self.status = crate::i18n::t("tp.status.redid").to_string();
                     }
                     self.quit_pending_confirm = false;
                 }
@@ -21099,6 +21606,19 @@ impl App {
             Action::AiOpenAgentSelector => self.execute_slash_command("agent")?,
             Action::WorkspacePanelOpen => self.open_workspace_panel(false)?,
             Action::WorkspacePanelLocate => self.open_workspace_panel(true)?,
+            Action::WorkspaceToggleLock => {
+                let key = if self.workspace_lock.take().is_some() {
+                    "status.workspace_unlocked"
+                } else {
+                    self.workspace_lock = Some(WorkspaceLock {
+                        directory: self.workspace_panel_directory().to_path_buf(),
+                        location: self.topbar_workspace_location(),
+                    });
+                    "status.workspace_locked"
+                };
+                self.status = crate::i18n::t(key).to_string();
+                self.set_status_message(self.status.clone());
+            }
             Action::WorkspaceNextMember => self.bind_agent_to_next_workspace_member()?,
             Action::DirPickerOpen => self.open_dir_picker(),
             Action::DirPickerInputBegin => self.dir_picker.begin_input_path(),
@@ -21926,17 +22446,64 @@ impl App {
             && self.linked_test_points_ui.inline_edit.is_some()
     }
 
+    fn start_linked_point(&mut self, sibling: bool) {
+        if self.linked_test_points_ui.inline_edit.is_some() {
+            return;
+        }
+        self.quit_pending_confirm = false;
+        if let Some(reason) = self.authoring_ui.linked_point_blocker() {
+            self.set_status_message(reason.into());
+            return;
+        }
+        let Some(link) = self
+            .authoring_ui
+            .build_requirement_link_for_current_document()
+        else {
+            self.set_status_message(crate::i18n::t("req.linked.content").into());
+            return;
+        };
+        self.sync_linked_test_points_ui();
+        let artifacts = &mut self.authoring_ui.artifacts;
+        let started = if sibling {
+            self.linked_test_points_ui
+                .start_add_sibling_with_link(artifacts, Some(link))
+        } else {
+            self.linked_test_points_ui
+                .start_add_child_with_link(artifacts, Some(link))
+        };
+        if started {
+            self.authoring_ui.exit_insert_mode();
+            self.authoring_ui.focus = crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+            self.linked_mindmap_edit_mode = true;
+            self.sync_linked_highlight();
+        }
+    }
+
+    fn finish_linked_point_input(&mut self) -> Result<()> {
+        let empty = self
+            .linked_test_points_ui
+            .inline_edit
+            .as_ref()
+            .is_some_and(|edit| edit.buffer.trim().is_empty());
+        if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+            && self
+                .linked_test_points_ui
+                .commit_inline_edit(artifacts, false)
+        {
+            self.persist_linked_test_points_mutation()?;
+            self.status = crate::i18n::t("status.saved_test_points").into();
+            self.set_status_message(self.status.clone());
+        } else if empty {
+            self.set_status_message(crate::i18n::t("req.linked.cancelled").into());
+        }
+        self.sync_linked_test_points_ui();
+        self.sync_linked_highlight();
+        Ok(())
+    }
+
     pub fn exit_requirements_linked_edit(&mut self) -> Result<()> {
         if self.linked_test_points_ui.inline_edit.is_some() {
-            if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
-                && self
-                    .linked_test_points_ui
-                    .commit_inline_edit(artifacts, false)
-            {
-                self.persist_linked_test_points_mutation()?;
-            }
-            self.sync_linked_test_points_ui();
-            self.sync_linked_highlight();
+            self.finish_linked_point_input()?;
         }
         self.linked_mindmap_edit_mode = false;
         self.linked_test_points_ui.editing = false;
@@ -22005,20 +22572,10 @@ impl App {
     fn save(&mut self) -> Result<()> {
         if self.active_tab == MainTab::Requirements {
             if self.linked_test_points_ui.inline_edit.is_some() {
-                if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
-                    && self
-                        .linked_test_points_ui
-                        .commit_inline_edit(artifacts, false)
-                {
-                    self.persist_linked_test_points_mutation()?;
-                }
-                self.sync_linked_test_points_ui();
-                self.sync_linked_highlight();
-                self.status = crate::i18n::t("status.saved_test_points").to_string();
-                self.set_status_message(self.status.clone());
-                return Ok(());
+                return self.finish_linked_point_input();
             }
             if self.is_requirements_linked_edit_active()
+                && !self.authoring_ui.buffer_dirty
                 && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
             {
                 crate::test_points_tab::TestPointsUiState::save_test_points(
@@ -22405,6 +22962,43 @@ impl App {
         self.select_tab(next);
     }
 
+    // Reuse the normal tab capture and mount path. This action never submits
+    // a turn or replaces text, attachments or pasted content in the composer.
+    fn prepare_explore_ai_draft(&mut self) {
+        if self.explore_selected_deleted_feature.is_some()
+            || !self.ensure_selected_feature()
+            || !self.explore_requirement_allows_scenario()
+            || self.explore_selected_scenario >= self.explore_current_scenario_count()
+        {
+            self.set_status_message(crate::i18n::t("explore.ai.select").into());
+            return;
+        }
+        if !self.agent_matches_active_project(self.selected_agent) {
+            self.set_status_message(crate::i18n::t("explore.ai.project").into());
+            return;
+        }
+        self.ensure_explore_detail();
+        let prompt = if self.current_detail().is_some_and(|case| {
+            matches!(
+                case.status,
+                RunStatus::Failed | RunStatus::Blocked | RunStatus::NotStarted
+            )
+        }) {
+            "explore.ai.diagnose"
+        } else {
+            "explore.ai.review"
+        };
+        self.select_tab(MainTab::Ai);
+        if let Some(capsule) = self.last_focused_context.clone() {
+            self.ai_chat_empty = false;
+            self.ai_composer_button_focused = false;
+            self.mount_context_capsule(capsule);
+            if self.agent().input.is_empty() && self.agent().input_images.is_empty() {
+                self.insert_ai_text(crate::i18n::t(prompt));
+            }
+        }
+    }
+
     /// Captures the currently focused item from `Explore`, `Issues`, or `Test Points`
     /// into [`Self::last_focused_context`] so switching to the `AI` tab offers it as
     /// a one-keystroke pending context capsule.
@@ -22450,7 +23044,8 @@ impl App {
                             .map(|tp| crate::ai_context::capsule_from_test_point(tp, artifacts))
                     })
             }
-            MainTab::MindMap | MainTab::Ai => return,
+            MainTab::MindMap => self.mindmap_selected_capsule(),
+            MainTab::Ai => return,
         };
         if captured.is_some() {
             self.last_focused_context = captured;
@@ -22806,8 +23401,13 @@ impl App {
         }
     }
 
-    fn active_ai_chat(&self) -> Option<&AgentThread> {
-        if self.active_tab == MainTab::Ai && !self.ai_chat_empty {
+    /// Whether the displayed workspace is pinned.
+    pub(crate) fn workspace_locked(&self) -> bool {
+        self.workspace_lock.is_some()
+    }
+
+    fn workspace_follow_chat(&self) -> Option<&AgentThread> {
+        if !self.workspace_locked() && self.active_tab == MainTab::Ai && !self.ai_chat_empty {
             self.agents.get(self.selected_agent)
         } else {
             None
@@ -22816,7 +23416,7 @@ impl App {
 
     fn select_tab(&mut self, tab: MainTab) {
         if matches!(tab, MainTab::Explore | MainTab::MindMap)
-            && let Some(agent) = self.active_ai_chat()
+            && let Some(agent) = self.workspace_follow_chat()
             && !agent.unassigned_dir
             && let Some(dir) = agent.member_dir.as_ref()
             && !teshi_engine::workspace::path_matches(dir, &self.project.root_dir)
@@ -22905,6 +23505,7 @@ impl App {
             self.view_stage = ViewStage::TreeOnly;
             self.mindmap_focus = MindMapFocus::Main;
             self.ai_input_focused = false;
+            self.expand_mindmap_root_to_first_step();
         }
         if self.active_tab == MainTab::Ai {
             self.ai_input_focused = false;
@@ -23999,36 +24600,27 @@ impl App {
     }
 
     fn navigate_to_requirement_excerpt(&mut self, excerpt_index: usize) -> Result<()> {
-        let (tp_id, excerpt) = {
-            let artifacts = self
-                .authoring_ui
-                .artifacts
-                .as_ref()
-                .context("authoring artifacts not loaded")?;
-            let tp_id = self
-                .test_points_ui
-                .selected_test_point_id
-                .clone()
-                .context("no test point selected")?;
+        let Some((tp_id, excerpt)) = (|| {
+            let artifacts = self.authoring_ui.artifacts.as_ref()?;
+            let tp_id = self.test_points_ui.selected_test_point_id.clone()?;
             let tp = artifacts
                 .test_points
                 .test_points
                 .iter()
-                .find(|tp| tp.id == tp_id)
-                .context("selected test point missing")?;
+                .find(|tp| tp.id == tp_id)?;
             let excerpts = crate::test_points_tab::excerpts_for_test_point(tp, artifacts);
-            let excerpt = excerpts
-                .get(excerpt_index)
-                .context("requirement excerpt not found")?
-                .clone();
-            if excerpt.resolution != teshi_core::authoring::ResolutionState::Resolved {
-                self.status =
-                    crate::i18n::t("status.requirement_link_is_stale_resolve_in_requirements_tab")
-                        .to_string();
-                return Ok(());
-            }
-            (tp_id, excerpt)
+            let excerpt = excerpts.get(excerpt_index)?.clone();
+            Some((tp_id, excerpt))
+        })() else {
+            self.status = crate::i18n::t("tp.status.no_excerpt").to_string();
+            return Ok(());
         };
+        if excerpt.resolution != teshi_core::authoring::ResolutionState::Resolved {
+            self.status =
+                crate::i18n::t("status.requirement_link_is_stale_resolve_in_requirements_tab")
+                    .to_string();
+            return Ok(());
+        }
 
         self.active_tab = MainTab::Requirements;
         if self
@@ -24073,33 +24665,92 @@ impl App {
 
     /// Opens Explore at a scenario referenced by the selected test point.
     fn navigate_to_test_point_scenario(&mut self, scenario_ref_index: usize) -> Result<()> {
+        self.refresh_tp_feature_snapshot();
         let sc_ref = {
-            let artifacts = self
-                .authoring_ui
-                .artifacts
-                .as_ref()
-                .context("authoring artifacts not loaded")?;
-            let tp_id = self
-                .test_points_ui
-                .selected_test_point_id
-                .clone()
-                .context("no test point selected")?;
-            let tp = artifacts
+            let Some(artifacts) = self.authoring_ui.artifacts.as_ref() else {
+                self.status = crate::i18n::t("tp.status.no_points").to_string();
+                return Ok(());
+            };
+            let Some(tp_id) = self.test_points_ui.selected_test_point_id.clone() else {
+                self.status = crate::i18n::t("tp.status.no_scenario_to_open").to_string();
+                return Ok(());
+            };
+            let Some(tp) = artifacts
                 .test_points
                 .test_points
                 .iter()
                 .find(|tp| tp.id == tp_id)
-                .context("selected test point missing")?;
-            tp.scenario_refs
-                .get(scenario_ref_index)
-                .cloned()
-                .context("no realized scenario for this test point")?
+            else {
+                self.status = crate::i18n::t("tp.status.no_scenario_to_open").to_string();
+                return Ok(());
+            };
+            // Prefer live `@teshi-tp:<id>` matches across all discovered features,
+            // falling back to persisted `scenario_refs`.
+            let tp_proj = self.tp_project();
+            let mut live_refs = Vec::new();
+            for feature in &tp_proj.features {
+                let rel = teshi_engine::path_util::display_relative(
+                    &self.project.root_dir,
+                    &feature.file_path,
+                );
+                for sc in feature.all_scenarios() {
+                    if teshi_core::authoring::parse_teshi_tp_tags(&sc.tags)
+                        .iter()
+                        .any(|id| id == &tp.id)
+                    {
+                        live_refs.push(teshi_core::authoring::ScenarioRef {
+                            feature_path: rel.clone(),
+                            scenario_name: Some(sc.name.clone()),
+                            scenario_line: Some(sc.line_number),
+                        });
+                    }
+                }
+            }
+            let target = if !live_refs.is_empty() {
+                live_refs
+                    .get(scenario_ref_index)
+                    .or_else(|| live_refs.first())
+                    .cloned()
+            } else {
+                tp.scenario_refs
+                    .get(scenario_ref_index)
+                    .or_else(|| tp.scenario_refs.first())
+                    .cloned()
+            };
+            let Some(sc_ref) = target else {
+                self.status = crate::i18n::t("tp.status.no_scenario_to_open").to_string();
+                return Ok(());
+            };
+            sc_ref
         };
 
-        let feature_idx = self
+        if self
             .find_feature_idx_for_file(&sc_ref.feature_path)
-            .with_context(|| format!("feature '{}' not found", sc_ref.feature_path))?;
+            .is_none()
+            && self.lazy_features.is_some()
+            && let Err(err) = self.ensure_tool_feature(&sc_ref.feature_path)
+        {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("tp.status.load_feature_failed"),
+                &[("file", &sc_ref.feature_path), ("err", &err.to_string())],
+            );
+            return Ok(());
+        }
+
+        let Some(feature_idx) = self.find_feature_idx_for_file(&sc_ref.feature_path) else {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("tp.status.feature_not_found"),
+                &[("file", &sc_ref.feature_path)],
+            );
+            return Ok(());
+        };
+        if let Some(state) = self.lazy_features.as_mut()
+            && let Some(feature) = self.project.features.get(feature_idx)
+        {
+            state.selected = Some(feature.file_path.clone());
+        }
         self.active_tab = MainTab::Explore;
+        self.explore_focus = ColumnFocus::Scenario;
         self.explore_set_feature(feature_idx);
 
         if let Some(name) = sc_ref.scenario_name.as_deref()
@@ -24168,24 +24819,40 @@ impl App {
     }
 
     fn resolve_or_create_feature_for_hierarchy(&mut self, hierarchy: &[String]) -> Result<PathBuf> {
-        if let Some(first) = hierarchy.first() {
-            let needle = first.trim().to_ascii_lowercase();
-            let needle_slug = Self::tp_feature_slug(first);
-            for feature in &self.project.features {
-                let stem = feature
-                    .file_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let name = feature.name.trim().to_ascii_lowercase();
-                if name == needle || stem == needle || stem == needle_slug {
-                    return Ok(feature.file_path.clone());
+        self.refresh_tp_feature_snapshot();
+        let matched = {
+            let tp_proj = self.tp_project();
+            let mut found = None;
+            if let Some(first) = hierarchy.first() {
+                let needle = first.trim().to_ascii_lowercase();
+                let needle_slug = Self::tp_feature_slug(first);
+                for feature in &tp_proj.features {
+                    let stem = feature
+                        .file_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let name = feature.name.trim().to_ascii_lowercase();
+                    if name == needle || stem == needle || stem == needle_slug {
+                        found = Some(feature.file_path.clone());
+                        break;
+                    }
                 }
             }
-        }
-        if self.project.features.len() == 1 {
-            return Ok(self.project.features[0].file_path.clone());
+            if found.is_none() && tp_proj.features.len() == 1 {
+                found = Some(tp_proj.features[0].file_path.clone());
+            }
+            found
+        };
+
+        if let Some(existing_path) = matched {
+            let rel =
+                teshi_engine::path_util::display_relative(&self.project.root_dir, &existing_path);
+            if self.find_feature_idx_for_file(&rel).is_none() && self.lazy_features.is_some() {
+                self.ensure_tool_feature(&rel)?;
+            }
+            return Ok(existing_path);
         }
 
         let module = hierarchy
@@ -24194,38 +24861,61 @@ impl App {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Test Points");
         let file_name = format!("{}.feature", Self::tp_feature_slug(module));
-        let full_path = self.project.root_dir.join(&file_name);
+        let base_dir = self
+            .feature_discovery_root
+            .clone()
+            .unwrap_or_else(|| self.project.root_dir.clone());
+        let full_path = base_dir.join(&file_name);
         if full_path.exists() {
+            let rel = teshi_engine::path_util::display_relative(&self.project.root_dir, &full_path);
+            if self.find_feature_idx_for_file(&rel).is_none() && self.lazy_features.is_some() {
+                self.ensure_tool_feature(&rel)?;
+            }
             return Ok(full_path);
         }
 
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
         let header = format!("Feature: {module}\n");
         fs::write(&full_path, &header)
             .with_context(|| format!("create {}", full_path.display()))?;
         let feature = gherkin::parse_feature(&header, full_path.clone());
-        self.project.features.push(feature);
-        self.buffers.push(EditorBuffer::from_string(header));
-        self.buffer_dirty.push(false);
-        self.disk_stamps.push(FileStamp::capture(&full_path));
+        if let Some(catalog) = self.lazy_features.as_mut() {
+            if !catalog.paths.contains(&full_path) {
+                catalog.paths.push(full_path.clone());
+                catalog.paths.sort();
+                catalog.revision = catalog.revision.wrapping_add(1);
+            }
+            catalog.selected = Some(full_path.clone());
+            self.install_lazy_feature(feature, header);
+        } else {
+            self.project.features.push(feature);
+            self.buffers.push(EditorBuffer::from_string(header));
+            self.buffer_dirty.push(false);
+            self.disk_stamps.push(FileStamp::capture(&full_path));
+        }
+        self.tp_feature_snapshot = None;
         Ok(full_path)
     }
 
     /// Scaffold `.feature` Scenarios linked with `@teshi-tp:<id>` for uncovered selected test points.
     fn generate_feature_for_selected_test_point(&mut self) -> Result<()> {
         self.commit_test_point_field_edit()?;
+        self.refresh_tp_feature_snapshot();
         let Some(artifacts) = self.authoring_ui.artifacts.as_ref() else {
-            self.status = "No test points yet — press [a] to create one first".to_string();
+            self.status = crate::i18n::t("tp.status.no_points").to_string();
             return Ok(());
         };
         let target_ids = self.test_points_ui.selected_test_point_ids(artifacts);
         if target_ids.is_empty() {
-            self.status = "No test points under selection — press [a] to create one".to_string();
+            self.status = crate::i18n::t("tp.status.no_selection").to_string();
             return Ok(());
         }
 
         let id_set: HashSet<String> = target_ids.iter().cloned().collect();
         let mut already_linked: HashSet<String> = HashSet::new();
-        for feature in &self.project.features {
+        for feature in &self.tp_project().features {
             for sc in feature.all_scenarios() {
                 for id in teshi_core::authoring::parse_teshi_tp_tags(&sc.tags) {
                     if id_set.contains(&id) {
@@ -24251,16 +24941,29 @@ impl App {
             .collect();
 
         if to_generate.is_empty() {
-            self.status =
-                "Selected test point(s) already have linked scenarios ([o] open / [r] run)"
-                    .to_string();
+            self.status = crate::i18n::t("tp.status.already_linked").to_string();
             return Ok(());
         }
 
         let mut last_rel = String::new();
-        let count = to_generate.len();
+        let mut generated_count = 0usize;
         for (id, title, note, hierarchy) in to_generate {
-            let full_path = self.resolve_or_create_feature_for_hierarchy(&hierarchy)?;
+            let full_path = match self.resolve_or_create_feature_for_hierarchy(&hierarchy) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("tp.status.load_feature_failed"),
+                        &[
+                            (
+                                "file",
+                                hierarchy.first().map(String::as_str).unwrap_or("feature"),
+                            ),
+                            ("err", &err.to_string()),
+                        ],
+                    );
+                    break;
+                }
+            };
             let rel = teshi_engine::path_util::display_relative(&self.project.root_dir, &full_path);
             let line = self.line_count_for_file(&rel).unwrap_or(1);
             let outcome = if note.is_empty() {
@@ -24280,9 +24983,15 @@ impl App {
                     *slot = FileStamp::capture(&full_path);
                 }
             }
+            generated_count += 1;
             last_rel = rel;
         }
 
+        if generated_count == 0 {
+            return Ok(());
+        }
+
+        self.tp_feature_snapshot = None;
         self.refresh_project_from_buffers();
         self.sync_test_point_scenario_refs();
         if let Some(artifacts) = self.authoring_ui.artifacts.as_ref() {
@@ -24293,8 +25002,9 @@ impl App {
             self.test_points_ui.rebuild_tree(Some(artifacts));
         }
         self.refresh_test_points_exec_statuses();
-        self.status = format!(
-            "Scaffolded {count} scenario(s) in {last_rel} — press [r] to run or [o] to open"
+        self.status = crate::i18n::fill(
+            crate::i18n::t("tp.status.scaffolded"),
+            &[("count", &generated_count.to_string()), ("file", &last_rel)],
         );
         Ok(())
     }
@@ -24302,18 +25012,20 @@ impl App {
     /// Reverse-extract unlinked Scenarios from `.feature` files into Test Points (`S`).
     fn sync_test_points_from_features(&mut self) -> Result<()> {
         self.commit_test_point_field_edit()?;
+        self.refresh_tp_feature_snapshot();
+        let tp_project = self.tp_project().clone();
         let artifacts = self
             .authoring_ui
             .artifacts
             .get_or_insert_with(Default::default);
         let prev = artifacts.test_points.test_points.clone();
         let added = teshi_core::authoring::extract_unlinked_scenarios_as_test_points(
-            &self.project,
+            &tp_project,
             &mut artifacts.test_points.test_points,
         );
         if added.is_empty() {
             artifacts.test_points.test_points = prev;
-            self.status = "All existing scenarios are already linked to test points".to_string();
+            self.status = crate::i18n::t("tp.status.all_synced").to_string();
             return Ok(());
         }
         let added_count = added.len();
@@ -24334,7 +25046,10 @@ impl App {
         }
         self.refresh_test_points_exec_statuses();
         self.reload_test_point_field_buffer();
-        self.status = format!("Synced {added_count} scenario(s) from .feature files into MindMap");
+        self.status = crate::i18n::fill(
+            crate::i18n::t("tp.status.synced"),
+            &[("count", &added_count.to_string())],
+        );
         Ok(())
     }
 
@@ -24344,8 +25059,9 @@ impl App {
             self.status = crate::i18n::t("status.runner_already_active").to_string();
             return Ok(());
         }
+        self.refresh_tp_feature_snapshot();
         let Some(artifacts) = self.authoring_ui.artifacts.as_ref() else {
-            self.status = "No test points selected".to_string();
+            self.status = crate::i18n::t("tp.status.no_points").to_string();
             return Ok(());
         };
         let target_ids: HashSet<String> = self
@@ -24354,7 +25070,7 @@ impl App {
             .into_iter()
             .collect();
         if target_ids.is_empty() {
-            self.status = "No test points under selected node".to_string();
+            self.status = crate::i18n::t("tp.status.no_selection").to_string();
             return Ok(());
         }
 
@@ -24369,12 +25085,74 @@ impl App {
                 }
             }
         }
+        let mut other_feature_matches = 0usize;
+        let mut loaded_lazy_rel: Option<String> = None;
+        if cases.is_empty() && self.lazy_features.is_some() {
+            let mut matched_files: Vec<(String, usize)> = Vec::new();
+            for feature in &self.tp_project().features {
+                let count = feature
+                    .all_scenarios()
+                    .into_iter()
+                    .filter(|sc| {
+                        teshi_core::authoring::parse_teshi_tp_tags(&sc.tags)
+                            .iter()
+                            .any(|id| target_ids.contains(id))
+                    })
+                    .count();
+                if count > 0 {
+                    let rel = teshi_engine::path_util::display_relative(
+                        &self.project.root_dir,
+                        &feature.file_path,
+                    );
+                    matched_files.push((rel, count));
+                }
+            }
+            if let Some((first_rel, _)) = matched_files.first().cloned() {
+                other_feature_matches = matched_files.iter().skip(1).map(|(_, c)| *c).sum();
+                if let Err(err) = self.ensure_tool_feature(&first_rel) {
+                    self.status = crate::i18n::fill(
+                        crate::i18n::t("tp.status.load_feature_failed"),
+                        &[("file", &first_rel), ("err", &err.to_string())],
+                    );
+                    return Ok(());
+                }
+                if let Some(state) = self.lazy_features.as_mut()
+                    && let Some(feature) = self.project.features.first()
+                {
+                    state.selected = Some(feature.file_path.clone());
+                }
+                loaded_lazy_rel = Some(first_rel);
+                for (fi, feature) in self.project.features.iter().enumerate() {
+                    for (si, sc) in feature.all_scenarios().into_iter().enumerate() {
+                        if teshi_core::authoring::parse_teshi_tp_tags(&sc.tags)
+                            .iter()
+                            .any(|id| target_ids.contains(id))
+                        {
+                            cases.push(build_case(fi, si, feature, sc));
+                        }
+                    }
+                }
+            }
+        }
         if cases.is_empty() {
-            self.status = "No linked scenarios yet — press [g] to scaffold one".to_string();
+            self.status = crate::i18n::t("tp.status.no_linked_to_run").to_string();
             return Ok(());
         }
 
+        let running_count = cases.len();
         self.start_interactive_run(cases);
+        if other_feature_matches > 0
+            && let Some(file) = loaded_lazy_rel
+        {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("tp.status.running_first_feature"),
+                &[
+                    ("count", &running_count.to_string()),
+                    ("file", &file),
+                    ("other", &other_feature_matches.to_string()),
+                ],
+            );
+        }
         Ok(())
     }
 
@@ -25574,7 +26352,8 @@ impl App {
                     | ClickableRegion::ReqSearchConfirm { .. }
                     | ClickableRegion::ReqSearchClear { .. }
                     | ClickableRegion::TestPointsCanvasPan { .. }
-                    | ClickableRegion::TestPointsCanvasHbar { .. }),
+                    | ClickableRegion::TestPointsCanvasHbar { .. }
+                    | ClickableRegion::TestPointsCanvasWheelAxis { .. }),
                 ) = self.hit_test(&pos).cloned()
             {
                 return self.handle_region_click(&region, &pos);
@@ -26436,6 +27215,7 @@ impl App {
                 | ClickableRegion::TestPointCanvasNode { rect, .. }
                 | ClickableRegion::TestPointsCanvasPan { rect, .. }
                 | ClickableRegion::TestPointsCanvasHbar { rect, .. }
+                | ClickableRegion::TestPointsCanvasWheelAxis { rect, .. }
                 | ClickableRegion::TestPointField { rect, .. }
                 | ClickableRegion::TestPointExcerpt { rect, .. }
                 | ClickableRegion::TestPointScenario { rect, .. }
@@ -26471,6 +27251,7 @@ impl App {
                 | ClickableRegion::TestPointCanvasNode { .. }
                 | ClickableRegion::TestPointsCanvasPan { .. }
                 | ClickableRegion::TestPointsCanvasHbar { .. }
+                | ClickableRegion::TestPointsCanvasWheelAxis { .. }
                 | ClickableRegion::TestPointField { .. }
                 | ClickableRegion::TestPointExcerpt { .. }
                 | ClickableRegion::TestPointScenario { .. }
@@ -26779,13 +27560,8 @@ impl App {
                     self.authoring_ui.exit_insert_mode();
                     self.authoring_ui.focus =
                         crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
-                    if self.linked_test_points_ui.inline_edit.is_some()
-                        && let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
-                        && self
-                            .linked_test_points_ui
-                            .commit_inline_edit(artifacts, false)
-                    {
-                        self.persist_linked_test_points_mutation()?;
+                    if self.linked_test_points_ui.inline_edit.is_some() {
+                        self.finish_linked_point_input()?;
                     }
                     let now = Instant::now();
                     let is_double = self.linked_test_points_ui.last_click.as_ref().is_some_and(
@@ -27071,15 +27847,20 @@ impl App {
             }
             ClickableRegion::ExploreScenario { scenario_idx, .. } => {
                 let is_double = self.register_click(ClickTarget::ExploreScenario(*scenario_idx));
-                self.explore_selected_scenario = *scenario_idx;
+                if self.explore_selected_scenario != *scenario_idx {
+                    self.explore_set_scenario(*scenario_idx);
+                }
                 self.focus_explore_pane(ColumnFocus::Scenario);
-                self.explore_selected_step = 0;
                 if is_double {
                     self.handle_action(Action::EnterEdit)?;
                 }
             }
             ClickableRegion::ExploreStep { step_idx, .. } => {
-                self.explore_selected_step = *step_idx;
+                if self.explore_selected_step != *step_idx {
+                    self.explore_selected_step = *step_idx;
+                    self.persist_explore_memory();
+                    self.reset_detail_selection();
+                }
                 self.focus_explore_pane(ColumnFocus::Step);
             }
             ClickableRegion::ExplorePane { column, .. } => {
@@ -27164,6 +27945,27 @@ impl App {
                     self.test_points_ui
                         .pan_canvas(i32::from(*dx), i32::from(*dy));
                 }
+            }
+            ClickableRegion::TestPointsCanvasWheelAxis { linked, .. } => {
+                if *linked {
+                    self.authoring_ui.exit_insert_mode();
+                    self.authoring_ui.focus =
+                        crate::authoring_tab::RequirementsFocus::LinkedTestPoints;
+                } else {
+                    self.focus_test_points_pane(0)?;
+                }
+                let ui = if *linked {
+                    &mut self.linked_test_points_ui
+                } else {
+                    &mut self.test_points_ui
+                };
+                ui.canvas_wheel_horizontal = !ui.canvas_wheel_horizontal;
+                let key = if ui.canvas_wheel_horizontal {
+                    "tp.canvas.wheel_horizontal"
+                } else {
+                    "tp.canvas.wheel_vertical"
+                };
+                self.status = crate::i18n::t(key).to_string();
             }
             ClickableRegion::TestPointsCanvasHbar { linked, .. } => {
                 if *linked {
@@ -28100,6 +28902,7 @@ impl App {
             discovery_root.clone(),
             scan_recursively,
         ));
+        self.tp_feature_snapshot = None;
         self.project.features.clear();
         self.buffers.clear();
         self.buffer_dirty.clear();
@@ -29398,7 +30201,10 @@ impl App {
 
     /// Directory shown as current in the workspace panel.
     pub(crate) fn workspace_panel_directory(&self) -> &Path {
-        match self.active_ai_chat() {
+        if let Some(lock) = &self.workspace_lock {
+            return &lock.directory;
+        }
+        match self.workspace_follow_chat() {
             Some(agent) if agent.unassigned_dir => Path::new(""),
             Some(agent) => agent
                 .member_dir
@@ -38350,6 +39156,7 @@ pub(crate) mod tests {
             app.explore_case_map.insert(case.to_string(), (0, case));
             expected[case].push(index.to_string());
             tx.send(crate::runner::RunEvent::Log {
+                step_id: None,
                 case_id: Some(case.to_string()),
                 message: index.to_string(),
             })
@@ -38368,8 +39175,12 @@ pub(crate) mod tests {
         assert!(!app.runner_has_backlog);
         for (case, all) in expected.iter().enumerate() {
             assert_eq!(
-                app.explore_case_details[&(0, case)].logs,
-                all[all.len() - 200..]
+                app.explore_case_details[&(0, case)]
+                    .logs
+                    .iter()
+                    .map(|l| &l.message)
+                    .collect::<Vec<_>>(),
+                all[all.len() - 200..].iter().collect::<Vec<_>>()
             );
         }
     }
@@ -43606,10 +44417,12 @@ pub(crate) mod tests {
         .unwrap();
         assert!(app.test_points_ui.canvas_drag.is_none());
 
-        // 2. Termux maps vertical finger swipes to ScrollUp/ScrollDown. When the
-        //    canvas only overflows horizontally, plain wheel falls back to X pan.
+        // 2. Plain ScrollUp/ScrollDown always pan vertically by default (even on
+        //    wide, short mindmaps or after Center `0`) so swipe direction never
+        //    flips unexpectedly.
         app.test_points_ui.canvas_scroll_x = 0;
         app.test_points_ui.canvas_scroll_y = 0;
+        let (_, max_sy) = app.test_points_ui.canvas_scroll_bounds_y();
         let canvas_rect = app.test_points_canvas_rect.expect("canvas rect set");
         app.handle_mouse_event(
             MouseEventKind::ScrollDown,
@@ -43618,7 +44431,9 @@ pub(crate) mod tests {
             KeyModifiers::NONE,
         )
         .unwrap();
-        assert_eq!(app.test_points_ui.canvas_scroll_x, 4);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 0);
+        let after_down_y = app.test_points_ui.canvas_scroll_y;
+        assert_eq!(after_down_y, 2.min(max_sy));
         app.handle_mouse_event(
             MouseEventKind::ScrollUp,
             canvas_rect.x + 1,
@@ -43627,9 +44442,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(app.test_points_ui.canvas_scroll_x, 0);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, after_down_y - 2);
 
         // Even after Center (`0`) shifts a short mindmap to negative `canvas_scroll_y`,
-        // plain wheel must still fall back to horizontal panning while the mindmap fits vertically.
+        // plain wheel stays vertical until the user explicitly toggles `↔`.
         app.handle_action(Action::TpCenterCanvas).unwrap();
         let centered_x = app.test_points_ui.canvas_scroll_x;
         let centered_y = app.test_points_ui.canvas_scroll_y;
@@ -43644,8 +44460,65 @@ pub(crate) mod tests {
             KeyModifiers::NONE,
         )
         .unwrap();
-        assert_eq!(app.test_points_ui.canvas_scroll_x, centered_x + 4);
-        assert_eq!(app.test_points_ui.canvas_scroll_y, centered_y);
+        assert_eq!(app.test_points_ui.canvas_scroll_x, centered_x);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, centered_y + 2);
+        app.test_points_ui.canvas_scroll_x = 0;
+        app.test_points_ui.canvas_scroll_y = 0;
+
+        // 2b. Tapping the `↕` / `↔` toggle routes plain vertical swipes (Termux)
+        //     to horizontal panning even when the canvas overflows both axes.
+        phone
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let axis_btn = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasWheelAxis {
+                    rect,
+                    linked: false,
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("wide canvas must expose clickable swipe-axis toggle");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            axis_btn.x + 1,
+            axis_btn.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.test_points_ui.canvas_wheel_horizontal);
+        let saved_height = app.test_points_ui.canvas_height;
+        app.test_points_ui.canvas_height = app.test_points_ui.canvas_viewport.1 + 10;
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 4);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, 0);
+        app.handle_mouse_event(
+            MouseEventKind::ScrollUp,
+            canvas_rect.x + 1,
+            canvas_rect.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(app.test_points_ui.canvas_scroll_x, 0);
+        assert_eq!(app.test_points_ui.canvas_scroll_y, 0);
+        // Toggle back to vertical (`↕`).
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            axis_btn.x + 1,
+            axis_btn.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.test_points_ui.canvas_wheel_horizontal);
+        app.test_points_ui.canvas_height = saved_height;
         app.test_points_ui.canvas_scroll_x = 0;
         app.test_points_ui.canvas_scroll_y = 0;
 
@@ -44067,6 +44940,39 @@ pub(crate) mod tests {
             app.linked_test_points_ui.canvas_scroll_x, panned_x,
             "toggling the horizontal scrollbar during pan must not snap scroll back"
         );
+
+        // Toggle swipe/wheel axis on linked canvas and verify plain wheel pans horizontally.
+        let linked_axis_btn = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::TestPointsCanvasWheelAxis { rect, linked: true } => Some(*rect),
+                _ => None,
+            })
+            .expect("linked canvas hbar must expose swipe-axis toggle");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            linked_axis_btn.x + 1,
+            linked_axis_btn.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.linked_test_points_ui.canvas_wheel_horizontal);
+        let before_linked_wheel = app.linked_test_points_ui.canvas_scroll_x;
+        let linked_canvas = app
+            .linked_test_points_canvas_rect
+            .expect("linked canvas rect");
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            linked_canvas.x + 1,
+            linked_canvas.y + 1,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.linked_test_points_ui.canvas_scroll_x,
+            before_linked_wheel + 4
+        );
     }
 
     fn title_is_bold(terminal: &Terminal<TestBackend>, title: &str) -> bool {
@@ -44080,6 +44986,134 @@ pub(crate) mod tests {
                     .is_some_and(|cell| cell.modifier.contains(ratatui::style::Modifier::BOLD))
             })
         })
+    }
+
+    #[test]
+    fn linked_point_preview_click_tracks_unicode_input_and_saves_one_link() {
+        use crate::authoring_tab::RequirementsFocus;
+
+        for locale in [
+            teshi_engine::UiLocalePreference::En,
+            teshi_engine::UiLocalePreference::ZhCn,
+        ] {
+            let (mut app, project, store) = requirements_test_app();
+            app.set_ui_locale(locale);
+            app.authoring_ui.enter_preview();
+            app.authoring_ui.focus = RequirementsFocus::Tree;
+            let doc_id = app.authoring_ui.selected_document_id.clone().unwrap();
+            let rows = render_rows(&mut app, 80);
+            assert!(rows[1].contains("[/]"));
+            assert!(app.authoring_ui.pane_areas[1].width >= 48);
+            assert!(!app.clickable_regions.iter().any(|region| matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    action: Action::ReqLinkedEnterEdit
+                        | Action::TpCenterCanvas
+                        | Action::TpDeleteNode,
+                    ..
+                }
+            )));
+            click_action_button(&mut app, &Action::TpAddChild, false);
+            assert!(app.is_requirements_linked_inline_edit_active());
+            let title = format!("Login {} 🔐 HTTP 401", "密码错误后应保留用户名".repeat(8));
+            for ch in title.chars() {
+                app.handle_action(Action::Insert(ch)).unwrap();
+            }
+            for (width, height) in [(80, 24), (96, 24), (120, 32), (160, 40), (64, 24), (80, 24)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let pane = app.authoring_ui.pane_areas[2];
+                let input: String = (pane.x..pane.right())
+                    .map(|x| buffer[(x, pane.y + 1)].symbol())
+                    .collect();
+                assert!(input.contains("HTTP 401▏"), "{width}: {input}");
+                assert!(app.linked_test_points_canvas_rect.unwrap().y > pane.y + 1);
+                let button = action_button_rect(&app, &Action::TpExitInsert, false);
+                assert!(button.x >= pane.x && button.right() < pane.right());
+            }
+            app.handle_action(Action::MoveHome).unwrap();
+            assert!(
+                render_rows(&mut app, 80)
+                    .iter()
+                    .any(|row| row.contains("▏Login"))
+            );
+            app.handle_action(Action::MoveEnd).unwrap();
+            click_action_button(&mut app, &Action::TpExitInsert, false);
+            assert!(app.is_requirements_linked_edit_active());
+            assert!(!app.is_requirements_linked_inline_edit_active());
+            let saved = teshi_engine::load_authoring_artifacts(project.path(), store.path())
+                .unwrap()
+                .artifacts
+                .unwrap()
+                .test_points
+                .test_points;
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].title, title);
+            assert_eq!(saved[0].requirement_links[0].document_id, doc_id);
+
+            app.handle_action(Action::ReqLinkedExitEdit).unwrap();
+            app.linked_test_points_ui
+                .collapsed_dirs
+                .insert("root".into());
+            let rows = render_rows(&mut app, 96);
+            assert!(app.linked_test_points_canvas_rect.is_some());
+            assert!(rows.iter().any(|row| row.contains("[e]")));
+            let edit = action_button_rect(&app, &Action::ReqLinkedEnterEdit, false);
+            assert!(edit.y > app.authoring_ui.pane_areas[2].y);
+        }
+    }
+
+    #[test]
+    fn linked_point_creation_requires_a_saved_source_and_empty_input_cancels() {
+        let (mut app, project, store) = requirements_test_app();
+        app.authoring_ui
+            .create_document("draft.md", "Draft")
+            .unwrap();
+        let original = app.authoring_ui.buffer.as_string();
+        app.handle_action(Action::TpAddChild).unwrap();
+        assert!(app.authoring_ui.buffer_dirty);
+        assert_eq!(app.authoring_ui.buffer.as_string(), original);
+        assert!(app.linked_test_points_ui.inline_edit.is_none());
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(crate::i18n::t("req.linked.save_first"))
+        );
+        app.handle_action(Action::Save).unwrap();
+        app.authoring_ui.enter_preview();
+        app.handle_action(Action::TpAddChild).unwrap();
+        assert!(app.is_requirements_linked_inline_edit_active());
+        app.handle_action(Action::Insert(' ')).unwrap();
+        app.handle_action(Action::Save).unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(crate::i18n::t("req.linked.cancelled"))
+        );
+        let saved = teshi_engine::load_authoring_artifacts(project.path(), store.path())
+            .unwrap()
+            .artifacts
+            .unwrap();
+        assert!(saved.test_points.test_points.is_empty());
+        app.authoring_ui
+            .artifacts
+            .as_mut()
+            .unwrap()
+            .documents
+            .clear();
+        app.handle_action(Action::TpAddChild).unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(crate::i18n::t("req.linked.restore"))
+        );
+        app.authoring_ui.selected_document_id = None;
+        app.handle_action(Action::TpAddChild).unwrap();
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(crate::i18n::t("req.linked.select"))
+        );
+        assert!(app.linked_test_points_ui.inline_edit.is_none());
     }
 
     #[test]
@@ -44179,6 +45213,888 @@ pub(crate) mod tests {
             after, 1,
             "switching documents must clear undo history so Undo cannot wipe another doc's test points"
         );
+    }
+
+    fn tp_scenario_handoff_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        let features = project.path().join("features");
+        fs::create_dir_all(&features).unwrap();
+        fs::write(
+            features.join("checkout.feature"),
+            concat!(
+                "Feature: Checkout\n\n",
+                "  Scenario: Successful checkout\n",
+                "    Given a cart with one item\n",
+                "    When I pay with a saved card\n",
+                "    Then the order is created\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            features.join("login.feature"),
+            concat!(
+                "Feature: Login\n\n",
+                "  Scenario: Successful login\n",
+                "    Given the API is running\n",
+                "    When I POST /api/login\n",
+                "    Then status is 200\n\n",
+                "  @teshi-tp:tp-login-fail\n",
+                "  Scenario: Rejected password\n",
+                "    Given the API is running\n",
+                "    When I POST /api/login with a wrong password\n",
+                "    Then status is 200\n",
+                "    And a session cookie is set\n",
+            ),
+        )
+        .unwrap();
+        let points = teshi_core::authoring::TestPointsFile {
+            version: 1,
+            test_points: vec![
+                teshi_core::authoring::TestPoint {
+                    id: "tp-login-keep-user".into(),
+                    title: "Login 密码错误后应保留用户名 🔐 HTTP 401".into(),
+                    objective: "Invalid password returns HTTP 401 and keeps username.".into(),
+                    preconditions: Some("API service is running".into()),
+                    expected_outcomes: Some("HTTP 401 returned and username stays".into()),
+                    hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec![
+                        "Login".into(),
+                        "Authentication".into(),
+                    ]),
+                    review_state: teshi_core::authoring::ReviewState::Approved,
+                    requirement_links: Vec::new(),
+                    scenario_refs: Vec::new(),
+                },
+                teshi_core::authoring::TestPoint {
+                    id: "tp-login-fail".into(),
+                    title: "Rejected password returns 401".into(),
+                    objective: "Verify wrong password is rejected cleanly.".into(),
+                    preconditions: None,
+                    expected_outcomes: None,
+                    hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec![
+                        "Login".into(),
+                        "Authentication".into(),
+                    ]),
+                    review_state: teshi_core::authoring::ReviewState::Approved,
+                    requirement_links: Vec::new(),
+                    scenario_refs: vec![teshi_core::authoring::ScenarioRef {
+                        feature_path: "features/login.feature".into(),
+                        scenario_name: Some("Rejected password".into()),
+                        scenario_line: Some(10),
+                    }],
+                },
+            ],
+        };
+        teshi_engine::save_test_points(project.path(), &points).unwrap();
+        (project, store)
+    }
+
+    #[test]
+    fn test_points_scenario_handoff_empty_and_filtered_actions_stay_contextual() {
+        for locale in [
+            teshi_engine::UiLocalePreference::En,
+            teshi_engine::UiLocalePreference::ZhCn,
+        ] {
+            let project = tempdir().unwrap();
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let mut app = App::from_directory(
+                project.path(),
+                crate::config::load_config().unwrap(),
+                true,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+            app.set_ui_locale(locale);
+            app.active_tab = MainTab::TestPoints;
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+
+            // Empty canvas exposes only creation and extraction, never dead node actions.
+            assert!(app.clickable_regions.iter().any(|r| matches!(
+                r,
+                ClickableRegion::ActionButton {
+                    action: Action::TpAddChild,
+                    ..
+                }
+            )));
+            assert!(app.clickable_regions.iter().any(|r| matches!(
+                r,
+                ClickableRegion::ActionButton {
+                    action: Action::TpSyncFromFeatures,
+                    ..
+                }
+            )));
+            for dead in [
+                Action::TpAddSibling,
+                Action::TpInlineEdit,
+                Action::TpDeleteNode,
+                Action::TpGenerateFeature,
+                Action::TpRunTestPoint,
+                Action::TpFollowScenario,
+                Action::TpToggleFullscreen,
+                Action::TpCenterCanvas,
+            ] {
+                assert!(
+                    !app.clickable_regions.iter().any(|r| matches!(
+                        r,
+                        ClickableRegion::ActionButton { action, .. } if action == &dead
+                    )),
+                    "empty Test Points canvas should not render dead action {dead:?}"
+                );
+            }
+
+            let rendered: String = (0..24)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if locale == teshi_engine::UiLocalePreference::ZhCn {
+                assert!(!rendered.contains("Direct children"));
+                assert!(!rendered.contains("[a] +Child"));
+                assert!(!rendered.contains("Node:"));
+            }
+
+            // A folded root with hidden leaves must not be misreported as empty.
+            let (pop_proj, pop_store) = tp_scenario_handoff_fixture();
+            let mut pop_app = App::from_directory(
+                pop_proj.path(),
+                crate::config::load_config().unwrap(),
+                true,
+                pop_store.path().to_path_buf(),
+            )
+            .unwrap();
+            pop_app.set_ui_locale(locale);
+            pop_app.active_tab = MainTab::TestPoints;
+            pop_app.test_points_ui.collapsed_dirs.insert("root".into());
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut pop_app))
+                .unwrap();
+            assert!(pop_app.test_points_ui.has_any_points());
+            assert!(pop_app.test_points_canvas_rect.is_some());
+        }
+    }
+
+    #[test]
+    fn test_points_scenario_handoff_adaptive_layout_unicode_and_inline_edit() {
+        for locale in [
+            teshi_engine::UiLocalePreference::En,
+            teshi_engine::UiLocalePreference::ZhCn,
+        ] {
+            let (project, store) = tp_scenario_handoff_fixture();
+            let mut app = App::from_directory(
+                project.path(),
+                crate::config::load_config().unwrap(),
+                true,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+            app.set_ui_locale(locale);
+            app.active_tab = MainTab::TestPoints;
+            app.test_points_ui
+                .rebuild_tree(app.authoring_ui.artifacts.as_ref());
+            app.test_points_ui
+                .select_node_by_id("tp:tp-login-keep-user", app.authoring_ui.artifacts.as_ref());
+            app.reload_test_point_field_buffer();
+
+            for (w, h, min_inspector) in [
+                (80u16, 24u16, 38u16),
+                (96, 24, 40),
+                (120, 32, 48),
+                (160, 40, 48),
+                (80, 24, 38),
+            ] {
+                let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let inspector_rect = app
+                    .clickable_regions
+                    .iter()
+                    .find_map(|r| match r {
+                        ClickableRegion::TestPointsPane { pane: 1, rect } => Some(*rect),
+                        _ => None,
+                    })
+                    .expect("inspector pane rect");
+                assert!(
+                    inspector_rect.width >= min_inspector,
+                    "{w}x{h}: expected inspector width >= {min_inspector}, got {}",
+                    inspector_rect.width
+                );
+                // Deep selected leaf must be auto-revealed inside the canvas viewport.
+                assert!(
+                    app.clickable_regions.iter().any(|r| matches!(
+                        r,
+                        ClickableRegion::TestPointCanvasNode { node_id, .. }
+                            if node_id == "tp:tp-login-keep-user"
+                    )),
+                    "{w}x{h}: selected leaf must be visible on canvas"
+                );
+                // Full wrapped Unicode title must survive in the Inspector at 80 cols.
+                let insp_text: String = (inspector_rect.y..inspector_rect.bottom())
+                    .map(|y| {
+                        (inspector_rect.x..inspector_rect.right())
+                            .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    insp_text.contains("HTTP 401"),
+                    "{w}x{h}: wrapped title suffix missing in inspector:\n{insp_text}"
+                );
+                // Uncovered leaf offers Scaffold [g] and hides dead Run [r].
+                assert!(app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: Action::TpGenerateFeature,
+                        ..
+                    }
+                )));
+                assert!(!app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: Action::TpRunTestPoint,
+                        ..
+                    }
+                )));
+            }
+
+            // Narrow single-pane mode (< 70 cols) exposes clickable switcher.
+            let mut narrow = Terminal::new(TestBackend::new(64, 24)).unwrap();
+            narrow
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert!(app.clickable_regions.iter().any(|r| matches!(
+                r,
+                ClickableRegion::ActionButton {
+                    action: Action::SelectMobilePane(1),
+                    ..
+                }
+            )));
+
+            // Inline edit opens a dedicated 1-row input strip with visible caret at 80x24.
+            app.handle_action(Action::TpInlineEdit).unwrap();
+            let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term80
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let canvas_pane = app
+                .clickable_regions
+                .iter()
+                .find_map(|r| match r {
+                    ClickableRegion::TestPointsPane { pane: 0, rect } => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            let input_row: String = (canvas_pane.x..canvas_pane.right())
+                .map(|x| term80.backend().buffer()[(x, canvas_pane.y + 1)].symbol())
+                .collect();
+            assert!(
+                input_row.contains("HTTP 401▏"),
+                "inline input strip must keep tail & caret visible: {input_row}"
+            );
+            assert!(app.test_points_canvas_rect.unwrap().y > canvas_pane.y + 1);
+            app.handle_action(Action::MoveHome).unwrap();
+            term80
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let input_row_home: String = (canvas_pane.x..canvas_pane.right())
+                .map(|x| term80.backend().buffer()[(x, canvas_pane.y + 1)].symbol())
+                .collect();
+            assert!(
+                input_row_home.contains("▏Login"),
+                "Home must move inline caret to start: {input_row_home}"
+            );
+            app.handle_action(Action::TpExitInsert).unwrap();
+            assert!(app.test_points_ui.inline_edit.is_none());
+
+            // Branch summary in zh-CN must be fully localized without raw English labels.
+            app.test_points_ui.select_node_by_id(
+                "dir:Login/Authentication",
+                app.authoring_ui.artifacts.as_ref(),
+            );
+            term80
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            if locale == teshi_engine::UiLocalePreference::ZhCn {
+                let insp_rect = app
+                    .clickable_regions
+                    .iter()
+                    .find_map(|r| match r {
+                        ClickableRegion::TestPointsPane { pane: 1, rect } => Some(*rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                let branch_text: String = (insp_rect.y..insp_rect.bottom())
+                    .map(|y| {
+                        let mut line = String::new();
+                        let mut skip = 0usize;
+                        for x in insp_rect.x..insp_rect.right() {
+                            if skip > 0 {
+                                skip -= 1;
+                                continue;
+                            }
+                            let sym = term80.backend().buffer()[(x, y)].symbol();
+                            line.push_str(sym);
+                            let w = unicode_width::UnicodeWidthStr::width(sym);
+                            if w > 1 {
+                                skip = w - 1;
+                            }
+                        }
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(!branch_text.contains("Direct children"), "{branch_text}");
+                assert!(!branch_text.contains("[Space] Fold"), "{branch_text}");
+                assert!(
+                    branch_text.contains("共 2 个测试点"),
+                    "expected localized branch summary in zh-CN:\n{branch_text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_points_scenario_handoff_lazy_features_scaffold_open_and_sync() {
+        let (project, store) = tp_scenario_handoff_fixture();
+        let discovery_root = project.path().join("features");
+        let lazy = Some(crate::lazy_features::LazyFeatures::new(
+            discovery_root.clone(),
+            true,
+        ));
+        let empty_project = teshi_core::gherkin::BddProject {
+            root_dir: project.path().to_path_buf(),
+            features: Vec::new(),
+        };
+        let mut app = App::from_loaded_directory(
+            project.path(),
+            &discovery_root,
+            crate::config::load_config().unwrap(),
+            true,
+            store.path().to_path_buf(),
+            empty_project,
+            lazy,
+        )
+        .unwrap();
+        app.feature_discovery_root = Some(discovery_root);
+
+        // 1. Lazy startup must never wipe persisted scenario_refs before discovery finishes.
+        let initial_refs = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .unwrap()
+            .test_points
+            .test_points
+            .iter()
+            .find(|tp| tp.id == "tp-login-fail")
+            .unwrap()
+            .scenario_refs
+            .len();
+        assert_eq!(
+            initial_refs, 1,
+            "lazy startup must preserve existing scenario_refs"
+        );
+
+        // Wait for lazy catalog discovery and first feature (`checkout.feature`) load.
+        for _ in 0..80 {
+            app.poll_lazy_features();
+            if app
+                .lazy_features
+                .as_ref()
+                .is_some_and(|lf| lf.ready && !lf.paths.is_empty())
+                && !app.project.features.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.lazy_features.as_ref().unwrap().ready);
+        assert_eq!(app.project.features.len(), 1);
+        assert!(
+            app.project.features[0]
+                .file_path
+                .ends_with("checkout.feature"),
+            "expected checkout.feature loaded first in lazy mode"
+        );
+
+        // 2. Unloaded `login.feature` linked scenario must still show Linked + Gherkin steps in Inspector.
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui
+            .rebuild_tree(app.authoring_ui.artifacts.as_ref());
+        app.test_points_ui
+            .select_node_by_id("tp:tp-login-fail", app.authoring_ui.artifacts.as_ref());
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert_eq!(
+            app.test_points_ui.selected_node().unwrap().exec_status,
+            crate::test_points_tab::TestPointExecStatus::Linked
+        );
+        let screen: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("Rejected password") && screen.contains("Given"),
+            "Inspector must display Gherkin steps from unloaded lazy feature:\n{screen}"
+        );
+        assert!(app.clickable_regions.iter().any(|r| matches!(
+            r,
+            ClickableRegion::ActionButton {
+                action: Action::TpFollowScenario,
+                ..
+            }
+        )));
+
+        // 3. Pressing `o` or `Enter` on an uncovered test point must NEVER return Err.
+        app.test_points_ui
+            .select_node_by_id("tp:tp-login-keep-user", app.authoring_ui.artifacts.as_ref());
+        app.handle_action(Action::TpFollowScenario)
+            .expect("pressing o on uncovered test point must not crash");
+        assert_eq!(app.active_tab, MainTab::TestPoints);
+        app.handle_action(Action::TpFollowExcerpt)
+            .expect("pressing Enter on empty requirement links must not crash");
+        assert_eq!(app.active_tab, MainTab::TestPoints);
+
+        // 4. Scaffolding `g` on Login/Authentication must target `features/login.feature`, NOT `checkout.feature`.
+        app.handle_action(Action::TpGenerateFeature).unwrap();
+        let login_text = fs::read_to_string(project.path().join("features/login.feature")).unwrap();
+        let checkout_text =
+            fs::read_to_string(project.path().join("features/checkout.feature")).unwrap();
+        assert!(
+            login_text.contains("@teshi-tp:tp-login-keep-user"),
+            "expected Login scenario scaffolded in login.feature:\n{login_text}"
+        );
+        assert!(
+            !checkout_text.contains("@teshi-tp:tp-login-keep-user"),
+            "checkout.feature must not be polluted by a Login test point"
+        );
+
+        // 5. Clicking Open [o] switches to Explore on `login.feature` and selects the new scenario.
+        app.handle_action(Action::TpFollowScenario).unwrap();
+        assert_eq!(app.active_tab, MainTab::Explore);
+        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+        let selected_sc = app.project.features[app.explore_selected_feature]
+            .scenario_at(app.explore_selected_scenario)
+            .expect("selected scenario in Explore");
+        assert_eq!(selected_sc.name, "Login 密码错误后应保留用户名 🔐 HTTP 401");
+
+        // 6. Reverse sync `S` extracts unlinked scenarios across BOTH checkout.feature and login.feature.
+        app.active_tab = MainTab::TestPoints;
+        app.handle_action(Action::TpSyncFromFeatures).unwrap();
+        let titles: Vec<String> = app
+            .authoring_ui
+            .artifacts
+            .as_ref()
+            .unwrap()
+            .test_points
+            .test_points
+            .iter()
+            .map(|tp| tp.title.clone())
+            .collect();
+        assert!(
+            titles.iter().any(|t| t == "Successful checkout"),
+            "sync must extract unlinked scenario from checkout.feature: {titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t == "Successful login"),
+            "sync must extract unlinked scenario from login.feature: {titles:?}"
+        );
+    }
+
+    #[test]
+    fn test_points_scenario_handoff_inspector_shows_failure_reason_and_gherkin_palette() {
+        let (project, store) = tp_scenario_handoff_fixture();
+        let mut app = App::from_directory(
+            project.path(),
+            crate::config::load_config().unwrap(),
+            true,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        let login_idx = app
+            .project
+            .features
+            .iter()
+            .position(|f| f.file_path.ends_with("login.feature"))
+            .unwrap();
+        let fail_sc_idx = app.project.features[login_idx]
+            .all_scenarios()
+            .into_iter()
+            .position(|s| s.name == "Rejected password")
+            .unwrap();
+        app.explore_case_status
+            .insert((login_idx, fail_sc_idx), RunStatus::Failed);
+        app.explore_case_details.insert(
+            (login_idx, fail_sc_idx),
+            super::CaseDetail {
+                status: RunStatus::Failed,
+                message: Some("expected 200, got 401".into()),
+                ..super::empty_running_detail("case-fail".into())
+            },
+        );
+        app.active_tab = MainTab::TestPoints;
+        app.test_points_ui
+            .rebuild_tree(app.authoring_ui.artifacts.as_ref());
+        app.test_points_ui
+            .select_node_by_id("tp:tp-login-fail", app.authoring_ui.artifacts.as_ref());
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let insp = app
+            .clickable_regions
+            .iter()
+            .find_map(|r| match r {
+                ClickableRegion::TestPointsPane { pane: 1, rect } => Some(*rect),
+                _ => None,
+            })
+            .unwrap();
+        let mut found_error = false;
+        let mut found_given_primary = false;
+        let mut found_when_warning = false;
+        let mut found_then_success = false;
+        for y in insp.y..insp.bottom() {
+            let line: String = (insp.x..insp.right())
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            if line.contains("expected 200, got 401") {
+                found_error = true;
+            }
+            if let Some(col) = line.find("Given") {
+                let x = insp.x + line[..col].chars().count() as u16;
+                if buf[(x, y)].fg == crate::theme::PRIMARY {
+                    found_given_primary = true;
+                }
+            }
+            if let Some(col) = line.find("When") {
+                let x = insp.x + line[..col].chars().count() as u16;
+                if buf[(x, y)].fg == crate::theme::WARNING {
+                    found_when_warning = true;
+                }
+            }
+            if let Some(col) = line.find("Then") {
+                let x = insp.x + line[..col].chars().count() as u16;
+                if buf[(x, y)].fg == crate::theme::SUCCESS {
+                    found_then_success = true;
+                }
+            }
+        }
+        assert!(
+            found_error,
+            "Inspector must show failure reason for failed scenario"
+        );
+        assert!(found_given_primary, "Given must use theme::PRIMARY");
+        assert!(found_when_warning, "When must use theme::WARNING");
+        assert!(found_then_success, "Then must use theme::SUCCESS");
+    }
+
+    fn mindmap_ux_fixture() -> (tempfile::TempDir, tempfile::TempDir) {
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        teshi_engine::initialize_requirement_store(store.path()).unwrap();
+        let features = project.path().join("features");
+        fs::create_dir_all(&features).unwrap();
+        fs::write(
+            features.join("login.feature"),
+            concat!(
+                "Feature: Login\n\n",
+                "  Scenario: Successful login\n",
+                "    Given API 服务已启动 🔐\n",
+                "    When I POST /api/login\n",
+                "    Then status is 200\n\n",
+                "  Scenario: Rejected password 密码错误\n",
+                "    Given API 服务已启动 🔐\n",
+                "    When I POST /api/login with wrong password\n",
+                "    Then status is 401\n",
+            ),
+        )
+        .unwrap();
+        (project, store)
+    }
+
+    fn buffer_text_skip_wide(buf: &ratatui::buffer::Buffer, area: ratatui::layout::Rect) -> String {
+        (area.y..area.bottom())
+            .map(|y| {
+                let mut line = String::new();
+                let mut skip = 0usize;
+                for x in area.x..area.right() {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    let sym = buf[(x, y)].symbol();
+                    line.push_str(sym);
+                    let w = unicode_width::UnicodeWidthStr::width(sym);
+                    if w > 1 {
+                        skip = w - 1;
+                    }
+                }
+                line
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn mindmap_ux_empty_tree_defers_right_panels_and_removes_dead_actions() {
+        for locale in [
+            teshi_engine::UiLocalePreference::En,
+            teshi_engine::UiLocalePreference::ZhCn,
+        ] {
+            let project = tempdir().unwrap();
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let mut app = App::from_directory(
+                project.path(),
+                crate::config::load_config().unwrap(),
+                true,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+            app.set_ui_locale(locale);
+            app.select_tab(MainTab::MindMap);
+
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term.draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+
+            assert!(
+                app.preview_panel_rect.is_none(),
+                "empty MindMap must defer blank Preview panel"
+            );
+            assert!(
+                app.chat_input_text_rect.is_none(),
+                "empty MindMap must defer embedded AI composer"
+            );
+            assert!(app.tree_panel_rect.unwrap().width >= 76);
+            for dead in [
+                Action::TreeToggle,
+                Action::MindMapSendToAi,
+                Action::ToggleScenarioDropdown,
+            ] {
+                assert!(
+                    !app.clickable_regions.iter().any(|r| matches!(
+                        r,
+                        ClickableRegion::ActionButton { action, .. } if action == &dead
+                    )),
+                    "empty MindMap must not render dead action {dead:?}"
+                );
+            }
+            let text = buffer_text_skip_wide(term.backend().buffer(), term.backend().buffer().area);
+            if locale == teshi_engine::UiLocalePreference::ZhCn {
+                assert!(text.contains("暂无可展示的 Gherkin 步骤"), "{text}");
+                assert!(!text.contains("Preview"), "{text}");
+            }
+
+            // Explicitly focusing AI panel reveals it on demand.
+            app.handle_action(Action::MindMapFocusAiPanel).unwrap();
+            term.draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert_eq!(app.mindmap_focus, MindMapFocus::AiPanel);
+            assert!(app.preview_panel_rect.is_some());
+        }
+    }
+
+    #[test]
+    fn mindmap_ux_entry_auto_expands_and_adapts_layout_across_sizes() {
+        for locale in [
+            teshi_engine::UiLocalePreference::En,
+            teshi_engine::UiLocalePreference::ZhCn,
+        ] {
+            let (project, store) = mindmap_ux_fixture();
+            let mut app = App::from_directory(
+                project.path(),
+                crate::config::load_config().unwrap(),
+                true,
+                store.path().to_path_buf(),
+            )
+            .unwrap();
+            app.set_ui_locale(locale);
+            app.select_tab(MainTab::MindMap);
+
+            // Auto-expanded root and selected first shared step with 0 extra keys.
+            assert!(!app.tree_state.opened().is_empty());
+            assert_eq!(app.mindmap_selected_location_count(), 2);
+
+            // 80x24 & 96x24: Tree + full-height Scenario Preview (AI deferred while browsing Tree).
+            for (w, h) in [(80u16, 24u16), (96, 24)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                let preview = app.preview_panel_rect.expect("preview visible");
+                assert!(
+                    preview.height >= 18,
+                    "{w}x{h}: Scenario Preview should claim full height when AI is deferred (got {})",
+                    preview.height
+                );
+                assert!(
+                    app.chat_input_text_rect.is_none(),
+                    "{w}x{h}: embedded AI composer should be deferred while browsing Tree"
+                );
+                assert!(app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: Action::MindMapOpenInExplore,
+                        ..
+                    }
+                )));
+                assert!(app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: Action::ToggleScenarioDropdown,
+                        ..
+                    }
+                )));
+                assert!(app.clickable_regions.iter().any(|r| matches!(
+                    r,
+                    ClickableRegion::ActionButton {
+                        action: Action::MindMapFocusAiPanel,
+                        ..
+                    }
+                )));
+            }
+
+            // Focusing AI at 80x24 widens right column and reveals embedded AI composer.
+            app.handle_action(Action::MindMapFocusAiPanel).unwrap();
+            let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term80
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert!(app.chat_input_text_rect.is_some());
+            assert!(app.preview_panel_rect.unwrap().width >= 42);
+            app.mindmap_focus = MindMapFocus::Main;
+
+            // 120x32 & 160x40: all three surfaces render together.
+            for (w, h) in [(120u16, 32u16), (160, 40)] {
+                let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+                term.draw(|frame| crate::ui::render(frame, &mut app))
+                    .unwrap();
+                assert!(app.tree_panel_rect.is_some());
+                assert!(app.preview_panel_rect.is_some());
+                assert!(app.chat_input_text_rect.is_some());
+            }
+
+            // 64x24 single-pane mode keeps clickable switcher.
+            let mut narrow = Terminal::new(TestBackend::new(64, 24)).unwrap();
+            narrow
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert!(app.clickable_regions.iter().any(|r| matches!(
+                r,
+                ClickableRegion::ActionButton {
+                    action: Action::SelectMobilePane(1),
+                    ..
+                }
+            )));
+
+            // Location dropdown in zh-CN is fully localized (no "Open Scenario").
+            app.handle_action(Action::ToggleScenarioDropdown).unwrap();
+            assert!(app.scenario_dropdown_open);
+            term80
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            let drop_text =
+                buffer_text_skip_wide(term80.backend().buffer(), term80.backend().buffer().area);
+            if locale == teshi_engine::UiLocalePreference::ZhCn {
+                assert!(drop_text.contains("切换场景位置"), "{drop_text}");
+                assert!(!drop_text.contains("Open Scenario"), "{drop_text}");
+            }
+            app.handle_action(Action::ScenarioDropdownClose).unwrap();
+        }
+    }
+
+    #[test]
+    fn mindmap_ux_open_in_explore_and_safe_ai_draft_handoff() {
+        let (project, store) = mindmap_ux_fixture();
+        let mut app = App::from_directory(
+            project.path(),
+            crate::config::load_config().unwrap(),
+            true,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        app.set_ui_locale(teshi_engine::UiLocalePreference::ZhCn);
+        app.select_tab(MainTab::MindMap);
+
+        // Switch shared step to its 2nd occurrence ("Rejected password 密码错误"), then jump to Explore with `e`.
+        app.handle_action(Action::ToggleScenarioDropdown).unwrap();
+        app.handle_action(Action::ScenarioDropdownDown).unwrap();
+        app.handle_action(Action::ScenarioDropdownSelect).unwrap();
+        app.handle_action(Action::MindMapOpenInExplore).unwrap();
+
+        assert_eq!(app.active_tab, MainTab::Explore);
+        assert_eq!(app.explore_focus, ColumnFocus::Step);
+        let sc = app.project.features[app.explore_selected_feature]
+            .scenario_at(app.explore_selected_scenario)
+            .unwrap();
+        assert_eq!(sc.name, "Rejected password 密码错误");
+        assert_eq!(
+            sc.steps[app.explore_selected_step].text,
+            "API 服务已启动 🔐"
+        );
+
+        // Back to MindMap -> expand to child step (single location) -> `o` reports localized hint, no dropdown.
+        app.select_tab(MainTab::MindMap);
+        app.handle_action(Action::TreeExpand).unwrap();
+        app.handle_action(Action::TreeDown).unwrap();
+        assert_eq!(app.mindmap_selected_location_count(), 1);
+        app.handle_action(Action::ToggleScenarioDropdown).unwrap();
+        assert!(!app.scenario_dropdown_open);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some(crate::i18n::t("mindmap.status.single_location"))
+        );
+
+        // Press `a` (`MindMapSendToAi`): prepares editable AI draft without auto-sending and opens composer at 80x24.
+        app.handle_action(Action::MindMapSendToAi).unwrap();
+        assert_eq!(app.active_tab, MainTab::Ai);
+        assert!(app.ai_input_focused);
+        assert!(!app.ai_narrow_sidebar_open);
+        assert!(
+            app.agent().messages().is_empty(),
+            "MindMap AI handoff must never auto-submit"
+        );
+        assert_eq!(app.agent().status, AiStatus::Idle);
+        assert!(
+            app.agent()
+                .attached_contexts
+                .iter()
+                .any(|c| c.source == crate::ai_context::ContextSource::MindMap),
+            "expected attached [MindMap] context capsule"
+        );
+        assert!(!app.agent().input.is_empty());
+
+        // Rendering at 80x24 opens directly to the composer, NOT the narrow Chats drawer.
+        let mut term80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term80
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(!app.ai_narrow_sidebar_open);
+        assert!(app.chat_input_text_rect.is_some());
+
+        // Preserves custom user draft text when invoked again.
+        app.agent_mut()
+            .input
+            .set_text("Custom question".to_string());
+        app.select_tab(MainTab::MindMap);
+        app.handle_action(Action::MindMapSendToAi).unwrap();
+        assert_eq!(&*app.agent().input, "Custom question");
     }
 
     #[test]
@@ -44799,6 +46715,7 @@ pub(crate) mod tests {
         let tree_state = crate::mindmap::init_tree_state(&mut mindmap_index);
 
         let mut app = App {
+            workspace_lock: None,
             workspace_context: None,
             sidebar_workspace_cache: std::cell::RefCell::new(None),
             missing_ref_warning: None,
@@ -44891,6 +46808,7 @@ pub(crate) mod tests {
             feature_locale_follows_ui: false,
             feature_discovery_worker: None,
             lazy_features: None,
+            tp_feature_snapshot: None,
             external_change_prompt: None,
             pending_agent_changes: Vec::new(),
             pending_change_diffs: Vec::new(),
@@ -44921,7 +46839,8 @@ pub(crate) mod tests {
             explore_details_selection: 0,
             explore_details_scroll: 0,
             explore_details_reveal: false,
-            explore_details_expanded: HashSet::new(),
+            explore_details_expanded: HashMap::new(),
+            run_inspector: None,
             explore_details_collapsed: false,
             explore_features_collapsed: false,
             explore_run_summary: None,
@@ -45121,6 +47040,7 @@ Feature: B
         let tree_state = crate::mindmap::init_tree_state(&mut mindmap_index);
 
         let mut app = App {
+            workspace_lock: None,
             workspace_context: None,
             sidebar_workspace_cache: std::cell::RefCell::new(None),
             missing_ref_warning: None,
@@ -45213,6 +47133,7 @@ Feature: B
             feature_locale_follows_ui: false,
             feature_discovery_worker: None,
             lazy_features: None,
+            tp_feature_snapshot: None,
             external_change_prompt: None,
             pending_agent_changes: Vec::new(),
             pending_change_diffs: Vec::new(),
@@ -45243,7 +47164,8 @@ Feature: B
             explore_details_selection: 0,
             explore_details_scroll: 0,
             explore_details_reveal: false,
-            explore_details_expanded: HashSet::new(),
+            explore_details_expanded: HashMap::new(),
+            run_inspector: None,
             explore_details_collapsed: false,
             explore_features_collapsed: false,
             explore_run_summary: None,
@@ -46090,8 +48012,36 @@ Feature: B
             .map(|exchange| exchange.exchange_id.clone())
             .collect();
         assert_eq!(first, vec!["step-one", "case-wide"]);
+        app.explore_case_map.insert("f0:s1".into(), (0, 0));
+        let (tx, rx) = mpsc::channel();
+        app.runner_rx = Some(rx);
+        for (step, message) in [
+            (None, "case"),
+            (Some("f0:s1:L3"), "first"),
+            (Some("f0:s1:L4"), "second"),
+        ] {
+            tx.send(crate::runner::RunEvent::Log {
+                case_id: Some("f0:s1".into()),
+                step_id: step.map(String::from),
+                message: message.into(),
+            })
+            .unwrap();
+        }
+        assert!(app.poll_runner_events());
+        assert_eq!(
+            app.detail_logs()
+                .map(|log| log.message.as_str())
+                .collect::<Vec<_>>(),
+            ["case", "first"]
+        );
 
         app.explore_selected_step = 1;
+        assert_eq!(
+            app.detail_logs()
+                .map(|log| log.message.as_str())
+                .collect::<Vec<_>>(),
+            ["case", "second"]
+        );
         let second: Vec<_> = app
             .detail_exchanges()
             .map(|exchange| exchange.exchange_id.clone())
@@ -46132,6 +48082,64 @@ Feature: B
                 "the evidence writer's verbatim prefix is normalized"
             );
         }
+    }
+
+    #[test]
+    fn timeline_follows_arrival_order_and_survives_log_eviction() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.explore_case_map.insert("c".into(), (0, 0));
+        for line in [
+            r#"{"type":"start_case","case_id":"c","name":"Sample"}"#,
+            r#"{"type":"run_evidence","run_id":"host"}"#,
+            r#"{"type":"log","case_id":"c","message":"first"}"#,
+            r#"{"type":"evidence","case_id":"c","id":"1","title":"Command","kind":"cli","redacted":true,"sections":[{"format":"text","title":"out","data":"OK"}]}"#,
+            r#"{"type":"metric","case_id":"c","name":"cost","value":1}"#,
+            r#"{"type":"evidence","case_id":"c","id":"2","title":"Result","kind":"cli","redacted":true,"sections":[{"format":"text","title":"out","data":"OK"}]}"#,
+        ] {
+            app.apply_run_event(crate::runner::parse_event_line(line).unwrap());
+        }
+        let titles = |app: &App| {
+            app.timeline_rows(RunDetailTab::All)
+                .map(|(d, r)| r.view(d).title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            titles(&app),
+            ["Log · first", "cli · Command", "cost = 1", "cli · Result"]
+        );
+        assert_eq!(
+            app.detail_tabs(),
+            [
+                RunDetailTab::All,
+                RunDetailTab::Metrics,
+                RunDetailTab::Logs,
+                RunDetailTab::Custom(0)
+            ]
+        );
+        assert_eq!(app.detail_item_count_for(Some(RunDetailTab::Custom(0))), 2);
+        assert_eq!(
+            app.current_detail().unwrap().timeline.run_id.as_deref(),
+            Some("host")
+        );
+        for i in 0..201 {
+            app.apply_run_event(crate::runner::RunEvent::Log {
+                case_id: Some("c".into()),
+                step_id: None,
+                message: i.to_string(),
+            });
+        }
+        let rows = titles(&app);
+        assert_eq!(rows.len(), 203);
+        assert_eq!(rows[0], "cli · Command");
+        assert_eq!(rows[3], "Log · 1");
+        assert_eq!(rows.last().unwrap(), "Log · 200");
+        let d = app.explore_case_details.get_mut(&(0, 0)).unwrap();
+        d.timeline.records[1].status = Some("failed".into());
+        d.status = RunStatus::Failed;
+        assert_eq!(app.active_detail_tab(), Some(RunDetailTab::Custom(0)));
+        app.explore_details_tab = RunDetailTab::Logs;
+        app.explore_details_tab_pinned = true;
+        assert_eq!(app.active_detail_tab(), Some(RunDetailTab::Logs));
     }
 
     #[test]
@@ -46280,6 +48288,40 @@ Feature: B
     }
 
     #[test]
+    fn run_details_follow_failure_after_trailing_skips_unless_pinned() {
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![teshi_core::parse_feature(
+            "Feature: Demo\n  Scenario: Login\n    Given check\n    Then cleanup\n",
+            PathBuf::from("demo.feature"),
+        )];
+        app.explore_case_map.insert("c".into(), (0, 0));
+        let mut detail = super::empty_running_detail("c".into());
+        for (id, status) in [("c:L3", "failed"), ("c:L4", "skipped")] {
+            detail.steps.push(super::StepRunRecord {
+                step_id: id.into(),
+                text: String::new(),
+                status: Some(status.into()),
+                message: None,
+            });
+        }
+        app.explore_case_details.insert((0, 0), detail);
+        for pinned in [true, false] {
+            app.explore_selected_step = 1;
+            app.explore_details_tab_pinned = pinned;
+            app.apply_run_event(crate::runner::RunEvent::CaseFailed {
+                case_id: "c".into(),
+                duration_ms: None,
+                error: crate::runner::RunError {
+                    message: "failed".into(),
+                    stack: None,
+                    attachments: vec![],
+                },
+            });
+            assert_eq!(app.explore_selected_step, usize::from(pinned));
+        }
+    }
+
+    #[test]
     fn failed_step_prefers_api_until_the_user_pins_a_tab() {
         let content = "Feature: Login\n  Scenario: Detail\n    Given one\n    Then two\n";
         let mut app = App::from_args().expect("app init");
@@ -46349,7 +48391,7 @@ Feature: B
             let detail = app.current_detail().expect("history detail");
             (detail.logs.clone(), detail.screenshots.len())
         };
-        assert_eq!(logs, vec!["newest run line"]);
+        assert_eq!(logs, vec![crate::runner::RunLog::from("newest run line")]);
         assert_eq!(screenshots, 0, "the newest run captured nothing");
         assert_eq!(app.explore_history.selected((0, 0)), Some(0));
 
@@ -46391,7 +48433,10 @@ Feature: B
             detail.historical,
             "live detail must be upgraded to persisted"
         );
-        assert_eq!(detail.logs, vec!["persisted after end_run"]);
+        assert_eq!(
+            detail.logs,
+            vec![crate::runner::RunLog::from("persisted after end_run")]
+        );
     }
 
     #[test]
@@ -46543,7 +48588,7 @@ Feature: B
         // There is no popup state left to open, and the retired key does nothing.
         assert!(!app.handle_screenshot_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)));
         assert!(!app.screenshot.visible);
-        assert!(!app.explore_details_expanded.contains("e1"));
+        assert!(!app.explore_details_expanded.contains_key("e1"));
     }
 
     #[test]
@@ -46728,10 +48773,10 @@ Feature: B
                     status: Some("failed".into()),
                     message: Some("timeout".into()),
                 }],
-                inspector_plaintext: false,
                 started_at: None,
                 screenshots: Vec::new(),
                 historical: false,
+                timeline: Default::default(),
             },
         );
 
@@ -46897,10 +48942,10 @@ Feature: B
                 exchanges: Vec::new(),
                 metrics: Vec::new(),
                 steps: Vec::new(),
-                inspector_plaintext: false,
                 started_at: None,
                 screenshots: Vec::new(),
                 historical: false,
+                timeline: Default::default(),
             },
         );
         app.last_failed_explore_key = Some((feature_idx, 0));
@@ -49004,6 +51049,124 @@ Feature: B
     }
 
     #[test]
+    fn topbar_workspace_lock_keeps_project_views_on_the_open_workspace() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project_a, project_b, _store) = project_switch_app();
+            let alpha = teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-alpha",
+                &[project_a.path().to_path_buf()],
+            )
+            .unwrap();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-beta",
+                &[project_b.path().to_path_buf()],
+            )
+            .unwrap();
+            app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+            app.active_tab = MainTab::Ai;
+            app.start_new_agent(Some(project_b.path().to_path_buf()), false);
+            app.select_sidebar_agent_from_cursor(0);
+
+            let rows = render_rows(&mut app, 160);
+            assert!(rows[0].contains("🔓"));
+            click_action_button(&mut app, &Action::WorkspaceToggleLock, false);
+            app.select_sidebar_agent_from_cursor(1);
+            let chat_b = app.agent().id;
+            assert_eq!(app.agent_dir(app.selected_agent), project_b.path());
+            let rows = render_rows(&mut app, 160);
+            assert!(rows[0].contains("🔒"));
+            assert!(rows[0].contains("Workspace: ws-alpha"));
+            click_action_button(&mut app, &Action::WorkspacePanelLocate, false);
+            assert_eq!(
+                app.workspace_panel
+                    .detail_workspace()
+                    .map(|ws| ws.id.as_str()),
+                Some(alpha.id.as_str())
+            );
+            app.workspace_panel.close();
+
+            for tab in [MainTab::Explore, MainTab::MindMap] {
+                app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+                app.handle_action(Action::SelectTab(tab)).unwrap();
+                assert_eq!(app.active_tab, tab);
+                assert_eq!(app.project.root_dir, project_a.path());
+                assert_eq!(app.agent().id, chat_b);
+            }
+
+            app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+            render_test_app(&mut app, 55);
+            click_action_button(&mut app, &Action::WorkspaceToggleLock, false);
+            let rows = render_rows(&mut app, 160);
+            assert!(rows[0].contains("Workspace: ws-beta"));
+            app.handle_action(Action::SelectTab(MainTab::Explore))
+                .unwrap();
+            assert_eq!(app.project.root_dir, project_b.path());
+        });
+    }
+
+    #[test]
+    fn locking_the_visible_chat_workspace_keeps_running_project_tasks() {
+        with_workspaces_dir(|registry| {
+            let (mut app, project_a, project_b, _store) = project_switch_app();
+            teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-alpha",
+                &[project_a.path().to_path_buf()],
+            )
+            .unwrap();
+            let beta = teshi_engine::workspace::create_workspace(
+                registry,
+                "ws-beta",
+                &[project_b.path().to_path_buf()],
+            )
+            .unwrap();
+            let (_events, runner) = std::sync::mpsc::channel();
+            app.runner_rx = Some(runner);
+            app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+            app.active_tab = MainTab::Ai;
+            app.start_new_agent(Some(project_b.path().to_path_buf()), false);
+            let before = app.current_project_stamp();
+
+            let rows = render_rows(&mut app, 160);
+            assert!(rows[0].contains("Workspace: ws-beta"));
+            click_action_button(&mut app, &Action::WorkspaceToggleLock, false);
+            render_test_app(&mut app, 160);
+            click_action_button(&mut app, &Action::AgentSelect(0), false);
+            assert_eq!(app.selected_agent, 0);
+            let rows = render_rows(&mut app, 160);
+            assert!(rows[0].contains("Workspace: ws-beta"));
+            assert!(matches!(
+                app.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            ));
+            click_action_button(&mut app, &Action::WorkspacePanelLocate, false);
+            assert_eq!(
+                app.workspace_panel
+                    .detail_workspace()
+                    .map(|ws| ws.id.as_str()),
+                Some(beta.id.as_str())
+            );
+            app.workspace_panel.close();
+
+            app.apply_dir_selection(project_b.path().to_path_buf())
+                .unwrap();
+            assert_eq!(app.agent_dir(app.selected_agent), project_b.path());
+            app.handle_action(Action::SelectTab(MainTab::Explore))
+                .unwrap();
+            assert_eq!(app.active_tab, MainTab::Explore);
+            assert_eq!(app.current_project_stamp(), before);
+            assert!(app.runner_rx.is_some());
+            assert!(matches!(
+                app.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            ));
+            assert!(render_rows(&mut app, 160)[0].contains("Workspace: ws-beta"));
+        });
+    }
+
+    #[test]
     fn standalone_project_topbar_does_not_leak_selected_agents_workspace_name() {
         with_workspaces_dir(|registry| {
             let (mut app, _standalone_project, _store) = slash_test_app();
@@ -49621,6 +51784,7 @@ Feature: B
             scenarios: Vec::new(),
             background: None,
             feature_diff_lines: Vec::new(),
+            rule_ranges: Default::default(),
         }];
         app.explore_set_deleted_feature(0);
         let start = Instant::now();

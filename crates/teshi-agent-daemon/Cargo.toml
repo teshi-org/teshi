@@ -18,6 +18,7 @@ notify-rust = "4"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sys-locale = "0.3.2"
 teshi-acp = { workspace = true }
 teshi-agent = { workspace = true }
 teshi-agent-runtime = { workspace = true }

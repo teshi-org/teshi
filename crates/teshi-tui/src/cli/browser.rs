@@ -1673,7 +1673,7 @@ fn replay_steps(
         .evidence_dir
         .clone()
         .or_else(|| evidence.as_ref().map(|run| run.directory().to_path_buf()))
-        .unwrap_or_else(|| project_root.join(".teshi/logs/replay-screenshots"));
+        .unwrap_or_else(|| project_root.join(".teshi/runs"));
     let _ = fs::create_dir_all(&screenshot_dir);
 
     let non_interactive = args.non_interactive || args.yes;

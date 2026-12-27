@@ -1118,12 +1118,14 @@ impl SessionManager {
         if !self.notifier.is_enabled() || self.has_terminal_notifying_client() {
             return;
         }
+        let copy = teshi_engine::notification_copy(self.notifier.effective_locale());
         let notification = match event {
             DaemonEvent::PermissionRequested {
                 session_id,
                 permission,
             } => {
-                let session_title = self.session_notification_title(session_id, "Agent");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent);
                 let labels: Vec<&str> = permission
                     .options
                     .iter()
@@ -1131,39 +1133,41 @@ impl SessionManager {
                     .filter(|label| !label.is_empty())
                     .collect();
                 let body = if labels.is_empty() {
-                    format!("{session_title}: permission requested")
+                    format!("{session_title}: {}", copy.permission_requested)
                 } else {
                     format!("{session_title}: {}", labels.join(" / "))
                 };
                 DesktopNotification {
-                    title: "Teshi - Approval required".into(),
+                    title: copy.title_approval_required.into(),
                     body,
                     urgency: NotificationUrgency::Critical,
                 }
             }
             DaemonEvent::FileChangeRequested { session_id, change } => {
-                let session_title = self.session_notification_title(session_id, "Agent");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent);
                 let detail = match (change.file_path.trim(), change.description.trim()) {
-                    ("", "") => "file change awaiting approval".to_string(),
+                    ("", "") => copy.file_change_awaiting_approval.to_string(),
                     (path, "") => path.to_string(),
                     ("", desc) => desc.to_string(),
                     (path, desc) => format!("{path} - {desc}"),
                 };
                 DesktopNotification {
-                    title: "Teshi - Approval required".into(),
+                    title: copy.title_approval_required.into(),
                     body: format!("{session_title}: {detail}"),
                     urgency: NotificationUrgency::Critical,
                 }
             }
             DaemonEvent::TurnFailed { session_id, error } => {
-                let session_title = self.session_notification_title(session_id, "Agent turn");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent_turn);
                 let body = if error.trim().is_empty() {
                     session_title
                 } else {
                     format!("{session_title}: {}", error.trim())
                 };
                 DesktopNotification {
-                    title: "Teshi - Task failed".into(),
+                    title: copy.title_failed.into(),
                     body,
                     urgency: NotificationUrgency::Critical,
                 }
@@ -1182,7 +1186,8 @@ impl SessionManager {
                     return;
                 };
                 let session = &self.sessions[idx];
-                let session_title = self.session_notification_title(session_id, "Agent turn");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent_turn);
                 if completed_answer_index.is_some() {
                     // Only notify on normal completion once the turn exceeded the duration
                     // threshold so quick interactive turns do not spam the notification center.
@@ -1195,7 +1200,7 @@ impl SessionManager {
                         format!("{session_title} ({})", model.trim())
                     };
                     DesktopNotification {
-                        title: "Teshi - Task completed".into(),
+                        title: copy.title_completed.into(),
                         body,
                         urgency: NotificationUrgency::Normal,
                     }
@@ -1206,7 +1211,7 @@ impl SessionManager {
                     )
                 {
                     DesktopNotification {
-                        title: "Teshi - Task interrupted".into(),
+                        title: copy.title_interrupted.into(),
                         body: format!("{session_title} ({reason})"),
                         urgency: NotificationUrgency::Normal,
                     }
@@ -3988,6 +3993,75 @@ mod tests {
             assert_eq!(events[3].title, "Teshi - Task completed");
             assert_eq!(events[3].body, "Refactor auth (gpt-5)");
             assert_eq!(events[3].urgency, NotificationUrgency::Normal);
+        });
+    }
+
+    #[test]
+    fn test_desktop_notifications_use_zh_cn_copy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_captured = Arc::clone(&captured);
+            let mut manager = SessionManager::new(0);
+            manager.set_notifier_for_test(DesktopNotifier::with_sink_locale(
+                Duration::from_secs(15),
+                teshi_engine::EffectiveUiLocale::ZhCn,
+                Arc::new(move |notification| {
+                    sink_captured.lock().unwrap().push(notification);
+                }),
+            ));
+
+            let session_id = "notify-zh".to_string();
+            manager
+                .handle_command(
+                    "test",
+                    DaemonCommand::CreateSession {
+                        session_id: Some(session_id.clone()),
+                        project_root: None,
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: true,
+                        backend_kind: AgentBackendKind::Native,
+                        backend_selected: true,
+                        acp_agent_id: None,
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            let idx = manager.find_session_idx(&session_id).unwrap();
+            manager.sessions[idx].custom_title = Some("重构登录".into());
+            manager.sessions[idx].task_elapsed = Duration::from_secs(20);
+
+            manager.emit(DaemonEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                model: "gpt-5".into(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("stop".into()),
+                detail: None,
+                completed_answer_index: Some(0),
+                last_activity_ms: 1000,
+            });
+            manager.emit(DaemonEvent::TurnFailed {
+                session_id: session_id.clone(),
+                error: "网络超时".into(),
+            });
+            manager.emit(DaemonEvent::PermissionRequested {
+                session_id,
+                permission: PendingPermissionView {
+                    request_id: 1,
+                    options: vec![],
+                },
+            });
+
+            let events = captured.lock().unwrap().clone();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0].title, "Teshi - 任务已完成");
+            assert_eq!(events[0].body, "重构登录 (gpt-5)");
+            assert_eq!(events[1].title, "Teshi - 任务失败");
+            assert_eq!(events[1].body, "重构登录: 网络超时");
+            assert_eq!(events[2].title, "Teshi - 需要审批");
+            assert_eq!(events[2].body, "重构登录: 请求权限");
         });
     }
 }

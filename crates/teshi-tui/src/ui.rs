@@ -17,6 +17,7 @@ use crate::highlight::{
     step_keyword_gutter_pad, step_keyword_gutter_styled_span,
 };
 use crate::keymap::Action;
+use teshi_core::evidence::{Evidence, SectionContent, assertion_text};
 use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, ScenarioKind};
 use teshi_core::gherkin_lang::{
     GherkinLanguage, GherkinLanguages, StepKeywordType, StructuralType,
@@ -338,6 +339,8 @@ fn step_line_display(
     (out, pad, pad_start)
 }
 
+const UNLINKED_REQUIREMENT_ICON: &str = " +◈ ";
+
 /// Renders the top-bar requirement-linkage badge on non-Requirements views
 /// (`TestPoints`, `Explore`, `MindMap`). Returns the horizontal width consumed
 /// (excluding any outer gap) so the caller can position neighboring controls.
@@ -430,13 +433,12 @@ fn render_requirement_link_badge(
 
     let full = crate::i18n::t("topbar.req_link.unlinked");
     let compact = crate::i18n::t("topbar.req_link.unlinked.compact");
-    let icon = " +◈ ";
     let label = if (full.width() as u16) <= room {
         full
     } else if (compact.width() as u16) <= room {
         compact
-    } else if (icon.width() as u16) <= room {
-        icon
+    } else if (UNLINKED_REQUIREMENT_ICON.width() as u16) <= room {
+        UNLINKED_REQUIREMENT_ICON
     } else {
         return 0;
     };
@@ -459,7 +461,7 @@ fn render_requirement_link_badge(
 }
 
 /// Workspace identity pinned to the right of the tab row: optional requirement
-/// link badge, workspace chip, then build version.
+/// link badge, workspace chip, workspace lock, then build version.
 ///
 /// The workspace chip stays across every tab when room permits, and the version
 /// yields first on narrow terminals.
@@ -516,6 +518,19 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     let compact_ws_width = workspace_compact.width() as u16;
     let mobile_ws_width = workspace_mobile.width() as u16;
     let icon_ws_width = workspace_icon.width() as u16;
+    let lock_label = if app.workspace_locked() {
+        "🔒"
+    } else {
+        "🔓"
+    };
+    let lock_width = lock_label.width() as u16;
+    // Keep a separate hit target for the lock when both controls can fit.
+    let lock_slot = if room >= icon_ws_width + lock_width {
+        lock_width
+    } else {
+        0
+    };
+    let workspace_room = room - lock_slot;
 
     let wants_req_badge = matches!(
         app.active_tab,
@@ -524,19 +539,27 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     let req_reserve = if wants_req_badge {
         if app.is_requirement_linked() {
             // Keep enough room for at least a readable linked pill + × when space permits.
-            16u16.min(room.saturating_sub(icon_ws_width + META_GAP))
+            16u16.min(workspace_room.saturating_sub(icon_ws_width + META_GAP))
         } else {
-            (crate::i18n::t("topbar.req_link.unlinked.compact").width() as u16)
-                .min(room.saturating_sub(icon_ws_width + META_GAP))
+            let compact_width = crate::i18n::t("topbar.req_link.unlinked.compact").width() as u16;
+            let after_full_workspace = workspace_room.saturating_sub(full_ws_width + META_GAP);
+            // Use the icon fallback when it leaves room for the full workspace name.
+            let badge_budget = if after_full_workspace >= UNLINKED_REQUIREMENT_ICON.width() as u16 {
+                after_full_workspace
+            } else {
+                workspace_room.saturating_sub(icon_ws_width + META_GAP)
+            };
+            compact_width.min(badge_budget)
         }
     } else {
         0
     };
     let ws_budget = if req_reserve > 0 {
-        room.saturating_sub(req_reserve + META_GAP)
-            .max(icon_ws_width.min(room))
+        workspace_room
+            .saturating_sub(req_reserve + META_GAP)
+            .max(icon_ws_width.min(workspace_room))
     } else {
-        room
+        workspace_room
     };
 
     // Pick workspace chip label (full -> truncated named -> compact -> mobile -> icon)
@@ -577,7 +600,7 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
         Some((workspace_compact, compact_ws_width))
     } else if mobile_ws_width <= ws_budget {
         Some((workspace_mobile, mobile_ws_width))
-    } else if icon_ws_width <= room {
+    } else if icon_ws_width <= workspace_room {
         Some((workspace_icon, icon_ws_width))
     } else {
         None
@@ -606,8 +629,8 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     } else {
         0
     };
-    let show_version =
-        version_width > 0 && ws_plus_gap + version_width + req_plus_gap_for_version <= room;
+    let show_version = version_width > 0
+        && ws_plus_gap + lock_slot + version_width + req_plus_gap_for_version <= room;
     let version_width = if show_version { version_width } else { 0 };
     let version_slot = if show_version {
         version_width + META_GAP
@@ -616,6 +639,27 @@ fn render_workspace_meta(frame: &mut Frame<'_>, app: &mut App, row: Rect) {
     };
 
     let mut left_cursor = row.right().saturating_sub(version_slot);
+    if lock_slot > 0 {
+        let rect = Rect::new(left_cursor - lock_slot, row.y, lock_slot, 1);
+        let mut style = if app.workspace_locked() {
+            Style::default().fg(theme::PRIMARY).bg(theme::CHAT_CHIP_BG)
+        } else {
+            theme::muted().bg(theme::TOPBAR_BG)
+        };
+        if app
+            .mouse_position
+            .is_some_and(|(mx, my)| rect.contains(ratatui::layout::Position::new(mx, my)))
+        {
+            style = style.bg(theme::HOVER_BG).fg(theme::PRIMARY);
+        }
+        frame.render_widget(Paragraph::new(lock_label).style(style), rect);
+        app.clickable_regions.push(ClickableRegion::ActionButton {
+            rect,
+            action: Action::WorkspaceToggleLock,
+            modal: false,
+        });
+        left_cursor = rect.x;
+    }
     if let Some((label, ws_width)) = workspace_label
         && left_cursor.saturating_sub(ws_width) >= tabs_end.saturating_add(1)
     {
@@ -688,6 +732,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.agent_title_rename_rect = None;
     app.ai_sidebar_hit_cache.items.clear();
     app.action_overflow_groups.clear();
+    app.expire_inspector();
+    if let Some(view) = &mut app.run_inspector {
+        view.render(frame);
+        return;
+    }
 
     let [tabs_row, content_row, footer_row] = Layout::default()
         .direction(Direction::Vertical)
@@ -970,6 +1019,8 @@ fn active_mode_badge(app: &App) -> (&'static str, Color) {
         MainTab::Requirements => {
             if app.authoring_ui.search_active {
                 (crate::i18n::t("mode.badge.search"), theme::INFO)
+            } else if app.is_requirements_linked_inline_edit_active() {
+                (crate::i18n::t("mode.badge.insert"), theme::ACCENT)
             } else if app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Editor {
                 match app.authoring_ui.editor_mode {
                     crate::authoring_tab::RequirementsEditorMode::Preview => {
@@ -1635,7 +1686,10 @@ fn render_mobile_pane_switcher(
     items: &[(&str, usize)],
     active_index: usize,
 ) -> Rect {
-    if area.width >= 70 || area.height < 6 || items.is_empty() {
+    let explore_switch = app.active_tab == MainTab::Explore
+        && !app.explore_edit_mode
+        && (area.width < EXPLORE_ALL_PANES || area.height < 12);
+    if (area.width >= 70 && !explore_switch) || area.height < 6 || items.is_empty() {
         return area;
     }
     let bar = Rect::new(area.x, area.y, area.width, 1);
@@ -1676,6 +1730,19 @@ fn render_mobile_pane_switcher(
         });
         x = x.saturating_add(width + 1);
     }
+    if explore_switch
+        && x + 4 < right
+        && app.explore_selected_deleted_feature.is_none()
+        && let Some(feature) = app.project.features.get(app.explore_selected_feature)
+        && let Some(name) = feature.file_path.file_name().and_then(|s| s.to_str())
+    {
+        let room = right - x - 1;
+        let label = truncate_middle(name, room as usize);
+        frame.render_widget(
+            Paragraph::new(label).right_aligned().style(theme::muted()),
+            Rect::new(x, bar.y, room, 1),
+        );
+    }
     body
 }
 
@@ -1688,7 +1755,10 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let first_render = app.last_ai_panel_width == 0;
     app.last_ai_panel_width = area.width;
     let wide_sidebar = ai_sidebar_width(area.width);
-    if first_render && wide_sidebar.is_none() {
+    // Explicit context attachment targets the composer, including on first
+    // entry. Ordinary narrow launches still begin in the conversation list.
+    let composing_with_context = app.ai_input_focused && !app.agent().attached_contexts.is_empty();
+    if first_render && wide_sidebar.is_none() && !composing_with_context {
         app.ai_narrow_sidebar_open = true;
         app.ai_input_focused = false;
         app.ai_composer_button_focused = false;
@@ -1758,13 +1828,39 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     );
 }
 
-/// Renders the MindMap layout: tree (55%) + right panel (45%) split vertically into
-/// scenario preview (top) and AI chat (bottom). Ctrl+G opens the requirement-link
-/// picker modal; `p` toggles the right preview and AI panel.
+/// Adaptive horizontal split for MindMap at `area.width >= 70`.
+///
+/// - When the tree is empty and AI is not focused (with no active chat history),
+///   gives 100% width to the MindMap empty guidance pane.
+/// - At 70..102 columns (80×24, 96×24), browsing the tree shows Tree + full-height
+///   Scenario Preview (deferring the embedded AI composer so neither pane is
+///   crushed); focusing `AiPanel` widens the right column for a readable composer.
+/// - At 102+ columns (120×32, 160×40), shows all three surfaces simultaneously.
+fn mindmap_horizontal_widths(width: u16, ai_focused: bool) -> (u16, u16) {
+    if width < 102 {
+        if ai_focused {
+            let right = width.saturating_sub(30).clamp(44, 52).min(width);
+            (width.saturating_sub(right), right)
+        } else {
+            let right = (u32::from(width) * 46 / 100) as u16;
+            let right = right.clamp(38, 46).min(width.saturating_sub(34));
+            (width.saturating_sub(right), right)
+        }
+    } else {
+        let tree = (u32::from(width) * 52 / 100) as u16;
+        let tree = tree.clamp(56, 84).min(width.saturating_sub(48));
+        (tree, width.saturating_sub(tree))
+    }
+}
+
+/// Renders the MindMap layout: adaptive tree + scenario preview + embedded AI chat.
+/// Ctrl+G opens the requirement-link picker modal; `p` toggles the right panel.
 fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    app.tree_panel_rect = None;
+    app.preview_panel_rect = None;
     let show_ai = app.mindmap_ai_panel_visible && area.width >= 20;
     // On narrow phone screens (< 70 cols), show one full-width pane at a time
-    // with a clickable switcher bar instead of squeezing 55/45 side by side.
+    // with a clickable switcher bar instead of squeezing panes side by side.
     if area.width < 70 && show_ai {
         let active = if app.mindmap_focus == MindMapFocus::AiPanel {
             1
@@ -1786,7 +1882,7 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
                 .split(body);
-            render_mindmap_scenario_preview(frame, app, right_chunks[0], true);
+            render_mindmap_scenario_preview(frame, app, right_chunks[0], true, false);
             render_mindmap_agent_chat(frame, app, right_chunks[1]);
         } else {
             render_tree_panel(frame, app, body, true);
@@ -1809,30 +1905,49 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         return;
     }
+
+    // Empty tree with no active chat defers the right panels until a step exists
+    // or the user explicitly focuses the AI panel.
+    let defer_empty_right = !app.mindmap_has_steps()
+        && app.mindmap_focus != MindMapFocus::AiPanel
+        && app.agent().messages().is_empty();
+    if defer_empty_right {
+        render_tree_panel(frame, app, area, true);
+        return;
+    }
+
     // Never hide both surfaces: a collapsed tree with no AI panel stays the tree.
     let show_tree = !app.mindmap_tree_collapsed || !show_ai;
     if show_tree && show_ai {
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(area);
-        let tree_focused = app.mindmap_focus == MindMapFocus::Main;
-        render_tree_panel(frame, app, cols[0], tree_focused);
+        let ai_focused = app.mindmap_focus == MindMapFocus::AiPanel;
+        let (tree_w, right_w) = mindmap_horizontal_widths(area.width, ai_focused);
+        let tree_area = Rect::new(area.x, area.y, tree_w, area.height);
+        let right_area = Rect::new(area.x + tree_w, area.y, right_w, area.height);
+        render_tree_panel(frame, app, tree_area, !ai_focused);
 
-        let right_chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(cols[1]);
-
-        let preview_focused = app.mindmap_focus == MindMapFocus::AiPanel;
-        render_mindmap_scenario_preview(frame, app, right_chunks[0], preview_focused);
-        render_mindmap_agent_chat(frame, app, right_chunks[1]);
+        // At compact desktop widths (70..102 cols), keep full height for Scenario
+        // Preview while browsing the tree and reveal the AI composer on focus.
+        let defer_embedded_ai = area.width < 102 && !ai_focused;
+        if defer_embedded_ai {
+            render_mindmap_scenario_preview(frame, app, right_area, false, true);
+        } else {
+            let preview_pct = if area.width < 102 { 35 } else { 42 };
+            let right_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(preview_pct),
+                    Constraint::Percentage(100 - preview_pct),
+                ])
+                .split(right_area);
+            render_mindmap_scenario_preview(frame, app, right_chunks[0], ai_focused, false);
+            render_mindmap_agent_chat(frame, app, right_chunks[1]);
+        }
     } else if show_ai {
         let right_chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
             .split(area);
-        render_mindmap_scenario_preview(frame, app, right_chunks[0], true);
+        render_mindmap_scenario_preview(frame, app, right_chunks[0], true, false);
         render_mindmap_agent_chat(frame, app, right_chunks[1]);
     } else {
         render_tree_panel(frame, app, area, true);
@@ -1853,19 +1968,21 @@ fn compact_panes(area: Rect, focus: usize, left_collapsed: bool) -> [Rect; 3] {
             Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(area);
         return [Rect::default(), main, detail];
     }
-    let [left, right] = Layout::horizontal([
-        Constraint::Length(left_pane_width(area.width)),
-        Constraint::Min(10),
-    ])
-    .areas(area);
+    // Keep a readable Markdown line and the linked title field beside the tree.
+    let tree_width = left_pane_width(area.width).min(area.width.saturating_sub(48).max(30));
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(tree_width), Constraint::Min(10)]).areas(area);
     let [main, detail] =
         Layout::vertical([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(right);
     [left, main, detail]
 }
 
-/// Explore keeps the Feature column on the shared left-pane band, gives the
-/// Scenario list only the rows it needs (capped at 40%), and splits the rest
-/// into Steps and Run Details. Tiny terminals still show only the focused pane.
+// Reserve space for a Gherkin clause and an HTTP result before widening the tree.
+const EXPLORE_TREE_MIN: u16 = 24;
+const EXPLORE_STEPS: u16 = 38;
+const EXPLORE_EVIDENCE_MIN: u16 = 40;
+const EXPLORE_ALL_PANES: u16 = EXPLORE_TREE_MIN + EXPLORE_STEPS + EXPLORE_EVIDENCE_MIN;
+
 #[cfg_attr(not(test), allow(dead_code))]
 fn explore_panes(area: Rect, focus: usize, scenario_rows: usize) -> [Rect; 4] {
     explore_panes_with_details(area, focus, scenario_rows, false, false)
@@ -1883,14 +2000,21 @@ fn explore_panes_with_details(
         panes[focus.min(3)] = area;
         return panes;
     }
-    let (left, right) = if features_collapsed {
+    // At intermediate widths the switcher keeps the hidden pane reachable.
+    // Never persist a resize as a manual collapse.
+    let compact = area.width < EXPLORE_ALL_PANES;
+    let browsing_files = compact && focus == ColumnFocus::Feature.index() && !features_collapsed;
+    let (left, right) = if features_collapsed || (compact && !browsing_files && !details_collapsed)
+    {
         (Rect::default(), area)
     } else {
-        let [left, right] = Layout::horizontal([
-            Constraint::Length(left_pane_width(area.width)),
-            Constraint::Min(10),
-        ])
-        .areas(area);
+        let tree_width = if compact {
+            (area.width * 3 / 10).max(EXPLORE_TREE_MIN)
+        } else {
+            left_pane_width(area.width).min(area.width - EXPLORE_STEPS - EXPLORE_EVIDENCE_MIN)
+        };
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(tree_width), Constraint::Min(10)]).areas(area);
         (left, right)
     };
     let max_scenario = (right.height * 40 / 100).max(3);
@@ -1902,13 +2026,12 @@ fn explore_panes_with_details(
     let scenario_height = desired.min(right.height.saturating_sub(3).max(3));
     let [scenario, bottom] =
         Layout::vertical([Constraint::Length(scenario_height), Constraint::Min(3)]).areas(right);
-    if details_collapsed {
+    if details_collapsed || browsing_files {
         return [left, scenario, bottom, Rect::default()];
     }
-    let min_details = 24.min(bottom.width / 2);
-    let steps_width = 38
-        .min(bottom.width.saturating_sub(min_details))
-        .max(bottom.width / 4);
+    let steps_width = EXPLORE_STEPS
+        .max((u32::from(bottom.width) * 45 / 100) as u16)
+        .min(bottom.width.saturating_sub(EXPLORE_EVIDENCE_MIN));
     let [steps, details] =
         Layout::horizontal([Constraint::Length(steps_width), Constraint::Min(10)]).areas(bottom);
     [left, scenario, steps, details]
@@ -2004,14 +2127,26 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         ],
         app.explore_focus.index(),
     );
+    // Keep the anchor visible while the history picker owns keyboard input.
+    let menu_open = app.explore_history.menu().is_some();
     let cols = explore_panes_with_details(
         area,
-        app.explore_focus.index(),
+        if menu_open {
+            ColumnFocus::Details.index()
+        } else {
+            app.explore_focus.index()
+        },
         scenario_rows,
-        app.explore_details_collapsed,
+        app.explore_details_collapsed && !menu_open,
         app.explore_features_collapsed,
     );
-    if !app.explore_details_collapsed {
+    // A hidden viewport must not intercept wheel events after a layout change.
+    for (view, pane) in app.explore_viewports.iter_mut().zip(cols) {
+        if pane.is_empty() {
+            view.rect = Rect::default();
+        }
+    }
+    if !cols[3].is_empty() {
         app.ensure_detail_shots();
     }
 
@@ -2027,8 +2162,8 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             rect: cols[1],
             column: ColumnFocus::Scenario,
         });
+        render_explore_scenarios(frame, app, cols[1]);
     }
-    render_explore_scenarios(frame, app, cols[1]);
     if app.authoring_ui.requirement_filter.is_some()
         && app.explore_visible_scenario_indices().is_empty()
     {
@@ -2039,10 +2174,12 @@ fn render_explore_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             rect: cols[2],
             column: ColumnFocus::Step,
         });
+        render_explore_steps(frame, app, cols[2]);
     }
-    render_explore_steps(frame, app, cols[2]);
-    if app.explore_details_collapsed {
-        render_explore_details_toggle_chip(frame, app, cols[2], false, true);
+    if cols[3].is_empty() {
+        if app.explore_details_collapsed {
+            render_explore_details_toggle_chip(frame, app, cols[2], false, true);
+        }
     } else {
         render_run_details(
             frame,
@@ -2228,11 +2365,12 @@ fn render_explore_viewport<'a>(
         view.last_selected = None;
         view.last_owner = Some(owner);
     }
+    let resized = view.rect.height != content_area.height;
     view.rect = content_area;
     view.max_vertical = row_count.saturating_sub(content_area.height as usize);
     view.max_horizontal = max_scroll;
     view.offset = view.offset.min(view.max_vertical);
-    if view.last_selected != Some(selected) {
+    if resized || view.last_selected != Some(selected) {
         if selected < view.offset {
             view.offset = selected;
         } else if selected >= view.offset + content_area.height as usize {
@@ -2362,14 +2500,14 @@ fn input_with_cursor(text: &str, cursor: usize, width: u16) -> String {
     truncate_string_to_cols(&display, width)
 }
 
-/// Keeps both ends of a tag that cannot fit one line, with an ellipsis between.
-fn truncate_middle(text: &str, max_cols: usize) -> String {
+/// Keeps both ends of a label that cannot fit one line, with an ellipsis between.
+pub(crate) fn truncate_middle(text: &str, max_cols: usize) -> String {
     let total: usize = text.chars().map(|ch| ch.width().unwrap_or(0)).sum();
     if total <= max_cols {
         return text.to_string();
     }
     if max_cols < 2 {
-        return "…".to_string();
+        return "…".repeat(max_cols);
     }
     let head_budget = (max_cols - 1) / 2;
     let tail_budget = max_cols - 1 - head_budget;
@@ -2527,10 +2665,13 @@ fn render_explore_features(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             spans.extend(search_query_spans(&app.feature_browser.query, searching));
             spans
         } else if let Some(catalog) = &app.lazy_features {
-            vec![Span::raw(
-                crate::i18n::t("features.title.count")
-                    .replace("{count}", &catalog.paths.len().to_string()),
-            )]
+            let counted = crate::i18n::t("features.title.count")
+                .replace("{count}", &catalog.paths.len().to_string());
+            vec![Span::raw(if counted.width() + 2 <= area.width as usize {
+                counted
+            } else {
+                crate::i18n::t("features.title.search").to_string()
+            })]
         } else {
             vec![Span::raw(
                 crate::i18n::t("features.title.search").to_string(),
@@ -2817,7 +2958,25 @@ fn explore_scenario_row_line(
         .get(&(app.explore_selected_feature, index))
         .copied()
         .unwrap_or(RunStatus::Idle);
-    let status_dot = Span::styled("●", theme::status_style(status));
+    let marker = match status {
+        RunStatus::Idle => "○",
+        RunStatus::Queued => "◦",
+        RunStatus::Running => "●",
+        RunStatus::Passed => "✓",
+        RunStatus::Failed => "✗",
+        RunStatus::Blocked => "◆",
+        RunStatus::NotStarted => "!",
+        RunStatus::Skipped
+            if app
+                .explore_case_details
+                .get(&(app.explore_selected_feature, index))
+                .is_some_and(run_cancelled) =>
+        {
+            "■"
+        }
+        RunStatus::Skipped => "–",
+    };
+    let status_dot = Span::styled(marker, theme::status_style(status));
     let tp_badge = explore_scenario_tp_badge(app, scenario);
     let git_status = app
         .git_status
@@ -2888,15 +3047,20 @@ fn explore_scenario_content_width(
 }
 
 fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let explore_actions = [
+    let run_key = if app.explore_focus == ColumnFocus::Feature {
+        "explore.run.feature"
+    } else {
+        "explore.run.case"
+    };
+    let actions = [
         ActionItem::new(
-            crate::i18n::t("explore.run.key"),
+            crate::i18n::t(run_key),
             crate::i18n::t("explore.run"),
             Action::RunScenario,
             theme::ActionTone::Success,
         ),
         ActionItem::new(
-            crate::i18n::t("explore.detail.key"),
+            crate::i18n::t("explore.detail"),
             crate::i18n::t("explore.detail"),
             Action::FocusRunDetails,
             theme::ActionTone::Warning,
@@ -2907,7 +3071,23 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             Action::EnterEdit,
             theme::ActionTone::Info,
         ),
+        ActionItem::new(
+            crate::i18n::t("explore.ai"),
+            "AI [a]",
+            Action::AiSuggest,
+            theme::ActionTone::Primary,
+        ),
     ];
+    let offer_draft = app.explore_selected_deleted_feature.is_none()
+        && app.catalog_selection_ready()
+        && app.current_detail().is_some_and(|case| {
+            matches!(
+                case.status,
+                RunStatus::Failed | RunStatus::Blocked | RunStatus::NotStarted
+            )
+        });
+    let explore_actions =
+        &actions[usize::from(app.explore_run_active())..actions.len() - usize::from(!offer_draft)];
     if !app.catalog_selection_ready() {
         let block = explore_block(
             crate::i18n::t("pane.feature_content"),
@@ -2915,7 +3095,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         );
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let (list_area, action_area) = split_pane_action_rows(inner, &explore_actions);
+        let (list_area, action_area) = split_pane_action_rows(inner, explore_actions);
         frame.render_widget(
             Paragraph::new(
                 app.lazy_features
@@ -2932,7 +3112,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 &mut app.clickable_regions,
                 Some(&mut app.action_overflow_groups),
                 action_area,
-                &explore_actions,
+                explore_actions,
                 false,
             );
         }
@@ -2940,7 +3120,10 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
     let focused = app.explore_focus == ColumnFocus::Scenario;
     let scenarios_title = explore_scenarios_title(app);
-    let run_summary = explore_run_summary_label(app);
+    let run_summary = truncate_ellipsis(
+        &explore_run_summary_label(app),
+        (area.width as usize).saturating_sub(scenarios_title.width() + 3),
+    );
     let block = explore_block(scenarios_title.as_str(), focused).title_top(
         Line::from(Span::styled(run_summary, Style::default().fg(theme::MUTED))).right_aligned(),
     );
@@ -2949,7 +3132,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let (list_area, action_area) = split_pane_action_rows(inner, &explore_actions);
+    let (list_area, action_area) = split_pane_action_rows(inner, explore_actions);
 
     if let Some(deleted_idx) = app.explore_selected_deleted_feature {
         let deleted_scenarios: Vec<String> = app
@@ -3014,7 +3197,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 &mut app.clickable_regions,
                 Some(&mut app.action_overflow_groups),
                 action_area,
-                &explore_actions,
+                explore_actions,
                 false,
             );
         }
@@ -3060,7 +3243,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 &mut app.clickable_regions,
                 Some(&mut app.action_overflow_groups),
                 action_area,
-                &explore_actions,
+                explore_actions,
                 false,
             );
         }
@@ -3236,7 +3419,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             &mut app.clickable_regions,
             Some(&mut app.action_overflow_groups),
             action_area,
-            &explore_actions,
+            explore_actions,
             false,
         );
     }
@@ -3498,16 +3681,6 @@ fn feature_background_heading(feature: Option<&BddFeature>) -> String {
         .unwrap_or_else(|| crate::i18n::t("explore.background_label").to_string())
 }
 
-fn feature_rule_section_heading(feature: Option<&BddFeature>) -> String {
-    feature
-        .map(|f| {
-            let lang = GherkinLanguages::global().get(&f.language);
-            let kw = lang.primary_structural(StructuralType::Rule);
-            format!(" {}", kw.trim_end_matches(':'))
-        })
-        .unwrap_or_else(|| crate::i18n::t("explore.rule").to_string())
-}
-
 fn feature_rule_heading(feature: &BddFeature, rule: &BddRule) -> String {
     let lang = GherkinLanguages::global().get(&feature.language);
     let kw = lang.primary_structural(StructuralType::Rule);
@@ -3628,93 +3801,6 @@ fn push_rule_context_lines(
     lines.len() - start
 }
 
-fn split_feature_and_rule_diff_lines<'a>(
-    diff_lines: &'a [teshi_core::git::GitDiffLine],
-    feature: Option<&BddFeature>,
-    lang: &GherkinLanguage,
-) -> (
-    Vec<&'a teshi_core::git::GitDiffLine>,
-    Vec<&'a teshi_core::git::GitDiffLine>,
-) {
-    let first_rule_line = feature.and_then(|f| f.rules.iter().map(|r| r.line_number).min());
-    let bg_line = feature.and_then(|f| f.background.as_ref().map(|bg| bg.line_number));
-    let mut header_lines = Vec::new();
-    let mut rule_lines = Vec::new();
-    let mut in_rule_section = false;
-    for (idx, line) in diff_lines.iter().enumerate() {
-        let trimmed = line.text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !in_rule_section {
-            let is_rule_kw = lang
-                .match_structural_prefix(trimmed)
-                .is_some_and(|(_, st)| st == StructuralType::Rule);
-            let is_tag_before_rule = trimmed.starts_with('@')
-                && diff_lines[idx + 1..]
-                    .iter()
-                    .map(|next| next.text.trim())
-                    .find(|next| !next.is_empty() && !next.starts_with('@'))
-                    .is_some_and(|next| {
-                        lang.match_structural_prefix(next)
-                            .is_some_and(|(_, st)| st == StructuralType::Rule)
-                    });
-            let past_rule_start = line.new_line_number.is_some_and(|num| {
-                first_rule_line.is_some_and(|first| num >= first)
-                    || bg_line.is_some_and(|bg| num > bg)
-            });
-            if is_rule_kw || is_tag_before_rule || past_rule_start {
-                in_rule_section = true;
-            }
-        }
-        if in_rule_section {
-            rule_lines.push(line);
-        } else {
-            header_lines.push(line);
-        }
-    }
-    (header_lines, rule_lines)
-}
-
-fn render_git_rule_diff_lines(
-    rule_lines: &[&teshi_core::git::GitDiffLine],
-    highlight: &mut StepHighlightState,
-    lang: &GherkinLanguage,
-    output: &mut Vec<Line<'static>>,
-) {
-    let mut prev: Option<&teshi_core::git::GitDiffLine> = None;
-    for (idx, diff_line) in rule_lines.iter().enumerate() {
-        let trimmed = diff_line.text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let is_rule_kw = lang
-            .match_structural_prefix(trimmed)
-            .is_some_and(|(_, st)| st == StructuralType::Rule);
-        let is_tag_before_rule = trimmed.starts_with('@')
-            && rule_lines[idx + 1..]
-                .iter()
-                .map(|next| next.text.trim())
-                .find(|next| !next.is_empty() && !next.starts_with('@'))
-                .is_some_and(|next| {
-                    lang.match_structural_prefix(next)
-                        .is_some_and(|(_, st)| st == StructuralType::Rule)
-                });
-        if (is_rule_kw || is_tag_before_rule)
-            && let Some(prev_line) = prev
-        {
-            let prev_trimmed = prev_line.text.trim();
-            let same_replace_hunk = prev_line.status == teshi_core::git::DiffStatus::Deleted
-                && diff_line.status == teshi_core::git::DiffStatus::Added;
-            if !prev_trimmed.starts_with('@') && !same_replace_hunk {
-                push_blank_separator(output);
-            }
-        }
-        output.push(render_git_diff_line(diff_line, highlight, lang));
-        prev = Some(diff_line);
-    }
-}
-
 fn push_git_background_lines(
     lines: &mut Vec<Line<'static>>,
     feature: Option<&BddFeature>,
@@ -3755,27 +3841,28 @@ fn push_git_rule_lines(
     inner: Rect,
 ) {
     let enclosing_rule = feature.and_then(|f| scenario.and_then(|s| f.rule_for_scenario(s)));
-    if !rule_diff_lines.is_empty() {
-        push_blank_separator(lines);
+    if rule_diff_lines.is_empty() {
+        if let (Some(feature), Some(rule)) = (feature, enclosing_rule) {
+            push_rule_context_lines(lines, feature, rule, inner);
+        }
+        return;
+    }
+
+    push_blank_separator(lines);
+    if let (Some(feature), Some(rule)) = (feature, enclosing_rule)
+        && !rule_diff_lines
+            .iter()
+            .any(|line| line.new_line_number == Some(rule.line_number))
+    {
         lines.push(Line::styled(
-            feature_rule_section_heading(feature),
+            feature_rule_heading(feature, rule),
             Style::default()
-                .fg(theme::WARNING)
+                .fg(theme::MUTED)
                 .add_modifier(Modifier::BOLD),
         ));
-        render_git_rule_diff_lines(rule_diff_lines, highlight, lang, lines);
-        push_blank_separator(lines);
-        if let (Some(feat), Some(rule)) = (feature, enclosing_rule) {
-            let rule_already_shown = rule_diff_lines
-                .iter()
-                .any(|line| line.new_line_number == Some(rule.line_number));
-            if !rule_already_shown {
-                push_rule_context_lines(lines, feat, rule, inner);
-            }
-        }
-    } else if let (Some(feat), Some(rule)) = (feature, enclosing_rule) {
-        push_rule_context_lines(lines, feat, rule, inner);
     }
+    render_git_diff_line_refs(rule_diff_lines, highlight, lang, lines);
+    push_blank_separator(lines);
 }
 
 fn render_git_steps(
@@ -3810,8 +3897,7 @@ fn render_git_steps(
     let mut lines = Vec::new();
     let mut step_rows = Vec::new();
     let feature = app.project.features.get(app.explore_selected_feature);
-    let (header_diff_lines, rule_diff_lines) =
-        split_feature_and_rule_diff_lines(&view.feature_diff_lines, feature, lang);
+    let (header_diff_lines, rule_diff_lines) = view.feature_and_rule_diff(Some(scenario));
     if !header_diff_lines.is_empty() {
         lines.push(Line::styled(
             crate::i18n::t("explore.feature"),
@@ -3985,7 +4071,7 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         let lang = explore_gherkin_language(app);
         let mut highlight = StepHighlightState::default();
         let (header_diff_lines, rule_diff_lines) = view
-            .map(|v| split_feature_and_rule_diff_lines(&v.feature_diff_lines, feature, lang))
+            .map(|v| v.feature_and_rule_diff(scenario))
             .unwrap_or_default();
         if !header_diff_lines.is_empty() {
             render_git_diff_line_refs(&header_diff_lines, &mut highlight, lang, &mut lines);
@@ -4794,7 +4880,7 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
     if app.mindmap_index.has_active_highlights() {
         title_parts.push(crate::i18n::t("mindmap.highlighted"));
     }
-    let title = title_parts.join(" ");
+    let title = truncate_string_to_cols(&title_parts.join(" "), area.width.saturating_sub(4));
 
     let block = theme::panel_block(title, focused);
 
@@ -4807,32 +4893,111 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         });
         return;
     }
-    let mindmap_actions = [
-        ActionItem::new(
+
+    let has_steps = app.mindmap_has_steps();
+    if !has_steps {
+        let mut empty_actions = vec![ActionItem::new(
+            crate::i18n::t("mindmap.btn.go_explore.key"),
+            crate::i18n::t("mindmap.btn.go_explore"),
+            Action::SelectTab(MainTab::Explore),
+            theme::ActionTone::Primary,
+        )];
+        if app.mindmap_ai_panel_visible {
+            empty_actions.push(ActionItem::new(
+                crate::i18n::t("mindmap.btn.ai_chat.key"),
+                crate::i18n::t("mindmap.btn.ai_chat"),
+                Action::MindMapFocusAiPanel,
+                theme::ActionTone::Info,
+            ));
+        } else {
+            empty_actions.push(ActionItem::new(
+                crate::i18n::t("mindmap.btn.ai_panel.key"),
+                crate::i18n::t("mindmap.btn.ai_panel"),
+                Action::ToggleMindMapAiPanel,
+                theme::ActionTone::Info,
+            ));
+        }
+        let (content_inner, action_area) = split_pane_action_rows(block_inner, &empty_actions);
+        app.tree_panel_rect = Some(content_inner);
+        app.clickable_regions.push(ClickableRegion::Tree {
+            rect: area,
+            rows: Rect::default(),
+        });
+        let lines = vec![
+            Line::raw(""),
+            Line::from(Span::styled(
+                crate::i18n::t("mindmap.empty.title"),
+                Style::default()
+                    .fg(theme::FG)
+                    .bg(theme::SCREEN_BG)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::raw(""),
+            Line::from(Span::styled(
+                crate::i18n::t("mindmap.empty.hint"),
+                Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+            )),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines)
+                .alignment(ratatui::layout::Alignment::Center)
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            content_inner,
+        );
+        if let Some(action_area) = action_area {
+            render_chip_action_bar(
+                frame,
+                &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
+                action_area,
+                &empty_actions,
+                false,
+            );
+        }
+        return;
+    }
+
+    let has_children = app.mindmap_selected_has_children();
+    let loc_count = app.mindmap_selected_location_count();
+    let loc_full = crate::i18n::fill(
+        crate::i18n::t("mindmap.btn.locations_count.key"),
+        &[("n", &loc_count.to_string())],
+    );
+    let loc_compact = crate::i18n::fill(
+        crate::i18n::t("mindmap.btn.locations_count"),
+        &[("n", &loc_count.to_string())],
+    );
+    let mut mindmap_actions: Vec<ActionItem<'_>> = Vec::new();
+    if has_children {
+        mindmap_actions.push(ActionItem::new(
             crate::i18n::t("mindmap.btn.toggle.key"),
             crate::i18n::t("mindmap.btn.toggle"),
             Action::TreeToggle,
             theme::ActionTone::Neutral,
-        ),
-        ActionItem::new(
-            crate::i18n::t("mindmap.btn.ai_panel.key"),
-            crate::i18n::t("mindmap.btn.ai_panel"),
-            Action::ToggleMindMapAiPanel,
-            theme::ActionTone::Info,
-        ),
-        ActionItem::new(
+        ));
+    }
+    if loc_count > 0 {
+        mindmap_actions.push(ActionItem::new(
             crate::i18n::t("mindmap.btn.ask_ai.key"),
             crate::i18n::t("mindmap.btn.ask_ai"),
             Action::MindMapSendToAi,
             theme::ActionTone::Primary,
-        ),
-        ActionItem::new(
-            crate::i18n::t("mindmap.btn.locations.key"),
-            crate::i18n::t("mindmap.btn.locations"),
+        ));
+    }
+    mindmap_actions.push(ActionItem::new(
+        crate::i18n::t("mindmap.btn.ai_panel.key"),
+        crate::i18n::t("mindmap.btn.ai_panel"),
+        Action::ToggleMindMapAiPanel,
+        theme::ActionTone::Info,
+    ));
+    if loc_count > 1 {
+        mindmap_actions.push(ActionItem::new(
+            &loc_full,
+            &loc_compact,
             Action::ToggleScenarioDropdown,
             theme::ActionTone::Warning,
-        ),
-    ];
+        ));
+    }
     let (content_inner, action_area) = split_pane_action_rows(block_inner, &mindmap_actions);
     app.tree_state.sync_visible_rows(&app.mindmap_index);
     let total_rows = app.tree_state.visible_row_count();
@@ -4895,6 +5060,7 @@ fn render_mindmap_scenario_preview(
     app: &mut App,
     area: Rect,
     focused: bool,
+    ai_deferred: bool,
 ) {
     app.preview_panel_rect = Some(area.inner(ratatui::layout::Margin {
         horizontal: 1,
@@ -4905,19 +5071,12 @@ fn render_mindmap_scenario_preview(
     if area.width < 10 || area.height < 3 {
         return;
     }
-    let Some(buffer) = app.preview_buffer.as_ref() else {
-        // No preview available — render an empty placeholder panel
-        let title = crate::i18n::t("preview.pane");
-        let block = theme::panel_block(title, focused);
-        frame.render_widget(block, area);
-        return;
-    };
-
-    let title = if app.preview_title.is_empty() {
+    let raw_title = if app.preview_title.is_empty() {
         crate::i18n::t("preview.pane")
     } else {
         app.preview_title.as_str()
     };
+    let title = truncate_string_to_cols(raw_title, area.width.saturating_sub(4));
 
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
@@ -4927,19 +5086,42 @@ fn render_mindmap_scenario_preview(
     }
     clear_to_surface(frame, inner);
 
-    // Paint full-width spaces first to avoid stale pixels from previous frames
-    let buf = frame.buffer_mut();
-    for i in 0..inner.height {
-        let y = inner.y.saturating_add(i);
-        if y >= inner.bottom() {
-            break;
+    let has_content = app
+        .preview_buffer
+        .as_ref()
+        .is_some_and(|b| b.line_count() > 0 && !b.as_string().trim().is_empty());
+    if !has_content {
+        let mut empty_actions = Vec::new();
+        if ai_deferred {
+            empty_actions.push(ActionItem::new(
+                crate::i18n::t("mindmap.btn.ai_chat.key"),
+                crate::i18n::t("mindmap.btn.ai_chat"),
+                Action::MindMapFocusAiPanel,
+                theme::ActionTone::Info,
+            ));
         }
-        buf.set_string(
-            inner.x,
-            y,
-            " ".repeat(inner.width as usize),
-            Style::default(),
+        let (body, action_area) = if empty_actions.is_empty() {
+            (inner, None)
+        } else {
+            split_pane_action_rows(inner, &empty_actions)
+        };
+        frame.render_widget(
+            Paragraph::new(crate::i18n::t("mindmap.preview.empty"))
+                .style(Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
+            body,
         );
+        if let Some(action_area) = action_area {
+            render_chip_action_bar(
+                frame,
+                &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
+                action_area,
+                &empty_actions,
+                false,
+            );
+        }
+        return;
     }
 
     // ── Scenario location dropdown ───────────────────────────────────
@@ -4953,19 +5135,56 @@ fn render_mindmap_scenario_preview(
         return; // dropdown replaces preview content
     }
 
+    let loc_count = app.mindmap_selected_location_count();
+    let loc_full = crate::i18n::fill(
+        crate::i18n::t("mindmap.btn.locations_count.key"),
+        &[("n", &loc_count.to_string())],
+    );
+    let loc_compact = crate::i18n::fill(
+        crate::i18n::t("mindmap.btn.locations_count"),
+        &[("n", &loc_count.to_string())],
+    );
+    let mut preview_actions = vec![ActionItem::new(
+        crate::i18n::t("mindmap.btn.open_explore.key"),
+        crate::i18n::t("mindmap.btn.open_explore"),
+        Action::MindMapOpenInExplore,
+        theme::ActionTone::Primary,
+    )];
+    if loc_count > 1 {
+        preview_actions.push(ActionItem::new(
+            &loc_full,
+            &loc_compact,
+            Action::ToggleScenarioDropdown,
+            theme::ActionTone::Warning,
+        ));
+    }
+    if ai_deferred {
+        preview_actions.push(ActionItem::new(
+            crate::i18n::t("mindmap.btn.ai_chat.key"),
+            crate::i18n::t("mindmap.btn.ai_chat"),
+            Action::MindMapFocusAiPanel,
+            theme::ActionTone::Info,
+        ));
+    }
+    let (content_inner, action_area) = split_pane_action_row(inner);
+
+    let Some(buffer) = app.preview_buffer.as_ref() else {
+        return;
+    };
+
     let cursor_row = app.preview_cursor_row;
-    let visible_lines = inner.height as usize;
+    let visible_lines = content_inner.height as usize;
 
     // Compute scroll: center the cursor row
     let line_count = buffer.line_count();
-    let has_vbar = line_count > visible_lines && inner.width >= 3;
+    let has_vbar = line_count > visible_lines && content_inner.width >= 3;
     let text_area = if has_vbar {
         Rect {
-            width: inner.width - 1,
-            ..inner
+            width: content_inner.width - 1,
+            ..content_inner
         }
     } else {
-        inner
+        content_inner
     };
     let max_scroll = line_count.saturating_sub(visible_lines);
     let actual_scroll = if cursor_row < visible_lines / 2 || line_count <= visible_lines {
@@ -5007,13 +5226,7 @@ fn render_mindmap_scenario_preview(
         lines.push(styled);
     }
 
-    for (i, line) in lines.iter().enumerate() {
-        let y = text_area.y.saturating_add(i as u16);
-        if y >= text_area.bottom() {
-            break;
-        }
-        paint_line(buf, text_area.x, y, line, text_area.width);
-    }
+    frame.render_widget(Paragraph::new(lines), text_area);
     if has_vbar {
         let vbar = Rect::new(text_area.right(), text_area.y, 1, text_area.height);
         render_vertical_scrollbar(
@@ -5023,6 +5236,16 @@ fn render_mindmap_scenario_preview(
             vbar,
             line_count,
             actual_scroll,
+        );
+    }
+    if let Some(action_area) = action_area {
+        render_chip_action_bar(
+            frame,
+            &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
+            action_area,
+            &preview_actions,
+            false,
         );
     }
 }
@@ -5354,19 +5577,28 @@ fn render_scenario_dropdown(
                     .and_then(|f| f.scenario_at(sci))
                     .map(|s| s.name.as_str())
                     .unwrap_or("?");
-                format!("{}: Scenario: {}", feature_name, scenario_name)
+                format!(
+                    "{}: {}: {}",
+                    feature_name,
+                    crate::i18n::t("mindmap.dropdown.scenario"),
+                    scenario_name
+                )
             }
             LocationContext::Background => {
-                format!("{}: Background", feature_name)
+                format!(
+                    "{}: {}",
+                    feature_name,
+                    crate::i18n::t("mindmap.dropdown.background")
+                )
             }
         };
         items.push(label);
     }
 
     // Render dropdown block
-    let block = theme::popup_block("Open Scenario");
+    let block = theme::popup_block(crate::i18n::t("mindmap.dropdown.title"));
     let inner = block.inner(dropdown_area);
-    frame.render_widget(Clear, dropdown_area);
+    clear_to_surface(frame, dropdown_area);
     frame.render_widget(block, dropdown_area);
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(max_items);
@@ -5408,9 +5640,9 @@ fn render_scenario_dropdown(
             &[
                 (
                     if area.width < 25 {
-                        "Open "
+                        crate::i18n::t("mindmap.dropdown.open")
                     } else {
-                        "Open [Enter] "
+                        crate::i18n::t("mindmap.dropdown.open.key")
                     },
                     Action::ScenarioDropdownSelect,
                 ),
@@ -6080,7 +6312,7 @@ fn render_step_keyword_picker(frame: &mut Frame<'_>, app: &mut App, editor_area:
 /// origin. Content scrolls independently of the Steps selection.
 fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
     app.ensure_detail_shots();
-    let block = theme::panel_block("Run Details", focused);
+    let block = theme::panel_block(crate::i18n::t("explore.run.title"), focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
@@ -6103,10 +6335,21 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     let detail_header_meta = app
         .current_detail()
         .map(|case| (case.status, case.duration_ms, case.started_at.clone()));
+    let step_status = app.detail_selection_status();
+    let cancelled = app.current_detail().is_some_and(run_cancelled);
+    // An unreported step is not an idle scenario. Name the case explicitly
+    // when the runner returned only a case-level outcome.
+    let case_only = app.current_detail().is_some_and(|case| {
+        cancelled
+            || (step_status == RunStatus::Idle && case.status != RunStatus::Idle)
+            || (case.steps.is_empty() && case.status != RunStatus::Running)
+    });
     let status = if active_step_text.is_some() {
         RunStatus::Running
+    } else if case_only {
+        app.current_detail().map_or(step_status, |case| case.status)
     } else {
-        app.detail_selection_status()
+        step_status
     };
     // Target prep replaces the step title briefly while a Feature target is
     // launching or attaching, so progress stays visible without a third row.
@@ -6115,18 +6358,20 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         .target_status()
         .map(str::to_string)
         .or(active_step_text)
+        .or_else(|| case_only.then(|| crate::i18n::t("explore.run.scenario").to_string()))
         .or_else(|| app.explore_selected_step_text())
         .unwrap_or_else(|| "-".into());
     let tabs = app.detail_tabs();
     let active_tab = app.active_detail_tab_from(&tabs);
     // Screenshots own the pane: no bottom hint strip, so the fit preview can
     // use the full remaining height (and reflow when the feature tree hides).
-    let (body_area, action_area) =
-        if matches!(active_tab, Some(crate::app::RunDetailTab::Screenshots)) {
-            (inner, None)
-        } else {
-            split_pane_action_row(inner)
-        };
+    let (body_area, action_area) = if app.explore_edit_mode
+        || matches!(active_tab, Some(crate::app::RunDetailTab::Screenshots))
+    {
+        (inner, None)
+    } else {
+        split_pane_action_row(inner)
+    };
     if body_area.height == 0 {
         return;
     }
@@ -6148,8 +6393,24 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         width: body_area.width,
         height: body_area.height - header_height,
     };
-    let (mut tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, header_area.width);
-    if let Some((case_status, duration_ms, _)) = &detail_header_meta
+    // Keep case and step outcomes distinct even when only the active tab fits.
+    let context = detail_header_meta.as_ref().and_then(|(case, _, _)| {
+        if case_only || *case == status || !matches!(case, RunStatus::Failed | RunStatus::Blocked) {
+            return None;
+        }
+        let (label, color) = run_status_label(*case);
+        let text = format!("{} · {label}", crate::i18n::t("explore.run.scenario"));
+        (text.width() + 10 < header_area.width as usize)
+            .then_some(Span::styled(text, Style::default().fg(color)))
+    });
+    let tabs_width = header_area
+        .width
+        .saturating_sub(context.as_ref().map_or(0, |s| s.width() as u16 + 1));
+    let (mut tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, tabs_width);
+    if let Some(outcome) = context {
+        tabs_line = detail_line_with_right_spans(tabs_line.spans, vec![outcome], header_area.width);
+    } else if let Some((case_status, duration_ms, _)) = &detail_header_meta
+        && !case_only
         && !matches!(
             case_status,
             RunStatus::Idle | RunStatus::Queued | RunStatus::NotStarted | RunStatus::Running
@@ -6194,8 +6455,16 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 format!(" {time} "),
                 Style::default().bg(background).fg(theme::FG),
             )];
-            if run_selected == 0 {
-                spans.push(theme::chip(" LATEST ", theme::PRIMARY));
+            if run_selected == 0 && header_area.width >= 56 {
+                spans.push(theme::chip(
+                    format!(" {} ", crate::i18n::t("explore.run.latest")),
+                    theme::PRIMARY,
+                ));
+            } else if run_selected == 0 {
+                spans = vec![theme::chip(
+                    format!(" {} ", crate::i18n::t("explore.run.latest")),
+                    theme::PRIMARY,
+                )];
             }
             spans.push(Span::styled(
                 " ▾ ",
@@ -6210,7 +6479,13 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
             .sum::<usize>() as u16
     });
     let header = vec![
-        detail_step_status_line(&step_text, status, run_selector, header_area.width),
+        detail_step_status_line(
+            &step_text,
+            status,
+            cancelled,
+            run_selector,
+            header_area.width,
+        ),
         tabs_line,
     ];
     frame.render_widget(
@@ -6246,6 +6521,9 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
 
     let pixels = app.inline_images.has_pixels();
     let viewport_height = content_area.height as usize;
+    // Prefix height contributes to scrollbar visibility. Reserve its cell
+    // before wrapping so the bar never overwrites the final digit of an error.
+    let message_width = content_area.width.saturating_sub(1).max(1);
 
     // Virtualized fast paths for potentially huge Logs and HTTP Exchanges lists:
     // never clone CaseDetail or build/truncate off-screen rows.
@@ -6253,10 +6531,10 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         Some(crate::app::RunDetailTab::Logs) => {
             let mut prefix_lines = Vec::new();
             if let Some(detail) = app.current_detail() {
-                push_case_message(&mut prefix_lines, detail, content_area.width);
+                push_case_message(&mut prefix_lines, detail, message_width);
             }
             let prefix_len = prefix_lines.len();
-            let log_count = app.current_detail().map_or(0, |d| d.logs.len());
+            let log_count = app.detail_logs().count();
             let total_lines = if log_count == 0 {
                 prefix_len + 1
             } else {
@@ -6291,7 +6569,8 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
             let normal_style = Style::default().fg(theme::FG).bg(theme::SCREEN_BG);
             let sel_style = theme::selected_row(true);
             let muted_style = Style::default().fg(theme::MUTED);
-            if let Some(detail) = app.current_detail() {
+            {
+                let mut visible_logs = app.detail_logs().skip(offset.saturating_sub(prefix_len));
                 for (rel_y, row) in (offset..end_row).enumerate() {
                     let y = content_area.y + rel_y as u16;
                     if let Some(prefix_line) = prefix_lines.get(row) {
@@ -6314,7 +6593,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                                 buf,
                                 content_area.x + 1,
                                 y,
-                                &detail.logs[log_idx],
+                                visible_logs.next().map_or("", |log| log.message.as_str()),
                                 text_w - 1,
                                 row_style,
                             );
@@ -6343,24 +6622,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         Some(crate::app::RunDetailTab::Api) => {
             let (visible, total_lines, offset, content, already_sliced) = {
                 let mut prefix_lines = Vec::new();
-                if let Some(detail) = app.current_detail()
-                    && let Some(message) = detail.message.as_deref()
-                    && !message.trim().is_empty()
-                {
-                    let label = if detail.status == RunStatus::Failed {
-                        "assertion failed  "
-                    } else {
-                        ""
-                    };
-                    prefix_lines.push(pad_detail_line(
-                        Line::styled(
-                            format!(" {label}{}", message.lines().next().unwrap_or("")),
-                            theme::status_style(detail.status),
-                        ),
-                        content_area.width,
-                    ));
-                    prefix_lines.push(pad_detail_line(Line::raw(""), content_area.width));
-                }
+                push_exchange_message(&mut prefix_lines, app.current_detail(), message_width);
                 let prefix_len = prefix_lines.len();
                 let exchanges = app.detail_exchanges();
                 if exchanges.clone().next().is_none() {
@@ -6383,7 +6645,11 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                     // references or row ranges. Cloning this iterator copies
                     // only its cursor and the borrowed step filter.
                     let height = |exchange: &DetailExchange| {
-                        let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
+                        let expanded = app
+                            .explore_details_expanded
+                            .get(&exchange.exchange_id)
+                            .copied()
+                            .unwrap_or_default();
                         exchange_row_count(exchange, expanded)
                     };
                     let mut cursor = prefix_len;
@@ -6476,9 +6742,58 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                 )
             ) && let Some(detail) = app.current_detail()
             {
-                push_case_message(&mut lines, detail, content_area.width);
+                push_case_message(&mut lines, detail, message_width);
             }
             let content = match active_tab {
+                Some(
+                    tab @ (crate::app::RunDetailTab::All | crate::app::RunDetailTab::Custom(_)),
+                ) => {
+                    let mut content = DetailContent::default();
+                    let width = content_area.width;
+                    for (index, (d, row)) in app.timeline_rows(tab).enumerate() {
+                        let view = row.view(d);
+                        let start = lines.len();
+                        let selected = index == selection;
+                        if selected {
+                            content.selected_line = Some(start);
+                        }
+                        let (mark, color) = if view.failed {
+                            ("✗", theme::ERROR)
+                        } else {
+                            ("•", theme::FG)
+                        };
+                        let text =
+                            truncate_string_to_cols(&format!("{mark} {}", view.title), width);
+                        lines.push(select_detail_line(
+                            Line::styled(text, Style::default().fg(color)),
+                            selected,
+                            width,
+                        ));
+                        if let crate::run_timeline::Row::Custom(i) = row {
+                            let item = &d.timeline.records[*i];
+                            let subtitle = item.summary.clone().unwrap_or_else(|| {
+                                item.sections
+                                    .iter()
+                                    .map(|s| s.title.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            });
+                            lines.push(pad_detail_line(
+                                Line::styled(
+                                    truncate_string_to_cols(&format!("  {subtitle}"), width),
+                                    theme::muted(),
+                                ),
+                                width,
+                            ));
+                        }
+                        content.items.push(DetailItemRange {
+                            index,
+                            start,
+                            end: lines.len(),
+                        });
+                    }
+                    content
+                }
                 Some(crate::app::RunDetailTab::Screenshots) => {
                     let shots = app.detail_screenshots();
                     push_screenshot_rows(
@@ -6500,12 +6815,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
                     push_file_rows(&mut lines, app, &files, selection, content_area.width)
                 }
                 None => {
-                    push_empty_detail_rows(
-                        &mut lines,
-                        app.current_detail(),
-                        status,
-                        content_area.width,
-                    );
+                    push_empty_detail_rows(&mut lines, app.current_detail(), status, message_width);
                     DetailContent::default()
                 }
                 Some(crate::app::RunDetailTab::Logs | crate::app::RunDetailTab::Api) => {
@@ -6600,7 +6910,9 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         }
     }
 
-    if let Some(action_area) = action_area {
+    if let Some(action_area) = action_area
+        && !app.explore_edit_mode
+    {
         render_detail_actions(frame, app, action_area, active_tab);
     }
     if !app.explore_edit_mode && app.explore_history.menu().is_some() {
@@ -6706,13 +7018,18 @@ fn render_run_menu(frame: &mut Frame<'_>, app: &mut App, body: Rect, header: Rec
     );
 }
 
+// Routed cancellation is recorded as a skip with this explicit runner reason.
+fn run_cancelled(case: &CaseDetail) -> bool {
+    case.status == RunStatus::Skipped && case.message.as_deref() == Some("run cancelled")
+}
+
 fn run_status_label(status: RunStatus) -> (&'static str, Color) {
     match status {
-        RunStatus::Passed => ("PASSED", theme::SUCCESS),
-        RunStatus::Failed => ("FAILED", theme::ERROR),
-        RunStatus::Blocked => ("BLOCKED", theme::WARNING),
-        RunStatus::Skipped => ("SKIPPED", theme::MUTED),
-        RunStatus::Running => ("RUNNING", theme::WARNING),
+        RunStatus::Passed => (crate::i18n::t("explore.run.passed"), theme::SUCCESS),
+        RunStatus::Failed => (crate::i18n::t("explore.run.failed"), theme::ERROR),
+        RunStatus::Blocked => (crate::i18n::t("explore.run.blocked"), theme::WARNING),
+        RunStatus::Skipped => (crate::i18n::t("explore.run.skipped"), theme::MUTED),
+        RunStatus::Running => (crate::i18n::t("explore.run.running"), theme::WARNING),
         RunStatus::Queued => (crate::i18n::t("explore.run.queued"), theme::MUTED),
         RunStatus::NotStarted => (crate::i18n::t("explore.run.not_started"), theme::WARNING),
         RunStatus::Idle => ("UNKNOWN", theme::MUTED),
@@ -6822,11 +7139,14 @@ fn short_run_time(started_at: &str) -> String {
 fn detail_step_status_line(
     step_text: &str,
     status: RunStatus,
+    cancelled: bool,
     run_selector: Option<Vec<Span<'static>>>,
     width: u16,
 ) -> Line<'static> {
-    let (label, background) = if status == RunStatus::Idle {
-        ("IDLE", theme::MUTED)
+    let (label, background) = if cancelled {
+        (crate::i18n::t("explore.run.cancelled"), theme::MUTED)
+    } else if status == RunStatus::Idle {
+        (crate::i18n::t("explore.run.idle"), theme::MUTED)
     } else {
         run_status_label(status)
     };
@@ -6837,7 +7157,8 @@ fn detail_step_status_line(
             .sum::<usize>()
     });
     // Reserve the status chip plus a gap; leave the selector its natural width.
-    let reserved = selector_width + UnicodeWidthStr::width(label) + 3;
+    let reserved =
+        selector_width + UnicodeWidthStr::width(label) + 3 + usize::from(selector_width > 0);
     let spans = vec![
         Span::styled(
             truncate_ellipsis(step_text, width.saturating_sub(reserved as u16) as usize),
@@ -6863,19 +7184,44 @@ fn detail_tabs_line(
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut hits = Vec::new();
     let mut used = 0usize;
-    for tab in tabs {
-        let count = match tab {
-            crate::app::RunDetailTab::Screenshots => app.detail_screenshots().len(),
-            crate::app::RunDetailTab::Api => app.detail_exchange_count(),
-            crate::app::RunDetailTab::Metrics => app.detail_metric_count(),
-            crate::app::RunDetailTab::Logs => {
-                app.current_detail().map_or(0, |detail| detail.logs.len())
-            }
-            crate::app::RunDetailTab::Files => app.detail_files().len(),
-        };
-        // One filled chip per family: label and count share the same background
-        // so inactive tabs still look clickable, not like muted prose.
-        let label = format!(" {} {count} ", tab.label());
+    let mut labels = tabs
+        .iter()
+        .map(|tab| {
+            let count = app.detail_item_count_for(Some(*tab));
+            truncate_string_to_cols(
+                &format!(" {} {count} ", app.detail_tab_label(*tab)),
+                width.saturating_sub(1),
+            )
+        })
+        .collect::<Vec<_>>();
+    // Drop counts before hiding evidence families from pointer users.
+    if labels.iter().map(|s| s.width() + 1).sum::<usize>() > width as usize
+        && tabs
+            .iter()
+            .map(|tab| app.detail_tab_label(*tab).width() + 3)
+            .sum::<usize>()
+            <= width as usize
+    {
+        labels = tabs
+            .iter()
+            .map(|tab| format!(" {} ", app.detail_tab_label(*tab)))
+            .collect();
+    }
+    let selected = tabs
+        .iter()
+        .position(|tab| Some(*tab) == active)
+        .unwrap_or(0);
+    let mut start = 0;
+    let mut needed = labels
+        .iter()
+        .take(selected + 1)
+        .map(|s| s.width() + 1)
+        .sum::<usize>();
+    while start < selected && needed > width as usize {
+        needed -= labels[start].width() + 1;
+        start += 1;
+    }
+    for (tab, label) in tabs.iter().zip(labels).skip(start) {
         let tab_width = UnicodeWidthStr::width(label.as_str());
         if used + tab_width + 1 > width as usize {
             break;
@@ -6988,7 +7334,7 @@ fn push_screenshot_rows(
             if shot.path.is_none() {
                 lines.push(pad_detail_line(
                     Line::styled(
-                        "  path is outside .teshi/logs/replay-screenshots",
+                        "  path is outside the run evidence directories",
                         Style::default().fg(theme::WARNING),
                     ),
                     width,
@@ -7143,8 +7489,7 @@ fn push_file_rows(
     content
 }
 
-/// Keep layout with its immutable payload. Replacement (including a plaintext
-/// response with the same ID) drops both the measurements and styled rows.
+/// Private views never enter the public layout cache.
 #[derive(Debug, Clone)]
 pub(crate) struct DetailExchange {
     data: teshi_core::HttpExchange,
@@ -7155,7 +7500,7 @@ pub(crate) struct DetailExchange {
 #[derive(Debug, Clone)]
 struct ExchangeLayout {
     width: u16,
-    expanded: bool,
+    expanded: u8,
     rows: Vec<Line<'static>>,
     selected_header: Line<'static>,
 }
@@ -7180,7 +7525,11 @@ impl std::ops::Deref for DetailExchange {
 
 impl DetailExchange {
     fn layout(&self, app: &App, width: u16) -> std::cell::Ref<'_, ExchangeLayout> {
-        let expanded = app.explore_details_expanded.contains(&self.exchange_id);
+        let expanded = app
+            .explore_details_expanded
+            .get(&self.exchange_id)
+            .copied()
+            .unwrap_or_default();
         if self
             .layout
             .borrow()
@@ -7263,7 +7612,7 @@ impl std::io::Write for BoundedJsonLines {
 
 /// Pretty JSON puts each child on a new line and adds a closing delimiter
 /// for nonempty containers. Strings (including escaped newlines) take one row.
-/// Stop descending as soon as the thirteenth, ellipsis row is certain.
+/// Stop once the preview needs an ellipsis.
 fn json_preview_line_count(value: &serde_json::Value) -> usize {
     fn count(value: &serde_json::Value, remaining: &mut usize) {
         *remaining -= 1;
@@ -7285,26 +7634,31 @@ fn json_preview_line_count(value: &serde_json::Value) -> usize {
             _ => {}
         }
     }
-    let mut remaining = 13;
+    let mut remaining = PREVIEW_ROWS + 1;
     count(value, &mut remaining);
-    13 - remaining
+    PREVIEW_ROWS + 1 - remaining
 }
 
-/// Exact row count emitted by [`push_single_exchange_rows`] for one HTTP exchange.
-fn exchange_row_count(exchange: &teshi_core::HttpExchange, expanded: bool) -> usize {
-    let failed_asserts = exchange.asserts.iter().filter(|a| !a.passed).count();
-    // Header + meta + failed_asserts + 4 fold rows + hint + divider
-    let mut rows = 2 + failed_asserts + 4 + 2;
-    if expanded {
-        rows += json_preview_line_count(&exchange.request_body);
-        rows += json_preview_line_count(&exchange.response_body);
-        if !exchange.extract.is_null()
-            && exchange
-                .extract
-                .as_object()
-                .is_some_and(|map| !map.is_empty())
-        {
-            rows += 1 + json_preview_line_count(&exchange.extract);
+const PREVIEW_ROWS: usize = 5;
+
+/// Keep scrolling proportional to the number of exchanges, independent of body size.
+fn exchange_row_count(exchange: &teshi_core::HttpExchange, expanded: u8) -> usize {
+    let failures = exchange
+        .asserts
+        .iter()
+        .filter(|a| !a.passed)
+        .take(PREVIEW_ROWS)
+        .count();
+    let mut rows = 4 + failures;
+    for (i, section) in Evidence::http_sections(exchange).enumerate() {
+        rows += 1;
+        if expanded & (1 << i) != 0 {
+            rows += match section.content {
+                SectionContent::KeyValue(value) => json_count(value).min(PREVIEW_ROWS + 1),
+                SectionContent::Json(value) => json_preview_line_count(value),
+                SectionContent::Assertions(items) => items.len().min(PREVIEW_ROWS + 1),
+                _ => 1,
+            };
         }
     }
     rows
@@ -7325,17 +7679,22 @@ fn push_single_exchange_rows(
         Some(_) => Style::default().fg(theme::SUCCESS),
         None => Style::default().fg(theme::MUTED),
     };
-    let mut row = vec![
+    let status = status.map_or_else(|| "-".to_string(), |code| code.to_string());
+    let budget = (width as usize).saturating_sub(status.width() + 2);
+    let method = truncate_ellipsis(&exchange.method, budget);
+    let url_width = budget.saturating_sub(method.width());
+    let row = vec![
         Span::styled(
-            format!("{} ", exchange.method),
+            format!("{method} "),
             Style::default()
                 .fg(theme::PRIMARY)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(exchange.url.clone(), Style::default().fg(theme::FG)),
+        Span::styled(
+            truncate_middle(&exchange.url, url_width),
+            Style::default().fg(theme::FG),
+        ),
     ];
-    let status = status.map_or_else(|| "-".to_string(), |code| code.to_string());
-    row.push(Span::raw(" "));
     let line = select_detail_line(
         detail_line_with_right(row, Span::styled(status, status_style), width),
         selected,
@@ -7353,7 +7712,10 @@ fn push_single_exchange_rows(
         human_bytes(request_bytes as u64),
         human_bytes(response_bytes as u64)
     ));
-    if let Some(content_type) = content_type(exchange) {
+    if let Some(content_type) = content_type(exchange)
+        && meta.iter().map(|part| part.width() + 3).sum::<usize>() + content_type.width()
+            < width as usize
+    {
         meta.push(content_type);
     }
     lines.push(pad_detail_line(
@@ -7367,7 +7729,8 @@ fn push_single_exchange_rows(
     for assertion in exchange
         .asserts
         .iter()
-        .filter(|assertion| !assertion.passed)
+        .filter(|a| !a.passed)
+        .take(PREVIEW_ROWS)
     {
         lines.push(pad_detail_line(
             Line::styled(
@@ -7377,62 +7740,74 @@ fn push_single_exchange_rows(
             width,
         ));
     }
-
-    let expanded = app.explore_details_expanded.contains(&exchange.exchange_id);
-    push_fold_row(
-        lines,
-        expanded,
-        "Request headers",
-        &format!("{}", json_count(&exchange.request_headers)),
-        width,
-    );
-    push_fold_row(
-        lines,
-        expanded,
-        "Request body",
-        &format!("{} · not loaded", human_bytes(request_bytes as u64)),
-        width,
-    );
-    if expanded {
-        push_json_lines(lines, &exchange.request_body, width);
-    }
-    push_fold_row(
-        lines,
-        expanded,
-        "Response headers",
-        &format!("{}", json_count(&exchange.response_headers)),
-        width,
-    );
-    push_fold_row(
-        lines,
-        expanded,
-        "Response body",
-        &format!("{} · not loaded", human_bytes(response_bytes as u64)),
-        width,
-    );
-    if expanded {
-        push_json_lines(lines, &exchange.response_body, width);
-        if !exchange.extract.is_null()
-            && exchange
-                .extract
-                .as_object()
-                .is_some_and(|map| !map.is_empty())
-        {
+    let mask = app
+        .explore_details_expanded
+        .get(&exchange.exchange_id)
+        .copied()
+        .unwrap_or_default();
+    for (index, section) in Evidence::http_sections(exchange).enumerate() {
+        let open = mask & (1 << index) != 0;
+        let summary = match section.content {
+            SectionContent::KeyValue(value) => json_count(value).to_string(),
+            SectionContent::Json(_) if index == 1 => human_bytes(request_bytes as u64),
+            SectionContent::Json(_) if index == 3 => human_bytes(response_bytes as u64),
+            SectionContent::Assertions(items) => format!(
+                "{}/{} passed",
+                items.iter().filter(|a| a.passed).count(),
+                items.len()
+            ),
+            SectionContent::Text(text) => text.to_string(),
+            _ => String::new(),
+        };
+        push_fold_row(
+            lines,
+            open,
+            &format!("{} {}", index + 1, section.title),
+            &summary,
+            width,
+        );
+        if !open {
+            continue;
+        }
+        let mut preview = |text: String, color| {
             lines.push(pad_detail_line(
-                Line::styled(
-                    " extract",
-                    Style::default()
-                        .fg(theme::MUTED)
-                        .add_modifier(Modifier::BOLD),
-                ),
+                Line::styled(format!("   {text}"), Style::default().fg(color)),
                 width,
-            ));
-            push_json_lines(lines, &exchange.extract, width);
+            ))
+        };
+        match section.content {
+            SectionContent::KeyValue(value) => {
+                if let Some(map) = value.as_object() {
+                    for (key, v) in map.iter().take(PREVIEW_ROWS) {
+                        preview(format!("{key}: {v}"), theme::FG);
+                    }
+                    if map.len() > PREVIEW_ROWS {
+                        preview("…".into(), theme::MUTED);
+                    }
+                }
+            }
+            SectionContent::Json(value) => push_json_lines(lines, value, width),
+            SectionContent::Assertions(items) => {
+                for item in items.iter().take(PREVIEW_ROWS) {
+                    preview(
+                        assertion_text(item),
+                        if item.passed {
+                            theme::SUCCESS
+                        } else {
+                            theme::ERROR
+                        },
+                    );
+                }
+                if items.len() > PREVIEW_ROWS {
+                    preview("…".into(), theme::MUTED);
+                }
+            }
+            _ => preview(section.text(), theme::FG),
         }
     }
     lines.push(pad_detail_line(
         Line::styled(
-            "  Space expands · body renders only on demand",
+            " Enter Inspect · Alt+1–7 Fold",
             Style::default().fg(theme::MUTED),
         ),
         width,
@@ -7441,6 +7816,28 @@ fn push_single_exchange_rows(
         Line::styled(" ─────", Style::default().fg(theme::BORDER)),
         width,
     ));
+}
+
+fn push_exchange_message(lines: &mut Vec<Line<'static>>, detail: Option<&CaseDetail>, width: u16) {
+    let Some(detail) = detail else { return };
+    let Some(message) = detail.message.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
+    let label = crate::i18n::t("explore.run.assertion");
+    let first = message.lines().next().unwrap_or_default();
+    // The failure reason outranks a redundant prefix on a short line.
+    let text = if detail.status == RunStatus::Failed
+        && label.width() + first.width() + 3 <= width as usize
+    {
+        format!(" {label}  {first}")
+    } else {
+        format!(" {first}")
+    };
+    lines.extend(chat::wrap_line_to_width(
+        Line::styled(text, theme::status_style(detail.status)),
+        width as usize,
+    ));
+    lines.push(pad_detail_line(Line::raw(""), width));
 }
 
 /// Test wrapper assembling all exchanges eagerly (production renders strictly within viewport).
@@ -7454,24 +7851,7 @@ fn push_exchange_rows(
     width: u16,
 ) -> DetailContent {
     let mut content = DetailContent::default();
-    if let Some(detail) = detail
-        && let Some(message) = detail.message.as_deref()
-        && !message.trim().is_empty()
-    {
-        let label = if detail.status == RunStatus::Failed {
-            "assertion failed  "
-        } else {
-            ""
-        };
-        lines.push(pad_detail_line(
-            Line::styled(
-                format!(" {label}{}", message.lines().next().unwrap_or("")),
-                theme::status_style(detail.status),
-            ),
-            width,
-        ));
-        lines.push(pad_detail_line(Line::raw(""), width));
-    }
+    push_exchange_message(lines, detail, width);
     if exchanges.is_empty() {
         lines.push(Line::styled(
             "  No HTTP exchanges for this step",
@@ -7511,58 +7891,31 @@ fn push_empty_detail_rows(
     status: RunStatus,
     width: u16,
 ) {
-    lines.push(pad_detail_line(Line::raw(""), width));
-    if let Some(detail) = detail {
-        if push_case_message(lines, detail, width) {
-            return;
-        }
-        if status == RunStatus::Queued && detail.status == RunStatus::Queued {
-            lines.extend(chat::wrap_line_to_width(
-                Line::styled(
-                    crate::i18n::t("explore.run.waiting"),
-                    theme::status_style(status),
-                ),
-                width as usize,
-            ));
-            return;
-        }
-        lines.push(pad_detail_line(
-            Line::styled(
-                "  No evidence recorded for this step",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            width,
-        ));
-        if detail.historical && detail.steps.is_empty() {
-            lines.push(pad_detail_line(
-                Line::styled(
-                    "  Case-level results only; no step-level screenshots, API or logs.",
-                    Style::default().fg(theme::MUTED),
-                ),
-                width,
-            ));
+    let hint = if let Some(case) = detail {
+        let message = !run_cancelled(case) && push_case_message(lines, case, width);
+        match case.status {
+            RunStatus::Blocked => "explore.empty.retry",
+            RunStatus::NotStarted => "explore.empty.config",
+            RunStatus::Skipped if run_cancelled(case) => "explore.empty.cancel",
+            _ if message => return,
+            RunStatus::Queued => "explore.run.waiting",
+            RunStatus::Running => "explore.empty.active",
+            _ if case.historical && case.steps.is_empty() => "explore.empty.case",
+            _ => "explore.empty.step",
         }
     } else {
-        lines.push(pad_detail_line(
-            Line::styled(
-                "  No run details yet",
-                Style::default()
-                    .fg(theme::MUTED)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            width,
-        ));
-        lines.push(pad_detail_line(Line::raw(""), width));
-        lines.push(pad_detail_line(
-            Line::styled(
-                "  Run [r] to execute scenarios.",
-                Style::default().fg(theme::MUTED),
-            ),
-            width,
-        ));
-    }
+        "explore.empty.run"
+    };
+    lines.push(Line::raw(""));
+    let style = if status == RunStatus::Running {
+        theme::status_style(status)
+    } else {
+        theme::muted()
+    };
+    lines.extend(chat::wrap_line_to_width(
+        Line::styled(crate::i18n::t(hint), style),
+        width as usize,
+    ));
 }
 
 fn push_case_message(lines: &mut Vec<Line<'static>>, detail: &CaseDetail, width: u16) -> bool {
@@ -7614,85 +7967,95 @@ fn render_detail_actions(
     area: Rect,
     active: Option<crate::app::RunDetailTab>,
 ) {
-    let mut controls: Vec<ActionItem<'_>> = match active {
-        Some(crate::app::RunDetailTab::Screenshots) => vec![
-            ActionItem::new(
-                "Fullscreen [Enter]",
-                "Fullscreen",
-                Action::ExploreDetailEnter,
-                theme::ActionTone::Primary,
-            ),
-            ActionItem::new(
+    use crate::app::RunDetailTab;
+    use crate::i18n::t;
+    use theme::ActionTone;
+    let mut controls = Vec::new();
+    if let Some(tab) = active {
+        let primary = match tab {
+            RunDetailTab::Files => "Open [Enter]",
+            RunDetailTab::Screenshots => "Fullscreen [Enter]",
+            _ => t("explore.run.inspect"),
+        };
+        // Preserve the primary shortcut even when overflow compacts other labels.
+        controls.push(ActionItem::new(
+            primary,
+            primary,
+            Action::ExploreDetailEnter,
+            ActionTone::Primary,
+        ));
+        if tab == RunDetailTab::Api {
+            let expanded = app
+                .detail_exchanges()
+                .nth(app.explore_details_selection)
+                .is_some_and(|exchange| {
+                    app.explore_details_expanded
+                        .contains_key(&exchange.exchange_id)
+                });
+            let toggle = t(if expanded {
+                "explore.run.collapse"
+            } else {
+                "explore.run.expand"
+            });
+            controls.push(ActionItem::new(
+                toggle,
+                toggle,
+                Action::ExploreDetailToggle,
+                ActionTone::Info,
+            ));
+            if app
+                .current_detail()
+                .is_some_and(|detail| !detail.historical)
+            {
+                controls.push(ActionItem::new(
+                    "Plaintext [p]",
+                    "Plaintext",
+                    Action::ToggleInspectorPlaintext,
+                    ActionTone::Warning,
+                ));
+            }
+        } else if tab == RunDetailTab::Screenshots {
+            controls.push(ActionItem::new(
                 "Open [o]",
                 "Open",
                 Action::ExploreOpenExternal,
-                theme::ActionTone::Info,
-            ),
-            ActionItem::new(
-                "Copy path [y]",
-                "Copy",
-                Action::ExploreCopyPath,
-                theme::ActionTone::Neutral,
-            ),
-        ],
-        Some(crate::app::RunDetailTab::Api) => vec![
-            ActionItem::new(
-                "Expand [Space]",
-                "Expand",
-                Action::ExploreDetailToggle,
-                theme::ActionTone::Info,
-            ),
-            ActionItem::new(
-                "Plaintext [p]",
-                "Plaintext",
-                Action::ToggleInspectorPlaintext,
-                theme::ActionTone::Warning,
-            ),
-            ActionItem::new(
-                "Copy URL [y]",
-                "Copy",
-                Action::ExploreCopyPath,
-                theme::ActionTone::Neutral,
-            ),
-        ],
-        Some(crate::app::RunDetailTab::Metrics) => vec![ActionItem::new(
-            "Copy metric [y]",
+                ActionTone::Info,
+            ));
+        }
+        let copy = match tab {
+            RunDetailTab::Api => "Copy URL [y]",
+            RunDetailTab::Logs => "Copy line [y]",
+            RunDetailTab::Metrics => "Copy metric [y]",
+            RunDetailTab::All | RunDetailTab::Custom(_) => "Copy title [y]",
+            RunDetailTab::Screenshots | RunDetailTab::Files => "Copy path [y]",
+        };
+        controls.push(ActionItem::new(
+            copy,
             "Copy",
             Action::ExploreCopyPath,
-            theme::ActionTone::Neutral,
-        )],
-        Some(crate::app::RunDetailTab::Logs) => vec![ActionItem::new(
-            "Copy line [y]",
-            "Copy",
-            Action::ExploreCopyPath,
-            theme::ActionTone::Neutral,
-        )],
-        Some(crate::app::RunDetailTab::Files) => vec![
-            ActionItem::new(
-                "Open [Enter]",
-                "Open",
-                Action::ExploreDetailEnter,
-                theme::ActionTone::Primary,
-            ),
-            ActionItem::new(
-                "Copy path [y]",
-                "Copy",
-                Action::ExploreCopyPath,
-                theme::ActionTone::Neutral,
-            ),
-        ],
-        None => Vec::new(),
-    };
-    // Always first so the hint survives a narrow pane's control clipping.
-    controls.insert(
-        0,
-        ActionItem::new(
-            "[ ] switch run",
-            "Runs",
-            Action::ExploreRunOlder,
-            theme::ActionTone::Neutral,
-        ),
-    );
+            ActionTone::Neutral,
+        ));
+        if tab == RunDetailTab::Api {
+            controls.push(ActionItem::new(
+                "Copy cURL [Y]",
+                "cURL",
+                Action::ExploreCopyCurl,
+                ActionTone::Neutral,
+            ));
+        }
+    }
+    if app
+        .current_detail()
+        .is_some_and(|detail| detail.started_at.is_some())
+        || app.explore_history.total(app.current_detail_key()) > 0
+    {
+        controls.push(ActionItem::new(
+            t("explore.run.history"),
+            "[H]",
+            Action::ExploreRunMenu,
+            ActionTone::Neutral,
+        ));
+    }
     render_chip_action_bar(
         frame,
         &mut app.clickable_regions,
@@ -7783,12 +8146,12 @@ fn push_json_lines(lines: &mut Vec<Line<'static>>, value: &serde_json::Value, wi
         width: width as usize,
         buf: Vec::with_capacity(512),
         newlines: 0,
-        max_lines: 12,
+        max_lines: PREVIEW_ROWS,
         truncated: false,
     };
     let _ = serde_json::to_writer_pretty(&mut writer, value);
     let text = String::from_utf8(writer.buf).unwrap_or_else(|_| value.to_string());
-    for line in text.lines().take(12) {
+    for line in text.lines().take(PREVIEW_ROWS) {
         lines.push(pad_detail_line(
             Line::styled(format!("   {line}"), Style::default().fg(theme::MUTED)),
             width,
@@ -10289,15 +10652,6 @@ fn render_requirements_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if layout.len() > 2 && layout[2].width > 0 && layout[2].height > 0 {
         render_requirements_linked_mindmap(frame, app, layout[2], linked_focused);
     }
-    if app.authoring_ui.current_document_meta().is_some() && layout[1].width > 2 {
-        let pane = layout[1];
-        let width = 17.min(pane.width.saturating_sub(2));
-        app.clickable_regions.push(ClickableRegion::ActionButton {
-            rect: Rect::new(pane.right().saturating_sub(width + 1), pane.y, width, 1),
-            action: Action::ReqEditPriority,
-            modal: false,
-        });
-    }
 }
 
 /// Requirements tree title: an active `/` search shows the query with a caret,
@@ -10336,7 +10690,31 @@ fn render_requirements_tree_with_overflow(
     area: Rect,
     focused: bool,
 ) {
-    let title = requirement_tree_title(ui);
+    let mut title = requirement_tree_title(ui);
+    if !ui.search_active
+        && ui.search_query.text().is_empty()
+        && title.width() + 2 > area.width as usize
+    {
+        let scope = ui.project_scope_label();
+        let summary = match &ui.iteration_filter {
+            teshi_core::authoring::RequirementIterationFilter::All => scope.into_owned(),
+            teshi_core::authoring::RequirementIterationFilter::Unassigned => {
+                format!("{scope} · {}", crate::i18n::t("req.iteration.unassigned"))
+            }
+            teshi_core::authoring::RequirementIterationFilter::Named(name) => {
+                format!("{scope} · {name}")
+            }
+        };
+        let hint = crate::i18n::fill(crate::i18n::t("req.tree.title"), &[("status", &summary)]);
+        title = if hint.width() + 2 <= area.width as usize {
+            Line::from(hint)
+        } else {
+            Line::from(format!(
+                "{} [/]",
+                ellipsize_to_cols(&summary, area.width.saturating_sub(6))
+            ))
+        };
+    }
     let title_width = title.width() as u16;
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
@@ -10431,6 +10809,7 @@ fn render_requirements_tree_with_overflow(
     if !ui.discovered {
         frame.render_widget(
             Paragraph::new(crate::i18n::t("req.tree.none"))
+                .wrap(ratatui::widgets::Wrap { trim: true })
                 .style(Style::default().fg(theme::MUTED)),
             content_inner,
         );
@@ -10794,6 +11173,11 @@ fn render_requirements_editor_with_overflow(
             (crate::i18n::t("mode.visual_line"), theme::WARNING)
         }
     };
+    let empty_preview = meta.is_none()
+        && ui.is_previewing()
+        && !ui.buffer_dirty
+        && ui.buffer.line_count() <= 1
+        && ui.buffer.line_len_chars(0) == 0;
     let mut heading = vec![Span::raw(format!("{display_title} "))];
     if let Some(priority) = priority {
         let priority_color = match priority {
@@ -10841,24 +11225,49 @@ fn render_requirements_editor_with_overflow(
             heading.push(Span::raw(" "));
         }
     }
-    heading.push(theme::chip(mode, mode_color));
+
     let priority_title = ui.current_document_meta().map(|_| {
         let label = priority.map_or_else(
             || crate::i18n::t("req.priority.unset").to_string(),
             |value| value.to_string(),
         );
-        crate::i18n::fill(crate::i18n::t("req.priority.title"), &[("value", &label)])
+        let full = crate::i18n::fill(crate::i18n::t("req.priority.title"), &[("value", &label)]);
+        if heading[0].width() + mode.width() + full.width() + 2 > usize::from(area.width) {
+            format!(" {label} ")
+        } else {
+            full
+        }
     });
     let heading_width = area.width.saturating_sub(2).saturating_sub(
         priority_title
             .as_ref()
-            .map_or(0, |title| title.len() as u16),
+            .map_or(0, |title| title.width() as u16),
     );
+    let mode = theme::chip(mode, mode_color);
+    let available = usize::from(heading_width).saturating_sub(mode.width());
+    while heading.len() > 1 && heading.iter().map(Span::width).sum::<usize>() > available {
+        heading.pop();
+    }
+    if heading[0].width() > available && !missing {
+        heading.clear();
+        if ui.buffer_dirty {
+            heading.push(Span::styled("* ", Style::default().fg(theme::WARNING)));
+        }
+    }
+    heading.push(mode);
     let mut block = theme::panel_block(
         truncate_line_to_cols(Line::from(heading), heading_width),
         focused,
     );
     if let Some(title) = priority_title {
+        let width = (title.width() as u16).min(area.width.saturating_sub(2));
+        if width > 0 {
+            regions.push(ClickableRegion::ActionButton {
+                rect: Rect::new(area.right().saturating_sub(width + 1), area.y, width, 1),
+                action: Action::ReqEditPriority,
+                modal: false,
+            });
+        }
         block = block.title_top(Line::from(title).right_aligned());
     }
     let inner = block.inner(area);
@@ -10868,13 +11277,22 @@ fn render_requirements_editor_with_overflow(
     }
     let mut editor_actions: Vec<ActionItem<'_>> = Vec::new();
     match ui.editor_mode {
-        crate::authoring_tab::RequirementsEditorMode::Preview => {
+        crate::authoring_tab::RequirementsEditorMode::Preview if !empty_preview => {
             editor_actions.push(ActionItem::new(
                 crate::i18n::t("req.edit.key"),
                 crate::i18n::t("req.edit"),
                 Action::ReqEnterEditView,
                 theme::ActionTone::Info,
             ));
+            // In single-pane mode the linked action strip is off screen.
+            if ui.pane_areas[2].is_empty() && focused && ui.linked_point_blocker().is_none() {
+                editor_actions.push(ActionItem::new(
+                    crate::i18n::t("req.linked.add.key"),
+                    crate::i18n::t("req.linked.add.key"),
+                    Action::TpAddChild,
+                    theme::ActionTone::Primary,
+                ));
+            }
         }
         crate::authoring_tab::RequirementsEditorMode::Browse => {
             editor_actions.push(ActionItem::new(
@@ -10911,10 +11329,16 @@ fn render_requirements_editor_with_overflow(
     let (content_inner, action_area) = split_pane_action_rows(inner, &editor_actions);
     clear_to_surface(frame, content_inner);
 
-    if missing {
+    if missing || empty_preview {
+        let (message, color) = if missing {
+            (crate::i18n::t("req.missing_file"), theme::ERROR)
+        } else {
+            (crate::i18n::t("req.linked.preview"), theme::MUTED)
+        };
         frame.render_widget(
-            Paragraph::new(crate::i18n::t("req.missing_file"))
-                .style(Style::default().fg(theme::ERROR)),
+            Paragraph::new(message)
+                .wrap(ratatui::widgets::Wrap { trim: true })
+                .style(Style::default().fg(color)),
             content_inner,
         );
         if let Some(action_area) = action_area {
@@ -11364,14 +11788,15 @@ fn render_requirements_linked_mindmap(
     area: Rect,
     focused: bool,
 ) {
-    let mut title = crate::i18n::t("req.linked.title").to_string();
+    use crate::i18n::t;
+    let mut title = t("req.linked.title").to_string();
     if app.linked_test_points_ui.fullscreen_canvas {
         title.push_str(" [ZOOM]");
     }
-    if app.linked_test_points_ui.inline_edit.is_some() {
-        title.push_str(" [INLINE]");
-    } else if app.linked_mindmap_edit_mode {
-        title.push_str(" [EDIT]");
+    let inline = app.linked_test_points_ui.inline_edit.as_ref();
+    if app.linked_mindmap_edit_mode && inline.is_none() {
+        title.push(' ');
+        title.push_str(t("req.linked.edit"));
     }
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
@@ -11380,108 +11805,174 @@ fn render_requirements_linked_mindmap(
         return;
     }
 
-    let actions: Vec<ActionItem<'_>> = if app.linked_test_points_ui.inline_edit.is_some() {
-        vec![
-            ActionItem::new(
-                crate::i18n::t("editor.btn.save.key"),
-                crate::i18n::t("tp.insert.save"),
+    let has_points = app.linked_test_points_ui.placed_nodes.iter().any(|node| {
+        node.collapsed_hidden_count > 0
+            || matches!(node.kind, crate::test_points_tab::TpNodeKind::Leaf { .. })
+    });
+    let blocker = app.authoring_ui.linked_point_blocker();
+    let add = ActionItem::new(
+        if focused
+            || (app.authoring_ui.focus == crate::authoring_tab::RequirementsFocus::Editor
+                && app.authoring_ui.is_previewing())
+        {
+            t("req.linked.add.key")
+        } else {
+            t("req.linked.add")
+        },
+        t("req.linked.add"),
+        Action::TpAddChild,
+        theme::ActionTone::Primary,
+    );
+    let back = ActionItem::new(
+        t("req.linked.back"),
+        t("req.linked.back"),
+        Action::ReqLinkedExitEdit,
+        theme::ActionTone::Neutral,
+    );
+    let actions: Vec<ActionItem<'_>> = if let Some(edit) = inline {
+        if edit.buffer.trim().is_empty() {
+            vec![ActionItem::new(
+                t("req.linked.cancel"),
+                t("req.linked.cancel"),
+                Action::TpExitInsert,
+                theme::ActionTone::Neutral,
+            )]
+        } else {
+            vec![ActionItem::new(
+                t("req.linked.done"),
+                t("req.linked.done"),
+                Action::TpExitInsert,
+                theme::ActionTone::Success,
+            )]
+        }
+    } else if !has_points {
+        let mut actions = Vec::new();
+        if blocker.is_none() {
+            actions.push(add);
+        } else if app.authoring_ui.buffer_dirty && !app.authoring_ui.current_document_missing() {
+            actions.push(ActionItem::new(
+                t("req.save.ctrl"),
+                t("footer.save"),
                 Action::Save,
                 theme::ActionTone::Success,
-            ),
-            ActionItem::new(
-                crate::i18n::t("editor.btn.normal.key"),
-                crate::i18n::t("tp.insert.normal"),
-                Action::TpExitInsert,
-                theme::ActionTone::Warning,
-            ),
-        ]
+            ));
+        }
+        if app.linked_mindmap_edit_mode {
+            actions.push(back);
+        }
+        actions
     } else if app.linked_mindmap_edit_mode {
-        vec![
+        let mut actions = vec![
             ActionItem::new(
-                crate::i18n::t("tp.btn.add_child.key"),
-                crate::i18n::t("tp.btn.add_child"),
+                t("tp.btn.add_child.key"),
+                t("tp.btn.add_child"),
                 Action::TpAddChild,
                 theme::ActionTone::Primary,
             ),
             ActionItem::new(
-                crate::i18n::t("tp.btn.add_sibling.key"),
-                crate::i18n::t("tp.btn.add_sibling"),
+                t("tp.btn.add_sibling.key"),
+                t("tp.btn.add_sibling"),
                 Action::TpAddSibling,
                 theme::ActionTone::Info,
             ),
             ActionItem::new(
-                crate::i18n::t("tp.btn.edit.key"),
-                crate::i18n::t("tp.btn.edit"),
+                t("tp.btn.edit.key"),
+                t("tp.btn.edit"),
                 Action::TpInlineEdit,
                 theme::ActionTone::Neutral,
             ),
             ActionItem::new(
-                crate::i18n::t("tp.btn.delete.key"),
-                crate::i18n::t("tp.btn.delete"),
+                t("tp.btn.delete.key"),
+                t("tp.btn.delete"),
                 Action::TpDeleteNode,
                 theme::ActionTone::Danger,
             ),
             ActionItem::new(
-                crate::i18n::t("tp.btn.zoom.key"),
-                crate::i18n::t("tp.btn.zoom"),
+                t("tp.btn.zoom.key"),
+                t("tp.btn.zoom"),
                 Action::TpToggleFullscreen,
                 theme::ActionTone::Neutral,
             ),
             ActionItem::new(
-                crate::i18n::t("tp.btn.center.key"),
-                crate::i18n::t("tp.btn.center"),
+                t("tp.btn.center.key"),
+                t("tp.btn.center"),
                 Action::TpCenterCanvas,
                 theme::ActionTone::Neutral,
             ),
-            ActionItem::new(
-                crate::i18n::t("editor.btn.normal.key"),
-                crate::i18n::t("tp.insert.normal"),
-                Action::ReqLinkedExitEdit,
-                theme::ActionTone::Warning,
-            ),
-        ]
+            back,
+        ];
+        if blocker.is_some() {
+            actions
+                .retain(|item| !matches!(item.action, Action::TpAddChild | Action::TpAddSibling));
+        }
+        actions
     } else {
-        vec![
+        let mut actions = vec![
             ActionItem::new(
-                crate::i18n::t("tp.btn.edit.key"),
-                crate::i18n::t("tp.btn.edit"),
+                if focused {
+                    t("req.edit.key")
+                } else {
+                    t("req.edit")
+                },
+                t("req.edit"),
                 Action::ReqLinkedEnterEdit,
                 theme::ActionTone::Primary,
             ),
             ActionItem::new(
-                crate::i18n::t("tp.btn.center.key"),
-                crate::i18n::t("tp.btn.center"),
+                if focused {
+                    t("tp.btn.center.key")
+                } else {
+                    t("tp.btn.center")
+                },
+                t("tp.btn.center"),
                 Action::TpCenterCanvas,
                 theme::ActionTone::Neutral,
             ),
-        ]
+        ];
+        if blocker.is_none() {
+            actions.insert(1, add);
+        }
+        actions
     };
-    let (content_inner, action_area) = split_pane_action_rows(inner, &actions);
-
-    let has_leaf = app
-        .linked_test_points_ui
-        .placed_nodes
-        .iter()
-        .any(|node| matches!(node.kind, crate::test_points_tab::TpNodeKind::Leaf { .. }));
-
-    if !has_leaf {
-        let message = if app.authoring_ui.selected_document_id.is_none() {
-            " (no linked test points)"
-        } else if app.linked_mindmap_edit_mode {
-            " (no linked test points · [a] add)"
-        } else {
-            " (no linked test points · [e] edit)"
+    let (mut content_inner, action_area) = if actions.is_empty() {
+        (inner, None)
+    } else {
+        split_pane_action_rows(inner, &actions)
+    };
+    if let Some(edit) = inline
+        && content_inner.height > 0
+    {
+        let field = Rect {
+            height: 1,
+            ..content_inner
         };
-        let lines = vec![Line::styled(message, Style::default().fg(theme::MUTED))];
+        let prefix = format!(" {}  ", t("req.linked.title_input"));
+        let width = field.width.saturating_sub(prefix.width() as u16);
+        let input = input_with_cursor(&edit.buffer, edit.cursor, width);
         frame.render_widget(
-            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }),
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(theme::ACCENT)),
+                Span::raw(input),
+            ]))
+            .style(theme::input_style(true)),
+            field,
+        );
+        content_inner.y += 1;
+        content_inner.height -= 1;
+    }
+    if !has_points {
+        let message = blocker.unwrap_or_else(|| t("req.linked.empty"));
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(theme::MUTED))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
             content_inner,
         );
     } else if content_inner.width > 0 && content_inner.height > 0 {
         let ui = &mut app.linked_test_points_ui;
         let clipped_x = ui.canvas_scroll_x > 0
             || i32::from(ui.canvas_width) > ui.canvas_scroll_x + i32::from(content_inner.width);
-        let has_hbar = clipped_x && content_inner.height >= 4;
+        let has_hbar = (clipped_x || ui.canvas_wheel_horizontal) && content_inner.height >= 4;
         let canvas_area = if has_hbar {
             Rect {
                 height: content_inner.height - 1,
@@ -13302,8 +13793,7 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
         return;
     }
-    let [canvas, inspector] =
-        Layout::horizontal([Constraint::Percentage(72), Constraint::Percentage(28)]).areas(area);
+    let [canvas, inspector] = test_points_panes(area);
     app.clickable_regions.push(ClickableRegion::TestPointsPane {
         pane: 0,
         rect: canvas,
@@ -13314,6 +13804,88 @@ fn render_test_points_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     });
     render_test_points_canvas(frame, app, canvas, canvas_focused);
     render_test_points_inspector(frame, app, inspector, !canvas_focused);
+}
+
+/// Adaptive width split between the 2D MindMap canvas and the Linked Inspector.
+///
+/// Reserves at least 38 columns for the Inspector at 80-column terminals so
+/// status chips, wrapped Chinese/English titles, Gherkin step previews, and
+/// scenario actions stay readable without mid-word clipping.
+fn test_points_panes(area: Rect) -> [Rect; 2] {
+    let desired_inspector = (u32::from(area.width) * 42 / 100) as u16;
+    let inspector_w = desired_inspector
+        .clamp(38, 48)
+        .min(area.width.saturating_sub(36));
+    let canvas_w = area.width.saturating_sub(inspector_w);
+    [
+        Rect::new(area.x, area.y, canvas_w, area.height),
+        Rect::new(area.x + canvas_w, area.y, inspector_w, area.height),
+    ]
+}
+
+/// Wraps `text` into at most `max_lines` display lines, each fitting within
+/// `max_cols` terminal cells, adding a trailing `…` only when truncated.
+fn wrap_text_to_cols(text: &str, max_cols: u16, max_lines: usize) -> Vec<String> {
+    let limit = usize::from(max_cols);
+    if limit == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let normalized = text.replace(['\r', '\n'], " ");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() && lines.len() < max_lines {
+        if rest.width() <= limit {
+            lines.push(rest.to_string());
+            break;
+        }
+        let is_last = lines.len() + 1 == max_lines;
+        if is_last {
+            lines.push(truncate_string_to_cols(rest, max_cols));
+            break;
+        }
+        let mut width = 0usize;
+        let mut cut = 0usize;
+        let mut last_space = None;
+        for (idx, ch) in rest.char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            if width + cw > limit {
+                break;
+            }
+            width += cw;
+            let next_idx = idx + ch.len_utf8();
+            cut = next_idx;
+            if ch.is_whitespace() {
+                last_space = Some(idx);
+            }
+        }
+        if cut == 0 {
+            if let Some(ch) = rest.chars().next() {
+                cut = ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        // Prefer breaking at ASCII whitespace when it doesn't waste more than half the line.
+        let split_at = if let Some(sp) = last_space {
+            let prefix = &rest[..sp];
+            if prefix.width() * 2 >= limit { sp } else { cut }
+        } else {
+            cut
+        };
+        let head = rest[..split_at].trim_end();
+        if !head.is_empty() {
+            lines.push(head.to_string());
+        }
+        rest = rest[split_at..].trim_start();
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
 }
 
 /// Split a pane interior into a content region and an optional bottom action row.
@@ -13814,8 +14386,9 @@ fn visible_content_rows(inner: Rect, row: usize, count: usize, offset: usize) ->
 }
 
 /// Renders a 1-row horizontal scrollbar below a 2D Test Points canvas, flanked by
-/// clickable `←` / `→` step buttons whenever the row is wide enough so touch-only
-/// terminals (such as Termux) can pan horizontally with simple taps.
+/// clickable `←` / `→` step buttons and a `↕` / `↔` swipe-axis toggle so touch-only
+/// terminals (such as Termux, which drops horizontal swipes) can reliably pan both
+/// axes.
 #[allow(clippy::too_many_arguments)]
 fn render_canvas_horizontal_bar(
     frame: &mut Frame<'_>,
@@ -13831,67 +14404,128 @@ fn render_canvas_horizontal_bar(
     }
     let (min_sx, max_sx) = ui.canvas_scroll_bounds_x();
     let span = (max_sx - min_sx).max(0) as usize;
-    if span == 0 {
+    if span == 0 && !ui.canvas_wheel_horizontal {
         return;
     }
     ui.canvas_hbar_row = Some(hbar_row);
     let step = (viewport_width / 3).max(4) as i16;
 
-    let track_rect = if hbar_row.width >= 10 {
+    let render_pan_btn = |frame: &mut Frame<'_>,
+                          clickable_regions: &mut Vec<ClickableRegion>,
+                          rect: Rect,
+                          label: &str,
+                          enabled: bool,
+                          dx: i16| {
+        let hover = mouse_position
+            .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
+        let style = if enabled {
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(if hover {
+                    theme::HOVER_BG
+                } else {
+                    theme::FOOTER_BG
+                })
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
+        };
+        frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
+            rect,
+            dx,
+            dy: 0,
+            linked,
+        });
+    };
+
+    let render_axis_btn =
+        |frame: &mut Frame<'_>, clickable_regions: &mut Vec<ClickableRegion>, rect: Rect| {
+            let hover = mouse_position
+                .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)));
+            let (label, style) = if ui.canvas_wheel_horizontal {
+                (
+                    " ↔ ",
+                    Style::default()
+                        .fg(theme::SCREEN_BG)
+                        .bg(theme::PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                (
+                    " ↕ ",
+                    Style::default()
+                        .fg(theme::PRIMARY)
+                        .bg(if hover {
+                            theme::HOVER_BG
+                        } else {
+                            theme::FOOTER_BG
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )
+            };
+            frame.render_widget(Paragraph::new(Span::styled(label, style)), rect);
+            clickable_regions.push(ClickableRegion::TestPointsCanvasWheelAxis { rect, linked });
+        };
+
+    let can_left = ui.canvas_scroll_x > min_sx;
+    let can_right = ui.canvas_scroll_x < max_sx;
+    let track_rect = if hbar_row.width >= 13 {
+        let btn_w: u16 = if hbar_row.width >= 20 { 5 } else { 3 };
+        let (left_label, right_label) = if btn_w == 5 {
+            ("  ←  ", "  →  ")
+        } else {
+            (" ← ", " → ")
+        };
+        let axis_rect = Rect::new(hbar_row.right() - 3, hbar_row.y, 3, 1);
+        let left_rect = Rect::new(hbar_row.x, hbar_row.y, btn_w, 1);
+        let right_rect = Rect::new(axis_rect.x - btn_w, hbar_row.y, btn_w, 1);
+        render_pan_btn(
+            frame,
+            clickable_regions,
+            left_rect,
+            left_label,
+            can_left,
+            -step,
+        );
+        render_pan_btn(
+            frame,
+            clickable_regions,
+            right_rect,
+            right_label,
+            can_right,
+            step,
+        );
+        render_axis_btn(frame, clickable_regions, axis_rect);
+        Rect::new(
+            left_rect.right(),
+            hbar_row.y,
+            right_rect.x - left_rect.right(),
+            1,
+        )
+    } else if ui.canvas_wheel_horizontal && hbar_row.width >= 3 {
+        let axis_rect = Rect::new(hbar_row.right() - 3, hbar_row.y, 3, 1);
+        render_axis_btn(frame, clickable_regions, axis_rect);
+        Rect::new(hbar_row.x, hbar_row.y, hbar_row.width - 3, 1)
+    } else if hbar_row.width >= 10 {
         let left_rect = Rect::new(hbar_row.x, hbar_row.y, 3, 1);
         let right_rect = Rect::new(hbar_row.right() - 3, hbar_row.y, 3, 1);
-        let can_left = ui.canvas_scroll_x > min_sx;
-        let can_right = ui.canvas_scroll_x < max_sx;
-        let left_hover = mouse_position
-            .is_some_and(|(x, y)| left_rect.contains(ratatui::layout::Position::new(x, y)));
-        let right_hover = mouse_position
-            .is_some_and(|(x, y)| right_rect.contains(ratatui::layout::Position::new(x, y)));
-
-        let left_style = if can_left {
-            Style::default()
-                .fg(theme::PRIMARY)
-                .bg(if left_hover {
-                    theme::HOVER_BG
-                } else {
-                    theme::FOOTER_BG
-                })
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
-        };
-        let right_style = if can_right {
-            Style::default()
-                .fg(theme::PRIMARY)
-                .bg(if right_hover {
-                    theme::HOVER_BG
-                } else {
-                    theme::FOOTER_BG
-                })
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(theme::MUTED).bg(theme::FOOTER_BG)
-        };
-
-        frame.render_widget(Paragraph::new(Span::styled(" ← ", left_style)), left_rect);
-        frame.render_widget(Paragraph::new(Span::styled(" → ", right_style)), right_rect);
-        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
-            rect: left_rect,
-            dx: -step,
-            dy: 0,
-            linked,
-        });
-        clickable_regions.push(ClickableRegion::TestPointsCanvasPan {
-            rect: right_rect,
-            dx: step,
-            dy: 0,
-            linked,
-        });
+        render_pan_btn(frame, clickable_regions, left_rect, " ← ", can_left, -step);
+        render_pan_btn(frame, clickable_regions, right_rect, " → ", can_right, step);
         Rect::new(hbar_row.x + 3, hbar_row.y, hbar_row.width - 6, 1)
     } else {
         hbar_row
     };
 
     if track_rect.width == 0 {
+        return;
+    }
+    if span == 0 {
+        frame.render_widget(
+            Paragraph::new(" ".repeat(track_rect.width as usize))
+                .style(Style::default().bg(theme::FOOTER_BG)),
+            track_rect,
+        );
         return;
     }
     ui.canvas_hbar_rect = Some(track_rect);
@@ -13918,27 +14552,30 @@ fn render_canvas_horizontal_bar(
 }
 
 fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
+    use crate::i18n::{fill, t};
+    use crate::test_points_tab::{StatusFilter, TestPointExecStatus, TpNodeKind};
+
     let filter_label = match app.test_points_ui.review_filter {
-        crate::test_points_tab::StatusFilter::All => crate::i18n::t("tp.filter.all"),
-        crate::test_points_tab::StatusFilter::Uncovered => crate::i18n::t("tp.filter.uncovered"),
-        crate::test_points_tab::StatusFilter::Linked => crate::i18n::t("tp.filter.linked"),
-        crate::test_points_tab::StatusFilter::Passed => crate::i18n::t("tp.filter.passed"),
-        crate::test_points_tab::StatusFilter::Failed => crate::i18n::t("tp.filter.failed"),
+        StatusFilter::All => t("tp.filter.all"),
+        StatusFilter::Uncovered => t("tp.filter.uncovered"),
+        StatusFilter::Linked => t("tp.filter.linked"),
+        StatusFilter::Passed => t("tp.filter.passed"),
+        StatusFilter::Failed => t("tp.filter.failed"),
     };
-    let mut title = crate::i18n::fill(
-        crate::i18n::t("tp.canvas.title"),
-        &[("filter", filter_label)],
-    );
+    let mut title = fill(t("tp.canvas.title"), &[("filter", filter_label)]);
     if app.test_points_ui.fullscreen_canvas {
-        title.push_str(" [ZOOM]");
+        title.push(' ');
+        title.push_str(t("tp.canvas.badge.zoom"));
     }
     if app.test_points_ui.inline_edit.is_some() {
-        title.push_str(" [EDIT]");
+        title.push(' ');
+        title.push_str(t("tp.canvas.badge.edit"));
     }
     if let Some(fe_title) = app.test_points_ui.fe_filter_title() {
         title.push_str(" · ");
         title.push_str(fe_title);
     }
+    let title = truncate_string_to_cols(&title, area.width.saturating_sub(4));
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -13946,100 +14583,309 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         return;
     }
 
-    let tp_actions: Vec<ActionItem<'_>> = if app.test_points_ui.editing {
-        vec![
-            ActionItem::new(
-                crate::i18n::t("editor.btn.save.key"),
-                crate::i18n::t("tp.insert.save"),
-                Action::Save,
-                theme::ActionTone::Success,
-            ),
-            ActionItem::new(
-                crate::i18n::t("editor.btn.normal.key"),
-                crate::i18n::t("tp.insert.normal"),
-                Action::TpExitInsert,
-                theme::ActionTone::Warning,
-            ),
-        ]
-    } else {
-        vec![
-            ActionItem::new(
-                crate::i18n::t("tp.btn.add_child.key"),
-                crate::i18n::t("tp.btn.add_child"),
-                Action::TpAddChild,
-                theme::ActionTone::Primary,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.add_sibling.key"),
-                crate::i18n::t("tp.btn.add_sibling"),
-                Action::TpAddSibling,
-                theme::ActionTone::Info,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.edit.key"),
-                crate::i18n::t("tp.btn.edit"),
-                Action::TpInlineEdit,
-                theme::ActionTone::Neutral,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.delete.key"),
-                crate::i18n::t("tp.btn.delete"),
-                Action::TpDeleteNode,
-                theme::ActionTone::Danger,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.gen.key"),
-                crate::i18n::t("tp.btn.gen"),
-                Action::TpGenerateFeature,
-                theme::ActionTone::Success,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.run.key"),
-                crate::i18n::t("tp.btn.run"),
-                Action::TpRunTestPoint,
-                theme::ActionTone::Warning,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.sync.key"),
-                crate::i18n::t("tp.btn.sync"),
-                Action::TpSyncFromFeatures,
-                theme::ActionTone::Info,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.filter.key"),
-                crate::i18n::t("tp.filter"),
-                Action::TpReviewFilter,
-                theme::ActionTone::Neutral,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.zoom.key"),
-                crate::i18n::t("tp.btn.zoom"),
-                Action::TpToggleFullscreen,
-                theme::ActionTone::Neutral,
-            ),
-            ActionItem::new(
-                crate::i18n::t("tp.btn.center.key"),
-                crate::i18n::t("tp.btn.center"),
-                Action::TpCenterCanvas,
-                theme::ActionTone::Neutral,
-            ),
-        ]
-    };
-    let (content_inner, action_area) = split_pane_action_rows(inner, &tp_actions);
-
-    let has_leaf = app
+    let has_points = app.test_points_ui.has_any_points();
+    let filtered = app.test_points_ui.fe_filter.is_some()
+        || app.test_points_ui.review_filter != StatusFilter::All;
+    let inline = app.test_points_ui.inline_edit.clone();
+    let selected_node = app.test_points_ui.selected_node().cloned();
+    let subtree = app
         .test_points_ui
-        .placed_nodes
-        .iter()
-        .any(|node| matches!(node.kind, crate::test_points_tab::TpNodeKind::Leaf { .. }));
+        .selected_subtree_counts(app.authoring_ui.artifacts.as_ref());
+    let has_uncovered = subtree.uncovered > 0;
+    let has_linked = subtree.total > subtree.uncovered;
+    let runner_busy = app.explore_run_active();
 
-    if !has_leaf {
-        let filtered = app.test_points_ui.fe_filter.is_some()
-            || app.test_points_ui.review_filter != crate::test_points_tab::StatusFilter::All;
-        let message = if filtered {
-            crate::i18n::t("tp.canvas.empty_filter")
+    let tp_actions: Vec<ActionItem<'_>> = if let Some(edit) = inline.as_ref() {
+        if edit.is_new && edit.buffer.trim().is_empty() {
+            vec![ActionItem::new(
+                t("tp.inline.cancel"),
+                t("tp.inline.cancel"),
+                Action::TpExitInsert,
+                theme::ActionTone::Neutral,
+            )]
         } else {
-            crate::i18n::t("tp.canvas.empty")
+            vec![ActionItem::new(
+                t("tp.inline.save"),
+                t("tp.inline.save"),
+                Action::TpExitInsert,
+                theme::ActionTone::Success,
+            )]
+        }
+    } else if !has_points {
+        if filtered {
+            vec![
+                ActionItem::new(
+                    t("tp.filter.key"),
+                    t("tp.filter"),
+                    Action::TpReviewFilter,
+                    theme::ActionTone::Primary,
+                ),
+                ActionItem::new(
+                    t("tp.btn.add_point.key"),
+                    t("tp.btn.add_point"),
+                    Action::TpAddChild,
+                    theme::ActionTone::Neutral,
+                ),
+            ]
+        } else {
+            vec![
+                ActionItem::new(
+                    t("tp.btn.add_point.key"),
+                    t("tp.btn.add_point"),
+                    Action::TpAddChild,
+                    theme::ActionTone::Primary,
+                ),
+                ActionItem::new(
+                    t("tp.btn.extract.key"),
+                    t("tp.btn.extract"),
+                    Action::TpSyncFromFeatures,
+                    theme::ActionTone::Info,
+                ),
+            ]
+        }
+    } else {
+        match selected_node.as_ref().map(|n| &n.kind) {
+            Some(TpNodeKind::Leaf { .. }) => {
+                let leaf_covered = selected_node
+                    .as_ref()
+                    .is_some_and(|n| n.exec_status != TestPointExecStatus::Uncovered);
+                let mut actions = Vec::new();
+                if leaf_covered {
+                    actions.push(ActionItem::new(
+                        t("tp.btn.open.key"),
+                        t("tp.btn.open"),
+                        Action::TpFollowScenario,
+                        theme::ActionTone::Primary,
+                    ));
+                    if !runner_busy {
+                        actions.push(ActionItem::new(
+                            t("tp.btn.run.key"),
+                            t("tp.btn.run"),
+                            Action::TpRunTestPoint,
+                            theme::ActionTone::Warning,
+                        ));
+                    }
+                } else {
+                    actions.push(ActionItem::new(
+                        t("tp.btn.scaffold.key"),
+                        t("tp.btn.gen"),
+                        Action::TpGenerateFeature,
+                        theme::ActionTone::Success,
+                    ));
+                }
+                actions.extend([
+                    ActionItem::new(
+                        t("tp.btn.add_sibling.key"),
+                        t("tp.btn.add_sibling"),
+                        Action::TpAddSibling,
+                        theme::ActionTone::Info,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.add_child.key"),
+                        t("tp.btn.add_child"),
+                        Action::TpAddChild,
+                        theme::ActionTone::Primary,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.edit.key"),
+                        t("tp.btn.edit"),
+                        Action::TpInlineEdit,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.delete.key"),
+                        t("tp.btn.delete"),
+                        Action::TpDeleteNode,
+                        theme::ActionTone::Danger,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.sync.key"),
+                        t("tp.btn.sync"),
+                        Action::TpSyncFromFeatures,
+                        theme::ActionTone::Info,
+                    ),
+                    ActionItem::new(
+                        t("tp.filter.key"),
+                        t("tp.filter"),
+                        Action::TpReviewFilter,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.zoom.key"),
+                        t("tp.btn.zoom"),
+                        Action::TpToggleFullscreen,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.center.key"),
+                        t("tp.btn.center"),
+                        Action::TpCenterCanvas,
+                        theme::ActionTone::Neutral,
+                    ),
+                ]);
+                actions
+            }
+            Some(TpNodeKind::Root) | None => {
+                let mut actions = vec![ActionItem::new(
+                    t("tp.btn.add_child.key"),
+                    t("tp.btn.add_child"),
+                    Action::TpAddChild,
+                    theme::ActionTone::Primary,
+                )];
+                if has_uncovered {
+                    actions.push(ActionItem::new(
+                        t("tp.btn.gen.key"),
+                        t("tp.btn.gen"),
+                        Action::TpGenerateFeature,
+                        theme::ActionTone::Success,
+                    ));
+                }
+                if has_linked && !runner_busy {
+                    actions.push(ActionItem::new(
+                        t("tp.btn.run.key"),
+                        t("tp.btn.run"),
+                        Action::TpRunTestPoint,
+                        theme::ActionTone::Warning,
+                    ));
+                }
+                actions.extend([
+                    ActionItem::new(
+                        t("tp.btn.sync.key"),
+                        t("tp.btn.sync"),
+                        Action::TpSyncFromFeatures,
+                        theme::ActionTone::Info,
+                    ),
+                    ActionItem::new(
+                        t("tp.filter.key"),
+                        t("tp.filter"),
+                        Action::TpReviewFilter,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.zoom.key"),
+                        t("tp.btn.zoom"),
+                        Action::TpToggleFullscreen,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.center.key"),
+                        t("tp.btn.center"),
+                        Action::TpCenterCanvas,
+                        theme::ActionTone::Neutral,
+                    ),
+                ]);
+                actions
+            }
+            Some(TpNodeKind::Branch { .. }) => {
+                let mut actions = vec![
+                    ActionItem::new(
+                        t("tp.btn.add_child.key"),
+                        t("tp.btn.add_child"),
+                        Action::TpAddChild,
+                        theme::ActionTone::Primary,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.add_sibling.key"),
+                        t("tp.btn.add_sibling"),
+                        Action::TpAddSibling,
+                        theme::ActionTone::Info,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.edit.key"),
+                        t("tp.btn.edit"),
+                        Action::TpInlineEdit,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.delete.key"),
+                        t("tp.btn.delete"),
+                        Action::TpDeleteNode,
+                        theme::ActionTone::Danger,
+                    ),
+                ];
+                if has_uncovered {
+                    actions.push(ActionItem::new(
+                        t("tp.btn.gen.key"),
+                        t("tp.btn.gen"),
+                        Action::TpGenerateFeature,
+                        theme::ActionTone::Success,
+                    ));
+                }
+                if has_linked && !runner_busy {
+                    actions.push(ActionItem::new(
+                        t("tp.btn.run.key"),
+                        t("tp.btn.run"),
+                        Action::TpRunTestPoint,
+                        theme::ActionTone::Warning,
+                    ));
+                }
+                actions.extend([
+                    ActionItem::new(
+                        t("tp.btn.sync.key"),
+                        t("tp.btn.sync"),
+                        Action::TpSyncFromFeatures,
+                        theme::ActionTone::Info,
+                    ),
+                    ActionItem::new(
+                        t("tp.filter.key"),
+                        t("tp.filter"),
+                        Action::TpReviewFilter,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.zoom.key"),
+                        t("tp.btn.zoom"),
+                        Action::TpToggleFullscreen,
+                        theme::ActionTone::Neutral,
+                    ),
+                    ActionItem::new(
+                        t("tp.btn.center.key"),
+                        t("tp.btn.center"),
+                        Action::TpCenterCanvas,
+                        theme::ActionTone::Neutral,
+                    ),
+                ]);
+                actions
+            }
+        }
+    };
+    let (mut content_inner, action_area) = split_pane_action_rows(inner, &tp_actions);
+
+    if let Some(edit) = inline.as_ref()
+        && content_inner.height > 0
+    {
+        let field = Rect {
+            height: 1,
+            ..content_inner
+        };
+        let label = match edit.kind {
+            TpNodeKind::Branch { .. } => t("tp.inline.branch_input"),
+            _ => t("tp.inline.title_input"),
+        };
+        let prefix = format!(" {label}  ");
+        let avail_w = field.width.saturating_sub(prefix.width() as u16);
+        let input = input_with_cursor(&edit.buffer, edit.cursor, avail_w);
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(theme::ACCENT)),
+                Span::raw(input),
+            ]))
+            .style(theme::input_style(true)),
+            field,
+        );
+        content_inner.y += 1;
+        content_inner.height -= 1;
+    }
+
+    if !has_points {
+        let message = if filtered {
+            if app.test_points_ui.fe_filter.is_some() {
+                fill(t("tp.canvas.empty_fe_filter"), &[("filter", filter_label)])
+            } else {
+                fill(t("tp.canvas.empty_filter"), &[("filter", filter_label)])
+            }
+        } else {
+            t("tp.canvas.empty").to_string()
         };
         let lines: Vec<Line<'_>> = message
             .lines()
@@ -14071,7 +14917,8 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         } else {
             content_inner.width
         };
-        let has_hbar = clipped_x(avail_w) && content_inner.height >= 4;
+        let has_hbar =
+            (clipped_x(avail_w) || ui.canvas_wheel_horizontal) && content_inner.height >= 4;
         let avail_h = if has_hbar {
             content_inner.height - 1
         } else {
@@ -14094,8 +14941,15 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
             ..content_inner
         };
         app.test_points_canvas_rect = Some(canvas_area);
-        ui.canvas_pane_size = (content_inner.width, content_inner.height);
+        let pane_size = (content_inner.width, content_inner.height);
+        let pane_resized = ui.canvas_pane_size != pane_size;
+        ui.canvas_pane_size = pane_size;
         ui.canvas_viewport = (canvas_area.width, canvas_area.height);
+        // Bring the selected leaf into view on initial open and pane resize
+        // without fighting manual panning between frames.
+        if pane_resized {
+            ui.ensure_selected_visible(canvas_area.width, canvas_area.height);
+        }
         ui.clamp_canvas_scroll();
 
         let scroll_x = ui.canvas_scroll_x;
@@ -14180,47 +15034,51 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
 fn inspector_step_line(keyword: &str, text: &str, max_width: u16) -> Line<'static> {
     let kw_trim = keyword.trim();
     let kw_color = if matches!(kw_trim, "Given" | "假如" | "假设") {
-        theme::INFO
+        theme::PRIMARY
     } else if matches!(kw_trim, "When" | "当") {
-        theme::ACCENT
+        theme::WARNING
     } else if matches!(kw_trim, "Then" | "那么") {
         theme::SUCCESS
+    } else if matches!(kw_trim, "And" | "But" | "并且" | "而且" | "但是") {
+        theme::TAB_INACTIVE
     } else {
         theme::MUTED
     };
-    let full = format!("    {kw_trim} {text}");
-    let clipped = truncate_string_to_cols(&full, max_width);
-    let prefix_len = format!("    {kw_trim} ").len().min(clipped.len());
-    if prefix_len == clipped.len() {
-        Line::from(Span::styled(
-            clipped,
-            Style::default().fg(kw_color).bg(theme::SCREEN_BG),
-        ))
-    } else {
-        let (left, right) = clipped.split_at(prefix_len);
-        Line::from(vec![
-            Span::styled(
-                left.to_owned(),
-                Style::default()
-                    .fg(kw_color)
-                    .bg(theme::SCREEN_BG)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                right.to_owned(),
-                Style::default().fg(theme::FG).bg(theme::SCREEN_BG),
-            ),
-        ])
+    let indent = "   ";
+    let kw_part = format!("{indent}{kw_trim} ");
+    let kw_cols = kw_part.width() as u16;
+    if kw_cols >= max_width {
+        return Line::from(Span::styled(
+            truncate_string_to_cols(&kw_part, max_width),
+            Style::default()
+                .fg(kw_color)
+                .bg(theme::SCREEN_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
     }
+    let body = truncate_string_to_cols(text, max_width.saturating_sub(kw_cols));
+    Line::from(vec![
+        Span::styled(
+            kw_part,
+            Style::default()
+                .fg(kw_color)
+                .bg(theme::SCREEN_BG)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(body, Style::default().fg(theme::FG).bg(theme::SCREEN_BG)),
+    ])
 }
 
 fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: bool) {
-    let ui = &mut app.test_points_ui;
-    let artifacts = app.authoring_ui.artifacts.as_ref();
-    let title = if ui.editing && ui.focus != crate::test_points_tab::TestPointsFocus::Tree {
-        crate::i18n::t("tp.details.title.edit")
+    use crate::i18n::{fill, t};
+    use crate::test_points_tab::{DetailField, TestPointExecStatus, TestPointsFocus, TpNodeKind};
+
+    let editing_inspector =
+        app.test_points_ui.editing && app.test_points_ui.focus != TestPointsFocus::Tree;
+    let title = if editing_inspector {
+        t("tp.details.title.edit")
     } else {
-        crate::i18n::t("tp.details.title")
+        t("tp.details.title")
     };
     let block = theme::panel_block(title, focused);
     let inner = block.inner(area);
@@ -14229,141 +15087,324 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
         return;
     }
 
-    let Some(node) = ui.selected_node().cloned() else {
+    let has_points = app.test_points_ui.has_any_points();
+    let Some(node) = app.test_points_ui.selected_node().cloned() else {
         frame.render_widget(
-            Paragraph::new(crate::i18n::t("tp.details.empty"))
-                .style(Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG)),
+            Paragraph::new(t("tp.details.empty"))
+                .style(Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
             inner,
         );
         return;
     };
 
-    let Some(tp_id) = ui.selected_test_point_id.clone() else {
-        // Branch or Root summary in Inspector
-        let st = node.exec_status;
-        let summary_lines = vec![
-            Line::from(vec![
-                theme::chip(
-                    format!(" {} {} ", st.glyph(), st.label()),
-                    st.style().fg.unwrap_or(theme::MUTED),
-                ),
-                Span::styled(
-                    format!("  {} scenarios", node.scenario_count),
-                    Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
-                ),
-            ]),
-            Line::raw(""),
-            Line::from(vec![
-                Span::styled(
-                    "Node: ",
-                    Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
-                ),
-                Span::styled(
-                    truncate_string_to_cols(&node.label, inner.width.saturating_sub(6)),
+    let subtree = app
+        .test_points_ui
+        .selected_subtree_counts(app.authoring_ui.artifacts.as_ref());
+    let runner_busy = app.explore_run_active();
+
+    let Some(tp_id) = app.test_points_ui.selected_test_point_id.clone() else {
+        // Empty project or Branch / Root summary in Inspector
+        if !has_points {
+            let mut empty_lines = Vec::new();
+            for row in wrap_text_to_cols(t("tp.branch.empty"), inner.width, 2) {
+                empty_lines.push(Line::from(Span::styled(
+                    row,
                     Style::default()
                         .fg(theme::FG)
                         .bg(theme::SCREEN_BG)
                         .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(Span::styled(
-                format!("Direct children: {}", node.children_ids.len()),
-                Style::default().fg(theme::FG).bg(theme::SCREEN_BG),
-            )),
+                )));
+            }
+            empty_lines.push(Line::raw(""));
+            for row in wrap_text_to_cols(t("tp.details.empty_project"), inner.width, 4) {
+                empty_lines.push(Line::from(Span::styled(
+                    row,
+                    Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+                )));
+            }
+            frame.render_widget(
+                Paragraph::new(theme::popup_rows(empty_lines, inner.width)),
+                inner,
+            );
+            return;
+        }
+
+        let mut branch_actions: Vec<ActionItem<'_>> = Vec::new();
+        if subtree.uncovered > 0 {
+            branch_actions.push(ActionItem::new(
+                t("tp.btn.scaffold.key"),
+                t("tp.btn.gen"),
+                Action::TpGenerateFeature,
+                theme::ActionTone::Success,
+            ));
+        }
+        if subtree.total > subtree.uncovered && !runner_busy {
+            branch_actions.push(ActionItem::new(
+                t("tp.btn.run.key"),
+                t("tp.btn.run"),
+                Action::TpRunTestPoint,
+                theme::ActionTone::Warning,
+            ));
+        }
+        branch_actions.push(ActionItem::new(
+            t("tp.btn.add_child.key"),
+            t("tp.btn.add_child"),
+            Action::TpAddChild,
+            theme::ActionTone::Primary,
+        ));
+        let (content_inner, action_area) = split_pane_action_rows(inner, &branch_actions);
+        let st = node.exec_status;
+        let kind_label = match node.kind {
+            TpNodeKind::Root => t("tp.branch.root"),
+            _ => t("tp.branch.group"),
+        };
+        let linked_total = subtree.total.saturating_sub(subtree.uncovered);
+        let mut summary_lines = vec![
+            Line::from(vec![theme::chip(
+                format!(" {} {} ", st.glyph(), st.label()),
+                st.style().fg.unwrap_or(theme::MUTED),
+            )]),
             Line::raw(""),
             Line::from(Span::styled(
-                "[a] +Child  [n] +Sibling  [i] Rename",
-                Style::default().fg(theme::INFO).bg(theme::SCREEN_BG),
-            )),
-            Line::from(Span::styled(
-                "[Space] Fold  [r] Run subtree  [d] Delete",
-                Style::default().fg(theme::INFO).bg(theme::SCREEN_BG),
+                kind_label,
+                Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
             )),
         ];
-        frame.render_widget(
-            Paragraph::new(theme::popup_rows(summary_lines, inner.width)),
-            inner,
+        for row in wrap_text_to_cols(&node.label, content_inner.width, 2) {
+            summary_lines.push(Line::from(Span::styled(
+                row,
+                Style::default()
+                    .fg(theme::FG)
+                    .bg(theme::SCREEN_BG)
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+        summary_lines.push(Line::raw(""));
+        let tally = fill(
+            t("tp.branch.points_total"),
+            &[
+                ("total", &subtree.total.to_string()),
+                ("linked", &linked_total.to_string()),
+                ("uncovered", &subtree.uncovered.to_string()),
+            ],
         );
+        for row in wrap_text_to_cols(&tally, content_inner.width, 2) {
+            summary_lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(theme::FG).bg(theme::SCREEN_BG),
+            )));
+        }
+        if subtree.passed > 0 || subtree.failed > 0 {
+            let exec = fill(
+                t("tp.branch.exec_summary"),
+                &[
+                    ("passed", &subtree.passed.to_string()),
+                    ("failed", &subtree.failed.to_string()),
+                ],
+            );
+            let exec_color = if subtree.failed > 0 {
+                theme::ERROR
+            } else {
+                theme::SUCCESS
+            };
+            summary_lines.push(Line::from(Span::styled(
+                truncate_string_to_cols(&exec, content_inner.width),
+                Style::default().fg(exec_color).bg(theme::SCREEN_BG),
+            )));
+        }
+        let children_txt = fill(
+            t("tp.branch.children"),
+            &[("n", &node.children_ids.len().to_string())],
+        );
+        let scenarios_txt = fill(
+            t("tp.branch.scenarios"),
+            &[("n", &node.scenario_count.to_string())],
+        );
+        summary_lines.push(Line::from(Span::styled(
+            truncate_string_to_cols(&children_txt, content_inner.width),
+            Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+        )));
+        summary_lines.push(Line::from(Span::styled(
+            truncate_string_to_cols(&scenarios_txt, content_inner.width),
+            Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+        )));
+        summary_lines.push(Line::raw(""));
+        for row in wrap_text_to_cols(t("tp.branch.hint"), content_inner.width, 4) {
+            summary_lines.push(Line::from(Span::styled(
+                row,
+                Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+            )));
+        }
+        frame.render_widget(
+            Paragraph::new(theme::popup_rows(summary_lines, content_inner.width)),
+            content_inner,
+        );
+        if let Some(action_area) = action_area {
+            render_chip_action_bar(
+                frame,
+                &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
+                action_area,
+                &branch_actions,
+                false,
+            );
+        }
         return;
     };
 
-    let Some(tp) =
-        artifacts.and_then(|a| a.test_points.test_points.iter().find(|tp| tp.id == tp_id))
+    let Some(tp) = app
+        .authoring_ui
+        .artifacts
+        .as_ref()
+        .and_then(|a| a.test_points.test_points.iter().find(|tp| tp.id == tp_id))
+        .cloned()
     else {
         frame.render_widget(
-            Paragraph::new(crate::i18n::t("tp.details.unavailable"))
-                .style(Style::default().fg(theme::ERROR).bg(theme::SCREEN_BG)),
+            Paragraph::new(t("tp.details.unavailable"))
+                .style(Style::default().fg(theme::ERROR).bg(theme::SCREEN_BG))
+                .wrap(ratatui::widgets::Wrap { trim: true }),
             inner,
         );
         return;
     };
 
-    let status = ui.exec_status_for(tp);
+    // Match live scenarios across all loaded + lazy-discovered features so
+    // Gherkin steps and status show immediately without opening Explore first.
+    let tp_proj = app.tp_project();
+    let loaded_feature_len = app.project.features.len();
+    let mut matched_live = Vec::new();
+    for (fi, feature) in tp_proj.features.iter().enumerate() {
+        let rel =
+            teshi_engine::path_util::display_relative(&app.project.root_dir, &feature.file_path);
+        for (si, sc) in feature.all_scenarios().into_iter().enumerate() {
+            if teshi_core::authoring::parse_teshi_tp_tags(&sc.tags)
+                .iter()
+                .any(|id| id == &tp.id)
+            {
+                let live_key = (fi < loaded_feature_len).then_some((fi, si));
+                matched_live.push((live_key, rel.clone(), sc.clone()));
+            }
+        }
+    }
+
+    let status = app.test_points_ui.exec_status_for(&tp);
+    let leaf_has_scenario = !matched_live.is_empty()
+        || !tp.scenario_refs.is_empty()
+        || status != TestPointExecStatus::Uncovered;
+
+    let inspector_actions: Vec<ActionItem<'_>> = if editing_inspector {
+        vec![ActionItem::new(
+            t("tp.inline.save"),
+            t("tp.inline.save"),
+            Action::TpExitInsert,
+            theme::ActionTone::Success,
+        )]
+    } else if leaf_has_scenario {
+        let mut actions = vec![ActionItem::new(
+            t("tp.btn.open.key"),
+            t("tp.btn.open"),
+            Action::TpFollowScenario,
+            theme::ActionTone::Primary,
+        )];
+        if !runner_busy {
+            actions.push(ActionItem::new(
+                t("tp.btn.run.key"),
+                t("tp.btn.run"),
+                Action::TpRunTestPoint,
+                theme::ActionTone::Warning,
+            ));
+        }
+        actions
+    } else {
+        vec![ActionItem::new(
+            t("tp.btn.scaffold.key"),
+            t("tp.btn.gen"),
+            Action::TpGenerateFeature,
+            theme::ActionTone::Success,
+        )]
+    };
+
+    let (content_inner, action_area) = split_pane_action_rows(inner, &inspector_actions);
+    if content_inner.width == 0 || content_inner.height == 0 {
+        if let Some(action_area) = action_area {
+            render_chip_action_bar(
+                frame,
+                &mut app.clickable_regions,
+                Some(&mut app.action_overflow_groups),
+                action_area,
+                &inspector_actions,
+                false,
+            );
+        }
+        return;
+    }
+
+    // Reserve 1 column for scrollbar headroom so wrapped text never clips when
+    // the vertical scrollbar appears.
+    let text_w = content_inner.width.saturating_sub(1).max(1);
+    let ui = &mut app.test_points_ui;
+
     let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(vec![
-        theme::chip(
-            format!(" {} {} ", status.glyph(), status.label()),
-            status.style().fg.unwrap_or(theme::MUTED),
-        ),
-        Span::styled(
-            format!("  id: {}", tp.id),
+    let chip_text = format!(" {} {} ", status.glyph(), status.label());
+    let id_text = format!("  {}", tp.id);
+    let mut header_spans = vec![theme::chip(
+        chip_text.clone(),
+        status.style().fg.unwrap_or(theme::MUTED),
+    )];
+    if (chip_text.width() + id_text.width()) <= usize::from(text_w) {
+        header_spans.push(Span::styled(
+            id_text,
             Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
-        ),
-    ]));
+        ));
+    }
+    lines.push(Line::from(header_spans));
 
     let mut fields = vec![
         (
-            crate::test_points_tab::DetailField::Title,
-            crate::i18n::t("tp.field.title"),
-            if ui.detail_field == crate::test_points_tab::DetailField::Title && ui.field_dirty {
+            DetailField::Title,
+            t("tp.field.title"),
+            if ui.detail_field == DetailField::Title && ui.field_dirty {
                 ui.field_buffer.clone()
             } else {
                 tp.title.clone()
             },
         ),
         (
-            crate::test_points_tab::DetailField::Hierarchy,
-            crate::i18n::t("tp.field.hierarchy"),
-            if ui.detail_field == crate::test_points_tab::DetailField::Hierarchy && ui.field_dirty {
+            DetailField::Hierarchy,
+            t("tp.field.hierarchy"),
+            if ui.detail_field == DetailField::Hierarchy && ui.field_dirty {
                 ui.field_buffer.clone()
             } else {
                 tp.hierarchy_path.segments().join(" / ")
             },
         ),
         (
-            crate::test_points_tab::DetailField::Objective,
-            crate::i18n::t("tp.field.note"),
-            if ui.detail_field == crate::test_points_tab::DetailField::Objective && ui.field_dirty {
+            DetailField::Objective,
+            t("tp.field.note"),
+            if ui.detail_field == DetailField::Objective && ui.field_dirty {
                 ui.field_buffer.clone()
             } else {
                 tp.objective.clone()
             },
         ),
     ];
-    if tp.preconditions.is_some()
-        || ui.detail_field == crate::test_points_tab::DetailField::Preconditions
-    {
+    if tp.preconditions.is_some() || ui.detail_field == DetailField::Preconditions {
         fields.push((
-            crate::test_points_tab::DetailField::Preconditions,
-            crate::i18n::t("tp.field.preconditions"),
-            if ui.detail_field == crate::test_points_tab::DetailField::Preconditions
-                && ui.field_dirty
-            {
+            DetailField::Preconditions,
+            t("tp.field.preconditions"),
+            if ui.detail_field == DetailField::Preconditions && ui.field_dirty {
                 ui.field_buffer.clone()
             } else {
                 tp.preconditions.clone().unwrap_or_default()
             },
         ));
     }
-    if tp.expected_outcomes.is_some()
-        || ui.detail_field == crate::test_points_tab::DetailField::ExpectedOutcomes
-    {
+    if tp.expected_outcomes.is_some() || ui.detail_field == DetailField::ExpectedOutcomes {
         fields.push((
-            crate::test_points_tab::DetailField::ExpectedOutcomes,
-            crate::i18n::t("tp.field.expected"),
-            if ui.detail_field == crate::test_points_tab::DetailField::ExpectedOutcomes
-                && ui.field_dirty
-            {
+            DetailField::ExpectedOutcomes,
+            t("tp.field.expected"),
+            if ui.detail_field == DetailField::ExpectedOutcomes && ui.field_dirty {
                 ui.field_buffer.clone()
             } else {
                 tp.expected_outcomes.clone().unwrap_or_default()
@@ -14371,12 +15412,12 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
         ));
     }
 
-    let details_focused = focused && ui.focus != crate::test_points_tab::TestPointsFocus::Excerpts;
-    let excerpts_focused = focused && ui.focus == crate::test_points_tab::TestPointsFocus::Excerpts;
+    let details_focused = focused && ui.focus != TestPointsFocus::Excerpts;
+    let excerpts_focused = focused && ui.focus == TestPointsFocus::Excerpts;
 
-    let mut field_rows = Vec::new();
+    let mut field_rows: Vec<(usize, usize, DetailField)> = Vec::new();
     for (field, label, value) in fields {
-        field_rows.push((lines.len(), field));
+        let start_row = lines.len();
         let active = ui.detail_field == field;
         let label_style = if active && details_focused {
             theme::selected_row(true)
@@ -14387,82 +15428,162 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
         };
         let value_style = if active && details_focused {
             theme::selected_row(true)
+        } else if field == DetailField::Title {
+            Style::default()
+                .fg(theme::FG)
+                .bg(theme::SCREEN_BG)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme::FG).bg(theme::SCREEN_BG)
         };
-        let avail = inner.width.saturating_sub(label.width() as u16 + 3);
-        let display = if active && details_focused && ui.editing {
-            input_with_cursor(&value, ui.field_cursor, avail)
+        let label_prefix = format!("{label}: ");
+        let prefix_cols = label_prefix.width() as u16;
+        let first_avail = text_w.saturating_sub(prefix_cols).max(1);
+        if active && details_focused && ui.editing {
+            let display = input_with_cursor(&value, ui.field_cursor, first_avail);
+            lines.push(Line::from(vec![
+                Span::styled(label_prefix, label_style),
+                Span::styled(display, theme::input_style(true)),
+            ]));
         } else {
-            truncate_string_to_cols(&value, avail)
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{label}: "), label_style),
-            Span::styled(display, value_style),
-        ]));
+            let max_lines = match field {
+                DetailField::Title | DetailField::Objective => 3,
+                DetailField::Hierarchy => 2,
+                _ => 2,
+            };
+            if value.width() <= usize::from(first_avail) {
+                lines.push(Line::from(vec![
+                    Span::styled(label_prefix, label_style),
+                    Span::styled(value, value_style),
+                ]));
+            } else {
+                // Place long wrapped values neatly with continuation lines so full
+                // Chinese/English titles remain readable at 80 columns.
+                let wrapped = wrap_text_to_cols(&value, first_avail, max_lines);
+                let cont_indent = " ".repeat(usize::from(prefix_cols.min(2)));
+                let mut rest_lines = wrapped.into_iter();
+                if let Some(first) = rest_lines.next() {
+                    lines.push(Line::from(vec![
+                        Span::styled(label_prefix, label_style),
+                        Span::styled(first, value_style),
+                    ]));
+                }
+                for cont in rest_lines {
+                    lines.push(Line::from(vec![
+                        Span::styled(cont_indent.clone(), value_style),
+                        Span::styled(cont, value_style),
+                    ]));
+                }
+            }
+        }
+        field_rows.push((start_row, lines.len() - start_row, field));
     }
 
     // Live Realized Scenarios + Gherkin Step Preview
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        crate::i18n::t("tp.realized"),
-        Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+        truncate_string_to_cols(t("tp.realized"), text_w),
+        Style::default()
+            .fg(theme::PRIMARY)
+            .bg(theme::SCREEN_BG)
+            .add_modifier(Modifier::BOLD),
     ));
-    let mut scenario_rows = Vec::new();
-    let mut matched_live = Vec::new();
-    for (fi, feature) in app.project.features.iter().enumerate() {
-        let rel =
-            teshi_engine::path_util::display_relative(&app.project.root_dir, &feature.file_path);
-        for (si, sc) in feature.all_scenarios().into_iter().enumerate() {
-            if teshi_core::authoring::parse_teshi_tp_tags(&sc.tags)
-                .iter()
-                .any(|id| id == &tp.id)
-            {
-                matched_live.push((fi, si, rel.clone(), sc));
-            }
-        }
-    }
-
+    let mut scenario_rows: Vec<(usize, usize, usize)> = Vec::new();
     if !matched_live.is_empty() {
-        for (idx, (fi, si, rel, sc)) in matched_live.iter().enumerate() {
-            scenario_rows.push((lines.len(), idx));
-            let st_glyph = match app.explore_case_status.get(&(*fi, *si)) {
-                Some(crate::app::RunStatus::Passed) => "✔",
-                Some(crate::app::RunStatus::Failed) => "✖",
-                Some(crate::app::RunStatus::Running) => "⠋",
-                _ => "◐",
+        for (idx, (live_key, rel, sc)) in matched_live.iter().enumerate() {
+            let start_row = lines.len();
+            let run_st = live_key.and_then(|key| app.explore_case_status.get(&key).copied());
+            let (st_glyph, st_color) = match run_st {
+                Some(crate::app::RunStatus::Passed) => ("✔", theme::SUCCESS),
+                Some(crate::app::RunStatus::Failed) => ("✖", theme::ERROR),
+                Some(crate::app::RunStatus::Running) => ("⠋", theme::WARNING),
+                Some(crate::app::RunStatus::Blocked) => ("◆", theme::SECONDARY),
+                _ => ("◐", theme::PRIMARY),
             };
             let selected = idx == ui.selected_scenario_ref_index;
             let row_style = if selected && details_focused {
                 theme::selected_row(true)
             } else {
-                Style::default().fg(theme::FG).bg(theme::SCREEN_BG)
+                Style::default()
+                    .fg(theme::FG)
+                    .bg(theme::SCREEN_BG)
+                    .add_modifier(Modifier::BOLD)
             };
-            let header = truncate_string_to_cols(
-                &format!("  {st_glyph} {} ({rel})", sc.name),
-                inner.width.saturating_sub(1),
-            );
-            lines.push(Line::from(Span::styled(header, row_style)));
+            let glyph_style = if selected && details_focused {
+                row_style
+            } else {
+                Style::default()
+                    .fg(st_color)
+                    .bg(theme::SCREEN_BG)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let prefix = format!(" {st_glyph} ");
+            let name_avail = text_w.saturating_sub(prefix.width() as u16).max(1);
+            let name_wrapped = wrap_text_to_cols(&sc.name, name_avail, 2);
+            for (li, seg) in name_wrapped.into_iter().enumerate() {
+                if li == 0 {
+                    lines.push(Line::from(vec![
+                        Span::styled(prefix.clone(), glyph_style),
+                        Span::styled(seg, row_style),
+                    ]));
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled("   ", row_style),
+                        Span::styled(seg, row_style),
+                    ]));
+                }
+            }
+            lines.push(Line::from(Span::styled(
+                truncate_string_to_cols(&format!("   {rel}"), text_w),
+                Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+            )));
+            if let Some(key) = live_key
+                && matches!(
+                    run_st,
+                    Some(crate::app::RunStatus::Failed | crate::app::RunStatus::Blocked)
+                )
+                && let Some(msg) = app
+                    .explore_case_details
+                    .get(key)
+                    .and_then(|d| d.message.as_deref())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+            {
+                let msg_color = if run_st == Some(crate::app::RunStatus::Blocked) {
+                    theme::SECONDARY
+                } else {
+                    theme::ERROR
+                };
+                for err_row in wrap_text_to_cols(msg, text_w.saturating_sub(3), 2) {
+                    lines.push(Line::from(Span::styled(
+                        format!("   {err_row}"),
+                        Style::default().fg(msg_color).bg(theme::SCREEN_BG),
+                    )));
+                }
+            }
             for step in sc.steps.iter().take(5) {
-                lines.push(inspector_step_line(
-                    &step.keyword,
-                    &step.text,
-                    inner.width.saturating_sub(1),
-                ));
+                lines.push(inspector_step_line(&step.keyword, &step.text, text_w));
             }
             if sc.steps.len() > 5 {
+                let more = fill(
+                    t("tp.steps.more"),
+                    &[("n", &(sc.steps.len() - 5).to_string())],
+                );
                 lines.push(Line::from(Span::styled(
-                    format!("    … +{} steps", sc.steps.len() - 5),
+                    truncate_string_to_cols(&format!("   {more}"), text_w),
                     Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
                 )));
             }
+            scenario_rows.push((start_row, lines.len() - start_row, idx));
         }
     } else if !tp.scenario_refs.is_empty() {
         for (idx, sc_ref) in tp.scenario_refs.iter().enumerate() {
-            scenario_rows.push((lines.len(), idx));
+            let start_row = lines.len();
             let label = sc_ref.scenario_name.clone().unwrap_or_else(|| {
-                crate::i18n::t("tp.line")
-                    .replace("{n}", &sc_ref.scenario_line.unwrap_or(0).to_string())
+                fill(
+                    t("tp.line"),
+                    &[("n", &sc_ref.scenario_line.unwrap_or(0).to_string())],
+                )
             });
             let selected = idx == ui.selected_scenario_ref_index;
             let row_style = if selected && details_focused {
@@ -14471,45 +15592,49 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
                 Style::default().fg(theme::FG).bg(theme::SCREEN_BG)
             };
             lines.push(Line::from(Span::styled(
-                truncate_string_to_cols(
-                    &format!("  ◐ {} — {}", label, sc_ref.feature_path),
-                    inner.width.saturating_sub(1),
-                ),
+                truncate_string_to_cols(&format!(" ◐ {label}"), text_w),
                 row_style,
             )));
+            lines.push(Line::from(Span::styled(
+                truncate_string_to_cols(&format!("   {}", sc_ref.feature_path), text_w),
+                Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+            )));
+            scenario_rows.push((start_row, lines.len() - start_row, idx));
         }
     } else {
-        lines.push(Line::from(Span::styled(
-            truncate_string_to_cols(
-                crate::i18n::t("tp.no_scenario_hint"),
-                inner.width.saturating_sub(1),
-            ),
-            Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
-        )));
+        for hint_row in wrap_text_to_cols(t("tp.no_scenario_hint"), text_w, 3) {
+            lines.push(Line::from(Span::styled(
+                hint_row,
+                Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+            )));
+        }
     }
 
     // Linked Requirement Documents
-    let excerpts = artifacts
-        .map(|a| crate::test_points_tab::excerpts_for_test_point(tp, a))
+    let excerpts = app
+        .authoring_ui
+        .artifacts
+        .as_ref()
+        .map(|a| crate::test_points_tab::excerpts_for_test_point(&tp, a))
         .unwrap_or_default();
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        crate::i18n::t("tp.excerpts.title"),
+        truncate_string_to_cols(t("tp.excerpts.title"), text_w),
         Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
     ));
     let mut excerpt_rows = Vec::new();
     if excerpts.is_empty() {
         lines.push(Line::styled(
-            crate::i18n::t("tp.excerpts.empty"),
+            truncate_string_to_cols(&format!(" {}", t("tp.excerpts.empty")), text_w),
             Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
         ));
     } else {
         for (i, ex) in excerpts.iter().enumerate() {
             excerpt_rows.push((lines.len(), i));
             let tag = if ex.resolved {
-                crate::i18n::t("tp.excerpt.ok")
+                t("tp.excerpt.ok")
             } else {
-                crate::i18n::t("tp.excerpt.stale")
+                t("tp.excerpt.stale")
             };
             let tag_color = if ex.resolved {
                 theme::SUCCESS
@@ -14521,45 +15646,47 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
             } else {
                 Style::default().fg(theme::FG).bg(theme::SCREEN_BG)
             };
-            let doc = truncate_string_to_cols(&ex.document_title, inner.width.saturating_sub(8));
+            let tag_str = format!("[{tag}] ");
+            let doc = truncate_string_to_cols(
+                &ex.document_title,
+                text_w.saturating_sub(tag_str.width() as u16),
+            );
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("[{tag}] "),
-                    Style::default().fg(tag_color).bg(theme::SCREEN_BG),
-                ),
+                Span::styled(tag_str, Style::default().fg(tag_color).bg(theme::SCREEN_BG)),
                 Span::styled(doc, row_style),
             ]));
             if !ex.quote.is_empty() {
-                let quote = truncate_string_to_cols(&ex.quote, inner.width.saturating_sub(4));
-                lines.push(Line::from(Span::styled(
-                    format!("  \"{quote}\""),
-                    Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
-                )));
+                for q_row in wrap_text_to_cols(&ex.quote, text_w.saturating_sub(4), 2) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  \"{q_row}\""),
+                        Style::default().fg(theme::MUTED).bg(theme::SCREEN_BG),
+                    )));
+                }
             }
         }
     }
 
     let total_rows = lines.len();
-    let has_vbar = total_rows > inner.height as usize && inner.width >= 3;
+    let has_vbar = total_rows > content_inner.height as usize && content_inner.width >= 3;
     let body_area = if has_vbar {
         Rect {
-            width: inner.width - 1,
-            ..inner
+            width: content_inner.width - 1,
+            ..content_inner
         }
     } else {
-        inner
+        content_inner
     };
     let rows = theme::popup_rows(lines, body_area.width);
     let max_scroll = rows.len().saturating_sub(body_area.height as usize);
     ui.scroll_offsets[1] = ui.scroll_offsets[1].min(max_scroll);
-    for (row, field) in field_rows {
-        if let Some(rect) = visible_content_rows(body_area, row, 1, ui.scroll_offsets[1]) {
+    for (row, count, field) in field_rows {
+        if let Some(rect) = visible_content_rows(body_area, row, count, ui.scroll_offsets[1]) {
             app.clickable_regions
                 .push(ClickableRegion::TestPointField { rect, field });
         }
     }
-    for (row, index) in scenario_rows {
-        if let Some(rect) = visible_content_rows(body_area, row, 1, ui.scroll_offsets[1]) {
+    for (row, count, index) in scenario_rows {
+        if let Some(rect) = visible_content_rows(body_area, row, count, ui.scroll_offsets[1]) {
             app.clickable_regions
                 .push(ClickableRegion::TestPointScenario { rect, index });
         }
@@ -14585,6 +15712,16 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
             vbar,
             total_rows,
             ui.scroll_offsets[1],
+        );
+    }
+    if let Some(action_area) = action_area {
+        render_chip_action_bar(
+            frame,
+            &mut app.clickable_regions,
+            Some(&mut app.action_overflow_groups),
+            action_area,
+            &inspector_actions,
+            false,
         );
     }
 }
@@ -14655,7 +15792,7 @@ mod truncate_tests {
                 for expanded in [false, true] {
                     if expanded {
                         app.explore_details_expanded
-                            .insert(data.exchange_id.clone());
+                            .insert(data.exchange_id.clone(), u8::MAX);
                     } else {
                         app.explore_details_expanded.clear();
                     }
@@ -14673,7 +15810,7 @@ mod truncate_tests {
                         );
                         assert_eq!(
                             layout.rows.len(),
-                            super::exchange_row_count(&data, expanded)
+                            super::exchange_row_count(&data, if expanded { u8::MAX } else { 0 })
                         );
                         assert_eq!(layout.rows.len(), eager.len());
                         for (index, line) in eager.into_iter().enumerate() {
@@ -14728,21 +15865,21 @@ mod truncate_tests {
     }
 
     #[test]
-    fn bounded_json_preview_matches_pretty_serialization_and_caps_at_12_lines() {
+    fn bounded_json_preview_matches_pretty_serialization_and_caps_at_five_lines() {
         let small = serde_json::json!({"a": 1, "b": "ok"});
-        let exact_12 = serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        let exact_limit = serde_json::json!([1, 2, 3]);
         let large = serde_json::json!({
             "items": (0..50).map(|i| serde_json::json!({"id": i, "name": format!("item-{i}")})).collect::<Vec<_>>()
         });
-        for val in [&small, &exact_12, &large] {
+        for val in [&small, &exact_limit, &large] {
             let full = serde_json::to_string_pretty(val).unwrap();
             let full_count = full.lines().count();
-            let expected_rows = if full_count > 12 { 13 } else { full_count };
+            let expected_rows = full_count.min(super::PREVIEW_ROWS + 1);
             assert_eq!(super::json_preview_line_count(val), expected_rows);
             let mut rendered = Vec::new();
             super::push_json_lines(&mut rendered, val, 80);
             assert_eq!(rendered.len(), expected_rows);
-            for (got, want) in rendered.iter().take(12).zip(full.lines().take(12)) {
+            for (got, want) in rendered.iter().take(super::PREVIEW_ROWS).zip(full.lines()) {
                 let text: String = got.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(
                     text.trim_end().ends_with(want),
@@ -15631,7 +16768,9 @@ mod truncate_tests {
                     step_id: None,
                 },
             ],
-            logs: (0..3).map(|index| format!("log line {index}")).collect(),
+            logs: (0..3)
+                .map(|index| crate::runner::RunLog::from(format!("log line {index}").as_str()))
+                .collect(),
             exchanges: vec![exchange("e1", 200), exchange("e2", 201)]
                 .into_iter()
                 .map(Into::into)
@@ -15643,14 +16782,231 @@ mod truncate_tests {
                 status: Some("passed".into()),
                 message: None,
             }],
-            inspector_plaintext: false,
             started_at: None,
             screenshots: Vec::new(),
             historical: false,
+            timeline: Default::default(),
         };
         app.explore_case_details.insert((0, 0), detail);
         app.explore_details_tab = crate::app::RunDetailTab::Screenshots;
         app
+    }
+
+    fn failure_review_app(root: &std::path::Path) -> App {
+        let mut app = clickable_detail_app(root);
+        let feature = "Feature: 登录 🔐\n  Scenario: Rejected password\n    Given the API is running\n    Then status is 200\n  Scenario: Next\n    Given a reset\n";
+        app.project.features = vec![gherkin::parse_feature(feature, root.join("登录🔐.feature"))];
+        app.explore_focus = ColumnFocus::Scenario;
+        app.explore_selected_scenario = 1;
+        app.explore_selected_step = 0;
+        app.explore_case_status.insert((0, 0), RunStatus::Failed);
+        let detail = app.explore_case_details.get_mut(&(0, 0)).unwrap();
+        detail.status = RunStatus::Failed;
+        detail.message = Some("expected 200, got 401".into());
+        detail.steps[0].status = Some("failed".into());
+        let mut exchange = detail.exchanges[0].data.clone();
+        exchange.status = Some(401);
+        exchange.url = format!("https://example.test/{}/登录", "密码🔐".repeat(50));
+        exchange.asserts[0].passed = false;
+        exchange.asserts[0].expected = Some(200.into());
+        exchange.asserts[0].actual = Some(401.into());
+        detail.exchanges[0] = exchange.into();
+        app
+    }
+
+    #[test]
+    fn failure_review_keeps_the_reason_and_actions_across_resizes() {
+        use teshi_engine::UiLocalePreference;
+        let root = tempfile::tempdir().unwrap();
+        let mut app = failure_review_app(root.path());
+        app.handle_action(Action::MoveUp).unwrap();
+        assert_eq!(app.explore_selected_step, 1);
+        assert_eq!(app.active_detail_tab(), Some(crate::app::RunDetailTab::Api));
+
+        for (locale, inspect) in [
+            (UiLocalePreference::En, "Inspect"),
+            (UiLocalePreference::ZhCn, "查看"),
+        ] {
+            app.set_ui_locale(locale);
+            for (width, height) in [(80, 24), (96, 24), (120, 32), (160, 40), (80, 24)] {
+                let screen = draw_detail_screen(&mut app, width, height);
+                let pane = detail_region_rect(&app, |region| {
+                    matches!(region, ClickableRegion::ExploreDetailPane { .. })
+                });
+                assert!(pane.width >= 40);
+                assert!(app.explore_viewports[2].rect.width >= 36);
+                assert_eq!(app.explore_viewports[0].rect.is_empty(), width < 102);
+                assert!(screen.contains("expected 200, got 401"), "{screen}");
+                assert!(screen.contains("✗ Rejected password"), "{screen}");
+                assert!(
+                    screen.contains("[Enter]") && screen.contains("[Space]"),
+                    "{screen}"
+                );
+                assert!(screen.replace(' ', "").contains(inspect));
+                assert!(screen.replace(' ', "").contains("登录401"), "{screen}");
+                assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+                assert!(!app.explore_features_collapsed && !app.explore_details_collapsed);
+            }
+        }
+        app.handle_action(Action::ExploreRight).unwrap();
+        app.handle_action(Action::MoveUp).unwrap();
+        app.handle_action(Action::ExploreLeft).unwrap();
+        app.handle_action(Action::MoveDown).unwrap();
+        app.handle_action(Action::MoveUp).unwrap();
+        assert_eq!(
+            app.explore_selected_step, 0,
+            "remember a manually selected passing step"
+        );
+    }
+
+    #[test]
+    fn failure_review_pointer_opens_assertions_and_returns_to_the_same_scenario() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, MouseEvent};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = failure_review_app(root.path());
+        app.explore_focus = ColumnFocus::Feature;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let (x, y) = cell_at_text(&terminal, "Rejected password").unwrap();
+        let left = MouseEventKind::Down(MouseButton::Left);
+        app.handle_mouse_event(left, x, y, KeyModifiers::NONE)
+            .unwrap();
+        assert_eq!(
+            (app.explore_focus, app.explore_selected_step),
+            (ColumnFocus::Scenario, 1)
+        );
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let (x, y) = cell_at_text(&terminal, "Inspect [Enter]").unwrap();
+        app.handle_mouse_event(left, x, y, KeyModifiers::NONE)
+            .unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(cell_at_text(&terminal, "expected 200 · actual 401").is_some());
+        assert!(app.clickable_regions.is_empty());
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(app.inspector_event(&key(KeyCode::Char('/'))));
+        assert!(app.inspector_event(&key(KeyCode::Esc)));
+        assert!(app.run_inspector.is_some());
+        assert!(app.inspector_event(&key(KeyCode::Tab)));
+        let screen = draw_detail_screen(&mut app, 120, 32);
+        assert!(!screen.contains("actual 401"));
+        assert!(app.inspector_event(&Event::Mouse(MouseEvent {
+            kind: left,
+            column: 2,
+            row: 31,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(app.run_inspector.is_none());
+        assert_eq!(
+            (app.explore_focus, app.explore_selected_step),
+            (ColumnFocus::Scenario, 1)
+        );
+        let _ = draw_detail_screen(&mut app, 80, 24);
+        let pane = detail_region_rect(&app, |r| {
+            matches!(r, ClickableRegion::ExploreDetailPane { .. })
+        });
+        app.handle_mouse_event(
+            MouseEventKind::ScrollDown,
+            pane.x + 3,
+            pane.y + 5,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.explore_details_scroll > 0);
+        assert_eq!(app.explore_focus, ColumnFocus::Scenario);
+        app.handle_action(Action::ExploreLeft).unwrap();
+        let screen = draw_detail_screen(&mut app, 80, 24);
+        assert!(screen.contains("Run feature [r]"));
+        assert!(
+            !app.clickable_regions
+                .iter()
+                .any(|r| matches!(r, ClickableRegion::ExploreDetailPane { .. }))
+        );
+    }
+
+    #[test]
+    fn failure_review_ai_draft_is_editable_unsent_and_preserves_existing_work() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = failure_review_app(root.path());
+        app.handle_action(Action::MoveUp).unwrap();
+        let messages = app.agent().messages().len();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let (x, y) = cell_at_text(&terminal, "AI draft [a]").unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert_eq!(app.active_tab, crate::app::MainTab::Ai);
+        assert!(app.chat_input_text_rect.is_some() && app.ai_input_focused);
+        assert!(cell_at_text(&terminal, "[Explore] Rejected password").is_some());
+        assert!(app.agent().input.text().contains("evidence"));
+        assert_eq!(app.agent().attached_contexts.len(), 1);
+        assert_eq!(app.agent().messages().len(), messages);
+        app.agent_mut().input.set_text("我的草稿 🔐".into());
+        app.handle_action(Action::SelectTab(crate::app::MainTab::Explore))
+            .unwrap();
+        app.handle_action(Action::AiSuggest).unwrap();
+        assert_eq!(app.agent().attached_contexts.len(), 1);
+        assert_eq!(app.agent().input.text(), "我的草稿 🔐");
+        assert_eq!(app.agent().messages().len(), messages);
+    }
+
+    #[test]
+    fn failure_review_distinguishes_case_only_and_cancelled_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = detail_render_app(root.path());
+        app.explore_focus = ColumnFocus::Details;
+        let idle = draw_detail_screen(&mut app, 80, 24);
+        assert!(idle.contains("Press r") && !idle.contains("History [H]"));
+        let mut detail = clickable_detail_app(root.path())
+            .explore_case_details
+            .remove(&(0, 0))
+            .unwrap();
+        detail.steps.clear();
+        detail.logs.clear();
+        detail.attachments.clear();
+        detail.exchanges.clear();
+        app.explore_case_details.insert((0, 0), detail);
+        for (status, reason, label, hint) in [
+            (RunStatus::Queued, None, "QUEUED", "Waiting for"),
+            (RunStatus::Running, None, "RUNNING", "Waiting for evidence"),
+            (
+                RunStatus::Blocked,
+                Some("target unavailable"),
+                "BLOCKED",
+                "Check the target",
+            ),
+            (
+                RunStatus::NotStarted,
+                Some("unmapped"),
+                "NOT STARTED",
+                "Check the runner",
+            ),
+            (
+                RunStatus::Skipped,
+                Some("run cancelled"),
+                "CANCELLED",
+                "Press r",
+            ),
+            (
+                RunStatus::Skipped,
+                Some("precondition"),
+                "SKIPPED",
+                "precondition",
+            ),
+            (RunStatus::Passed, None, "PASSED", "No evidence"),
+        ] {
+            let detail = app.explore_case_details.get_mut(&(0, 0)).unwrap();
+            detail.status = status;
+            detail.message = reason.map(str::to_owned);
+            let screen = draw_detail_screen(&mut app, 80, 24);
+            assert!(screen.contains(label) && screen.contains(hint), "{screen}");
+            assert!(!screen.contains("IDLE"), "{screen}");
+        }
     }
 
     fn detail_region_rect(
@@ -15785,7 +17141,9 @@ mod truncate_tests {
         let root = std::env::temp_dir().join("teshi-run-details-wheel");
         let mut app = clickable_detail_app(&root);
         let mut detail = app.explore_case_details.remove(&(0, 0)).expect("detail");
-        detail.logs = (0..40).map(|index| format!("log line {index}")).collect();
+        detail.logs = (0..40)
+            .map(|index| crate::runner::RunLog::from(format!("log line {index}").as_str()))
+            .collect();
         app.explore_case_details.insert((0, 0), detail);
         app.explore_details_tab = crate::app::RunDetailTab::Logs;
         app.explore_focus = ColumnFocus::Details;
@@ -15851,6 +17209,66 @@ mod truncate_tests {
     }
 
     #[test]
+    fn run_details_reveal_drops_without_replacing_the_cached_public_exchange() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        app.explore_details_tab = crate::app::RunDetailTab::Api;
+        app.explore_focus = ColumnFocus::Details;
+        app.explore_detail_toggle();
+        let public = draw_detail_screen(&mut app, 180, 40);
+        let mut raw = app.detail_exchanges().next().unwrap().data.clone();
+        raw.request_headers = serde_json::json!({"token":"private-token"});
+        raw.redacted = false;
+        for code in [KeyCode::Char('p'), KeyCode::Esc] {
+            app.run_inspector = Some(crate::run_inspector::Inspector::new(
+                &app,
+                teshi_core::evidence::Evidence::http(&raw),
+                true,
+            ));
+            assert!(draw_detail_screen(&mut app, 180, 40).contains("private-token"));
+            assert!(app.detail_exchanges().next().unwrap().redacted);
+            assert!(app.inspector_event(&Event::Key(KeyEvent::new(code, KeyModifiers::NONE))));
+            assert_eq!(public, draw_detail_screen(&mut app, 180, 40));
+        }
+    }
+
+    #[test]
+    fn run_details_independent_folds_and_full_inspection() {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        app.explore_details_tab = crate::app::RunDetailTab::Api;
+        app.explore_focus = ColumnFocus::Details;
+        app.handle_action(Action::ExploreDetailSection(0)).unwrap();
+        let screen = draw_detail_screen(&mut app, 180, 40);
+        assert!(
+            screen.contains("Accept:") && !screen.contains("Ada"),
+            "{screen}"
+        );
+        app.handle_action(Action::ExploreDetailSection(2)).unwrap();
+        let screen = draw_detail_screen(&mut app, 180, 40);
+        assert!(
+            screen.contains("content-type:") && !screen.contains("Ada"),
+            "{screen}"
+        );
+        app.handle_action(Action::ExploreDetailEnter).unwrap();
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(app.inspector_event(&key(KeyCode::Tab)));
+        let screen = draw_detail_screen(&mut app, 80, 15);
+        assert!(
+            screen.contains("Request body") && screen.contains("Ada"),
+            "{screen}"
+        );
+        for _ in 0..3 {
+            app.inspector_event(&key(KeyCode::Tab));
+        }
+        assert!(draw_detail_screen(&mut app, 80, 15).contains("✓ status_ok"));
+        app.inspector_event(&key(KeyCode::Esc));
+        assert!(app.run_inspector.is_none());
+    }
+
+    #[test]
     fn run_details_action_strip_click_expands_the_selected_exchange() {
         let root = std::env::temp_dir().join("teshi-run-details-actions");
         let mut app = clickable_detail_app(&root);
@@ -15879,7 +17297,7 @@ mod truncate_tests {
             KeyModifiers::NONE,
         )
         .expect("click Space expand");
-        assert!(app.explore_details_expanded.contains("e1"));
+        assert!(app.explore_details_expanded.contains_key("e1"));
     }
 
     #[test]
@@ -16023,10 +17441,10 @@ mod truncate_tests {
                 status: Some("passed".into()),
                 message: None,
             }],
-            inspector_plaintext: false,
             started_at: None,
             screenshots: Vec::new(),
             historical: false,
+            timeline: Default::default(),
         };
         app.explore_case_details.insert((0, 0), detail);
         app.explore_details_tab = crate::app::RunDetailTab::Screenshots;
@@ -16095,10 +17513,10 @@ mod truncate_tests {
                 status: Some("failed".into()),
                 message: Some("expected 200, got 401".into()),
             }],
-            inspector_plaintext: false,
             started_at: None,
             screenshots: Vec::new(),
             historical: false,
+            timeline: Default::default(),
         };
         app.explore_case_details.insert((0, 0), detail);
         app.explore_details_tab = crate::app::RunDetailTab::Screenshots;
@@ -16114,7 +17532,7 @@ mod truncate_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        for expected in ["FAILED", "API", "401", "assertion failed", "not loaded"] {
+        for expected in ["FAILED", "API", "401", "assertion failed", "Request body"] {
             assert!(screen.contains(expected), "missing {expected:?}: {screen}");
         }
         assert!(
@@ -16181,10 +17599,10 @@ mod truncate_tests {
                 status: Some("failed".into()),
                 message: Some("container cap exceeded".into()),
             }],
-            inspector_plaintext: false,
             started_at: None,
             screenshots: Vec::new(),
             historical: false,
+            timeline: Default::default(),
         };
         app.explore_case_details.insert((0, 0), detail);
         app.explore_details_tab = crate::app::RunDetailTab::Metrics;
@@ -16233,10 +17651,10 @@ mod truncate_tests {
             exchanges: vec![exchange.clone()].into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: Vec::new(),
-            inspector_plaintext: false,
             started_at: None,
             screenshots: Vec::new(),
             historical: false,
+            timeline: Default::default(),
         };
         let mut app = App::from_args().expect("app init");
         let mut lines = Vec::new();
@@ -16253,10 +17671,10 @@ mod truncate_tests {
             .map(Line::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(collapsed.contains("not loaded"), "{collapsed}");
+        assert!(collapsed.contains("Request body"), "{collapsed}");
         assert!(!collapsed.contains("Ada"), "body stayed lazy: {collapsed}");
 
-        app.explore_details_expanded.insert("e1".into());
+        app.explore_details_expanded.insert("e1".into(), u8::MAX);
         let mut expanded = Vec::new();
         push_exchange_rows(
             &mut expanded,
@@ -17717,6 +19135,7 @@ Feature: Rule only
                 scenarios: Vec::new(),
                 background: None,
                 feature_diff_lines: Vec::new(),
+                rule_ranges: Default::default(),
             }],
             ..Default::default()
         };
@@ -18057,7 +19476,7 @@ Feature: Orders
     }
 
     #[test]
-    fn explore_git_diff_renders_clean_feature_background_rule_order_without_blank_plus_rows() {
+    fn explore_git_diff_shows_only_the_selected_scenarios_rule() {
         let new = "\
 Feature: Orders
   Manage checkout
@@ -18115,31 +19534,20 @@ Feature: Orders
             .iter()
             .position(|line| line.contains("Background:"))
             .expect("Background row");
-        let rule_header_row = pane_lines
-            .iter()
-            .position(|line| line.trim() == "Rule")
-            .expect("Rule section heading");
         let rule1_row = pane_lines
             .iter()
-            .position(|line| line.contains("Rule: Payment rules"))
+            .position(|line| line.contains("+") && line.contains("Rule: Payment rules"))
             .expect("First rule");
-        let rule2_row = pane_lines
-            .iter()
-            .position(|line| line.contains("Rule: Refund rules"))
-            .expect("Second rule");
         let step_row = pane_lines
             .iter()
             .position(|line| line.contains("Given sufficient balance"))
             .expect("Step row");
 
         assert!(
-            feat_row < bg_row
-                && bg_row < rule_header_row
-                && rule_header_row < rule1_row
-                && rule1_row < rule2_row
-                && rule2_row < step_row,
+            feat_row < bg_row && bg_row < rule1_row && rule1_row < step_row,
             "sections must appear in Feature -> Background -> Rule -> Steps order:\n{pane_text}"
         );
+        assert!(!pane_text.contains("Rule: Refund rules"), "{pane_text}");
         assert!(
             !pane_lines
                 .iter()
@@ -18160,6 +19568,18 @@ Feature: Orders
                 "must not render consecutive blank lines:\n{pane_text}"
             );
         }
+
+        app.explore_selected_scenario = 1;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("Rule: Refund rules"));
+        assert!(!screen.contains("Rule: Payment rules"));
     }
 
     #[test]
@@ -18171,6 +19591,10 @@ Feature: Orders
 
     Scenario: Pay with balance
       Given old balance
+
+  Rule: Old refund rules
+    Scenario: Request refund
+      Given a paid order
 ";
         let new = "\
 Feature: Orders
@@ -18179,6 +19603,10 @@ Feature: Orders
 
     Scenario: Pay with balance
       Given updated balance
+
+  Rule: New refund rules
+    Scenario: Request refund
+      Given a paid order
 ";
         let path = PathBuf::from("orders_rule_unchanged.feature");
         let mut app = App::from_args().unwrap();
@@ -18220,6 +19648,7 @@ Feature: Orders
             .expect("Changed step");
         assert!(rule_row < desc_row && desc_row < step_row, "{pane_text}");
         assert!(pane_lines[desc_row + 1].trim().is_empty(), "{pane_text}");
+        assert!(!pane_text.contains("refund rules"), "{pane_text}");
     }
 
     #[test]
@@ -18597,9 +20026,32 @@ mod gui_chrome_tests {
 
     #[test]
     fn test_mindmap_and_editor_expose_clickable_chip_bars() {
-        let mut app = App::from_args().expect("app init");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("login.feature");
+        std::fs::write(
+            &path,
+            concat!(
+                "Feature: Login\n\n",
+                "  Scenario: Success\n",
+                "    Given the API is running\n",
+                "    When I submit valid credentials\n",
+                "    Then status is 200\n\n",
+                "  Scenario: Wrong password\n",
+                "    Given the API is running\n",
+                "    When I submit a wrong password\n",
+                "    Then status is 401\n",
+            ),
+        )
+        .unwrap();
+        let mut app = App::from_file(
+            &path,
+            crate::config::load_config().unwrap(),
+            dir.path().join("reqs"),
+        )
+        .expect("app init");
         app.set_ui_locale(teshi_engine::UiLocalePreference::En);
-        app.active_tab = MainTab::MindMap;
+        app.handle_action(Action::SelectTab(MainTab::MindMap))
+            .unwrap();
         let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
         terminal.draw(|frame| render(frame, &mut app)).unwrap();
         for expected in [
@@ -18607,6 +20059,7 @@ mod gui_chrome_tests {
             Action::ToggleMindMapAiPanel,
             Action::MindMapSendToAi,
             Action::ToggleScenarioDropdown,
+            Action::MindMapOpenInExplore,
         ] {
             assert!(
                 app.clickable_regions.iter().any(|r| matches!(
@@ -19617,8 +21070,44 @@ mod test_points_sidebar_tests {
         let mut app = App::from_args().expect("app init");
         app.active_tab = MainTab::TestPoints;
         app.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Tree;
+        let artifacts = app
+            .authoring_ui
+            .artifacts
+            .get_or_insert_with(Default::default);
+        artifacts.test_points.test_points = vec![
+            teshi_core::authoring::TestPoint {
+                id: "tp-1".into(),
+                title: "Uncovered case".into(),
+                objective: String::new(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Login".into()]),
+                review_state: teshi_core::authoring::ReviewState::Approved,
+                requirement_links: Vec::new(),
+                scenario_refs: Vec::new(),
+            },
+            teshi_core::authoring::TestPoint {
+                id: "tp-2".into(),
+                title: "Linked case".into(),
+                objective: String::new(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Login".into()]),
+                review_state: teshi_core::authoring::ReviewState::Approved,
+                requirement_links: Vec::new(),
+                scenario_refs: vec![teshi_core::authoring::ScenarioRef {
+                    feature_path: "features/login.feature".into(),
+                    scenario_name: Some("Login".into()),
+                    scenario_line: Some(3),
+                }],
+            },
+        ];
+        app.test_points_ui
+            .rebuild_tree(app.authoring_ui.artifacts.as_ref());
+        app.test_points_ui
+            .select_node_by_id("dir:Login", app.authoring_ui.artifacts.as_ref());
 
-        // Portrait phone (42x28): all 9 Test Points buttons wrap across 2 rows with zero hidden.
+        // Portrait phone (42x28): all 10 branch Test Points buttons wrap across rows with zero hidden.
         let mut phone = Terminal::new(TestBackend::new(42, 28)).unwrap();
         phone.draw(|frame| render(frame, &mut app)).unwrap();
         for expected in [

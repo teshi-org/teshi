@@ -360,6 +360,7 @@ fn discover_bounded(
             continue;
         }
         let path = entry.path();
+        let is_feature = path.extension().is_some_and(|ext| ext == "feature");
         // `DirEntry::file_type` is answered from readdir's d_type on Unix and
         // costs no extra syscall for plain files and directories; only entries
         // it cannot classify (symlinks, sockets, Unknown filesystems) pay for
@@ -370,8 +371,18 @@ fn discover_bounded(
         let (is_dir, is_file) = if file_type.is_dir() || file_type.is_file() {
             (file_type.is_dir(), file_type.is_file())
         } else {
-            let metadata =
-                std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                // Unrelated dangling links are common when exploring a home directory.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && file_type.is_symlink()
+                        && !is_feature =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            };
             (metadata.is_dir(), metadata.is_file())
         };
         if is_dir && recursive {
@@ -388,7 +399,7 @@ fn discover_bounded(
             }
             visited.insert(identity);
             stack.push(std::fs::read_dir(&path).map_err(|e| e.to_string())?);
-        } else if is_file && path.extension().is_some_and(|ext| ext == "feature") {
+        } else if is_file && is_feature {
             retained = retained.saturating_add(path.as_os_str().len() * 4 + 128);
             if retained > PATH_BUDGET {
                 return Err(
@@ -531,6 +542,22 @@ mod tests {
         let mut recursive = LazyFeatures::new(root.path().into(), true);
         wait_catalog(&mut recursive);
         assert_eq!(recursive.paths.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_skips_unrelated_dangling_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let feature = root.path().join("sample.feature");
+        std::fs::write(&feature, "Feature: Sample\n").unwrap();
+        std::os::unix::fs::symlink("missing", root.path().join(".steampath")).unwrap();
+
+        for recursive in [false, true] {
+            let mut state = LazyFeatures::new(root.path().into(), recursive);
+            wait_catalog(&mut state);
+            assert!(state.error.is_none());
+            assert_eq!(state.paths.as_slice(), std::slice::from_ref(&feature));
+        }
     }
 
     #[test]

@@ -27,17 +27,20 @@ pub enum ContextSource {
     TestPoints,
     /// Selected scenario / Run Details in the `Explore` tab.
     Explore,
+    /// Selected step node in the `MindMap` tab.
+    MindMap,
     /// `.feature` file selected via `@feature`.
     Feature,
 }
 
 impl ContextSource {
-    /// Short bracket tag rendered inside capsule pills (`Requirements`, `Test Points`, `Explore`, `Feature`).
+    /// Short bracket tag rendered inside capsule pills (`Requirements`, `Test Points`, `Explore`, `MindMap`, `Feature`).
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Issues => "Requirements",
             Self::TestPoints => "Test Points",
             Self::Explore => "Explore",
+            Self::MindMap => "MindMap",
             Self::Feature => "Feature",
         }
     }
@@ -167,42 +170,100 @@ pub fn capsule_from_explore(
             ));
         }
 
-        if !detail.logs.is_empty() {
-            let start = detail.logs.len().saturating_sub(MAX_LOG_LINES);
-            let recent = detail.logs[start..].join("\n");
+        use teshi_core::evidence::{Evidence, SectionContent, assertion_text, visible_on_step};
+        let failed_step = detail
+            .steps
+            .iter()
+            .find(|step| step.status.as_deref() == Some("failed"))
+            .map(|s| s.step_id.as_str());
+        let recent: Vec<_> = detail
+            .logs
+            .iter()
+            .rev()
+            .filter(|log| visible_on_step(log.step_id.as_deref(), failed_step))
+            .take(MAX_LOG_LINES)
+            .map(|log| log.message.as_str())
+            .collect();
+        if !recent.is_empty() {
+            let text = recent.into_iter().rev().collect::<Vec<_>>().join("\n");
             lines.push(format!(
                 "Logs:\n{}",
-                truncate_chars(&recent, MAX_ERROR_DETAIL_CHARS)
+                truncate_chars(&text, MAX_ERROR_DETAIL_CHARS)
             ));
         }
 
-        let error_exchanges: Vec<_> = detail
+        // Never send raw headers/bodies, or exchanges without an explicit redaction marker.
+        let mut checks = Vec::new();
+        for ex in detail
             .exchanges
             .iter()
-            .filter(|ex| {
-                ex.status.is_some_and(|s| s >= 400) || ex.asserts.iter().any(|a| !a.passed)
+            .filter(|ex| ex.redacted && visible_on_step(ex.step_id.as_deref(), failed_step))
+        {
+            let evidence = Evidence::http(ex);
+            if !evidence.failed && !(ex.asserts.is_empty() && ex.status.is_some_and(|s| s >= 400)) {
+                continue;
+            }
+            checks.push(evidence.title);
+            for section in evidence.sections {
+                if let SectionContent::Assertions(items) = section.content {
+                    checks.extend(
+                        items
+                            .iter()
+                            .filter(|a| !a.passed)
+                            .take(5)
+                            .map(assertion_text),
+                    );
+                }
+            }
+            if checks.len() >= 10 {
+                break;
+            }
+        }
+        for metric in detail
+            .metrics
+            .iter()
+            .filter(|m| {
+                m.passed == Some(false) && visible_on_step(m.step_id.as_deref(), failed_step)
             })
             .take(5)
-            .collect();
-        if !error_exchanges.is_empty() {
-            lines.push("HTTP Errors:".into());
-            for ex in error_exchanges {
-                let status = ex
-                    .status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "ERR".into());
-                let mut row = format!("  - {} {} -> {status}", ex.method, ex.url);
-                let failed_asserts: Vec<&str> = ex
-                    .asserts
-                    .iter()
-                    .filter(|a| !a.passed)
-                    .map(|a| a.name.as_str())
-                    .collect();
-                if !failed_asserts.is_empty() {
-                    row.push_str(&format!(" (failed asserts: {})", failed_asserts.join(", ")));
+        {
+            checks.push(Evidence::metric(metric).title);
+        }
+        for item in detail
+            .timeline
+            .records
+            .iter()
+            .filter(|item| {
+                item.redacted
+                    && item.failed()
+                    && visible_on_step(item.step_id.as_deref(), failed_step)
+            })
+            .take(5)
+        {
+            checks.push(Evidence::custom(item).title);
+            for section in item
+                .sections
+                .iter()
+                .filter(|s| s.format == "assertions" && s.source.is_none())
+            {
+                if let Ok(items) =
+                    serde_json::from_value::<Vec<teshi_core::AssertOutcome>>(section.data.clone())
+                {
+                    checks.extend(
+                        items
+                            .iter()
+                            .filter(|a| !a.passed)
+                            .take(5)
+                            .map(assertion_text),
+                    );
                 }
-                lines.push(row);
             }
+        }
+        if !checks.is_empty() {
+            lines.push(format!(
+                "Failed checks:\n{}",
+                truncate_chars(&checks.join("\n"), MAX_ERROR_DETAIL_CHARS)
+            ));
         }
     }
 
@@ -363,6 +424,43 @@ pub fn capsule_from_feature(feature: &BddFeature, relative_path: &str) -> Contex
     }
 }
 
+/// Captures a context capsule from the selected step node in the `MindMap` tab.
+pub fn capsule_from_mindmap(
+    node_id: &str,
+    step_text: &str,
+    path_labels: &[String],
+    location_count: usize,
+    scenario_title: Option<&str>,
+    scenario_preview: Option<&str>,
+) -> ContextCapsule {
+    let label = step_text.trim();
+    let label = if label.is_empty() {
+        node_id.to_string()
+    } else {
+        label.to_string()
+    };
+    let mut lines = vec![format!("Selected step: {label}")];
+    if !path_labels.is_empty() {
+        lines.push(format!("Path: {}", path_labels.join(" > ")));
+    }
+    lines.push(format!("Occurrences: {location_count}"));
+    if let Some(title) = scenario_title.map(str::trim).filter(|t| !t.is_empty()) {
+        lines.push(format!("Active scenario: {title}"));
+    }
+    if let Some(preview) = scenario_preview.map(str::trim).filter(|p| !p.is_empty()) {
+        lines.push(String::new());
+        lines.push("Scenario preview:".into());
+        lines.push(preview.to_string());
+    }
+    let body = truncate_chars(&lines.join("\n"), MAX_ISSUE_BODY_CHARS);
+    ContextCapsule {
+        id: format!("mindmap:{node_id}"),
+        source: ContextSource::MindMap,
+        label,
+        prompt_text: body,
+    }
+}
+
 /// Prepends mounted context capsules to the outgoing user message.
 ///
 /// Returns `user_msg` unchanged when `capsules` is empty.
@@ -434,7 +532,7 @@ mod tests {
             "Feature: Export\n  Scenario: 导出超时\n    When user exports CSV\n",
             PathBuf::from("features/export.feature"),
         );
-        let detail = CaseDetail {
+        let mut detail = CaseDetail {
             case_id: "c1".into(),
             status: RunStatus::Failed,
             duration_ms: Some(30_012),
@@ -442,7 +540,13 @@ mod tests {
             stack: Some("at export.py:42".into()),
             attachments: Vec::new(),
             logs: vec!["starting export".into(), "timed out".into()],
-            exchanges: Vec::new(),
+            exchanges: vec![
+                teshi_core::HttpExchange::from_value(&serde_json::json!({"exchange_id":"x","step_id":"s1","redacted":true,
+                    "request_headers":{"Authorization":"private-header"},"response_body":{"value":"private-body"},
+                    "asserts":[{"name":"status","passed":false,"expected":200,"actual":500}]})).unwrap().into(),
+                teshi_core::HttpExchange::from_value(&serde_json::json!({"exchange_id":"y","status":500,"redacted":false,
+                    "url":"private-url"})).unwrap().into(),
+            ],
             metrics: Vec::new(),
             steps: vec![crate::app::StepRunRecord {
                 step_id: "s1".into(),
@@ -450,12 +554,18 @@ mod tests {
                 status: Some("failed".into()),
                 message: Some("timeout".into()),
             }],
-            inspector_plaintext: false,
             started_at: None,
             screenshots: Vec::new(),
             historical: false,
+            timeline:Default::default(),
         };
 
+        detail.timeline.push(teshi_core::evidence::RunnerEvidence::from_event(&serde_json::json!({
+            "type":"evidence","case_id":"c1","id":"cmd","step_id":"s1","redacted":true,"kind":"cli","title":"Export check",
+            "sections":[{"title":"Result","format":"assertions","data":[{"name":"exit","passed":false,"expected":0,"actual":1}]},
+            {"title":"Output","format":"text","data":"private-output"},
+            {"title":"Report","format":"file","source":{"type":"file","path":"files/private-report"}}]
+        })).unwrap());
         let capsule = capsule_from_explore(
             &feature,
             "features/export.feature",
@@ -473,6 +583,10 @@ mod tests {
         );
         assert!(capsule.prompt_text.contains("at export.py:42"));
         assert!(capsule.prompt_text.contains("timed out"));
+        assert!(capsule.prompt_text.contains("expected 200 · actual 500"));
+        assert!(capsule.prompt_text.contains("cli · Export check"));
+        assert!(capsule.prompt_text.contains("expected 0 · actual 1"));
+        assert!(!capsule.prompt_text.contains("private-"));
     }
 
     #[test]

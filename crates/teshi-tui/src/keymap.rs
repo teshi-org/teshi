@@ -109,6 +109,8 @@ pub enum Action {
     WorkspacePanelOpen,
     /// Open workspace details at the top-bar directory (`Alt+W` or click).
     WorkspacePanelLocate,
+    /// Toggle whether project views follow the selected conversation.
+    WorkspaceToggleLock,
     /// Switch to the next directory of the workspace shown on the composer border.
     WorkspaceNextMember,
     /// Start creating a new workspace inside the workspace overlay.
@@ -386,6 +388,8 @@ pub enum Action {
     ExploreDetailEnter,
     /// Expand or collapse the selected Run Details item.
     ExploreDetailToggle,
+    /// Toggle one numbered HTTP section.
+    ExploreDetailSection(u8),
     /// Scroll Run Details content up without changing the selected step.
     ExploreDetailScrollUp,
     /// Scroll Run Details content down without changing the selected step.
@@ -400,6 +404,8 @@ pub enum Action {
     ExploreOpenExternal,
     /// Copy the selected Run Details path or URL.
     ExploreCopyPath,
+    /// Copy a masked HTTP request as a POSIX curl command.
+    ExploreCopyCurl,
     /// Expand or hide redacted HTTP fields in Explore run details.
     ToggleInspectorPlaintext,
     // Step keyword picker overlay
@@ -645,8 +651,10 @@ pub enum Action {
     AcpPermissionReject,
     /// Highlight a permission choice without approving the pending request.
     AcpPermissionChoose(usize),
-    /// Send the selected MindMap node context as a user message to the AI.
+    /// Attach the selected MindMap step context to an editable AI composer draft.
     MindMapSendToAi,
+    /// Open the active MindMap step's scenario in Explore.
+    MindMapOpenInExplore,
     /// Toggle the AI preview panel visibility (global `Ctrl+\`).
     ToggleMindMapAiPanel,
     /// Move keyboard focus from tree to the AI preview panel.
@@ -1791,6 +1799,7 @@ impl Action {
                         }
                         (KeyCode::Home, _) => Some(Self::NavigateFirst),
                         (KeyCode::End, _) => Some(Self::NavigateLast),
+                        (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::TpAddChild),
                         (KeyCode::Char('e'), KeyModifiers::NONE) => Some(Self::ReqEnterEditView),
                         (KeyCode::Char('i'), KeyModifiers::NONE) => Some(Self::ReqEnterInsert),
                         (KeyCode::Char('I'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
@@ -2058,6 +2067,7 @@ impl Action {
                         };
                     }
                     LinkedMindMapMode::Readonly => match (event.code, event.modifiers) {
+                        (KeyCode::Char('a'), KeyModifiers::NONE) => return Some(Self::TpAddChild),
                         (KeyCode::Char('e'), KeyModifiers::NONE) => {
                             return Some(Self::ReqLinkedEnterEdit);
                         }
@@ -2298,12 +2308,18 @@ impl Action {
                     Some(Self::ExploreRunMenu)
                 }
                 (KeyCode::Enter, _) => Some(Self::ExploreDetailEnter),
+                (KeyCode::Char(n @ '1'..='7'), KeyModifiers::ALT) => {
+                    Some(Self::ExploreDetailSection(n as u8 - b'1'))
+                }
                 (KeyCode::Char(' '), KeyModifiers::NONE) => Some(Self::ExploreDetailToggle),
                 (KeyCode::Char('r'), KeyModifiers::NONE) => Some(Self::RunScenario),
                 (KeyCode::Char('d'), KeyModifiers::NONE) => Some(Self::ExploreToggleDetails),
                 (KeyCode::Char('p'), KeyModifiers::NONE) => Some(Self::ToggleInspectorPlaintext),
                 (KeyCode::Char('o'), KeyModifiers::NONE) => Some(Self::ExploreOpenExternal),
                 (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Self::ExploreCopyPath),
+                (KeyCode::Char('Y'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    Some(Self::ExploreCopyCurl)
+                }
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::AiSuggest),
                 (KeyCode::Char('e'), KeyModifiers::NONE) => Some(Self::EnterEdit),
                 (KeyCode::Char('1'), KeyModifiers::NONE) => {
@@ -2536,6 +2552,7 @@ impl Action {
                 (KeyCode::Char('4'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::Explore)),
                 (KeyCode::Char('5'), KeyModifiers::NONE) => Some(Self::SelectTab(MainTab::MindMap)),
                 (KeyCode::Char('s'), KeyModifiers::NONE) => Some(Self::Save),
+                (KeyCode::Char('e'), KeyModifiers::NONE) => Some(Self::MindMapOpenInExplore),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::MindMapSendToAi),
                 (KeyCode::Char('p'), KeyModifiers::NONE) => Some(Self::ToggleMindMapAiPanel),
                 (KeyCode::Char('o'), _) => Some(Self::ToggleScenarioDropdown),
@@ -5556,7 +5573,7 @@ mod tests {
         use crate::authoring_tab::LinkedMindMapMode;
 
         // Default Readonly mode: `e` enters edit mode, `Enter` does NOT, `h`/`l` still switch panes,
-        // and mindmap edit keys (`a`) are not independently routed.
+        // and `a` starts a linked point directly from either preview.
         let readonly = KeyContext {
             active_tab: MainTab::Requirements,
             requirements_focus: RequirementsFocus::LinkedTestPoints,
@@ -5600,7 +5617,18 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
                 readonly
             ),
-            None
+            Some(Action::TpAddChild)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+                KeyContext {
+                    requirements_focus: RequirementsFocus::Editor,
+                    requirements_editor_mode: crate::authoring_tab::RequirementsEditorMode::Preview,
+                    ..readonly
+                }
+            ),
+            Some(Action::TpAddChild)
         );
 
         // Edit mode: mindmap navigation & CRUD keys are independently routed, `Esc` exits.

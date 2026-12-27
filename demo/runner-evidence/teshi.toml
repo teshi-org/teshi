@@ -1,0 +1,7 @@
+[[runners]]
+name = "command-check"
+cmd = "python"
+args = ["runner.py"]
+cwd = "."
+[runners.match]
+paths = ["**"]

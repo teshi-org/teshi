@@ -421,9 +421,7 @@ fn testpoint_field_pointer_edits_the_clicked_field_at_normal_and_narrow_sizes() 
             terminal.write("Z").unwrap();
             terminal.key("Escape").unwrap();
             // Wait for the editor to leave INSERT before the NORMAL save key.
-            terminal
-                .expect_text("Inspector [NORMAL]", true, 2000)
-                .unwrap();
+            terminal.expect_text("[INSERT]", false, 2000).unwrap();
             terminal.key("s").unwrap();
             fixture.wait(&terminal, "clicked-field-saved", || {
                 let point = fixture.point(0);
@@ -613,9 +611,7 @@ fn testpoint_review_filter_batch_and_save_buttons_persist_their_targets() {
     terminal.key("End").unwrap();
     terminal.write("Z").unwrap();
     terminal.key("Escape").unwrap();
-    terminal
-        .expect_text("Inspector [NORMAL]", true, 2000)
-        .unwrap();
+    terminal.expect_text("[INSERT]", false, 2000).unwrap();
     terminal.key("s").unwrap();
     fixture.wait(&terminal, "save", || {
         fixture.point(1)["objective"] == "OBJECTIVE_01Z"

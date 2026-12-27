@@ -5,6 +5,7 @@ pub mod authoring;
 pub mod daemon;
 pub mod diff;
 pub mod events;
+pub mod evidence;
 pub mod gherkin;
 pub mod gherkin_keywords;
 pub mod gherkin_lang;

@@ -242,7 +242,7 @@ class VisualCliTests(unittest.TestCase):
         return self.cli("winapp", "replay", "--feature", "coverage.feature", "--yes", *args)
 
     def latest_run(self):
-        runs = list((self.root / ".teshi/logs/replay-screenshots").glob("*/run.json"))
+        runs = list((self.root / ".teshi/runs").glob("*/run.json"))
         path = max(runs, key=lambda item: item.stat().st_mtime_ns)
         return json.loads(path.read_text()), json.loads(path.with_name("index.json").read_text())
 
@@ -271,7 +271,7 @@ class VisualCliTests(unittest.TestCase):
         preview = self.replay_fixture("--dry-run")
         self.assertEqual(preview.returncode, 0, preview.stderr)
         self.assertEqual(self.action_count, 0)
-        self.assertFalse((self.root / ".teshi/logs/replay-screenshots").exists())
+        self.assertFalse((self.root / ".teshi/runs").exists())
 
     def test_background_outline_and_partial_scope(self):
         self.fixture("Feature: Coverage\n  Background:\n    Given ready\n\n"

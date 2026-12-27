@@ -39,7 +39,7 @@ cargo build -p teshi-cli
 The helper scripts `run-demo.ps1` / `run-demo.sh` build when needed and launch
 from the correct working directory.
 
-## Try the four content families
+## Try the demo scenarios
 
 The `Login` Feature has four scenarios with different outcomes:
 
@@ -55,12 +55,13 @@ same structure when switching Features/runners.
 
 ### Steps
 
-1. Launch the demo and stay on the `1 Explore` tab.
+1. Launch the demo and press `4` for Explore.
 2. Select `features/login.feature` in **Features**.
 3. Press `r` to run every scenario in that Feature. The demo run takes a few
    seconds and writes real protocol events, screenshots and a tiny MP4.
-4. Use `j/k` to select scenarios, then `j/k` in **Steps**; the fourth pane
-   follows immediately.
+4. Press `l` for **Scenarios** and use `j/k` to select **Rejected password**.
+   On the first visit, **Then status is 200** is selected. Press `Enter` to
+   inspect the failed comparison and `Esc` to return. Press `l` for **Steps**.
 5. Press `Tab` until **Run Details** is focused (its border turns purple), or
    press `l` from Steps.
 6. Inside Run Details:
@@ -69,13 +70,16 @@ same structure when switching Features/runners.
      block to select it; the pane focuses itself.
    - The mouse wheel scrolls the content under the pointer.
    - `j/k` select a row; `PageUp`/`PageDown` scroll expanded content.
-   - `Space` expands the selected HTTP exchange body.
-   - `Enter` opens a screenshot fullscreen, opens a recording, or expands HTTP.
+   - `Space` toggles HTTP previews. `Alt+1` through `Alt+7` toggle individual sections.
+   - `Enter` opens a screenshot or recording, or inspects HTTP and logs fullscreen.
+     Use `Tab` to switch sections, `/` to search, `y` to copy a section and `Esc` to return.
+   - On **Rejected password**, select **Then status is 200** to revisit the failed
+     assertion with expected 200 and actual 401. The demo has no plaintext sidecar.
    - `o` hands the selected artifact/URL to the system opener.
    - `y` copies the selected path or URL.
    - `h` returns to Steps.
 7. Re-run with `r` at any time; each run gets a fresh evidence directory under
-   `.teshi/logs/replay-screenshots/<run>/`.
+   `.teshi/runs/<run>/`.
 
 ## Graphics and fallback
 
@@ -99,8 +103,10 @@ Remove the variable to use automatic detection. `halfblocks` is treated as
 
 ## Narrow terminal
 
-Resize below 70 columns (or under 12 rows). Only the focused pane is drawn and
-`Tab` still rotates through Features, Scenarios, Steps and Run Details.
+At 70–101 columns, move right from Files to give the tree's space to
+evidence. Click Files or press `h` from Scenarios to return. Below 70
+columns or 12 content rows, only the focused pane is drawn. In Run Details,
+`Tab` cycles evidence families and `Esc` returns to Scenarios.
 
 ## What the runner emits
 
@@ -114,6 +120,7 @@ Resize below 70 columns (or under 12 rows). Only the focused pane is drawn and
 - `log` lines
 - `case_passed`, `case_failed`, `case_blocked`, `end_run`
 
-Evidence paths are written inside the run directory under
-`.teshi/logs/replay-screenshots/<run>/`, which is the only root Run Details will
-open.
+The runner writes evidence to the host-provided `.teshi/runs/<run>/`
+directory. Run Details also reads existing runs from the legacy screenshot
+store. For a non-HTTP example with custom evidence kinds and a file-backed
+section, see [the command runner](../runner-evidence/README.md).

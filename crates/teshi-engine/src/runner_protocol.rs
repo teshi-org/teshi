@@ -31,6 +31,8 @@ pub enum RunnerCapability {
     HttpExchange,
     /// `metric`, structured measurements and threshold assertions.
     Metrics,
+    /// Public structured runner evidence.
+    Evidence,
 }
 
 impl RunnerCapability {
@@ -43,6 +45,7 @@ impl RunnerCapability {
             Self::Blocked => "blocked",
             Self::HttpExchange => "http_exchange",
             Self::Metrics => "metrics",
+            Self::Evidence => "evidence",
         }
     }
 
@@ -55,6 +58,7 @@ impl RunnerCapability {
             "artifacts" => Some(Self::Artifacts),
             "blocked" => Some(Self::Blocked),
             "http_exchange" => Some(Self::HttpExchange),
+            "evidence" => Some(Self::Evidence),
             "metrics" => Some(Self::Metrics),
             _ => None,
         }
@@ -69,6 +73,7 @@ impl RunnerCapability {
             "artifact" => Some(Self::Artifacts),
             "case_blocked" => Some(Self::Blocked),
             "http_exchange" => Some(Self::HttpExchange),
+            "evidence" => Some(Self::Evidence),
             "metric" => Some(Self::Metrics),
             _ => None,
         }
@@ -78,6 +83,9 @@ impl RunnerCapability {
 /// Why a runner's output violates protocol v1.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RunnerProtocolError {
+    /// A runner may only submit explicitly redacted evidence with valid sections.
+    #[error("invalid evidence event (check redacted, identity, sections and relative paths)")]
+    InvalidEvidence,
     /// The first protocol event was not `start_run`.
     #[error(
         "runner did not complete the v1 handshake: first event was `{found}`, expected `start_run`"
@@ -90,7 +98,9 @@ pub enum RunnerProtocolError {
     #[error("runner did not complete the v1 handshake: `start_run` has no `protocol_version`")]
     MissingVersion,
     /// `start_run` reported a version this build does not speak.
-    #[error("unsupported runner protocol version {0}; this Teshi build speaks version {RUNNER_PROTOCOL_VERSION}")]
+    #[error(
+        "unsupported runner protocol version {0}; this Teshi build speaks version {RUNNER_PROTOCOL_VERSION}"
+    )]
     UnsupportedVersion(String),
     /// `start_run` omitted the `capabilities` array.
     #[error("runner did not complete the v1 handshake: `start_run` has no `capabilities` array")]
@@ -128,7 +138,7 @@ impl RunnerHandshake {
             None | Some(Value::Null) => return Err(RunnerProtocolError::MissingVersion),
             Some(version) if version.as_u64() == Some(RUNNER_PROTOCOL_VERSION) => {}
             Some(version) => {
-                return Err(RunnerProtocolError::UnsupportedVersion(version.to_string()))
+                return Err(RunnerProtocolError::UnsupportedVersion(version.to_string()));
             }
         }
         let names = event["capabilities"]
@@ -168,6 +178,11 @@ impl RunnerHandshake {
                     capability,
                 })
             }
+            _ if kind == "evidence"
+                && teshi_core::evidence::RunnerEvidence::from_event(event).is_none() =>
+            {
+                Err(RunnerProtocolError::InvalidEvidence)
+            }
             _ => Ok(()),
         }
     }
@@ -197,6 +212,25 @@ pub fn start_run_event(total: usize, capabilities: &[RunnerCapability]) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_evidence_requires_declared_capability_and_safe_shape() {
+        let mut value = json!({"type":"evidence","id":"x","case_id":"c","kind":"check","title":"Output","sections":[{"title":"stdout","format":"text","data":"ok"}]});
+        let gate = |caps: &[RunnerCapability]| {
+            RunnerHandshake::from_first_event(&start_run_event(1, caps)).unwrap()
+        };
+        assert!(matches!(
+            gate(&[]).check_event(&value),
+            Err(RunnerProtocolError::UndeclaredCapability { .. })
+        ));
+        let declared = gate(&[RunnerCapability::Evidence]);
+        assert_eq!(
+            declared.check_event(&value),
+            Err(RunnerProtocolError::InvalidEvidence)
+        );
+        value["redacted"] = json!(true);
+        declared.check_event(&value).unwrap();
+    }
 
     #[test]
     fn test_handshake_accepts_v1_start_run_and_ignores_unknown_capabilities() {

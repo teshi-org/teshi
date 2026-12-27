@@ -11,6 +11,7 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use crate::image_view::{self, ScreenshotRef};
+use crate::runner::RunLog;
 
 /// Upper bound for one case's log rows; the pane is a viewer, not a log sink.
 const MAX_LOGS: usize = 2000;
@@ -18,6 +19,7 @@ const MAX_LOGS: usize = 2000;
 /// One case reconstructed from a run manifest.
 #[derive(Debug, Clone)]
 pub(crate) struct HistoryCase {
+    pub timeline: crate::run_timeline::Timeline,
     pub run_id: String,
     pub started_at: String,
     pub run_status: String,
@@ -29,7 +31,7 @@ pub(crate) struct HistoryCase {
     pub message: Option<String>,
     pub stack: Option<String>,
     pub steps: Vec<HistoryStep>,
-    pub logs: Vec<String>,
+    pub logs: Vec<RunLog>,
     pub exchanges: Vec<teshi_core::HttpExchange>,
     pub metrics: Vec<crate::runner::RunMetric>,
     pub attachments: Vec<HistoryAttachment>,
@@ -75,22 +77,19 @@ impl ScenarioHistory {
         scenario: &str,
         lines: Option<(u64, u64)>,
     ) -> Self {
-        let root = project.join(".teshi/logs/replay-screenshots");
         let mut candidates: Vec<(String, SystemTime)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name == "legacy" || !entry.path().join("run.json").is_file() {
-                    continue;
-                }
-                let modified = entry
-                    .path()
-                    .join("run.json")
-                    .metadata()
-                    .and_then(|metadata| metadata.modified())
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
-                candidates.push((name, modified));
+        for entry in teshi_engine::replay_evidence::history_entries(project) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "legacy" || !entry.path().join("run.json").is_file() {
+                continue;
             }
+            let modified = entry
+                .path()
+                .join("run.json")
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            candidates.push((name, modified));
         }
         // Newest activity first; the id keeps ties deterministic.
         candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
@@ -182,7 +181,7 @@ fn load_case(
     scenario: &str,
     lines: Option<(u64, u64)>,
 ) -> Option<HistoryCase> {
-    let directory = project.join(".teshi/logs/replay-screenshots").join(run_id);
+    let directory = teshi_engine::replay_evidence::history_root(project, run_id).join(run_id);
     let bytes = std::fs::read(directory.join("run.json")).ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
     // Conforming runs carry the current schema. Anything older has no step
@@ -193,7 +192,12 @@ fn load_case(
     let events = value["events"].as_array()?;
     let target_ids = target_case_ids(project, feature, scenario, lines, events)?;
     let window = target_window(events, &target_ids);
+    use crate::run_timeline::Row;
     let mut case = HistoryCase {
+        timeline: crate::run_timeline::Timeline {
+            run_id: Some(run_id.into()),
+            ..Default::default()
+        },
         run_id: run_id.to_string(),
         started_at: value["started_at"].as_str().unwrap_or_default().to_string(),
         run_status: value["status"].as_str().unwrap_or_default().to_string(),
@@ -211,6 +215,7 @@ fn load_case(
         attachments: Vec::new(),
         screenshots: Vec::new(),
     };
+    let mut seen_attachments = HashSet::new();
     let mut seen_screenshots = HashSet::new();
     let has_explicit_steps = events.iter().any(|event| {
         event["case_id"]
@@ -220,6 +225,8 @@ fn load_case(
     });
 
     for (index, event) in events.iter().enumerate() {
+        let files = case.attachments.len();
+        let logs = case.logs.len();
         let kind = event["type"].as_str().unwrap_or_default();
         let event_case = event["case_id"].as_str();
         let targeted = event_case.is_some_and(|id| target_ids.contains(id));
@@ -317,6 +324,10 @@ fn load_case(
                         image_path: None,
                     };
                     if seen_screenshots.insert(file.to_string()) {
+                        case.timeline.order.push(Row::Capture(
+                            case.screenshots.len(),
+                            event["step_id"].as_str().map(str::to_owned),
+                        ));
                         case.screenshots.push(capture);
                     }
                 }
@@ -354,17 +365,25 @@ fn load_case(
             }
             "http_exchange" if targeted => {
                 if let Ok(exchange) = teshi_core::HttpExchange::from_value(event) {
+                    case.timeline.order.push(Row::Http(case.exchanges.len()));
                     case.exchanges.push(exchange);
                 }
             }
             "metric" if targeted => {
                 if let Some(metric) = crate::runner::RunMetric::from_event(event) {
+                    case.timeline.order.push(Row::Metric(case.metrics.len()));
                     case.metrics.push(metric);
+                }
+            }
+            "evidence" if targeted => {
+                if let Some(item) = teshi_core::evidence::RunnerEvidence::from_event(event) {
+                    case.timeline.push(item);
                 }
             }
             "log" if targeted => {
                 push_log(
                     &mut case.logs,
+                    event["step_id"].as_str(),
                     event["message"].as_str().unwrap_or_default(),
                 );
             }
@@ -373,17 +392,27 @@ fn load_case(
             {
                 push_log(
                     &mut case.logs,
+                    event["step_id"].as_str(),
                     event["message"].as_str().unwrap_or_default(),
                 );
             }
             _ => {}
         }
+        if case.logs.len() > logs {
+            case.timeline.order.push(Row::Log(logs));
+        }
+        if case.attachments.len() > files {
+            let added = case.attachments.split_off(files);
+            for file in added {
+                if seen_attachments.insert((file.path.clone(), file.step_id.clone())) {
+                    case.timeline
+                        .order
+                        .push(Row::Artifact(case.attachments.len()));
+                    case.attachments.push(file);
+                }
+            }
+        }
     }
-
-    let mut seen_attachments = HashSet::new();
-    case.attachments.retain(|attachment| {
-        seen_attachments.insert((attachment.path.clone(), attachment.step_id.clone()))
-    });
 
     if case.status.is_none() {
         let failed = case
@@ -539,9 +568,12 @@ fn resolve_artifact(directory: &Path, project: &Path, reported: &str) -> PathBuf
     project.join(path)
 }
 
-fn push_log(logs: &mut Vec<String>, message: &str) {
+fn push_log(logs: &mut Vec<RunLog>, step: Option<&str>, message: &str) {
     if logs.len() < MAX_LOGS {
-        logs.push(message.to_string());
+        logs.push(RunLog {
+            step_id: step.map(String::from),
+            message: message.into(),
+        });
     }
 }
 
@@ -582,11 +614,34 @@ mod tests {
     }
 
     #[test]
+    fn replay_preserves_custom_sections_in_order_and_ignores_invalid_records() {
+        use crate::run_timeline::Row;
+        let project = tempfile::tempdir().unwrap();
+        let events = serde_json::json!([
+            {"type":"start_case","case_id":"c","feature":"demo.feature","name":"First"},
+            {"type":"log","case_id":"c","message":"before"},
+            {"type":"evidence","case_id":"c","id":"1","title":"Command","kind":"cli","redacted":true,"sections":[{"format":"text","title":"out","source":{"type":"file","path":"logs/output.txt"}}]},
+            {"type":"evidence","case_id":"c","redacted":false},
+            {"type":"metric","case_id":"c","name":"cost","value":2},
+            {"type":"case_passed","case_id":"c"}
+        ]);
+        let id = run(project.path(), "2026-11-20T10:00:00Z", events);
+        let case = load_case(project.path(), &id, "demo.feature", "First", None).unwrap();
+        assert!(matches!(
+            &case.timeline.order[..],
+            [Row::Log(0), Row::Custom(0), Row::Metric(0)]
+        ));
+        assert_eq!(case.timeline.records.len(), 1);
+        assert_eq!(case.timeline.run_id.as_ref(), Some(&id));
+    }
+
+    #[test]
     fn newest_run_wins_and_keeps_logs_steps_and_captures() {
         let project = tempfile::tempdir().unwrap();
         let events = serde_json::json!([
             {"type": "start_case", "case_id": "f0:s0", "feature": "demo.feature", "name": "First"},
             {"type": "stderr", "message": "starting"},
+            {"type":"log","case_id":"f0:s0","step_id":"f0:s0:L3","message":"scoped"},
             {"type": "start_step", "case_id": "f0:s0", "step_id": "f0:s0:L3", "text": "Given a"},
             {"type": "end_step", "case_id": "f0:s0", "step_id": "f0:s0:L3", "status": "passed"},
             {"type": "artifact", "case_id": "f0:s0", "step_id": "f0:s0:L3",
@@ -611,7 +666,8 @@ mod tests {
         assert_eq!(case.started_at, "2026-11-21T10:00:00Z");
         assert_eq!(case.status.as_deref(), Some("passed"));
         assert_eq!(case.steps.len(), 1);
-        assert_eq!(case.logs, vec!["starting"]);
+        assert_eq!(case.logs[0], RunLog::from("starting"));
+        assert_eq!(case.logs[1].step_id.as_deref(), Some("f0:s0:L3"));
         assert_eq!(case.screenshots.len(), 1);
         assert_eq!(case.attachments.len(), 1);
         assert_eq!(case.attachments[0].kind, "log");

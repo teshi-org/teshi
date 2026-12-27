@@ -510,6 +510,8 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 
 四栏联动浏览与执行 BDD Feature：左侧 **功能树**，右上 **场景列表**，右下分为 **步骤** 与 **运行详情 (Run Details)**。
 
+首次选择失败场景会定位到匹配的失败步骤。按 `Enter` 查看失败断言，按 `Esc` 返回。窄屏可点击顶部栏切换面板。
+
 ## 浏览模式快捷键
 
 | 快捷键 | 作用 |
@@ -517,12 +519,15 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `j/k` 或 `↑/↓` | 上下选择功能、场景、步骤或运行详情项 |
 | `h/l` 或 `←/→` | 展开/折叠目录，或在各栏之间移动焦点 |
 | `/` | 搜索功能名称与路径（支持点 `✓` 确认 / `✗` 清除） |
-| `r` | 运行当前选中场景（也可点击 `▸ 运行 [r]`） |
+| `r` | 功能树中运行该功能的可见场景，其他栏中只运行当前场景 |
+| `a` | 将场景和执行记录附到灵犀草稿，保留已有输入，不自动发送 |
 | `d` | 收起 / 展开运行详情面板（按项目记忆；编辑态点击右上角芯片切换） |
 | `Ctrl+G` | 打开 / 关闭需求联动选择弹窗 |
 | `e` | 进入当前 Feature 源码编辑器（也可双击场景行） |
-| `Enter` | 切换目录 / 运行详情主操作（全屏看图、展开接口） |
-| `Space` | 展开/收起 HTTP 请求体与响应体 |
+| `Enter` | 切换目录 / 运行详情主操作（全屏看图、查看接口、日志或指标） |
+| `Space` / `Alt+1…7` | 展开或收起全部 HTTP 预览 / 单个分区 |
+| `Tab` / `/` / `y` / `Esc` | 全屏查看时切换分区 / 搜索 / 复制分区 / 退出 |
+| `Y` | 复制脱敏的 cURL 示例（POSIX shell） |
 | `p` / `o` / `y` | 切换明文 / 系统外部打开 / 复制路径或 URL |
 | `F6` | 手动重新扫描 Feature 文件 |
 
@@ -544,6 +549,8 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 
 Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios** top-right, and **Steps** + **Run Details** bottom-right.
 
+On a failed scenario, the first visit selects a matching failed step. Press `Enter` to inspect the failed assertion and `Esc` to return. On narrow screens, click the pane strip to switch views.
+
 ## Browse Mode
 
 | Key | Action |
@@ -551,12 +558,15 @@ Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios*
 | `j/k` or `↑/↓` | Navigate features, scenarios, steps, or detail items |
 | `h/l` or `←/→` | Expand/collapse directories or move focus across panes |
 | `/` | Search features by title or path (click `✓` to commit, `✗` to clear) |
-| `r` | Run selected scenario (or click `Run [r]`) |
+| `r` | Run the visible scenarios in Files, or just the selected scenario in other panes |
+| `a` | Attach this scenario and run to an editable AI draft without submitting it |
 | `d` | Collapse/expand Run Details (persisted per project; use header chip in editor) |
 | `Ctrl+G` | Open or close the requirement-link picker modal |
 | `e` | Open Feature source editor (or double-click a scenario) |
-| `Enter` | Toggle directory / Run Details primary action (fullscreen shot, open artifact) |
-| `Space` | Expand/collapse HTTP exchange body |
+| `Enter` | Toggle directory / Run Details primary action (inspect HTTP, log, metric or screenshot, open file) |
+| `Space` / `Alt+1…7` | Toggle all HTTP previews / one section |
+| `Tab` / `/` / `y` / `Esc` | In fullscreen, switch sections / search / copy section / exit |
+| `Y` | Copy a redacted cURL example (POSIX shell) |
 | `p` / `o` / `y` | Toggle plaintext / open externally / copy path or URL |
 | `F6` | Rescan Feature files |
 
@@ -587,11 +597,12 @@ Four-pane BDD Feature browser and runner: **Features** on the left, **Scenarios*
 | `Space` | 切换当前节点展开状态 |
 | `J/K` 或 `Shift+↑/↓` | 跳转到上一个 / 下一个同级节点 |
 | `[` / `]` | 切换当前节点的上一个 / 下一个关联场景位置 |
-| `o` | 打开场景位置下拉列表（也可双击右侧预览区） |
-| `p` | 显示 / 隐藏右侧预览与 AI 面板 |
+| `o` | 打开多场景位置切换列表（仅当步骤出现在多个场景中时有效） |
+| `e` | 在探索（Explore）中直接打开当前预览的场景与步骤 |
+| `p` | 显示 / 隐藏右侧场景预览与 AI 面板 |
 | `Ctrl+G` | 打开 / 关闭需求联动选择弹窗 |
-| `a` | 将当前选中节点上下文发送到 AI 对话 |
-| `Enter` | 将焦点切换到右侧 AI 面板 |
+| `a` | 将选中步骤与场景预览附带为可编辑的 AI 草稿（不会自动发送） |
+| `Enter` | 将焦点切换到右侧 AI 对话面板（窄屏下按需展开） |
 "#
         }
         (5, EffectiveUiLocale::En) => {
@@ -608,11 +619,12 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Space` | Toggle node expansion |
 | `J/K` or `Shift+↑/↓` | Previous / next sibling node |
 | `[` / `]` | Previous / next associated scenario location |
-| `o` | Open scenario location dropdown (or double-click Preview) |
+| `o` | Open scenario location switcher (when the step appears in multiple scenarios) |
+| `e` | Open the previewed scenario and step directly in Explore |
 | `p` | Show / hide right preview & AI panel |
 | `Ctrl+G` | Open or close the requirement-link picker modal |
-| `a` | Send selected node context to AI |
-| `Enter` | Focus the visible AI panel |
+| `a` | Attach the selected step and scenario preview as an editable AI draft (never auto-sent) |
+| `Enter` | Focus the right AI chat panel (expands on demand at compact widths) |
 "#
         }
         (3, EffectiveUiLocale::ZhCn) => {
@@ -739,6 +751,12 @@ When an ACP agent asks for permission:
 | `I` / `p` / `d` | 编辑迭代 / 编辑优先级 / 删除文档 |
 | `Ctrl+G` | 折叠 / 展开左侧目录树 |
 
+## 关联测试点
+
+在文档预览或关联区按 `a` 添加测试点。请先按 `Ctrl+S` 保存需求草稿。
+输入标题后按 `Enter` 保存。按 `Esc` 结束输入时会保留非空标题，空标题取消本次操作。
+在关联区按 `e` 编辑导图，`h/j/k/l` 移动，`i` 改名，`Space` 折叠或展开，`Esc` 返回预览。
+
 ## 预览与 Vim 源码编辑
 
 | 快捷键 | 作用 |
@@ -767,6 +785,12 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
 | `i` / `o` / `g` / `H` | Iteration filter / project scope / grouping view / toggle completed |
 | `I` / `p` / `d` | Edit iteration / priority / delete document |
 | `Ctrl+G` | Show / hide the left tree |
+
+## Linked Test Points
+
+Save the requirement with `Ctrl+S`. Press `a` in the document preview or linked pane to add a point.
+Press `Enter` to save the title. `Esc` also keeps a nonempty title. A blank title cancels the change.
+In the linked pane, use `e` to edit the map, `h/j/k/l` to move, `i` to rename, `Space` to fold or expand and `Esc` to return.
 
 ## Preview & Vim Markdown Editor
 
@@ -797,12 +821,12 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
 | `i` / `e` / `Enter` | 原地编辑当前节点标题、分类分支名或右侧激活字段；在需求链接区跳转到需求 |
 | `d` / `Delete` | 删除选中的测试点或整棵分类子树 |
 | `u` / `Ctrl+R` | 撤销 / 重做（最多 50 步历史） |
-| `g` | 为当前测试点生成/绑定带 `@teshi-tp:<id>` 的 Gherkin 场景并打开编辑器 |
-| `S` | 从项目内未绑定的 `.feature` 场景反向提取并同步为测试点 |
+| `g` | 为当前测试点或分支中未覆盖节点生成并关联带 `@teshi-tp:<id>` 的 Gherkin 场景 |
+| `S` | 从项目内全部 `.feature` 文件反向提取未关联场景到思维导图 |
 | `r` | 直接运行选中节点或其子树关联的所有 Scenario 并刷新状态 |
-| `o` | 跳转到 Explore 视图对应 Gherkin 场景（也可双击场景行） |
+| `o` | 跳转到 Explore 视图对应 Gherkin 场景（也可点击检查器“打开场景”或双击场景行） |
 | `f` | 循环切换状态筛选器（全部 / 未覆盖 / 已关联 / 通过 / 失败） |
-| `z` | 切换 2D 思维导图全屏视图 |
+| `z` / `0` | 切换全屏思维导图 / 将当前视图居中 |
 | `s` / `Ctrl+S` | 保存 `testpoints/testpoints.json` |
 | 拖拽 / 滚轮 / Shift+滚轮 | 上下与水平平移画布；单击选中节点，双击折叠分支或编辑叶子 |
 "#
@@ -825,12 +849,12 @@ The top-bar **Requirement link badge** (click or press `Ctrl+G` / `b` to open th
 | `i` / `e` / `Enter` | Edit node title or branch inline (or active Inspector field; follow link in Requirements) |
 | `d` / `Delete` | Delete the selected test point or branch subtree |
 | `u` / `Ctrl+R` | Undo / redo Test Points edits (up to 50 steps) |
-| `g` | Scaffold and link a `@teshi-tp:<id>` Scenario in a matching `.feature` file |
-| `S` | Reverse-extract unlinked `.feature` Scenarios into the MindMap |
+| `g` | Scaffold and link `@teshi-tp:<id>` Scenarios for uncovered selected point(s) in matching `.feature` files |
+| `S` | Reverse-extract unlinked `.feature` Scenarios across the project into the MindMap |
 | `r` | Run all Scenarios linked to the selected node or subtree |
-| `o` | Open linked Gherkin Scenario in Explore (or double-click scenario row) |
+| `o` | Open linked Gherkin Scenario in Explore (or click Open in Inspector / double-click scenario row) |
 | `f` | Cycle live status filter (All / Uncovered / Linked / Passed / Failed) |
-| `z` | Toggle fullscreen MindMap canvas |
+| `z` / `0` | Toggle fullscreen MindMap canvas / center the viewport |
 | `s` / `Ctrl+S` | Save `testpoints/testpoints.json` |
 | Drag / Wheel / Shift+Wheel | Pan the 2D canvas vertically & horizontally; click selects, double-click folds branch or edits leaf |
 "#
