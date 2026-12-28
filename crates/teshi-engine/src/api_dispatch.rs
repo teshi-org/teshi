@@ -783,10 +783,12 @@ where
         }
         let ok = response.get("ok") == Some(&Value::Bool(true));
         if matches!(mode, EngineMode::Api) {
+            // The sidecar response also carries private session vars. The public
+            // exchanges were already emitted above; persist only capture metadata.
             emit(
                 json!({"type":"step_screenshot","case_id":case_id,"step_id":step_id,
                 "capture_status":"not_applicable","screenshot_required":false,"source":"api",
-                "message":"API-only step; see recorded exchanges and assertions","response":response}),
+                "message":"API-only step; see recorded exchanges and assertions"}),
             );
         } else {
             emit(capture_ui_evidence(
@@ -999,6 +1001,56 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].engine_mode, "api");
         assert_eq!(listed[0].name, "Create");
+    }
+
+    #[test]
+    fn api_capture_never_persists_private_sidecar_session_vars() {
+        let project = tempfile::tempdir().unwrap();
+        let feature = parse_feature(
+            "Feature: Login\n  Scenario: Login\n    When [API] I login\n",
+            project.path().join("login.feature"),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        fs::create_dir_all(project.path().join(".teshi")).unwrap();
+        fs::write(
+            api_endpoint_path(project.path()),
+            json!({"ws_url":format!("ws://{address}")}).to_string(),
+        )
+        .unwrap();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let request: Value =
+                serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            let response = json!({"type":"response","request_id":request["request_id"],"ok":true,
+                "vars":{"token":"private-token"},"events":[{"type":"http_exchange","exchange_id":"ex","redacted":true}]});
+            socket
+                .send(tungstenite::Message::Text(response.to_string()))
+                .unwrap();
+        });
+        let mut events = Vec::new();
+        assert!(dispatch_one_step(
+            project.path(),
+            &feature,
+            &feature.scenarios[0].steps[0],
+            &[],
+            EngineMode::Api,
+            ("c", 0),
+            project.path(),
+            &mut |event| events.push(event)
+        )
+        .unwrap());
+        worker.join().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "http_exchange")
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|e| e["type"] == "step_screenshot"));
+        assert!(!json!(events).to_string().contains("private-token"));
     }
 
     #[test]

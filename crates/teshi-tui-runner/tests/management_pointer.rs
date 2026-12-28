@@ -326,7 +326,8 @@ fn command(terminal: &Terminal, narrow: bool, command: &str) {
     if narrow {
         terminal.click_text("‹ Chat", 5000).unwrap();
     }
-    terminal.expect_text("AI Chat", true, 5000).unwrap();
+    terminal.expect_text("Chats", true, 5000).unwrap();
+    terminal.expect_text("Send ↵", true, 5000).unwrap();
     terminal.key("Enter").unwrap();
     terminal.write(command).unwrap();
     terminal.expect_text(command, true, 5000).unwrap();

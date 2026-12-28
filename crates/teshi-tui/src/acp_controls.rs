@@ -911,8 +911,16 @@ impl App {
         changed
     }
 
+    /// Whether `TESHI_ACP_PERMISSION_POLICY=auto` is currently overriding the active ACP thread.
+    pub(crate) fn is_acp_policy_env_overridden(&self) -> bool {
+        self.agent().effective_acp_controls().is_some() && acp_policy_env_forced_auto()
+    }
+
     pub(crate) fn effective_approval_mode(&self) -> teshi_agent::approval::ApprovalMode {
         use teshi_agent::approval::ApprovalMode;
+        if self.is_acp_policy_env_overridden() {
+            return ApprovalMode::Auto;
+        }
         match self.agent().effective_acp_controls().and_then(|s| s.policy) {
             Some(teshi_acp::PermissionPolicy::Manual) => ApprovalMode::Manual,
             Some(teshi_acp::PermissionPolicy::Auto) => ApprovalMode::Auto,
@@ -961,7 +969,10 @@ impl App {
                     );
                 }
             }
-            Ok(None) => self.approval_mode = mode,
+            Ok(None) => {
+                self.agents[index].acp_approval = None;
+                self.approval_mode = mode;
+            }
             Err(error) => {
                 self.agents[index].acp_approval = Some(mode);
                 self.status = format!(
@@ -972,6 +983,25 @@ impl App {
         }
         if self.is_daemon_mode() {
             self.daemon_set_approval_mode(index, mode);
+        }
+        self.sync_acp_policy();
+        if self.is_daemon_mode() {
+            let policy = if acp_policy_env_forced_auto() {
+                teshi_acp::PermissionPolicy::Auto
+            } else {
+                match self.thread_approval_mode(index) {
+                    teshi_agent::approval::ApprovalMode::Manual => {
+                        teshi_acp::PermissionPolicy::Manual
+                    }
+                    teshi_agent::approval::ApprovalMode::Auto => teshi_acp::PermissionPolicy::Auto,
+                    teshi_agent::approval::ApprovalMode::Bypass => {
+                        teshi_acp::PermissionPolicy::Bypass
+                    }
+                }
+            };
+            if let Some(controls) = self.agents[index].mirrored_acp_controls.as_mut() {
+                controls.policy = Some(policy);
+            }
         }
     }
     pub(crate) fn connect_acp_controls(&mut self) {
@@ -1099,19 +1129,7 @@ impl App {
 
     pub(crate) fn sync_acp_policy(&mut self) {
         use teshi_agent::approval::ApprovalMode;
-        let forced_auto = {
-            #[cfg(test)]
-            {
-                std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto")
-            }
-            #[cfg(not(test))]
-            {
-                static FORCED_AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *FORCED_AUTO.get_or_init(|| {
-                    std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto")
-                })
-            }
-        };
+        let forced_auto = acp_policy_env_forced_auto();
         for index in 0..self.agents.len() {
             // Each conversation follows its own agent's mode, so threads of
             // different agents can hold different policies at once.
@@ -1625,6 +1643,22 @@ pub(crate) fn render_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 break;
             }
         }
+    }
+}
+
+/// Whether `TESHI_ACP_PERMISSION_POLICY=auto` forces ACP sessions to `Auto`.
+///
+/// Cached once in production so per-frame UI rendering never hits `std::env::var`.
+pub(crate) fn acp_policy_env_forced_auto() -> bool {
+    #[cfg(test)]
+    {
+        std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto")
+    }
+    #[cfg(not(test))]
+    {
+        static FORCED_AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FORCED_AUTO
+            .get_or_init(|| std::env::var("TESHI_ACP_PERMISSION_POLICY").as_deref() == Ok("auto"))
     }
 }
 

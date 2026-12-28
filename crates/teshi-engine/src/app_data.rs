@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use teshi_core::authoring::{RequirementGroupMode, RequirementIterationFilter};
 
-use crate::fs_util::{with_exclusive_lock, write_json_unlocked};
+use crate::fs_util::{with_exclusive_lock, write_atomic, write_json_unlocked};
 use crate::project_identity::ProjectIdentity;
 use crate::ui_locale::UiLocalePreference;
 
@@ -19,6 +19,13 @@ const RECENT_MAX: usize = 10;
 const DESKTOP_MIGRATION_MARKER: &str = ".migrated-from-teshi-desktop";
 const LEGACY_DESKTOP_DIR_NAME: &str = "teshi-desktop";
 const APP_DATA_DIR_NAME: &str = "teshi";
+
+/// Environment variable that overrides the Teshi app data directory.
+///
+/// Tests that persist settings, recent projects, or the default requirement
+/// store must set this to a temporary directory so they cannot overwrite the
+/// developer's real `~/.local/share/teshi` (or equivalent) files.
+pub const TESHI_APP_DATA_DIR_ENV: &str = "TESHI_APP_DATA_DIR";
 
 /// Environment variable that overrides the requirement store root.
 pub const TESHI_REQUIREMENTS_DIR_ENV: &str = "TESHI_REQUIREMENTS_DIR";
@@ -68,15 +75,17 @@ pub fn next_ai_sidebar_group_limit(current: usize) -> usize {
 
 /// Environment-mutating unit tests in this crate must share one lock.
 ///
-/// `TESHI_APP_DATA_DIR` and the runtime-artifact overrides are process-global;
-/// separate per-module locks still allow parallel tests to restore one
-/// another's values.
+/// [`TESHI_APP_DATA_DIR_ENV`] and the runtime-artifact overrides are
+/// process-global; separate per-module locks still allow parallel tests to
+/// restore one another's values.
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> MutexGuard<'static, ()> {
-    TEST_ENV_LOCK.lock().unwrap()
+    TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Returns `(width, height)` only when both dimensions meet the configured minimum.
@@ -238,13 +247,60 @@ pub fn app_data_dir() -> Result<PathBuf> {
 }
 
 fn resolve_app_data_dir() -> Result<(PathBuf, bool)> {
-    if let Ok(override_dir) = std::env::var("TESHI_APP_DATA_DIR") {
-        let trimmed = override_dir.trim();
-        if !trimmed.is_empty() {
-            return Ok((PathBuf::from(trimmed), false));
-        }
+    if let Some(override_dir) = teshi_app_data_override() {
+        return Ok((override_dir, false));
     }
     Ok((default_app_data_dir()?, true))
+}
+
+fn teshi_app_data_override() -> Option<PathBuf> {
+    let value = std::env::var(TESHI_APP_DATA_DIR_ENV).ok()?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// True for Cargo test binaries, false for `cargo run` and installed CLIs.
+///
+/// Layouts:
+/// - standard Cargo: `target/<profile>/deps/<crate>-<hash>`
+/// - some local/CI layouts: `target/<profile>/build/<crate>/<hash>/out/<crate>-<hash>`
+///
+/// [`cfg!(test)`] covers this crate's own unit tests even when `current_exe`
+/// is rewritten by a runner.
+fn running_from_cargo_test_binary() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    if exe.parent().is_some_and(|parent| parent.ends_with("deps")) {
+        return true;
+    }
+    let mut saw_build = false;
+    for component in exe.components() {
+        let part = component.as_os_str();
+        if part == "build" {
+            saw_build = true;
+        } else if saw_build && part == "out" {
+            return true;
+        }
+    }
+    false
+}
+
+fn deny_unisolated_test_app_data_writes() {
+    if !running_from_cargo_test_binary() || teshi_app_data_override().is_some() {
+        return;
+    }
+    panic!(
+        "refusing to write app data from a Cargo test without {TESHI_APP_DATA_DIR_ENV}; \
+         wrap the test with a temporary directory (with_isolated_app_data / with_app_data_dir)"
+    );
 }
 
 /// Resolves the user-level issues/requirements store root.
@@ -573,28 +629,71 @@ fn now_millis() -> u64 {
 }
 
 /// Loads settings from disk.
+///
+/// A missing file yields [`AppSettings::default`]. Corrupt JSON is an error so
+/// callers that later persist do not overwrite a damaged file with defaults.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or parsed.
 pub fn load_settings() -> Result<AppSettings> {
-    let path = settings_path()?;
+    read_settings_file(&settings_path()?)
+}
+
+fn read_settings_file(path: &Path) -> Result<AppSettings> {
     if !path.exists() {
         return Ok(AppSettings::default());
     }
     let content = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content).unwrap_or_default())
+    serde_json::from_str(&content).with_context(|| format!("parse {}", path.display()))
 }
 
 /// Persists settings to disk.
+///
+/// # Panics
+///
+/// Panics when called from a Cargo test binary without
+/// [`TESHI_APP_DATA_DIR_ENV`] set, so tests cannot overwrite the developer's
+/// real `settings.json`.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be serialized or written.
 pub fn save_settings(settings: &AppSettings) -> Result<()> {
-    fs::write(settings_path()?, serde_json::to_string_pretty(settings)?)?;
-    Ok(())
+    deny_unisolated_test_app_data_writes();
+    write_atomic(&settings_path()?, settings)
+}
+
+/// Loads settings, applies `update`, and writes the result under an exclusive lock.
+///
+/// Use this for read-modify-write updates so a concurrent settings change
+/// cannot clobber `ui_locale` or `inject_prompt_sections`.
+///
+/// # Panics
+///
+/// Panics when called from a Cargo test binary without [`TESHI_APP_DATA_DIR_ENV`].
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, parsed, or written.
+pub fn update_settings(update: impl FnOnce(&mut AppSettings)) -> Result<()> {
+    deny_unisolated_test_app_data_writes();
+    let path = settings_path()?;
+    with_exclusive_lock(&path, || {
+        let mut settings = read_settings_file(&path)?;
+        update(&mut settings);
+        write_json_unlocked(&path, &settings)
+    })
 }
 
 /// Updates last project parent used as Open dialog default directory.
 pub fn remember_project_parent(project_root: &Path) -> Result<()> {
-    let mut settings = load_settings()?;
-    settings.last_project_parent = project_root
+    let parent = project_root
         .parent()
         .map(|p| p.to_string_lossy().into_owned());
-    save_settings(&settings)
+    update_settings(|settings| {
+        settings.last_project_parent = parent;
+    })
 }
 
 /// Default directory for the Open Project dialog.
@@ -1067,6 +1166,60 @@ mod tests {
             fs::create_dir_all(&project).unwrap();
             remember_project_parent(&project).unwrap();
             assert!(!load_settings().unwrap().inject_prompt_sections);
+        });
+    }
+
+    #[test]
+    fn corrupt_settings_are_an_error_not_silent_defaults() {
+        with_isolated_env(|| {
+            let tmp = TempDir::new().unwrap();
+            let app = tmp.path().join("app");
+            unsafe { std::env::set_var(TESHI_APP_DATA_DIR_ENV, &app) };
+            fs::create_dir_all(&app).unwrap();
+            fs::write(app.join("settings.json"), b"{not-json").unwrap();
+            assert!(load_settings().is_err());
+            assert_eq!(
+                fs::read_to_string(app.join("settings.json")).unwrap(),
+                "{not-json"
+            );
+        });
+    }
+
+    #[test]
+    fn save_settings_refuses_the_real_user_directory_under_cargo_test() {
+        with_isolated_env(|| {
+            unsafe { std::env::remove_var(TESHI_APP_DATA_DIR_ENV) };
+            let panicked = std::panic::catch_unwind(|| {
+                save_settings(&AppSettings::default()).expect("should not reach I/O");
+            });
+            assert!(
+                panicked.is_err(),
+                "Cargo tests must not write ~/.local/share/teshi/settings.json"
+            );
+        });
+    }
+
+    #[test]
+    fn update_settings_preserves_locale_across_unrelated_writes() {
+        with_isolated_env(|| {
+            let tmp = TempDir::new().unwrap();
+            let app = tmp.path().join("app");
+            unsafe { std::env::set_var(TESHI_APP_DATA_DIR_ENV, &app) };
+            fs::create_dir_all(&app).unwrap();
+
+            update_settings(|settings| {
+                settings.ui_locale = UiLocalePreference::ZhCn;
+                settings.inject_prompt_sections = false;
+            })
+            .unwrap();
+
+            let project = tmp.path().join("project");
+            fs::create_dir_all(&project).unwrap();
+            remember_project_parent(&project).unwrap();
+
+            let loaded = load_settings().unwrap();
+            assert_eq!(loaded.ui_locale, UiLocalePreference::ZhCn);
+            assert!(!loaded.inject_prompt_sections);
         });
     }
 }

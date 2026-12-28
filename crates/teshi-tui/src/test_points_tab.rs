@@ -752,6 +752,11 @@ pub struct TestPointsUiState {
     pub canvas_hbar_rect: Option<ratatui::layout::Rect>,
     /// Active drag grab offset inside the horizontal scrollbar thumb.
     pub canvas_hbar_grab: Option<u16>,
+    /// When `true`, plain vertical wheel / touch-swipe events (`ScrollUp` /
+    /// `ScrollDown`) pan the 2D canvas horizontally instead of vertically.
+    /// Needed in Termux, which drops horizontal finger swipes and only emits
+    /// vertical wheel reports.
+    pub canvas_wheel_horizontal: bool,
     pub last_click: Option<(String, Instant)>,
     undo_stack: Vec<Vec<TestPoint>>,
     redo_stack: Vec<Vec<TestPoint>>,
@@ -805,6 +810,7 @@ impl TestPointsUiState {
             canvas_hbar_row: None,
             canvas_hbar_rect: None,
             canvas_hbar_grab: None,
+            canvas_wheel_horizontal: false,
             last_click: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -1494,19 +1500,13 @@ impl TestPointsUiState {
 
     /// Pan the 2D canvas from a wheel or touch-scroll gesture.
     ///
-    /// Mobile terminals such as Termux map vertical finger swipes to wheel events
-    /// and drop horizontal swipes. When the canvas overflows only horizontally
-    /// (`canvas_height <= vp_h && canvas_width > vp_w`) and its vertical extent
-    /// currently fits inside the viewport (including when centered via `0`),
-    /// plain wheel events fall back to horizontal panning so single-finger swipes
-    /// still move the MindMap.
+    /// Explicit horizontal gestures (`Shift+wheel`, `ScrollLeft`/`ScrollRight`,
+    /// wheel over the horizontal scrollbar row) and the explicit `↔` axis toggle
+    /// (`canvas_wheel_horizontal`) pan horizontally; otherwise plain
+    /// `ScrollUp`/`ScrollDown` always pan vertically so swipe direction matches
+    /// finger movement across every MindMap size.
     pub fn pan_canvas_from_wheel(&mut self, horizontal: bool, positive: bool, vertical_step: i32) {
-        let content_overflow_x = self.canvas_width > self.canvas_viewport.0;
-        let content_overflow_y = self.canvas_height > self.canvas_viewport.1;
-        let fits_vertically_in_view = self.canvas_scroll_y <= 0
-            && i32::from(self.canvas_height)
-                <= self.canvas_scroll_y + i32::from(self.canvas_viewport.1);
-        if horizontal || (!content_overflow_y && content_overflow_x && fits_vertically_in_view) {
+        if horizontal || self.canvas_wheel_horizontal {
             self.pan_canvas(if positive { 4 } else { -4 }, 0);
         } else {
             self.pan_canvas(
@@ -1644,7 +1644,12 @@ impl TestPointsUiState {
             if let Some(edit) = &self.inline_edit
                 && edit.node_id == node.id
             {
-                display_label = format!("{}▏", edit.buffer);
+                // Requirements owns a separate, horizontally scrolling title field.
+                display_label = if self.fe_filter_pinned {
+                    edit.buffer.clone()
+                } else {
+                    format!("{}▏", edit.buffer)
+                };
             }
 
             canvas.draw_node_box(
@@ -1848,6 +1853,7 @@ impl TestPointsUiState {
             is_new: false,
         });
         self.editing = true;
+        self.ensure_selected_visible(self.canvas_viewport.0, self.canvas_viewport.1);
         true
     }
 
@@ -2014,6 +2020,34 @@ impl TestPointsUiState {
         self.rebuild_tree(Some(artifacts));
         self.ensure_selected_visible(self.canvas_viewport.0, self.canvas_viewport.1);
         true
+    }
+
+    /// Whether the placed tree contains at least one test point (including inside folded branches).
+    pub fn has_any_points(&self) -> bool {
+        self.placed_nodes.iter().any(|node| {
+            node.collapsed_hidden_count > 0 || matches!(node.kind, TpNodeKind::Leaf { .. })
+        })
+    }
+
+    /// Execution and coverage counts for all scoped test points under the selected node.
+    pub fn selected_subtree_counts(
+        &self,
+        artifacts: Option<&AuthoringArtifacts>,
+    ) -> FeStatusCounts {
+        let mut counts = FeStatusCounts::default();
+        let Some(artifacts) = artifacts else {
+            return counts;
+        };
+        let ids: HashSet<String> = self
+            .selected_test_point_ids(artifacts)
+            .into_iter()
+            .collect();
+        for tp in &artifacts.test_points.test_points {
+            if ids.contains(&tp.id) && self.tp_in_scope(tp) {
+                counts.add(self.exec_status_for(tp));
+            }
+        }
+        counts
     }
 
     /// Return all `TestPoint` indices (into `artifacts.test_points.test_points`) under `selected`.

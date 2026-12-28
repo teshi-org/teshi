@@ -1052,14 +1052,17 @@ fn chat_selection_copies_unicode_across_messages_and_completed_tool_title() {
     // A completed call folds behind a header row that only toggles it; the
     // selectable title lives on the detail row the header reveals.
     terminal
-        .click_text("Done READ_PROJECT_TOOL", POINTER_MS)
+        .click_text("▸ READ_PROJECT_TOOL", POINTER_MS)
         .unwrap();
-    terminal.expect_text("✓ Done", true, POINTER_MS).unwrap();
+    let completed_title = "✓ READ_PROJECT_TOOL";
+    terminal
+        .expect_text(completed_title, true, POINTER_MS)
+        .unwrap();
     let screen = terminal.screen().unwrap();
     let (row, line) = screen
         .lines()
         .enumerate()
-        .find(|(_, line)| line.contains("✓ Done"))
+        .find(|(_, line)| line.contains(completed_title))
         .unwrap();
     let row = row + 1;
     let start = line[..line.find("READ_PROJECT_TOOL").unwrap()]

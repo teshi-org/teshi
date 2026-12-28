@@ -227,7 +227,7 @@ fn mindmap(terminal: &Terminal) {
     terminal
         .expect_stable_text("╭MindMap", true, 5000, 100)
         .unwrap();
-    terminal.click_text("▶ pointer-project", 5000).unwrap();
+    // MindMap auto-expands the project root on entry.
     terminal.expect_text("SHARED_ENTRY", true, 5000).unwrap();
     terminal.click_text("SHARED_ENTRY", 5000).unwrap();
     terminal
@@ -289,14 +289,18 @@ fn mindmap_location_dropdown_pointer_selects_same_location_as_keyboard() {
     let terminal = fixture.launch();
     mindmap(&terminal);
     terminal.key("o").unwrap();
-    terminal.expect_text("Open Scenario", true, 5000).unwrap();
+    terminal
+        .expect_text("Switch Scenario Location", true, 5000)
+        .unwrap();
     capture(&terminal, "mindmap-location-open");
     terminal
         .click_text("Scenario: Location Beta", 5000)
         .unwrap();
     capture(&terminal, "mindmap-location-pointer-selected");
     terminal.key("Enter").unwrap();
-    terminal.expect_text("Open Scenario", false, 5000).unwrap();
+    terminal
+        .expect_text("Switch Scenario Location", false, 5000)
+        .unwrap();
     capture(&terminal, "mindmap-location-pointer-committed");
     terminal
         .expect_text("Scenario: Location Beta", true, 1000)

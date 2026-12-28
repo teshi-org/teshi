@@ -43,7 +43,10 @@ mod prompt_history;
 mod runner;
 
 pub use runner::{RUN_BLOCKED_EXIT_CODE, RunBlocked};
+mod json_highlight;
 mod run_history;
+mod run_inspector;
+mod run_timeline;
 mod session;
 mod terminal_notify;
 mod terminal_title;
@@ -482,6 +485,7 @@ pub fn run() -> Result<()> {
     while !app.should_quit {
         let mut polled_change = false;
         polled_change |= app.poll_runner_events();
+        polled_change |= app.expire_inspector();
         polled_change |= app.poll_acp_registry();
         polled_change |= app.poll_llm_events();
         if let Err(error) = app.save_sessions(false) {
@@ -571,7 +575,9 @@ pub fn run() -> Result<()> {
             app.inline_images.begin_frame();
             let inline_plan = {
                 let completed = terminal.draw(|frame| ui::render(frame, &mut app))?;
-                if let Some(path) = &test_frame_path {
+                if let Some(path) = &test_frame_path
+                    && !app.inspector_private()
+                {
                     // A text fragment can precede the final layout in a PTY reader.
                     // Publish only after draw/flush completed and hit regions exist.
                     test_frame::publish(path, &completed)?;
@@ -738,6 +744,10 @@ pub(crate) fn drain_terminal_events(
         let Some(terminal_event) = event_source.next_event(timeout)? else {
             break;
         };
+        if app.inspector_event(&terminal_event) {
+            *needs_redraw = true;
+            continue;
+        }
         if let Some(file) = diag_file.as_deref_mut() {
             let _ = write_diagnostic_event(file, &terminal_event);
             let _ = file.flush();
@@ -1263,6 +1273,14 @@ pub(crate) fn drain_terminal_events(
         *needs_redraw |= app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
     }
     if pending_resize.is_some() {
+        if app.active_tab == app::MainTab::Explore
+            && app.explore_focus == app::ColumnFocus::Details
+            && app
+                .selected_timeline_item()
+                .is_some_and(|item| item.part.is_some())
+        {
+            app.explore_details_reveal = true;
+        }
         *needs_redraw = true;
     }
     if let Some((col, row, modifiers)) = pending_mouse_move {

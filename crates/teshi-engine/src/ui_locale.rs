@@ -159,6 +159,57 @@ pub fn resolve_feature_discovery_locale(
         .to_string()
 }
 
+/// Localized static strings shared by TUI OSC 777 and daemon OS notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotificationCopy {
+    /// Title for normal turn completion.
+    pub title_completed: &'static str,
+    /// Title for abnormally interrupted turns.
+    pub title_interrupted: &'static str,
+    /// Title for failed turns.
+    pub title_failed: &'static str,
+    /// Title for approval / permission requests.
+    pub title_approval_required: &'static str,
+    /// Fallback body when a completed session has no title.
+    pub fallback_completed: &'static str,
+    /// Fallback body when a failed or interrupted session has no title.
+    pub fallback_agent_turn: &'static str,
+    /// Fallback prefix when an approval request session has no title.
+    pub fallback_agent: &'static str,
+    /// Fallback detail when a permission request has no option labels.
+    pub permission_requested: &'static str,
+    /// Fallback detail when a file change request has no path or description.
+    pub file_change_awaiting_approval: &'static str,
+}
+
+/// Return static notification strings for `locale`.
+pub fn notification_copy(locale: EffectiveUiLocale) -> NotificationCopy {
+    match locale {
+        EffectiveUiLocale::ZhCn => NotificationCopy {
+            title_completed: "Teshi - 任务已完成",
+            title_interrupted: "Teshi - 任务已中断",
+            title_failed: "Teshi - 任务失败",
+            title_approval_required: "Teshi - 需要审批",
+            fallback_completed: "任务已完成",
+            fallback_agent_turn: "智能体回合",
+            fallback_agent: "智能体",
+            permission_requested: "请求权限",
+            file_change_awaiting_approval: "文件修改等待审批",
+        },
+        EffectiveUiLocale::En => NotificationCopy {
+            title_completed: "Teshi - Task completed",
+            title_interrupted: "Teshi - Task interrupted",
+            title_failed: "Teshi - Task failed",
+            title_approval_required: "Teshi - Approval required",
+            fallback_completed: "Task completed",
+            fallback_agent_turn: "Agent turn",
+            fallback_agent: "Agent",
+            permission_requested: "permission requested",
+            file_change_awaiting_approval: "file change awaiting approval",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

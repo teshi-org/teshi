@@ -6,8 +6,12 @@ window, and TUI captures the real PTY viewport as SVG, PNG preview, and text.
 CLI and API-only steps explicitly report `not_applicable` and retain execution
 output and assertion events.
 
+Existing runs under `.teshi/logs/replay-screenshots/` remain readable in place.
+Teshi leaves their files unchanged. When both stores contain the same run ID,
+the current store takes precedence.
+
 Each execution creates a new UUID directory under
-`.teshi/logs/replay-screenshots/<run-id>/`. `run.json` is the authoritative,
+`.teshi/runs/<run-id>/`. `run.json` is the authoritative,
 incrementally published record shared by CLI, desktop GPUI, and web GPUI.
 `index.json` remains a compatibility index. Previous runs are never reused to
 fill evidence gaps.
@@ -69,7 +73,7 @@ External visual adapters must emit per-step capture outcomes correlated to the
 planned case/step identity. `artifact` and `http_exchange` events may carry a
 `step_id`; without one, Run Details treats the evidence as case-level and shows
 it on every step. Artifact paths must resolve inside the run directory under
-`.teshi/logs/replay-screenshots/<run>/`; the UI shows them relative to the
+`.teshi/runs/<run>/`; the UI shows them relative to the
 project root and refuses to open anything outside that root. Missing capture
 integration leaves acceptance incomplete. Explicit `@cli`, `@logic`, `@unit`, or API-only cases (or
 `meta.runner_mode=cli`) are nonvisual; arbitrary UI backends cannot opt out merely

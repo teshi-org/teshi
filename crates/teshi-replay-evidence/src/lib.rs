@@ -207,8 +207,49 @@ pub struct ReplayEvidenceRun {
     _owner: fs::File,
 }
 
+/// New runs and all associated payloads are written here.
+pub const RUN_ROOT: &str = ".teshi/runs";
+/// Older UUID runs and the original flat screenshot index are read only.
+pub const LEGACY_ROOT: &str = ".teshi/logs/replay-screenshots";
+
+/// Join a `/`-separated relative path one segment at a time.
+///
+/// Windows verbatim (`\\?\`) paths do not normalize `/` to `\`, and
+/// `Path::components` only splits them on `\`. Pushing each segment avoids
+/// mixed separators when combining canonical paths with protocol constants.
+pub fn join_relative(base: &Path, relative: &str) -> PathBuf {
+    let mut path = base.to_path_buf();
+    for segment in relative.split('/').filter(|segment| !segment.is_empty()) {
+        path.push(segment);
+    }
+    path
+}
+
 fn root(project: &Path) -> PathBuf {
-    project.join(".teshi/logs/replay-screenshots")
+    join_relative(project, RUN_ROOT)
+}
+
+/// Prefer the current store when both directories contain the same identity.
+pub fn history_root(project: &Path, id: &str) -> PathBuf {
+    let current = root(project);
+    let legacy = join_relative(project, LEGACY_ROOT);
+    if id == "legacy" || (!current.join(id).exists() && legacy.join(id).exists()) {
+        legacy
+    } else {
+        current
+    }
+}
+
+/// Enumerate both stores once. Never follow a run directory symlink.
+pub fn history_entries(project: &Path) -> impl Iterator<Item = fs::DirEntry> + '_ {
+    let mut seen = std::collections::HashSet::new();
+    [RUN_ROOT, LEGACY_ROOT]
+        .into_iter()
+        .filter_map(|name| checked_root(project, name).ok())
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .filter(move |e| e.file_type().is_ok_and(|ty| ty.is_dir()) && seen.insert(e.file_name()))
 }
 
 /// Whether an explicit teardown action requires its last frame before execution.
@@ -225,34 +266,65 @@ pub fn capture_timestamp() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
-fn managed_root(project: &Path) -> Result<PathBuf> {
+fn checked_root(project: &Path, name: &str) -> Result<PathBuf> {
     let project = project.canonicalize()?;
-    let managed = root(&project)
+    let expected = join_relative(&project, name);
+    let managed = expected
         .canonicalize()
         .context("replay history unavailable")?;
-    anyhow::ensure!(
-        managed.starts_with(&project),
-        "replay history is outside its project"
-    );
+    anyhow::ensure!(managed == expected, "replay history is outside its project");
     Ok(managed)
 }
 
 fn run_directory(project: &Path, id: &str) -> Result<PathBuf> {
     if id == "legacy" {
-        return managed_root(project);
+        return checked_root(project, LEGACY_ROOT);
     }
     let parsed = uuid::Uuid::parse_str(id).context("invalid replay run id")?;
     anyhow::ensure!(parsed.to_string() == id, "invalid replay run id");
-    let managed = managed_root(project)?;
-    let directory = managed
-        .join(id)
-        .canonicalize()
-        .context("replay run unavailable")?;
-    anyhow::ensure!(
-        directory.parent() == Some(managed.as_path()),
-        "replay run is outside its project"
-    );
+    let name = if history_root(project, id) == root(project) {
+        RUN_ROOT
+    } else {
+        LEGACY_ROOT
+    };
+    let managed = checked_root(project, name)?;
+    let expected = managed.join(id);
+    let directory = expected.canonicalize().context("replay run unavailable")?;
+    anyhow::ensure!(directory == expected, "replay run is outside its project");
     Ok(directory)
+}
+
+/// Resolve a public section file strictly within its owning run.
+///
+/// # Errors
+/// Rejects non-UUID run IDs, absolute paths, traversal, links and non-regular files.
+pub fn section_file(project: &Path, id: &str, relative: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        id != "legacy" && teshi_core::evidence::valid_source_path(relative),
+        "invalid evidence path"
+    );
+    let dir = run_directory(project, id)?;
+    let path = join_relative(&dir, relative);
+    let resolved = path.canonicalize().context("evidence file unavailable")?;
+    anyhow::ensure!(
+        resolved == path && resolved.starts_with(&dir) && resolved.is_file(),
+        "invalid evidence file"
+    );
+    Ok(resolved)
+}
+
+/// Read a bounded UTF-8 section on demand, including when replaying a finished run.
+///
+/// # Errors
+/// Returns an error for missing, unsafe, oversized or non-text payloads.
+pub fn read_section(project: &Path, id: &str, relative: &str) -> Result<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let file = fs::File::open(section_file(project, id, relative)?)?;
+    let mut text = String::new();
+    file.take(LIMIT + 1).read_to_string(&mut text)?;
+    anyhow::ensure!(text.len() as u64 <= LIMIT, "section exceeds 8 MiB");
+    Ok(text)
 }
 
 impl ReplayEvidenceRun {
@@ -275,7 +347,7 @@ impl ReplayEvidenceRun {
             events: Vec::new(),
         };
         fs::create_dir_all(root(project))?;
-        let directory = managed_root(project)?.join(&snapshot.id);
+        let directory = checked_root(project, RUN_ROOT)?.join(&snapshot.id);
         fs::create_dir(&directory)?;
         let owner = fs::OpenOptions::new()
             .read(true)
@@ -315,6 +387,12 @@ impl ReplayEvidenceRun {
     /// # Errors
     /// Returns an error when the incremental manifest cannot be published.
     pub fn record(&mut self, mut event: Value) -> Result<()> {
+        if event["type"] == "evidence" {
+            anyhow::ensure!(
+                teshi_core::evidence::RunnerEvidence::from_event(&event).is_some(),
+                "invalid evidence event"
+            );
+        }
         if event["type"] == "target_identity" {
             self.snapshot.target_version = event.clone();
         }
@@ -515,13 +593,17 @@ impl Drop for ReplayEvidenceRun {
     }
 }
 
+fn public_event(event: &Value) -> bool {
+    event["type"] != "evidence" || teshi_core::evidence::RunnerEvidence::from_event(event).is_some()
+}
+
 /// Read a run from the selected project using its opaque identifier.
 ///
 /// # Errors
 /// Returns an error for invalid IDs, escaped paths, or unreadable manifests.
 pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
     if id == "legacy" {
-        let directory = managed_root(project)?;
+        let directory = checked_root(project, LEGACY_ROOT)?;
         let index = directory.join("index.json").canonicalize()?;
         anyhow::ensure!(
             index.parent() == Some(directory.as_path()),
@@ -574,7 +656,7 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
     anyhow::ensure!(snapshot.id == id, "replay identity mismatch");
     // OS file locks disappear on process death. PID-only checks would confuse
     // reused PIDs with the writer and leave interrupted runs active forever.
-    if snapshot.status == "running" {
+    if snapshot.status == "running" && history_root(project, id) == root(project) {
         let lock_path = path.with_file_name("owner.lock");
         if lock_path.exists() {
             let owner = fs::OpenOptions::new()
@@ -584,6 +666,7 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
             if owner.try_lock().is_ok() {
                 snapshot = serde_json::from_slice(&fs::read(&path)?)?;
                 if snapshot.status != "running" {
+                    snapshot.events.retain(public_event);
                     return Ok(snapshot);
                 }
                 snapshot.status = "interrupted".into();
@@ -678,6 +761,9 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
             event["acceptance_status"] = json!(counts.acceptance(test));
         }
     }
+    // Never forward malformed or unmarked external evidence from an edited
+    // manifest to a desktop or web client.
+    snapshot.events.retain(public_event);
     if snapshot.schema_version < 2 {
         // Historical captures do not define the expected step plan. They can be
         // inspected, but cannot prove completeness under the current policy.
@@ -699,16 +785,12 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
 /// # Errors
 /// Returns an error when the project history directory cannot be enumerated.
 pub fn list_replay_runs(project: &Path) -> Result<Vec<ReplayRunSnapshot>> {
-    if !root(project).exists() {
-        return Ok(Vec::new());
-    }
     let mut runs = Vec::new();
     if let Ok(mut legacy) = load_replay_run(project, "legacy") {
         legacy.events.clear();
         runs.push(legacy);
     }
-    for entry in fs::read_dir(root(project))? {
-        let entry = entry?;
+    for entry in history_entries(project) {
         if let Some(id) = entry.file_name().to_str() {
             if let Ok(mut run) = load_replay_run(project, id) {
                 run.events.clear();
@@ -859,6 +941,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn join_relative_splits_slash_segments() {
+        let joined = join_relative(Path::new("project"), LEGACY_ROOT);
+        let tail: Vec<_> = joined
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            tail,
+            vec!["project", ".teshi", "logs", "replay-screenshots"]
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            join_relative(Path::new(r"\\?\C:\project"), LEGACY_ROOT),
+            Path::new(r"\\?\C:\project\.teshi\logs\replay-screenshots")
+        );
+    }
+
+    #[test]
+    fn mixed_history_reads_old_runs_without_repair_and_prefers_current() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let old = ReplayEvidenceRun::create(root).unwrap().id().to_string();
+        let legacy = root.join(LEGACY_ROOT).join(&old);
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::rename(root.join(RUN_ROOT).join(&old), &legacy).unwrap();
+        let manifest = legacy.join("run.json");
+        let bytes = fs::read(&manifest).unwrap();
+        let current = ReplayEvidenceRun::create(root).unwrap();
+        assert_eq!(list_replay_runs(root).unwrap().len(), 2);
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        fs::create_dir_all(root.join(RUN_ROOT).join(&old)).unwrap();
+        assert_eq!(history_root(root, &old), root.join(RUN_ROOT));
+        assert_eq!(history_entries(root).count(), 2);
+        assert!(current
+            .directory()
+            .ends_with(Path::new(RUN_ROOT).join(current.id())));
+    }
+
+    #[test]
+    fn file_sections_reject_escapes_and_oversized_content() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let mut run = ReplayEvidenceRun::create(root).unwrap();
+        let dir = run.directory().join("payloads");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("one"), "safe").unwrap();
+        assert_eq!(
+            read_section(root, run.id(), "payloads/one").unwrap(),
+            "safe"
+        );
+        assert!(read_section(root, run.id(), "payloads/../run.json").is_err());
+        assert!(read_section(root, "legacy", "payloads/one").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(run.directory().join("run.json"), dir.join("link")).unwrap();
+            assert!(read_section(root, run.id(), "payloads/link").is_err());
+        }
+        fs::File::create(dir.join("big"))
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(read_section(root, run.id(), "payloads/big").is_err());
+        assert!(run
+            .record(json!({"type":"evidence","redacted":false,"title":"private"}))
+            .is_err());
+        assert!(!fs::read_to_string(run.directory().join("run.json"))
+            .unwrap()
+            .contains("private"));
+    }
+
+    #[test]
     fn capture_failure_blocks_acceptance_without_changing_tests_or_losing_following_steps() {
         let project = tempfile::tempdir().unwrap();
         let mut run = ReplayEvidenceRun::create(project.path()).unwrap();
@@ -961,20 +1114,20 @@ mod tests {
     #[test]
     fn legacy_index_is_read_without_rewriting_or_inventing_step_results() {
         let project = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root(project.path())).unwrap();
+        fs::create_dir_all(project.path().join(LEGACY_ROOT)).unwrap();
         let index = json!({"feature":"old.feature", "status":"completed", "started_at":"123.5",
             "steps":[{"step_line":8,"step_keyword":"Then","step_text":"image exists","screenshot_file":"old.jpg","captured_at":"123.6"}]});
         let raw = index.to_string();
-        fs::write(root(project.path()).join("index.json"), &raw).unwrap();
+        fs::write(project.path().join(LEGACY_ROOT).join("index.json"), &raw).unwrap();
         let run = load_replay_run(project.path(), "legacy").unwrap();
         assert_eq!(run.events[1]["status"], "unknown");
         assert_eq!(run.events[1]["screenshot_file"], "old.jpg");
         assert_eq!(list_replay_runs(project.path()).unwrap()[0].id, "legacy");
         assert_eq!(
-            fs::read_to_string(root(project.path()).join("index.json")).unwrap(),
+            fs::read_to_string(project.path().join(LEGACY_ROOT).join("index.json")).unwrap(),
             raw
         );
-        assert!(!root(project.path()).join("run.json").exists());
+        assert!(!project.path().join(LEGACY_ROOT).join("run.json").exists());
     }
 
     #[test]

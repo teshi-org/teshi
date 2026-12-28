@@ -56,10 +56,11 @@ pub use app_data::{
     add_recent_project, app_data_dir, ensure_migrated_from_teshi_desktop_at,
     get_recent_projects as load_recent_projects, load_recent_project_entries, load_settings,
     next_ai_sidebar_group_limit, normalize_ai_sidebar_group_limit, open_dialog_default_dir,
-    requirements_data_dir, save_settings, validated_window_size, AppSettings, RecentProjectEntry,
-    RequirementScopePreference, RequirementsViewPrefs, AI_SIDEBAR_GROUP_LIMIT_PRESETS,
-    DEFAULT_AI_SIDEBAR_GROUP_LIMIT, DEFAULT_ISSUES_STORE_DIR, DEFAULT_REQUIREMENTS_STORE_DIR,
-    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TESHI_REQUIREMENTS_DIR_ENV,
+    requirements_data_dir, save_settings, update_settings, validated_window_size, AppSettings,
+    RecentProjectEntry, RequirementScopePreference, RequirementsViewPrefs,
+    AI_SIDEBAR_GROUP_LIMIT_PRESETS, DEFAULT_AI_SIDEBAR_GROUP_LIMIT, DEFAULT_ISSUES_STORE_DIR,
+    DEFAULT_REQUIREMENTS_STORE_DIR, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TESHI_APP_DATA_DIR_ENV,
+    TESHI_REQUIREMENTS_DIR_ENV,
 };
 pub use authoring::{
     add_requirement_documents_tags, clear_requirement_tag_style, compute_document_revision,
@@ -161,8 +162,9 @@ pub use sidecar::{
 pub use terminal::{resize_terminal, spawn_terminal, stop_terminal, write_terminal, TerminalState};
 pub use teshi_core::locator::{StepBindingAttach, StepBindingTarget};
 pub use ui_locale::{
-    effective_from_system_locale, resolve_effective_ui_locale, resolve_feature_discovery_locale,
-    EffectiveUiLocale, UiLocalePreference, TESHI_FEATURE_LANGUAGE_ENV, TESHI_LOCALE_ENV,
+    effective_from_system_locale, notification_copy, resolve_effective_ui_locale,
+    resolve_feature_discovery_locale, EffectiveUiLocale, NotificationCopy, UiLocalePreference,
+    TESHI_FEATURE_LANGUAGE_ENV, TESHI_LOCALE_ENV,
 };
 pub use validation::{
     discover_feature_files, display_feature_path, resolve_feature_path, validate_feature_scope,

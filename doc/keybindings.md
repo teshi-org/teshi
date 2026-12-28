@@ -97,41 +97,57 @@ work while the prompt is open, and a left click closes it.
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Navigate approximately ten rows; in Run Details, scroll the content without moving the selected step |
 | `[` / `]` | Run Details: previous (older) / next (newer) run for the selected scenario |
 | `H` | Run Details: open/close the run-history selector |
-| Enter | Run Details primary action: fullscreen a screenshot, open a recording or unknown artifact, or expand the selected HTTP exchange |
-| Space | Expand/collapse the selected Run Details item; HTTP bodies stay unloaded until this key |
+| Enter | Inspect an HTTP exchange, log or metric in fullscreen, view a screenshot or open a file |
+| Space | Expand or collapse the selected evidence card or section, or toggle all previews for the selected HTTP exchange |
+| Alt+1…7 | Toggle a numbered HTTP section independently |
+| `Y` | Copy a redacted HTTP request as a POSIX shell cURL example |
 | `o` | Open the selected Run Details artifact or HTTP URL in the system opener |
 | `y` | Copy the selected Run Details path or HTTP URL |
 | `i` | Retired; it no longer opens a screenshot viewer |
-| `r` | Run the selected scenario |
+| `r` | Run the visible scenarios in the selected Feature when Files has focus, or the selected scenario elsewhere |
 | `d` | Collapse or expand the Run Details pane (persisted per project) |
 | `p` | Toggle plaintext for redacted HTTP inspector fields |
-| `a` | Request an AI suggestion |
+| `a` | Attach the selected scenario and its run context to the AI composer. An empty composer gets an editable question. Existing text stays intact. Nothing is submitted |
 | `e` | Open the selected file editor |
 | Ctrl+G | Open or close the requirement-link picker modal |
 | Esc | Clear the current interaction state |
 
-Features occupy the left column. In the right column, Scenarios sit above the
-bottom row, which splits into **Steps** (38 columns) and **Run Details** (or
-gives **Steps** the full bottom width when Run Details is collapsed).
-Tab/Shift+Tab and the pane chords follow that visual order. The Scenarios title
-carries the last run's tally on its right edge (for example
-`1/2 passed, 1 failed`), and its bottom row holds **Run**, **Detail**, and
-**Edit**. In edit mode (`e`), the editor and Run Details split 50%/50% when
+In Explore, the **Run** button names the keyboard execution scope and hides
+while the runner is busy. **Detail** focuses the evidence pane. **Edit** opens
+the source. Failed, blocked and unstarted cases also offer **AI draft**.
+Review the attachment before sending. Click its × to detach it.
+
+At 102 columns and above, Scenarios sit above Steps and Run Details next
+to the file tree. At 70–101 columns, focusing Files shows the tree and
+a Gherkin preview. Move right or click Cases to give that width to evidence.
+The strip above the panes keeps the file name and all four destinations
+available. Below 70 columns or 12 content rows, only the focused pane is
+visible. Resizing preserves manual collapse preferences. In edit mode (`e`), the editor and Run Details split 50%/50% when
 expanded, and the header chip collapses/expands Run Details to give the editor
 full width.
 
 ### Run Details
 
-The pane header always shows the scenario, a solid status chip, the duration,
-the selected step, and its runner correlation id. The right edge of that row
-holds the run selector: `11-21 06:32 · LATEST ▾` when the newest run is shown,
-or `11-21 06:26 ▾` for an older one. Click it or press `H` to open the run list;
+On first visiting a failed scenario, Teshi selects the first matching failed
+step. Returning restores the remembered step. The header identifies the step
+or a scenario-only result. Recorded runs have a selector that drops the
+timestamp for the latest run when space is tight. Click it or press `H` to open the run list;
 `[`/`]` switch runs without opening it. In the open list, `j/k` (or Up/Down)
 moves, `Enter` opens the highlighted run, `L` jumps to the newest, and `Esc`
 closes it. Inner tabs appear only for content families that exist:
-**Screenshots**, **API**, **Logs**, and **Files**. `j/k` selects a row
-inside the active family; changing the Steps selection updates the pane
-immediately without moving focus.
+**Screenshots**, **API**, **Metrics**, **Logs**, **Files** and one tab per
+independent runner evidence kind. On a failed step the pane prefers a kind with
+a failed check unless you have selected a tab manually. **All** interleaves
+operations in arrival order. A single external family needs no tab strip.
+
+External evidence cards show the command and its linked checks together.
+Failed comparisons expand above folded output. Select a header with `j/k`
+and press `Space`, or click the header to toggle it. Output previews show up
+to 12 lines. Press `Enter` for the fullscreen inspector and `Tab` to switch
+sections. Press `y` to copy the selected command, section content or row title. Select a file-backed text
+section to load up to 8 MiB locally. Press `o` on an image section to view it.
+`j/k` selects a row inside the active family. Changing the Steps selection
+updates the pane immediately without moving focus.
 
 Every family comes from the same run. The default is the newest run that
 recorded the scenario, including a run still in progress; an older run can be
@@ -143,14 +159,28 @@ with only case-level results explains that no step-level screenshots, API or
 logs were recorded. Runs written before the current evidence schema are not
 listed.
 
-HTTP bodies are collapsed by default: the folded rows report header counts and
-body sizes. `Space` renders the redacted request/response bodies; `p` expands
-plaintext through a running API sidecar for live runs only. Screenshots draw
+HTTP cards initially show counts and compact JSON sizes. Press `Space` for
+previews of up to five lines per section, or `Alt+1` through `Alt+7` for a
+single numbered section. `Enter` opens all recorded sections in a fullscreen
+inspector. When an assertion failed, it opens on the first failed comparison.
+Click a footer hint or use `Tab` and `Shift+Tab` to switch sections, `j/k` or the wheel to
+scroll, and the arrow keys to pan. Search the current section with `/`, type a
+query and press `Enter`. Press `n` for the next matching line, `y` to copy the
+section or `Esc` to return. In search, `Esc` first leaves the query. In Run Details, `Esc` returns to Scenarios and `h` to Steps. `Y` on the HTTP card copies a POSIX shell example
+only for an absolute HTTP(S) URL explicitly marked redacted. It preserves
+masked values and may omit the original URL path or query.
+
+For a live exchange, `p` asks the local API sidecar for a temporary plaintext
+view of just that request. It closes after 30 seconds, when selection changes,
+or on `p` or `Esc`. Clipboard actions are disabled during the reveal. Historical
+runs use only the recorded events.
+
+Screenshots draw
 inline when the terminal has a graphics protocol and otherwise keep the same
 rows with `preview unavailable` plus the project-relative path. Recordings and
 unknown artifact kinds keep their path and `Enter` hands them to the system
 opener. Evidence paths must resolve under
-`.teshi/logs/replay-screenshots/<run>/`; anything outside that root is shown
+`.teshi/runs/<run>/` or the legacy screenshot store. Anything outside is shown
 but cannot be opened.
 
 ### Mouse
@@ -218,11 +248,20 @@ Ctrl+7, Ctrl+underscore, and Ctrl+Shift+minus.
 | `gg/G`, Home/End | First/last node |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Page through nodes |
 | `[` / `]` | Previous/next associated location |
-| `a` | Send the selected node to AI |
-| `p` | Show/hide the AI panel |
+| `e` | Open the previewed scenario and step directly in Explore |
+| `a` | Attach the selected step and scenario preview to the AI composer as an editable draft (never auto-sent) |
+| `p` | Show/hide the right preview and AI panel |
 | Ctrl+G | Open or close the requirement-link picker modal |
-| Enter | Focus the visible AI panel |
-| `o` | Open the scenario-location dropdown |
+| Enter | Focus the right AI chat panel (expands on demand at 70–101 columns) |
+| `o` | Open the scenario-location switcher when a step appears in multiple scenarios |
+
+Opening MindMap automatically expands the root and selects the first step so
+the step tree and scenario preview are visible immediately. On an empty tree
+with no active chat, MindMap stays full width with clear guidance. At 70–101
+columns, browsing the tree gives full height to Scenario Preview and defers
+the embedded AI composer until focused (`Enter` or clicking **AI Chat**). At
+102 columns and above, Tree, Scenario Preview, and embedded AI Chat display
+together. See [the MindMap review](tui-mindmap-workflow.md).
 
 The viewer also opens from Explore, which is the main entry point: the
 Scenarios and Steps panes mark captures with `●N`, and Run Details `Enter`
@@ -411,7 +450,13 @@ valid selections; changed streamed text or a different session clears them.
 | `j/k`, Down/Up | Next/previous row, including folder and query rows |
 | `h`, Left | Collapse the selected row; press again to walk up to its parent |
 | `l`, Right | Expand the selected row; press again to step into its first child; on a document, focus the editor |
-| `h/l`, Left/Right in linked test points | Previous/next pane |
+| `h/l`, Left/Right in the linked preview | Previous/next pane |
+| `a` in the document preview or linked preview | Add a test point linked to the saved requirement and focus its title |
+| `e` in the linked preview | Edit the linked map |
+| `h/j/k/l`, Space in map edit mode | Navigate nodes, fold or expand a branch |
+| `a` / `n`, `i`, `d`, `z`, `0` in map edit mode | Add child / sibling, rename, delete, zoom, center |
+| Enter / Ctrl+S / Esc while typing a linked title | Keep a nonempty title and return to map editing. A blank title cancels the change |
+| Esc in map edit mode | Return to the linked preview |
 | Tab/BackTab, or Ctrl+W then `h/l` or Left/Right | Previous/next pane |
 | Home/End | First/last item |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Page through items |
@@ -438,8 +483,11 @@ the preview showing, plain `h/l` therefore walks tree, preview, and linked test
 points in both directions. Ctrl+W then `h/l`/Left/Right changes panes from any
 mode. The tree reserves `g` for switching views, so use Home/End for its
 boundaries. Priority changes preserve document order, Markdown, and unsaved text;
-existing documents remain unset. The tree title lists scope, view, iteration, and
-(in Current project) the completed filter. See `doc/requirement-organization.md` for
+existing documents remain unset. At compact widths the tree title prioritizes the project scope, a specific
+iteration and the search key. The full title also lists the view and delivery filter
+when it fits. From a selected document, `l a` starts a linked title. Save pending
+Markdown with Ctrl+S first. Source mode keeps its Vim append and visual-selection
+commands. See [the terminal comparison](tui-first-test-point.md). See `doc/requirement-organization.md` for
 the action menu. `/` filters the tree by a case-insensitive substring over each
 document's title, relative path, and id (mirroring the Explore Feature search);
 matches are shown as a flat list so a collapsed folder never hides one. The tree
@@ -545,8 +593,17 @@ coverage/execution status: `○` Uncovered, `◐` Linked, `⠋` Running, `✔` P
 
 All printable characters insert text. Arrows and Home/End move the cursor;
 Backspace/Delete edit. Esc or Enter commits the edit (cancels empty brand-new
-placeholder nodes) and returns to Normal. Including `/` when editing a leaf title
-splits prefix segments into hierarchy branches automatically.
+placeholder nodes) and returns to Normal. Inline canvas edits open a dedicated
+single-line input strip above the map so long Unicode titles and the caret stay
+visible while keeping the MindMap context below. Including `/` when editing a
+leaf title splits prefix segments into hierarchy branches automatically.
+
+At 70 columns and above, the Inspector reserves at least 38 columns so wrapped
+titles, Gherkin step previews, failure messages, and contextual actions
+(**Scaffold [g]**, **Open [o]**, **Run [r]**) remain readable. Empty canvases
+show only **+Test point [a]** and **Extract [S]**. Below 70 columns, the top
+pane switcher toggles between Canvas and Inspector. See
+[the Test Points scenario review](tui-test-point-scenarios.md).
 
 ## Dialogs and pickers
 

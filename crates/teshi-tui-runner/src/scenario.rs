@@ -691,7 +691,8 @@ pub fn run(request: Request, out: &mut impl Write) -> Result<usize> {
         .unwrap_or(std::env::current_dir()?);
     if let Some(directory) = request.meta.get("evidence_run_directory") {
         let directory = PathBuf::from(directory).canonicalize()?;
-        let managed = root.join(".teshi/logs/replay-screenshots").canonicalize()?;
+        let managed = teshi_replay_evidence::join_relative(&root, teshi_replay_evidence::RUN_ROOT)
+            .canonicalize()?;
         anyhow::ensure!(
             directory.parent() == Some(managed.as_path()),
             "external evidence directory escaped project"

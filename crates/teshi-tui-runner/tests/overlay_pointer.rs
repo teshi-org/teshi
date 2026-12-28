@@ -123,7 +123,8 @@ impl Fixture {
         if self.config.cols < 92 {
             terminal.click_text("‹ Chat", WAIT_MS).unwrap();
         }
-        terminal.expect_text("AI Chat", true, WAIT_MS).unwrap();
+        terminal.expect_text("Chats", true, WAIT_MS).unwrap();
+        terminal.expect_text("Send ↵", true, WAIT_MS).unwrap();
         terminal.key("Enter").unwrap();
     }
 
@@ -352,7 +353,7 @@ fn mindmap_location_open_and_close_footer_actions() {
         let terminal = fixture.launch();
         terminal.key("5").unwrap();
         terminal.expect_text("MindMap", true, WAIT_MS).unwrap();
-        terminal.click_text("▶ overlay-project", WAIT_MS).unwrap();
+        // MindMap auto-expands the project root on entry.
         terminal.expect_text("SHARED", true, WAIT_MS).unwrap();
         let expected_alpha = if cols < 70 {
             "ALPHA_END"
@@ -360,20 +361,20 @@ fn mindmap_location_open_and_close_footer_actions() {
             "Scenario: Alpha"
         };
         terminal.click_text("SHARED", WAIT_MS).unwrap();
-        if cols < 70 {
+        if cols < 70 && terminal.expect_text("ALPHA_END", true, 500).is_err() {
             // Single-pane narrow mode hides the side-by-side preview; expand SHARED in the tree.
             terminal.key("Right").unwrap();
         }
         terminal.expect_text(expected_alpha, true, WAIT_MS).unwrap();
         terminal.key("o").unwrap();
         terminal
-            .expect_text("Open Scenario", true, WAIT_MS)
+            .expect_text("Switch Scenario Location", true, WAIT_MS)
             .unwrap();
         capture(&terminal, &format!("{stage}-location-open"));
         terminal.key("Down").unwrap();
         click_footer(&terminal, "Close");
         terminal
-            .expect_text("Open Scenario", false, WAIT_MS)
+            .expect_text("Switch Scenario Location", false, WAIT_MS)
             .unwrap();
         terminal.expect_text(expected_alpha, true, WAIT_MS).unwrap();
         capture(
@@ -382,12 +383,12 @@ fn mindmap_location_open_and_close_footer_actions() {
         );
         terminal.key("o").unwrap();
         terminal
-            .expect_text("Open Scenario", true, WAIT_MS)
+            .expect_text("Switch Scenario Location", true, WAIT_MS)
             .unwrap();
         terminal.key("Down").unwrap();
         click_footer(&terminal, "Open");
         terminal
-            .expect_text("Open Scenario", false, WAIT_MS)
+            .expect_text("Switch Scenario Location", false, WAIT_MS)
             .unwrap();
         let expected_beta = if cols < 70 {
             "BETA_END"

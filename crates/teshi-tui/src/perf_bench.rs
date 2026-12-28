@@ -256,14 +256,20 @@ fn populate_capture(app: &mut App, log_lines: usize, exchange_count: usize, atta
             message: Some("All scenario assertions passed cleanly.".into()),
             stack: None,
             attachments: Vec::new(),
-            logs,
+            logs: logs
+                .into_iter()
+                .map(|message| crate::runner::RunLog {
+                    message,
+                    step_id: None,
+                })
+                .collect(),
             exchanges: exchanges.into_iter().map(Into::into).collect(),
             metrics: Vec::new(),
             steps: Vec::new(),
-            inspector_plaintext: false,
             started_at: Some("2026-12-25T14:00:00Z".into()),
             screenshots: Vec::new(),
             historical: false,
+            timeline: Default::default(),
         },
     );
 }
@@ -762,7 +768,8 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.explore_details_tab_pinned = true;
         populate_large_run_details(&mut app, 2000, 150);
         for i in 0..30 {
-            app.explore_details_expanded.insert(format!("ex-{i:04}"));
+            app.explore_details_expanded
+                .insert(format!("ex-{i:04}"), u8::MAX);
         }
         let mut terminal = new_terminal();
         let mut profile = FrameProfile::new();
@@ -803,7 +810,8 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
         app.explore_details_tab = RunDetailTab::Api;
         app.explore_details_tab_pinned = true;
         populate_capture(&mut app, 0, 16, true);
-        app.explore_details_expanded.insert("ex-0000".into());
+        app.explore_details_expanded
+            .insert("ex-0000".into(), u8::MAX);
         let mut terminal = new_terminal();
         let mut profile = FrameProfile::new();
         let cold = Instant::now();
@@ -930,6 +938,7 @@ pub fn run_all_benchmarks(sample_alloc: fn() -> AllocSnapshot) -> Vec<BenchResul
             let (tx, rx) = std::sync::mpsc::channel();
             for k in 0..5_000 {
                 let _ = tx.send(crate::runner::RunEvent::Log {
+                    step_id: None,
                     case_id: Some("case-01".to_string()),
                     message: format!(
                         "2026-12-25T14:00:00Z INFO runner::flood trial={trial} line={k:05}"

@@ -13,6 +13,8 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
 use std::time::Duration;
 
+use teshi_engine::EffectiveUiLocale;
+
 /// Default minimum turn duration required before `TurnCompleted` triggers a
 /// daemon-side desktop notification. Short replies avoid popup noise; errors
 /// and approval requests notify immediately regardless of duration.
@@ -58,6 +60,8 @@ enum NotifierBackend {
 pub(crate) struct DesktopNotifier {
     backend: NotifierBackend,
     completed_min_duration: Duration,
+    #[cfg(test)]
+    locale_override: Option<EffectiveUiLocale>,
 }
 
 impl DesktopNotifier {
@@ -66,6 +70,8 @@ impl DesktopNotifier {
         Self {
             backend: NotifierBackend::Disabled,
             completed_min_duration: DEFAULT_COMPLETED_MIN_DURATION,
+            #[cfg(test)]
+            locale_override: None,
         }
     }
 
@@ -83,6 +89,8 @@ impl DesktopNotifier {
             return Self {
                 backend: NotifierBackend::Disabled,
                 completed_min_duration,
+                #[cfg(test)]
+                locale_override: None,
             };
         }
         let (tx, rx) = mpsc::sync_channel::<DesktopNotification>(MAX_PENDING_NOTIFICATIONS);
@@ -96,12 +104,16 @@ impl DesktopNotifier {
             Ok(_) => Self {
                 backend: NotifierBackend::OsChannel(tx),
                 completed_min_duration,
+                #[cfg(test)]
+                locale_override: None,
             },
             Err(err) => {
                 tracing::warn!(error = %err, "failed to spawn daemon desktop notification thread");
                 Self {
                     backend: NotifierBackend::Disabled,
                     completed_min_duration,
+                    #[cfg(test)]
+                    locale_override: None,
                 }
             }
         }
@@ -113,10 +125,37 @@ impl DesktopNotifier {
         completed_min_duration: Duration,
         sink: Arc<dyn Fn(DesktopNotification) + Send + Sync>,
     ) -> Self {
+        Self::with_sink_locale(completed_min_duration, EffectiveUiLocale::En, sink)
+    }
+
+    /// Create a test notifier pinned to a specific effective UI locale.
+    #[cfg(test)]
+    pub(crate) fn with_sink_locale(
+        completed_min_duration: Duration,
+        locale: EffectiveUiLocale,
+        sink: Arc<dyn Fn(DesktopNotification) + Send + Sync>,
+    ) -> Self {
         Self {
             backend: NotifierBackend::TestSink(sink),
             completed_min_duration,
+            locale_override: Some(locale),
         }
+    }
+
+    /// Resolve the effective UI locale for notification copy.
+    ///
+    /// Reads `settings.json` on dispatch so changing `ui_locale` in Settings
+    /// applies immediately without restarting the daemon.
+    pub(crate) fn effective_locale(&self) -> EffectiveUiLocale {
+        #[cfg(test)]
+        if let Some(locale) = self.locale_override {
+            return locale;
+        }
+        let preference = teshi_engine::load_settings()
+            .map(|settings| settings.ui_locale)
+            .unwrap_or_default();
+        let system = sys_locale::get_locale();
+        teshi_engine::resolve_effective_ui_locale(preference, system.as_deref())
     }
 
     /// Whether notifications will be dispatched by this notifier.
@@ -137,7 +176,7 @@ impl DesktopNotifier {
             NotifierBackend::Disabled => {}
             NotifierBackend::OsChannel(tx) => {
                 if let Err(TrySendError::Full(_)) = tx.try_send(notification) {
-                    tracing::debug!("dropping daemon desktop notification because queue is full");
+                    tracing::warn!("dropping daemon desktop notification because queue is full");
                 }
             }
             #[cfg(test)]
@@ -192,6 +231,9 @@ pub(crate) fn sanitize_text(text: &str, max_chars: usize) -> String {
 
 fn deliver_os_notification(notification: &DesktopNotification) {
     let mut builder = notify_rust::Notification::new();
+    // On Windows, `notify-rust` ignores `appname` and falls back to
+    // `Toast::POWERSHELL_APP_ID` when `app_id` is unset; setting an unregistered
+    // custom `app_id` suppresses WinRT toasts for unpackaged CLI binaries.
     builder
         .appname("Teshi")
         .summary(&notification.title)
@@ -205,7 +247,7 @@ fn deliver_os_notification(notification: &DesktopNotification) {
         builder.urgency(urgency);
     }
     if let Err(err) = builder.show() {
-        tracing::debug!(
+        tracing::warn!(
             error = %err,
             title = %notification.title,
             "desktop notification delivery failed"

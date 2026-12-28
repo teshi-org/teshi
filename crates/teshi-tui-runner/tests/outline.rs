@@ -139,7 +139,7 @@ fn english_and_chinese_rows_continue_after_failure_and_filter_by_source_line() {
                 assert!(
                     directory
                         .path()
-                        .join(".teshi/logs/replay-screenshots")
+                        .join(".teshi/runs")
                         .join(&first_id)
                         .join(capture[key].as_str().unwrap())
                         .is_file()

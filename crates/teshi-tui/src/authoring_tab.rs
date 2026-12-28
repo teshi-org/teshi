@@ -253,12 +253,12 @@ pub enum RequirementsFocus {
 /// Interactive mode for the embedded Linked Test Points mindmap pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LinkedMindMapMode {
-    /// Default non-editable view; mindmap shortcuts are not independently routed.
+    /// Preview with direct add, center and edit shortcuts.
     #[default]
     Readonly,
     /// Interactive mindmap mode entered with `e`; supports 2D navigation and CRUD.
     Edit,
-    /// Inline text editing inside a mindmap node box.
+    /// Inline text editing for a mindmap node.
     InlineEdit,
 }
 
@@ -2241,18 +2241,15 @@ impl AuthoringUiState {
         else {
             return;
         };
-        let Ok(mut settings) = teshi_engine::load_settings() else {
-            return;
+        let key = self.view_preferences_key(store_id.as_str());
+        let prefs = teshi_engine::RequirementsViewPrefs {
+            filter: self.iteration_filter.clone(),
+            group: self.group_mode,
+            scope: self.scope_pref,
         };
-        settings.requirements_views.insert(
-            self.view_preferences_key(store_id.as_str()),
-            teshi_engine::RequirementsViewPrefs {
-                filter: self.iteration_filter.clone(),
-                group: self.group_mode,
-                scope: self.scope_pref,
-            },
-        );
-        let _ = teshi_engine::save_settings(&settings);
+        let _ = teshi_engine::update_settings(|settings| {
+            settings.requirements_views.insert(key, prefs);
+        });
     }
 
     /// Selects a document by stable id, synchronizing its tree row and editor buffer.
@@ -2376,6 +2373,19 @@ impl AuthoringUiState {
             a.index.documents.iter().any(|m| m.id == *doc_id)
                 && !a.documents.iter().any(|d| d.meta.id == *doc_id)
         })
+    }
+
+    /// A new link must refer to a saved document revision.
+    pub(crate) fn linked_point_blocker(&self) -> Option<&'static str> {
+        if self.current_document_meta().is_none() {
+            Some(crate::i18n::t("req.linked.select"))
+        } else if self.current_document_missing() {
+            Some(crate::i18n::t("req.linked.restore"))
+        } else if self.buffer_dirty {
+            Some(crate::i18n::t("req.linked.save_first"))
+        } else {
+            None
+        }
     }
 
     /// All test points linked to the current document (any link on that document).
@@ -4744,28 +4754,30 @@ pub(crate) mod tests {
 
     #[test]
     fn create_document_inherits_named_filter_and_reopens_collapsed_group() {
-        let mut state = sample_authoring_state();
-        state
-            .try_set_iteration_filter(RequirementIterationFilter::Named("Sprint 1".into()))
-            .unwrap();
-        state.toggle_group_mode();
-        let group_path = vec![format!("{TREE_ITER_PREFIX}Sprint 1")];
-        state.tree_state.close(&group_path);
+        with_isolated_app_data(|| {
+            let mut state = sample_authoring_state();
+            state
+                .try_set_iteration_filter(RequirementIterationFilter::Named("Sprint 1".into()))
+                .unwrap();
+            state.toggle_group_mode();
+            let group_path = vec![format!("{TREE_ITER_PREFIX}Sprint 1")];
+            state.tree_state.close(&group_path);
 
-        let id = state.create_document("draft.md", "Draft").unwrap();
-        let node_id = format!("{TREE_DOC_PREFIX}{id}");
-        let path = find_tree_path(&state.tree_items, &node_id).expect("new document in tree");
-        let meta = state
-            .artifacts
-            .as_ref()
-            .and_then(|artifacts| artifacts.index.documents.iter().find(|doc| doc.id == id))
-            .expect("new document metadata");
+            let id = state.create_document("draft.md", "Draft").unwrap();
+            let node_id = format!("{TREE_DOC_PREFIX}{id}");
+            let path = find_tree_path(&state.tree_items, &node_id).expect("new document in tree");
+            let meta = state
+                .artifacts
+                .as_ref()
+                .and_then(|artifacts| artifacts.index.documents.iter().find(|doc| doc.id == id))
+                .expect("new document metadata");
 
-        assert_eq!(meta.iteration.as_deref(), Some("Sprint 1"));
-        assert_eq!(state.selected_document_id.as_deref(), Some(id.as_str()));
-        assert_eq!(state.tree_state.selected(), path.as_slice());
-        assert!(state.tree_state.opened().contains(&group_path));
-        assert_eq!(state.buffer.as_string(), "# Draft\n\n");
+            assert_eq!(meta.iteration.as_deref(), Some("Sprint 1"));
+            assert_eq!(state.selected_document_id.as_deref(), Some(id.as_str()));
+            assert_eq!(state.tree_state.selected(), path.as_slice());
+            assert!(state.tree_state.opened().contains(&group_path));
+            assert_eq!(state.buffer.as_string(), "# Draft\n\n");
+        });
     }
 
     #[test]
@@ -5190,47 +5202,51 @@ pub(crate) mod tests {
 
     #[test]
     fn dirty_buffer_blocks_filter_that_would_hide_document() {
-        let mut state = sample_authoring_state();
-        state.select_document_by_id("doc-sprint");
-        state.buffer_dirty = true;
-        state
-            .try_set_iteration_filter(RequirementIterationFilter::Unassigned)
-            .unwrap();
-        assert!(matches!(state.overlay, RequirementsOverlay::Unsaved { .. }));
-        assert_eq!(state.iteration_filter, RequirementIterationFilter::All);
+        with_isolated_app_data(|| {
+            let mut state = sample_authoring_state();
+            state.select_document_by_id("doc-sprint");
+            state.buffer_dirty = true;
+            state
+                .try_set_iteration_filter(RequirementIterationFilter::Unassigned)
+                .unwrap();
+            assert!(matches!(state.overlay, RequirementsOverlay::Unsaved { .. }));
+            assert_eq!(state.iteration_filter, RequirementIterationFilter::All);
+        });
     }
 
     #[test]
     fn two_projects_share_storage_but_default_to_their_own_requirement_tree() {
-        let store = tempdir().unwrap();
-        teshi_engine::initialize_requirement_store(store.path()).unwrap();
-        let project_a = tempdir().unwrap();
-        let project_b = tempdir().unwrap();
-        let mut writer = AuthoringUiState::load_from_project(project_a.path(), store.path());
-        writer.create_document("shared.md", "Shared").unwrap();
-        writer
-            .save_current_document(project_a.path())
-            .expect("save");
-        let a = AuthoringUiState::load_from_project(project_a.path(), store.path());
-        let mut b = AuthoringUiState::load_from_project(project_b.path(), store.path());
-        assert!(!a.tree_items.is_empty());
-        assert!(b.tree_items.is_empty());
-        assert!(b.selected_document_id.is_none());
-        b.cycle_project_filter().unwrap();
-        assert_eq!(b.selected_document_id.as_deref(), Some("doc-1"));
-        b.toggle_current_project_link().unwrap();
-        b.cycle_project_filter().unwrap();
-        assert!(b.tree_items.is_empty());
-        b.cycle_project_filter().unwrap();
-        assert_eq!(b.selected_document_id.as_deref(), Some("doc-1"));
-        assert_eq!(
-            a.artifacts.as_ref().unwrap().index.documents.len(),
-            b.artifacts.as_ref().unwrap().index.documents.len()
-        );
-        assert_eq!(
-            a.artifacts.as_ref().unwrap().index.store_id,
-            b.artifacts.as_ref().unwrap().index.store_id
-        );
+        with_isolated_app_data(|| {
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let project_a = tempdir().unwrap();
+            let project_b = tempdir().unwrap();
+            let mut writer = AuthoringUiState::load_from_project(project_a.path(), store.path());
+            writer.create_document("shared.md", "Shared").unwrap();
+            writer
+                .save_current_document(project_a.path())
+                .expect("save");
+            let a = AuthoringUiState::load_from_project(project_a.path(), store.path());
+            let mut b = AuthoringUiState::load_from_project(project_b.path(), store.path());
+            assert!(!a.tree_items.is_empty());
+            assert!(b.tree_items.is_empty());
+            assert!(b.selected_document_id.is_none());
+            b.cycle_project_filter().unwrap();
+            assert_eq!(b.selected_document_id.as_deref(), Some("doc-1"));
+            b.toggle_current_project_link().unwrap();
+            b.cycle_project_filter().unwrap();
+            assert!(b.tree_items.is_empty());
+            b.cycle_project_filter().unwrap();
+            assert_eq!(b.selected_document_id.as_deref(), Some("doc-1"));
+            assert_eq!(
+                a.artifacts.as_ref().unwrap().index.documents.len(),
+                b.artifacts.as_ref().unwrap().index.documents.len()
+            );
+            assert_eq!(
+                a.artifacts.as_ref().unwrap().index.store_id,
+                b.artifacts.as_ref().unwrap().index.store_id
+            );
+        });
     }
 
     #[test]
@@ -5257,20 +5273,26 @@ pub(crate) mod tests {
     pub(crate) static APP_DATA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn with_isolated_app_data<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => unsafe {
+                        std::env::set_var(teshi_engine::TESHI_APP_DATA_DIR_ENV, value)
+                    },
+                    None => unsafe { std::env::remove_var(teshi_engine::TESHI_APP_DATA_DIR_ENV) },
+                }
+            }
+        }
         let _guard = APP_DATA_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prev = std::env::var("TESHI_APP_DATA_DIR").ok();
         let tmp = tempdir().unwrap();
+        let _restore = Restore(std::env::var_os(teshi_engine::TESHI_APP_DATA_DIR_ENV));
         unsafe {
-            std::env::set_var("TESHI_APP_DATA_DIR", tmp.path());
+            std::env::set_var(teshi_engine::TESHI_APP_DATA_DIR_ENV, tmp.path());
         }
-        let result = f();
-        match prev {
-            Some(value) => unsafe { std::env::set_var("TESHI_APP_DATA_DIR", value) },
-            None => unsafe { std::env::remove_var("TESHI_APP_DATA_DIR") },
-        }
-        result
+        f()
     }
 
     #[test]

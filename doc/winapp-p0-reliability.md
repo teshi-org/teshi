@@ -106,7 +106,7 @@ Live evidence is retained locally under:
 
 - `.teshi/artifacts/winapp-p0-live-20261023-managed-02/report.json`: final managed
   runtime run; real successful and intentionally failing replay records remain
-  in its `.teshi/logs/replay-screenshots/` directories. Also verifies a wrong
+  in its `.teshi/runs/` directories. Also verifies a wrong
   credential, daemon/service restart and target exit.
 - `.teshi/artifacts/winapp-p0-live-20261023-managed/report.json`: initial failure
   in the test launcher (daemon working directory differed from its project);

@@ -664,7 +664,7 @@ pub(crate) fn write_requirement_markdown_unlocked(
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(error).with_context(|| format!("read {}", markdown_path.display()))
+            return Err(error).with_context(|| format!("read {}", markdown_path.display()));
         }
     };
     replace_markdown(&markdown_path, body.as_bytes())?;

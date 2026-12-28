@@ -221,6 +221,9 @@ impl ManagedSession {
 
     fn from_persisted(session: Session) -> Self {
         let backend_kind = session.backend_kind.unwrap_or(AgentBackendKind::Native);
+        let acp_approval = session
+            .acp_approval
+            .or_else(|| remembered_acp_approval(backend_kind, session.acp_agent_id.as_deref()));
         let mut backend =
             AgentBackendRuntime::new(backend_kind, teshi_agent_runtime::max_agent_iterations());
         *backend.messages_mut() = session.messages.clone();
@@ -247,7 +250,7 @@ impl ManagedSession {
             acp_session_id: session.acp_session_id,
             acp_model: session.acp_model,
             profile_id: None,
-            acp_approval: None,
+            acp_approval,
             approval_mode: ApprovalMode::Manual,
             inject_prompt_sections: true,
             host_tools_catalog: Vec::new(),
@@ -308,6 +311,9 @@ impl ManagedSession {
     fn from_pending_acp_tab(tab: PendingAcpWorkspaceTab) -> Self {
         let now = Self::now_ms();
         let ts = now.to_string();
+        let acp_approval = tab.acp_approval.or_else(|| {
+            remembered_acp_approval(AgentBackendKind::Acp, tab.acp_agent_id.as_deref())
+        });
         Self {
             id: Self::new_id(),
             created_at: ts,
@@ -326,7 +332,7 @@ impl ManagedSession {
             acp_session_id: Some(tab.acp_session_id),
             acp_model: tab.acp_model,
             profile_id: None,
-            acp_approval: None,
+            acp_approval,
             approval_mode: ApprovalMode::Manual,
             inject_prompt_sections: true,
             host_tools_catalog: Vec::new(),
@@ -585,6 +591,8 @@ impl ManagedSession {
             acp_agent_id: self.selected_acp_id.clone(),
             acp_session_id,
             acp_model: self.effective_acp_model(),
+            acp_approval: (self.backend_kind == AgentBackendKind::Acp)
+                .then(|| self.effective_approval_mode()),
             member_dir: if self.unassigned_dir {
                 None
             } else {
@@ -612,6 +620,7 @@ impl ManagedSession {
             acp_agent_id: self.selected_acp_id.clone(),
             acp_session_id,
             acp_model: self.effective_acp_model(),
+            acp_approval: Some(self.effective_approval_mode()),
             member_dir: if self.unassigned_dir {
                 None
             } else {
@@ -771,6 +780,32 @@ fn acp_preference_path(agent_id: Option<&str>, kind: &str) -> Result<Option<Path
     let root = teshi_acp::profile::store_dir()?;
     let key: String = id.bytes().map(|b| format!("{b:02x}")).collect();
     Ok(Some(root.join(kind).join(format!("{key}.json"))))
+}
+
+fn remembered_acp_approval(
+    backend_kind: AgentBackendKind,
+    agent_id: Option<&str>,
+) -> Option<ApprovalMode> {
+    if backend_kind != AgentBackendKind::Acp {
+        return None;
+    }
+    let read = || -> Result<Option<ApprovalMode>> {
+        let Some(path) = acp_preference_path(agent_id, "approval-preferences")? else {
+            return Ok(None);
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+    match read() {
+        Ok(mode) => mode,
+        Err(error) => {
+            tracing::warn!(?agent_id, %error, "could not load remembered ACP approval mode");
+            None
+        }
+    }
 }
 
 fn resolve_acp_command(agent_id: Option<&str>, cwd: PathBuf) -> Result<AcpAgentCommand> {
@@ -1118,12 +1153,14 @@ impl SessionManager {
         if !self.notifier.is_enabled() || self.has_terminal_notifying_client() {
             return;
         }
+        let copy = teshi_engine::notification_copy(self.notifier.effective_locale());
         let notification = match event {
             DaemonEvent::PermissionRequested {
                 session_id,
                 permission,
             } => {
-                let session_title = self.session_notification_title(session_id, "Agent");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent);
                 let labels: Vec<&str> = permission
                     .options
                     .iter()
@@ -1131,39 +1168,41 @@ impl SessionManager {
                     .filter(|label| !label.is_empty())
                     .collect();
                 let body = if labels.is_empty() {
-                    format!("{session_title}: permission requested")
+                    format!("{session_title}: {}", copy.permission_requested)
                 } else {
                     format!("{session_title}: {}", labels.join(" / "))
                 };
                 DesktopNotification {
-                    title: "Teshi - Approval required".into(),
+                    title: copy.title_approval_required.into(),
                     body,
                     urgency: NotificationUrgency::Critical,
                 }
             }
             DaemonEvent::FileChangeRequested { session_id, change } => {
-                let session_title = self.session_notification_title(session_id, "Agent");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent);
                 let detail = match (change.file_path.trim(), change.description.trim()) {
-                    ("", "") => "file change awaiting approval".to_string(),
+                    ("", "") => copy.file_change_awaiting_approval.to_string(),
                     (path, "") => path.to_string(),
                     ("", desc) => desc.to_string(),
                     (path, desc) => format!("{path} - {desc}"),
                 };
                 DesktopNotification {
-                    title: "Teshi - Approval required".into(),
+                    title: copy.title_approval_required.into(),
                     body: format!("{session_title}: {detail}"),
                     urgency: NotificationUrgency::Critical,
                 }
             }
             DaemonEvent::TurnFailed { session_id, error } => {
-                let session_title = self.session_notification_title(session_id, "Agent turn");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent_turn);
                 let body = if error.trim().is_empty() {
                     session_title
                 } else {
                     format!("{session_title}: {}", error.trim())
                 };
                 DesktopNotification {
-                    title: "Teshi - Task failed".into(),
+                    title: copy.title_failed.into(),
                     body,
                     urgency: NotificationUrgency::Critical,
                 }
@@ -1182,7 +1221,8 @@ impl SessionManager {
                     return;
                 };
                 let session = &self.sessions[idx];
-                let session_title = self.session_notification_title(session_id, "Agent turn");
+                let session_title =
+                    self.session_notification_title(session_id, copy.fallback_agent_turn);
                 if completed_answer_index.is_some() {
                     // Only notify on normal completion once the turn exceeded the duration
                     // threshold so quick interactive turns do not spam the notification center.
@@ -1195,7 +1235,7 @@ impl SessionManager {
                         format!("{session_title} ({})", model.trim())
                     };
                     DesktopNotification {
-                        title: "Teshi - Task completed".into(),
+                        title: copy.title_completed.into(),
                         body,
                         urgency: NotificationUrgency::Normal,
                     }
@@ -1206,7 +1246,7 @@ impl SessionManager {
                     )
                 {
                     DesktopNotification {
-                        title: "Teshi - Task interrupted".into(),
+                        title: copy.title_interrupted.into(),
                         body: format!("{session_title} ({reason})"),
                         urgency: NotificationUrgency::Normal,
                     }
@@ -1264,6 +1304,7 @@ impl SessionManager {
                 }
                 let now = ManagedSession::now_ms();
                 let ts = now.to_string();
+                let acp_approval = remembered_acp_approval(backend_kind, acp_agent_id.as_deref());
                 let session = ManagedSession {
                     id: id.clone(),
                     created_at: ts,
@@ -1278,7 +1319,7 @@ impl SessionManager {
                     acp_session_id: None,
                     acp_model: None,
                     profile_id,
-                    acp_approval: None,
+                    acp_approval,
                     approval_mode: ApprovalMode::Manual,
                     inject_prompt_sections: true,
                     host_tools_catalog: Vec::new(),
@@ -1502,6 +1543,10 @@ impl SessionManager {
                 let acp_pool = Arc::clone(&self.acp_pool);
                 let session = &mut self.sessions[idx];
                 session.backend_selected = true;
+                if session.backend_kind != backend_kind || session.selected_acp_id != acp_agent_id {
+                    session.acp_approval =
+                        remembered_acp_approval(backend_kind, acp_agent_id.as_deref());
+                }
                 session.selected_acp_id = acp_agent_id;
                 session.acp_session_id = None;
                 session.acp_model = None;
@@ -3274,11 +3319,8 @@ impl SessionManager {
                     status,
                     ..
                 } => {
-                    let status_text = match status.as_deref() {
-                        Some(st) if !st.is_empty() => format!("{title} ({st})"),
-                        _ => title,
-                    };
-                    self.sessions[idx].tool_status = Some(status_text);
+                    self.sessions[idx].tool_status =
+                        external_tool_status_label(title, status.as_deref());
                     // If an existing ACP activity message was updated in place, emit `MessageUpdated`.
                     if let Some(call_id) = tool_call_id
                         && let Some((msg_idx, msg)) = self.sessions[idx]
@@ -3687,6 +3729,24 @@ fn session_bound_project_root(
     project_root.or(member_dir).map(Path::to_path_buf)
 }
 
+/// Format the transient live `tool_status` banner for an external (ACP) tool update.
+///
+/// Mirrors standalone TUI handling (`crates/teshi-tui/src/app.rs`): terminal tool states
+/// clear the banner so completed tools do not linger with a wait spinner while the model
+/// prepares its next step.
+fn external_tool_status_label(title: String, status: Option<&str>) -> Option<String> {
+    if matches!(
+        status,
+        Some("completed" | "failed" | "cancelled" | "canceled")
+    ) {
+        return None;
+    }
+    Some(match status {
+        Some(st) if !st.is_empty() => format!("{title} ({st})"),
+        _ => title,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3989,5 +4049,93 @@ mod tests {
             assert_eq!(events[3].body, "Refactor auth (gpt-5)");
             assert_eq!(events[3].urgency, NotificationUrgency::Normal);
         });
+    }
+
+    #[test]
+    fn test_desktop_notifications_use_zh_cn_copy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink_captured = Arc::clone(&captured);
+            let mut manager = SessionManager::new(0);
+            manager.set_notifier_for_test(DesktopNotifier::with_sink_locale(
+                Duration::from_secs(15),
+                teshi_engine::EffectiveUiLocale::ZhCn,
+                Arc::new(move |notification| {
+                    sink_captured.lock().unwrap().push(notification);
+                }),
+            ));
+
+            let session_id = "notify-zh".to_string();
+            manager
+                .handle_command(
+                    "test",
+                    DaemonCommand::CreateSession {
+                        session_id: Some(session_id.clone()),
+                        project_root: None,
+                        member_dir: None,
+                        workspace_id: None,
+                        unassigned_dir: true,
+                        backend_kind: AgentBackendKind::Native,
+                        backend_selected: true,
+                        acp_agent_id: None,
+                        profile_id: None,
+                    },
+                )
+                .unwrap();
+            let idx = manager.find_session_idx(&session_id).unwrap();
+            manager.sessions[idx].custom_title = Some("重构登录".into());
+            manager.sessions[idx].task_elapsed = Duration::from_secs(20);
+
+            manager.emit(DaemonEvent::TurnCompleted {
+                session_id: session_id.clone(),
+                model: "gpt-5".into(),
+                input_tokens: None,
+                output_tokens: None,
+                finish_reason: Some("stop".into()),
+                detail: None,
+                completed_answer_index: Some(0),
+                last_activity_ms: 1000,
+            });
+            manager.emit(DaemonEvent::TurnFailed {
+                session_id: session_id.clone(),
+                error: "网络超时".into(),
+            });
+            manager.emit(DaemonEvent::PermissionRequested {
+                session_id,
+                permission: PendingPermissionView {
+                    request_id: 1,
+                    options: vec![],
+                },
+            });
+
+            let events = captured.lock().unwrap().clone();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0].title, "Teshi - 任务已完成");
+            assert_eq!(events[0].body, "重构登录 (gpt-5)");
+            assert_eq!(events[1].title, "Teshi - 任务失败");
+            assert_eq!(events[1].body, "重构登录: 网络超时");
+            assert_eq!(events[2].title, "Teshi - 需要审批");
+            assert_eq!(events[2].body, "重构登录: 请求权限");
+        });
+    }
+
+    #[test]
+    fn test_external_tool_status_label_clears_on_terminal_states() {
+        for terminal in ["completed", "failed", "cancelled", "canceled"] {
+            assert_eq!(
+                external_tool_status_label("ACP agent tool".into(), Some(terminal)),
+                None,
+                "terminal status {terminal} must clear tool_status"
+            );
+        }
+        assert_eq!(
+            external_tool_status_label("grep".into(), Some("in_progress")),
+            Some("grep (in_progress)".into())
+        );
+        assert_eq!(
+            external_tool_status_label("read".into(), None),
+            Some("read".into())
+        );
     }
 }

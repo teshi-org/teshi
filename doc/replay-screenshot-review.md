@@ -13,7 +13,7 @@ is reported in the screenshot detail. Malformed values are ignored, and the
 daemon still checks that the run and file belong to the open project.
 
 New runs store evidence under the tested project's
-`.teshi/logs/replay-screenshots/<run-id>/`. `run.json` is published atomically
+`.teshi/runs/<run-id>/`. `run.json` is published atomically
 after each event; images remain associated with their original run and step.
 CLI browser/WinApp replay also maintains an incremental `index.json` inside
 that run directory. A failed assertion retains its capture and earlier images.

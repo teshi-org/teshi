@@ -44,7 +44,7 @@ fn title(terminal: &Terminal) -> String {
         .screen()
         .unwrap()
         .lines()
-        .find(|line| line.contains("AI Chat") && line.contains('╭'))
+        .find(|line| line.contains("Chats") && line.contains("Agent 1") && line.contains('╭'))
         .expect("chat title row")
         .to_owned()
 }

@@ -40,6 +40,12 @@ fn heading_style(level: usize) -> Style {
 struct BlockCtx {
     /// Target width in cells; `0` disables full-width padding.
     width: usize,
+    /// Width target for width-sensitive decorations (table compression and
+    /// horizontal-rule length) even when `width` is `0`; `0` keeps them at
+    /// natural width. Screen rendering passes the same value as `width`;
+    /// selection-text projections pass the transcript body width so wrapped
+    /// table rows stay byte-identical to the rendered transcript.
+    decor_width: usize,
     /// Current unordered-list nesting depth, used to pick the bullet glyph.
     list_depth: usize,
     /// Suppresses blank separator lines between blocks (list item bodies).
@@ -87,6 +93,7 @@ pub fn render_markdown_width(text: &str, width: u16) -> Vec<Line<'static>> {
         &text,
         BlockCtx {
             width: width as usize,
+            decor_width: width as usize,
             list_depth: 0,
             compact: false,
             code_copy: false,
@@ -122,6 +129,7 @@ pub(crate) fn render_markdown_width_with_code_blocks(
         &text,
         BlockCtx {
             width: width as usize,
+            decor_width: width as usize,
             list_depth: 0,
             compact: false,
             code_copy: true,
@@ -137,6 +145,7 @@ pub(crate) fn code_block_source(markdown: &str, index: usize) -> Option<String> 
         &text,
         BlockCtx {
             width: 0,
+            decor_width: 0,
             list_depth: 0,
             compact: false,
             code_copy: false,
@@ -146,6 +155,25 @@ pub(crate) fn code_block_source(markdown: &str, index: usize) -> Option<String> 
     .into_iter()
     .nth(index)
     .map(|block| block.source)
+}
+
+/// Renders Markdown for a selection/copy projection: like [`render_markdown`]
+/// it adds no full-width padding, but width-sensitive decorations (table
+/// compression, horizontal rules) target `decor_width` so wrapped table rows
+/// match the rendered transcript byte-for-byte at that width.
+pub(crate) fn render_markdown_selection(text: &str, decor_width: u16) -> Vec<Line<'static>> {
+    let text = strip_think_tags(text);
+    render_blocks(
+        &text,
+        BlockCtx {
+            width: 0,
+            decor_width: decor_width as usize,
+            list_depth: 0,
+            compact: false,
+            code_copy: false,
+        },
+    )
+    .lines
 }
 
 fn render_blocks(input: &str, ctx: BlockCtx) -> RenderedBlocks {
@@ -451,8 +479,8 @@ fn try_horizontal_rule(text: &str, ctx: BlockCtx) -> Option<SingleLineResult> {
     }
     let ch = trimmed.chars().next()?;
     if (ch == '-' || ch == '*' || ch == '_') && trimmed.chars().all(|c| c == ch) {
-        let len = if ctx.width > 0 {
-            ctx.width
+        let len = if ctx.decor_width > 0 {
+            ctx.decor_width
         } else {
             DEFAULT_RULE_WIDTH
         };
@@ -497,6 +525,7 @@ fn try_blockquote(text: &str, ctx: BlockCtx) -> Option<BlockResult> {
     let bar = Span::styled(QUOTE_BAR, surface.fg(theme::PRIMARY_MUTED));
     let inner_ctx = BlockCtx {
         width: ctx.width.saturating_sub(QUOTE_BAR.width()),
+        decor_width: ctx.decor_width.saturating_sub(QUOTE_BAR.width()),
         ..ctx
     };
     let inner = render_blocks(&raw_lines.join("\n"), inner_ctx);
@@ -614,6 +643,7 @@ fn try_list(text: &str, ctx: BlockCtx) -> Option<BlockResult> {
         if !body.trim().is_empty() {
             let child_ctx = BlockCtx {
                 width: ctx.width.saturating_sub(marker_width),
+                decor_width: ctx.decor_width.saturating_sub(marker_width),
                 list_depth: ctx.list_depth + 1,
                 compact: true,
                 code_copy: ctx.code_copy,
@@ -711,8 +741,8 @@ fn try_table(text: &str, ctx: BlockCtx) -> Option<BlockResult> {
     }
 
     let natural_total = col_widths.iter().map(|width| width + 2).sum::<usize>() + col_count + 1;
-    if ctx.width > 0 && natural_total > ctx.width {
-        let mut block = render_compact_table(cells, &col_widths, &col_floors, ctx.width);
+    if ctx.decor_width > 0 && natural_total > ctx.decor_width {
+        let mut block = render_compact_table(cells, &col_widths, &col_floors, ctx.decor_width);
         block.consumed = consumed;
         return Some(block);
     }

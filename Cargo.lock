@@ -7348,6 +7348,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sys-locale",
  "tempfile",
  "teshi-acp",
  "teshi-agent",

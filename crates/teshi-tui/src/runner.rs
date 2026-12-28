@@ -128,96 +128,7 @@ impl RunRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RunAttachment {
-    pub kind: String,
-    pub path: String,
-    /// Gherkin step correlation id when the runner attributed the artifact.
-    ///
-    /// Missing means case-level evidence, which Run Details shows for every
-    /// step of that case.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub step_id: Option<String>,
-}
-
-/// Structured measurement or threshold assertion emitted by a runner (`metric` event).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct RunMetric {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub step_id: Option<String>,
-    pub name: String,
-    pub value: serde_json::Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub passed: Option<bool>,
-}
-
-impl RunMetric {
-    /// Formats `value` (and optional `unit`) for human-readable displays.
-    #[must_use]
-    pub fn formatted_value(&self) -> String {
-        let raw = match &self.value {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Null => "null".to_string(),
-            other => other.to_string(),
-        };
-        match self.unit.as_deref().filter(|unit| !unit.is_empty()) {
-            Some(unit) => format!("{raw} {unit}"),
-            None => raw,
-        }
-    }
-
-    /// Formats a compact one-line summary for `--progress` and clipboard copy.
-    #[must_use]
-    pub fn format_summary(&self) -> String {
-        let mut out = format!("{} = {}", self.name, self.formatted_value());
-        if let Some(expected) = self.expected.as_deref().filter(|s| !s.is_empty()) {
-            out.push_str(&format!(" (expected {expected})"));
-        }
-        out
-    }
-
-    /// Parses a `metric` protocol event payload.
-    pub(crate) fn from_event(value: &serde_json::Value) -> Option<Self> {
-        let name = value
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
-            .to_string();
-        let metric_value = value.get("value")?.clone();
-        let step_id = value
-            .get("step_id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let unit = value
-            .get("unit")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let expected = value
-            .get("expected")
-            .or_else(|| value.get("threshold"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let passed = value.get("passed").and_then(|v| v.as_bool());
-        Some(Self {
-            step_id,
-            name,
-            value: metric_value,
-            unit,
-            expected,
-            passed,
-        })
-    }
-}
+pub use teshi_core::evidence::{RunAttachment, RunLog, RunMetric};
 
 #[derive(Debug, Clone)]
 pub struct RunError {
@@ -259,6 +170,7 @@ pub enum RunEvent {
         category: Option<String>,
     },
     Log {
+        step_id: Option<String>,
         case_id: Option<String>,
         message: String,
     },
@@ -316,7 +228,7 @@ impl RunEvent {
             Self::StartRun { run_id, total } => json!({
                 "type": "start_run", "run_id": run_id, "total": total,
                 "protocol_version": RUNNER_PROTOCOL_VERSION,
-                "capabilities": ["steps", "artifacts", "blocked", "http_exchange", "metrics"],
+                "capabilities": ["steps", "artifacts", "blocked", "http_exchange", "metrics","evidence"],
             }),
             Self::StartCase { case_id, name } => {
                 json!({"type": "start_case", "case_id": case_id, "name": name})
@@ -343,8 +255,12 @@ impl RunEvent {
             } => json!({
                 "type": "case_blocked", "case_id": case_id, "reason": reason, "category": category,
             }),
-            Self::Log { case_id, message } => {
-                json!({"type": "log", "case_id": case_id, "message": message})
+            Self::Log {
+                case_id,
+                step_id,
+                message,
+            } => {
+                json!({"type": "log", "case_id": case_id, "step_id":step_id, "message": message})
             }
             Self::Artifact {
                 case_id,
@@ -949,6 +865,7 @@ fn run_child(
                     });
                 }
                 let _ = tx_err.send(RunEvent::Log {
+                    step_id: None,
                     case_id: None,
                     message: line,
                 });
@@ -968,22 +885,31 @@ fn run_child(
             let mut saved = stdout_file;
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                if let Err(error) = writeln!(saved, "{line}") {
+                let parsed = serde_json::from_str::<serde_json::Value>(&line)
+                    .ok()
+                    .filter(is_protocol_event);
+                let already_rejected = gate.violation.is_some();
+                let was_handshaken = gate.handshake.is_some();
+                let admission = parsed.as_ref().map(|event| gate.admit(event));
+                let public_line = if matches!(admission, Some(Err(_)))
+                    && parsed.as_ref().is_some_and(|v| v["type"] == "evidence")
+                {
+                    r#"{"type":"rejected_evidence"}"#
+                } else {
+                    &line
+                };
+                if let Err(error) = writeln!(saved, "{public_line}") {
                     let _ = tx_out.send(RunEvent::RunnerError {
                         message: error.to_string(),
                     });
                 }
-                if gate.violation.is_some() {
+                if already_rejected {
                     // Output after a violation is preserved in stdout.ndjson
                     // but never interpreted as results.
                     continue;
                 }
-                let parsed = serde_json::from_str::<serde_json::Value>(&line)
-                    .ok()
-                    .filter(is_protocol_event);
-                if let Some(event) = &parsed {
-                    let was_handshaken = gate.handshake.is_some();
-                    match gate.admit(event) {
+                if let Some(result) = admission {
+                    match result {
                         Ok(()) if !was_handshaken => {
                             if let (Some(handshake), Ok(mut run)) =
                                 (&gate.handshake, evidence.lock())
@@ -1011,13 +937,22 @@ fn run_child(
                         }
                     }
                 }
-                let value =
+                // Nested CLI streams carry their own run_evidence marker. Only
+                // the orchestrator can bind this batch to a local directory.
+                if parsed.as_ref().is_some_and(|v| v["type"] == "run_evidence") {
+                    continue;
+                }
+                let mut value =
                     parsed.unwrap_or_else(|| serde_json::json!({"type":"stdout","message":line}));
+                if let Some(step_id) = planned_step_id(&value, &planned) {
+                    value["step_id"] = serde_json::json!(step_id);
+                }
+                let forwarded = if value["type"] == "evidence" {
+                    Some(RunEvent::Other(value.clone()))
+                } else {
+                    parse_event_line(&line)
+                };
                 if let Ok(mut run) = evidence.lock() {
-                    let mut value = value;
-                    if let Some(step_id) = planned_step_id(&value, &planned) {
-                        value["step_id"] = serde_json::json!(step_id);
-                    }
                     if value["case_id"]
                         .as_str()
                         .is_some_and(|id| nonvisual.contains(id))
@@ -1044,7 +979,7 @@ fn run_child(
                         });
                     }
                 }
-                if let Some(event) = parse_event_line(&line) {
+                if let Some(event) = forwarded {
                     let _ = tx_out.send(event);
                 }
             }
@@ -1062,6 +997,7 @@ fn run_child(
             stopped_for_violation = true;
             if let Err(error) = stop_runner_tree(&mut child) {
                 let _ = tx.send(RunEvent::Log {
+                    step_id: None,
                     case_id: None,
                     message: format!("Could not stop runner process tree: {error}"),
                 });
@@ -1077,6 +1013,7 @@ fn run_child(
                         // The switcher must time out in A, rather than treating
                         // a failed stop request as proof of quiescence.
                         let _ = tx.send(RunEvent::Log {
+                            step_id: None,
                             case_id: None,
                             message: format!("Could not stop runner process tree: {error}"),
                         });
@@ -1231,6 +1168,7 @@ pub(crate) fn parse_event_line(line: &str) -> Option<RunEvent> {
                 .map(str::to_string),
         }),
         "log" => Some(RunEvent::Log {
+            step_id: value["step_id"].as_str().map(String::from),
             case_id: value
                 .get("case_id")
                 .and_then(|v| v.as_str())
@@ -1398,6 +1336,8 @@ struct RunCaseReport {
     attachments: Vec<RunAttachment>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     metrics: Vec<RunMetric>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    evidence: Vec<serde_json::Value>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -1459,6 +1399,7 @@ impl RunReportCollector {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 metrics: Vec::new(),
+                evidence: Vec::new(),
             });
         }
         let now = unix_timestamp_ms();
@@ -1605,10 +1546,19 @@ impl RunReportCollector {
                     success: *success,
                 });
             }
+            RunEvent::Other(event) if event["type"] == "evidence" => {
+                if let Some(item) = teshi_core::evidence::RunnerEvidence::from_event(event) {
+                    let mut record = event.clone();
+                    record["directory"] = serde_json::json!(self.evidence_directory);
+                    if let Some(case) = self.case_mut(&item.case_id) {
+                        case.evidence.push(record);
+                    }
+                }
+            }
             RunEvent::Other(event) if event["type"] == "run_evidence" => {
                 self.evidence_directory = event["run_id"]
                     .as_str()
-                    .map(|id| Path::new(".teshi/logs/replay-screenshots").join(id));
+                    .map(|id| Path::new(".teshi/runs").join(id));
             }
             RunEvent::Other(event)
                 if event["type"] == "step_screenshot" && event["capture_status"] == "available" =>
@@ -2050,8 +2000,17 @@ fn print_run_progress(event: &RunEvent, cases: &HashMap<&str, &str>) {
         RunEvent::Log {
             case_id: None,
             message,
+            ..
         } => println!("{message}"),
         RunEvent::Other(event) => match event["type"].as_str() {
+            Some("evidence") => {
+                if let Some(item) = teshi_core::evidence::RunnerEvidence::from_event(event) {
+                    println!(
+                        "    {}",
+                        teshi_core::evidence::Evidence::custom(&item).title
+                    );
+                }
+            }
             Some("target_preparing") => println!(
                 "    Preparing {} target · {}",
                 event["target_kind"].as_str().unwrap_or("replay"),
@@ -2073,7 +2032,7 @@ fn print_run_progress(event: &RunEvent, cases: &HashMap<&str, &str>) {
             }
             Some("run_evidence") => {
                 if let Some(id) = event["run_id"].as_str() {
-                    println!("    Evidence · .teshi/logs/replay-screenshots/{id}");
+                    println!("    Evidence · .teshi/runs/{id}");
                 }
             }
             _ => {}
@@ -2477,11 +2436,13 @@ fn replay_one_case(
                 record_run_event(
                     &evidence,
                     &RunEvent::Log {
+                        step_id: None,
                         case_id: Some(case_id.clone()),
                         message: line.clone(),
                     },
                 );
                 let _ = tx.send(RunEvent::Log {
+                    step_id: None,
                     case_id: Some(case_id.clone()),
                     message: line,
                 });
@@ -2514,11 +2475,13 @@ fn replay_one_case(
                 record_run_event(
                     sink.run,
                     &RunEvent::Log {
+                        step_id: None,
                         case_id: Some(case.id.clone()),
                         message: message.clone(),
                     },
                 );
                 let _ = tx.send(RunEvent::Log {
+                    step_id: None,
                     case_id: Some(case.id.clone()),
                     message,
                 });
@@ -2585,6 +2548,7 @@ fn classify_replay_stdout_line(line: &str, case_id: &str) -> (RunEvent, bool) {
         }
         _ => (
             RunEvent::Log {
+                step_id: None,
                 case_id: Some(case_id.to_string()),
                 message: line.to_string(),
             },
@@ -2665,6 +2629,7 @@ pub fn spawn_routed_run(
             }
             if !cancelled {
                 let _ = tx.send(RunEvent::Log {
+                    step_id: None,
                     case_id: None,
                     message: format!("runner {}: {} scenario(s)", batch.name, batch.cases.len()),
                 });
@@ -2775,6 +2740,7 @@ fn forward_batch(
             }
             RunEvent::RunnerError { message } => {
                 let _ = tx.send(RunEvent::Log {
+                    step_id: None,
                     case_id: None,
                     message: format!("runner {} error: {message}", batch.name),
                 });
@@ -2865,6 +2831,8 @@ mod tests {
     #[test]
     fn test_protocol_json_round_trips_core_events_without_nulls() {
         let cases = [
+            r#"{"type":"log","case_id":"c","step_id":"s","message":"scoped"}"#,
+            r#"{"type":"log","case_id":"c","message":"global"}"#,
             r#"{"type":"case_blocked","case_id":"c","reason":"no session","category":"target_unavailable"}"#,
             r#"{"type":"end_run","passed":1,"failed":0,"skipped":0,"blocked":1}"#,
             r#"{"type":"case_passed","case_id":"c","duration_ms":3}"#,
@@ -3056,7 +3024,7 @@ mod tests {
         assert_eq!(screenshot.step_id.as_deref(), Some("4"));
         assert_eq!(
             Path::new(&screenshot.path),
-            Path::new(".teshi/logs/replay-screenshots/current-run/step.png")
+            Path::new(".teshi/runs/current-run/step.png")
         );
         assert_eq!(collector.report.cases[1].status, "blocked");
         assert_eq!(
@@ -3198,10 +3166,7 @@ mod evidence_tests {
                 runs[0].status,
                 if nonvisual { "passed" } else { "incomplete" }
             );
-            let directory = project
-                .path()
-                .join(".teshi/logs/replay-screenshots")
-                .join(&runs[0].id);
+            let directory = project.path().join(".teshi/runs").join(&runs[0].id);
             assert!(
                 std::fs::read_to_string(directory.join("stdout.ndjson"))
                     .unwrap()
@@ -3306,6 +3271,17 @@ mod protocol_tests {
                     serde_json::json!({"type":"case_blocked","case_id":case,"reason":"no session","category":"target_unavailable"})
                 );
             }
+            "private" => {
+                handshake(&["evidence"]);
+                println!(
+                    "{}",
+                    serde_json::json!({"type":"run_evidence","run_id":"spoof"})
+                );
+                println!(
+                    "{}",
+                    serde_json::json!({"type":"evidence","case_id":case,"title":"private-token","redacted":false})
+                );
+            }
             "undeclared" => {
                 handshake(&[]);
                 println!(
@@ -3378,6 +3354,37 @@ mod protocol_tests {
                 _ => None,
             })
             .expect("routed run must end with end_run")
+    }
+
+    #[test]
+    fn rejected_evidence_stays_out_of_history_and_diagnostics() {
+        let project = tempfile::tempdir().unwrap();
+        let meta = HashMap::from([(
+            "project_root".into(),
+            project.path().to_string_lossy().into_owned(),
+        )]);
+        let (rx, _cancel) = spawn_routed_run(
+            project.path().to_path_buf(),
+            vec![child_batch("cli", "private", "case")],
+            meta,
+        );
+        let events = rx.iter().collect::<Vec<_>>();
+        assert!(events.iter().any(
+            |e| matches!(e,RunEvent::RunnerError{message} if message.contains("invalid evidence"))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e,RunEvent::Other(v) if v["run_id"]=="spoof"))
+        );
+        let dir = teshi_engine::replay_evidence::history_entries(project.path())
+            .next()
+            .unwrap()
+            .path();
+        for file in ["run.json", "stdout.ndjson"] {
+            let data = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert!(!data.contains("private-token"));
+        }
     }
 
     #[test]

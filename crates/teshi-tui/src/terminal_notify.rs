@@ -10,6 +10,8 @@
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
+use std::process::Command;
+use std::sync::OnceLock;
 
 use teshi_agent::backend::PermissionChoice;
 
@@ -24,29 +26,68 @@ const MAX_BODY_CHARS: usize = 200;
 const WINDOWS_OSC777_TERMINALS: [&str; 6] =
     ["wezterm", "ghostty", "kitty", "foot", "iterm.app", "rxvt"];
 
+/// Terminals known NOT to handle OSC 777 desktop notifications.
+const UNSUPPORTED_OSC777_TERM_PROGRAMS: [&str; 7] = [
+    "alacritty",
+    "apple_terminal",
+    "vscode",
+    "windows_terminal",
+    "mintty",
+    "conemu",
+    "cmder",
+];
+
 #[cfg(test)]
 std::thread_local! {
     static CAPTURED_NOTIFICATIONS: std::cell::RefCell<Option<Vec<(String, String)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
+/// Whether the current tmux server allows DCS passthrough (`on` or `all`).
+fn tmux_allows_passthrough() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let Ok(output) = Command::new("tmux")
+            .args(["show-options", "-gv", "allow-passthrough"])
+            .output()
+        else {
+            return false;
+        };
+        output.status.success()
+            && parse_tmux_allow_passthrough(&String::from_utf8_lossy(&output.stdout))
+    })
+}
+
+fn parse_tmux_allow_passthrough(value: &str) -> bool {
+    matches!(value.trim(), "on" | "all")
+}
+
 /// Whether this TUI process should emit OSC 777 terminal notifications.
 ///
 /// Suppressed when stdout is not a TTY, when the BDD TUI runner harness is
-/// active, when `TERM=dumb`, or when the user sets `TESHI_NO_NOTIFY`.
+/// active, when `TERM=dumb`, when the user sets `TESHI_NO_NOTIFY`, or locally
+/// inside tmux when `allow-passthrough` is disabled (so the daemon falls back
+/// to OS desktop notifications instead of dropping alerts inside tmux).
 /// On native Windows outside SSH, OSC 777 is only enabled for terminals known
 /// to handle it (or when `TESHI_OSC777` is explicitly set) so native Windows
-/// Terminal delegates desktop alerts to the daemon instead.
+/// Terminal delegates desktop alerts to the daemon instead. On Unix outside
+/// SSH, known non-OSC-777 terminals (such as Alacritty) also defer to the
+/// daemon while terminals like Foot (which often set `TERM=xterm-256color`
+/// without `TERM_PROGRAM`) remain enabled.
 pub(crate) fn notifications_enabled() -> bool {
-    notifications_enabled_in(io::stdout().is_terminal(), cfg!(windows), |name| {
-        std::env::var_os(name)
-    })
+    notifications_enabled_in(
+        io::stdout().is_terminal(),
+        cfg!(windows),
+        |name| std::env::var_os(name),
+        tmux_allows_passthrough,
+    )
 }
 
 fn notifications_enabled_in(
     is_tty: bool,
     is_windows: bool,
     env: impl Fn(&str) -> Option<OsString>,
+    tmux_passthrough: impl FnOnce() -> bool,
 ) -> bool {
     if env("TESHI_NO_NOTIFY").is_some() || env("TESHI_TUI_RUNNER").is_some() {
         return false;
@@ -57,23 +98,47 @@ fn notifications_enabled_in(
     if env("TERM").is_some_and(|term| term == "dumb") {
         return false;
     }
-    if is_windows {
-        let in_ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-            .iter()
-            .any(|name| env(name).is_some_and(|value| !value.is_empty()));
-        if !in_ssh && env("TESHI_OSC777").is_none() {
-            let supported_term = env("TERM_PROGRAM")
-                .and_then(|value| value.into_string().ok())
-                .is_some_and(|program| {
-                    let lower = program.to_ascii_lowercase();
-                    WINDOWS_OSC777_TERMINALS.iter().any(|known| lower == *known)
-                });
-            if !supported_term {
-                return false;
-            }
-        }
+    if env("TESHI_OSC777").is_some() {
+        return true;
     }
-    true
+    let in_ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .iter()
+        .any(|name| env(name).is_some_and(|value| !value.is_empty()));
+    if in_ssh {
+        return true;
+    }
+    if env("TMUX").is_some_and(|value| !value.is_empty()) && !tmux_passthrough() {
+        return false;
+    }
+    if is_windows {
+        let supported_term = env("TERM_PROGRAM")
+            .and_then(|value| value.into_string().ok())
+            .is_some_and(|program| {
+                let lower = program.to_ascii_lowercase();
+                WINDOWS_OSC777_TERMINALS.iter().any(|known| lower == *known)
+            });
+        return supported_term;
+    }
+    if let Some(program) = env("TERM_PROGRAM")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty())
+    {
+        let lower = program.to_ascii_lowercase();
+        if UNSUPPORTED_OSC777_TERM_PROGRAMS
+            .iter()
+            .any(|known| lower == *known)
+        {
+            return false;
+        }
+        return true;
+    }
+    let is_alacritty_term = env("TERM")
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|term| term.to_ascii_lowercase().starts_with("alacritty"));
+    let has_alacritty_env = ["ALACRITTY_SOCKET", "ALACRITTY_WINDOW_ID"]
+        .iter()
+        .any(|name| env(name).is_some_and(|value| !value.is_empty()));
+    !(is_alacritty_term || has_alacritty_env)
 }
 
 /// Sanitize and truncate text for an OSC 777 field.
@@ -179,53 +244,61 @@ fn session_prefix(session_title: &str, fallback: &str) -> String {
     }
 }
 
+fn current_copy() -> teshi_engine::NotificationCopy {
+    teshi_engine::notification_copy(crate::i18n::effective_locale())
+}
+
 /// Notify that an agent turn completed normally.
 pub(crate) fn notify_turn_completed(session_title: &str, model: &str) {
-    let session = session_prefix(session_title, "Task completed");
+    let copy = current_copy();
+    let session = session_prefix(session_title, copy.fallback_completed);
     let body = if model.trim().is_empty() {
         session
     } else {
         format!("{session} ({})", model.trim())
     };
-    let _ = notify("Teshi - Task completed", &body);
+    let _ = notify(copy.title_completed, &body);
 }
 
 /// Notify that an agent turn stopped abnormally (e.g., max tokens or refusal).
 pub(crate) fn notify_turn_interrupted(session_title: &str, reason: &str) {
-    let session = session_prefix(session_title, "Agent turn");
+    let copy = current_copy();
+    let session = session_prefix(session_title, copy.fallback_agent_turn);
     let body = if reason.trim().is_empty() {
         session
     } else {
         format!("{session} ({})", reason.trim())
     };
-    let _ = notify("Teshi - Task interrupted", &body);
+    let _ = notify(copy.title_interrupted, &body);
 }
 
 /// Notify that an agent turn failed.
 pub(crate) fn notify_turn_failed(session_title: &str, error: &str) {
-    let session = session_prefix(session_title, "Agent turn");
+    let copy = current_copy();
+    let session = session_prefix(session_title, copy.fallback_agent_turn);
     let body = if error.trim().is_empty() {
         session
     } else {
         format!("{session}: {}", error.trim())
     };
-    let _ = notify("Teshi - Task failed", &body);
+    let _ = notify(copy.title_failed, &body);
 }
 
 /// Notify that an ACP agent is waiting on manual permission approval.
 pub(crate) fn notify_permission_requested(session_title: &str, options: &[PermissionChoice]) {
-    let session = session_prefix(session_title, "Agent");
+    let copy = current_copy();
+    let session = session_prefix(session_title, copy.fallback_agent);
     let labels: Vec<&str> = options
         .iter()
         .map(PermissionChoice::display_label)
         .filter(|label| !label.is_empty())
         .collect();
     let body = if labels.is_empty() {
-        format!("{session}: permission requested")
+        format!("{session}: {}", copy.permission_requested)
     } else {
         format!("{session}: {}", labels.join(" / "))
     };
-    let _ = notify("Teshi - Approval required", &body);
+    let _ = notify(copy.title_approval_required, &body);
 }
 
 /// Notify that an agent proposed a file change awaiting manual approval.
@@ -234,15 +307,16 @@ pub(crate) fn notify_file_change_requested(
     file_path: &str,
     description: &str,
 ) {
-    let session = session_prefix(session_title, "Agent");
+    let copy = current_copy();
+    let session = session_prefix(session_title, copy.fallback_agent);
     let detail = match (file_path.trim(), description.trim()) {
-        ("", "") => "file change awaiting approval".to_string(),
+        ("", "") => copy.file_change_awaiting_approval.to_string(),
         (path, "") => path.to_string(),
         ("", desc) => desc.to_string(),
         (path, desc) => format!("{path} - {desc}"),
     };
     let body = format!("{session}: {detail}");
-    let _ = notify("Teshi - Approval required", &body);
+    let _ = notify(copy.title_approval_required, &body);
 }
 
 /// Expose SSH session helper check for tests and diagnostics.
@@ -299,30 +373,142 @@ mod tests {
 
     #[test]
     fn test_notifications_enabled_respects_tty_and_opt_out_env() {
-        assert!(notifications_enabled_in(true, false, |_| None));
-        assert!(!notifications_enabled_in(false, false, |_| None));
-        assert!(!notifications_enabled_in(true, false, |k| {
-            (k == "TESHI_NO_NOTIFY").then(|| OsString::from("1"))
-        }));
-        assert!(!notifications_enabled_in(true, false, |k| {
-            (k == "TESHI_TUI_RUNNER").then(|| OsString::from("1"))
-        }));
-        assert!(!notifications_enabled_in(true, false, |k| {
-            (k == "TERM").then(|| OsString::from("dumb"))
-        }));
+        assert!(notifications_enabled_in(true, false, |_| None, || false));
+        assert!(!notifications_enabled_in(false, false, |_| None, || true));
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TESHI_NO_NOTIFY").then(|| OsString::from("1")),
+            || true
+        ));
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TESHI_TUI_RUNNER").then(|| OsString::from("1")),
+            || true
+        ));
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TERM").then(|| OsString::from("dumb")),
+            || true
+        ));
     }
 
     #[test]
     fn test_notifications_enabled_windows_requires_ssh_or_supported_terminal() {
-        assert!(!notifications_enabled_in(true, true, |_| None));
-        assert!(notifications_enabled_in(true, true, |k| {
-            (k == "SSH_TTY").then(|| OsString::from("/dev/pts/1"))
-        }));
-        assert!(notifications_enabled_in(true, true, |k| {
-            (k == "TERM_PROGRAM").then(|| OsString::from("WezTerm"))
-        }));
-        assert!(notifications_enabled_in(true, true, |k| {
-            (k == "TESHI_OSC777").then(|| OsString::from("1"))
-        }));
+        assert!(!notifications_enabled_in(true, true, |_| None, || true));
+        assert!(notifications_enabled_in(
+            true,
+            true,
+            |k| (k == "SSH_TTY").then(|| OsString::from("/dev/pts/1")),
+            || false
+        ));
+        assert!(notifications_enabled_in(
+            true,
+            true,
+            |k| (k == "TERM_PROGRAM").then(|| OsString::from("WezTerm")),
+            || true
+        ));
+        assert!(notifications_enabled_in(
+            true,
+            true,
+            |k| (k == "TESHI_OSC777").then(|| OsString::from("1")),
+            || false
+        ));
+    }
+
+    #[test]
+    fn test_notifications_enabled_checks_tmux_passthrough_locally() {
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TMUX").then(|| OsString::from("/tmp/tmux-1000/default,1,0")),
+            || false
+        ));
+        assert!(notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TMUX").then(|| OsString::from("/tmp/tmux-1000/default,1,0")),
+            || true
+        ));
+        assert!(notifications_enabled_in(
+            true,
+            false,
+            |k| match k {
+                "TMUX" => Some(OsString::from("/tmp/tmux-1000/default,1,0")),
+                "SSH_CONNECTION" => Some(OsString::from("1.2.3.4 22 5.6.7.8 22")),
+                _ => None,
+            },
+            || false
+        ));
+        assert!(parse_tmux_allow_passthrough("on\n"));
+        assert!(parse_tmux_allow_passthrough("all\n"));
+        assert!(!parse_tmux_allow_passthrough("off\n"));
+        assert!(!parse_tmux_allow_passthrough(""));
+    }
+
+    #[test]
+    fn test_notifications_enabled_unix_defers_known_unsupported_terminals() {
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TERM_PROGRAM").then(|| OsString::from("Alacritty")),
+            || true
+        ));
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TERM").then(|| OsString::from("alacritty")),
+            || true
+        ));
+        assert!(!notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "ALACRITTY_SOCKET").then(|| OsString::from("/run/user/1000/alacritty.sock")),
+            || true
+        ));
+        // Foot often sets TERM=xterm-256color without TERM_PROGRAM.
+        assert!(notifications_enabled_in(
+            true,
+            false,
+            |k| (k == "TERM").then(|| OsString::from("xterm-256color")),
+            || false
+        ));
+        assert!(notifications_enabled_in(
+            true,
+            false,
+            |k| match k {
+                "TERM_PROGRAM" => Some(OsString::from("WezTerm")),
+                "ALACRITTY_WINDOW_ID" => Some(OsString::from("1")),
+                _ => None,
+            },
+            || true
+        ));
+    }
+
+    #[test]
+    fn test_notification_helpers_follow_effective_locale() {
+        let prev = crate::i18n::effective_locale();
+        crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
+        let (_, zh) = with_captured_notifications(|| {
+            notify_turn_completed("", "gpt-5");
+            notify_turn_interrupted("会话 A", "max_tokens");
+            notify_turn_failed("会话 A", "超时");
+            notify_permission_requested("会话 A", &[]);
+            notify_file_change_requested("会话 A", "", "");
+        });
+        crate::i18n::set_effective_locale(prev);
+
+        assert_eq!(
+            zh,
+            vec![
+                ("Teshi - 任务已完成".into(), "任务已完成 (gpt-5)".into()),
+                ("Teshi - 任务已中断".into(), "会话 A (max_tokens)".into()),
+                ("Teshi - 任务失败".into(), "会话 A: 超时".into()),
+                ("Teshi - 需要审批".into(), "会话 A: 请求权限".into()),
+                ("Teshi - 需要审批".into(), "会话 A: 文件修改等待审批".into()),
+            ]
+        );
     }
 }

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use teshi_agent::approval::ApprovalMode;
 
 use crate::{AiChatMessage, AiRole};
 
@@ -113,6 +114,9 @@ pub struct Session {
     /// Last confirmed ACP model value for this conversation, restored on reconnect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_model: Option<serde_json::Value>,
+    /// Conversation approval mode for daemon-managed ACP sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_approval: Option<ApprovalMode>,
     /// Workspace directory the conversation ran in; absent when it ran
     /// in the project root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -256,6 +260,7 @@ impl Session {
             acp_agent_id: None,
             acp_session_id: None,
             acp_model: None,
+            acp_approval: None,
             member_dir: None,
             workspace_id: None,
             pending_messages: Default::default(),
@@ -346,6 +351,9 @@ pub struct PendingAcpWorkspaceTab {
     pub acp_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_model: Option<serde_json::Value>,
+    /// Conversation approval mode for daemon-managed ACP tabs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_approval: Option<ApprovalMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,6 +559,7 @@ mod tests {
                     acp_agent_id: Some("antigravity-acp".into()),
                     acp_session_id: "remote-1".into(),
                     acp_model: None,
+                    acp_approval: None,
                     member_dir: Some(PathBuf::from("/tmp/alpha")),
                     agent_title: Some("Draft".into()),
                     custom_title: None,
@@ -581,6 +590,7 @@ mod tests {
                     acp_agent_id: Some("antigravity-acp".into()),
                     acp_session_id: "remote-1".into(),
                     acp_model: None,
+                    acp_approval: None,
                     member_dir: None,
                     agent_title: Some("Draft".into()),
                     custom_title: None,

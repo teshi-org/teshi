@@ -85,6 +85,12 @@ pub struct AssertOutcome {
     /// Rendered value (string or JSON).
     #[serde(default)]
     pub value: Value,
+    /// Optional comparison operands. A legacy value may be a rendered boolean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<Value>,
+    /// Observed operand when supplied by the runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual: Option<Value>,
 }
 
 /// Format an exchange for TUI/GPUI inspectors without printing secrets when redacted.

@@ -508,6 +508,13 @@ pub struct SectionGitStatus {
     pub diff_lines: Vec<GitDiffLine>,
 }
 
+/// Source ranges used to distinguish Rule changes from feature-level changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleDiffRanges {
+    old: Vec<LineRange>,
+    new: Vec<LineRange>,
+}
+
 /// Git-aware view for one current or HEAD-only Feature file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureGitView {
@@ -523,6 +530,8 @@ pub struct FeatureGitView {
     pub background: Option<SectionGitStatus>,
     /// Changed lines outside mapped Background and Scenario ranges.
     pub feature_diff_lines: Vec<GitDiffLine>,
+    /// Rule blocks in the two source versions.
+    pub rule_ranges: RuleDiffRanges,
 }
 
 impl FeatureGitView {
@@ -534,7 +543,40 @@ impl FeatureGitView {
             scenarios: Vec::new(),
             background: None,
             feature_diff_lines: Vec::new(),
+            rule_ranges: RuleDiffRanges::default(),
         }
+    }
+
+    /// Splits feature-level changes from those of the selected scenario's Rule.
+    /// With no scenario selected, includes changes from every Rule.
+    pub fn feature_and_rule_diff(
+        &self,
+        scenario: Option<&BddScenario>,
+    ) -> (Vec<&GitDiffLine>, Vec<&GitDiffLine>) {
+        let old_scenario_line = scenario.and_then(|scenario| {
+            self.scenarios
+                .iter()
+                .find(|item| item.new_line_number == Some(scenario.line_number))
+                .and_then(|item| item.old_line_number)
+        });
+        let selected_old = rule_range_at(&self.rule_ranges.old, old_scenario_line);
+        let selected_new =
+            rule_range_at(&self.rule_ranges.new, scenario.map(|item| item.line_number));
+        let mut header = Vec::new();
+        let mut rule = Vec::new();
+        for line in &self.feature_diff_lines {
+            let old = rule_range_at(&self.rule_ranges.old, line.old_line_number);
+            let new = rule_range_at(&self.rule_ranges.new, line.new_line_number);
+            if old.is_none() && new.is_none() {
+                header.push(line);
+            } else if scenario.is_none()
+                || old.is_some_and(|range| Some(range) == selected_old)
+                || new.is_some_and(|range| Some(range) == selected_new)
+            {
+                rule.push(line);
+            }
+        }
+        (header, rule)
     }
 
     /// Finds the mapped status for a current Scenario by source line and name.
@@ -863,7 +905,7 @@ fn status_from_contents(old_content: Option<&str>, new_content: Option<&str>) ->
     }
 }
 
-/// Maps a repository diff to Scenario and Background ranges using Gherkin AST positions.
+/// Maps a repository diff to Gherkin sections using AST positions.
 pub fn map_feature_git_diff(
     path: PathBuf,
     file_status: FileGitStatus,
@@ -967,6 +1009,10 @@ pub fn map_feature_git_diff(
         })
         .cloned()
         .collect();
+    let rule_ranges = RuleDiffRanges {
+        old: rule_ranges(old_feature.as_ref(), &old_lines),
+        new: rule_ranges(new_feature.as_ref(), &new_lines),
+    };
     FeatureGitView {
         path,
         file_status,
@@ -974,6 +1020,7 @@ pub fn map_feature_git_diff(
         scenarios,
         background,
         feature_diff_lines,
+        rule_ranges,
     }
 }
 
@@ -1085,10 +1132,38 @@ fn background_end_exclusive(
     next_scenario_line.min(next_rule_line)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LineRange {
     start: usize,
     end: usize,
+}
+
+fn rule_ranges(feature: Option<&BddFeature>, lines: &[&str]) -> Vec<LineRange> {
+    let Some(feature) = feature else {
+        return Vec::new();
+    };
+    let starts = feature
+        .rules
+        .iter()
+        .map(|rule| block_start_with_tags(lines, rule.line_number));
+    starts
+        .clone()
+        .zip(
+            starts
+                .skip(1)
+                .chain(std::iter::once(feature.line_count + 1)),
+        )
+        .map(|(start, end)| line_range(start, end))
+        .collect()
+}
+
+fn rule_range_at(ranges: &[LineRange], line: Option<usize>) -> Option<LineRange> {
+    let line = line?;
+    let index = ranges.partition_point(|range| range.start <= line);
+    ranges
+        .get(index.checked_sub(1)?)
+        .copied()
+        .filter(|range| line <= range.end)
 }
 
 fn line_range(start: usize, end_exclusive: usize) -> LineRange {

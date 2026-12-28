@@ -24,6 +24,9 @@ const RAIL: &str = "▌ ";
 /// Guide for thinking, tool details and replies that have not finished; the same two-cell
 /// source offset.
 const QUIET_RAIL: &str = "▎ ";
+/// Secondary vertical guide drawn beneath `▾` for expanded thinking and tool blocks,
+/// aligning body text with the header label just like iCode's nested fold guides.
+const INNER_GUIDE: &str = "│ ";
 /// Indent from the guide to a tool result's text, keeping it a step inside the call row.
 const TOOL_RESULT_INDENT: &str = "  ";
 /// Fallback cursor glyph appended to a streaming response.
@@ -52,6 +55,9 @@ struct ChatProjectedLine {
     line: Line<'static>,
     source: Option<ChatSourceRange>,
     action: Option<crate::keymap::Action>,
+    /// Optional fold-toggle action bound only to the 2-cell inner vertical guide
+    /// (`│ `) of an expanded thinking or tool block, keeping body text selectable.
+    guide_action: Option<crate::keymap::Action>,
     image: Option<ImageRow>,
 }
 
@@ -454,6 +460,18 @@ fn plain_markdown_text(text: &str) -> String {
         .join("\n")
 }
 
+/// Width-aware variant of [`plain_markdown_text`]: width-sensitive
+/// decorations (table compression, horizontal rules) target `decor_width`
+/// instead of staying natural-width, so wrapped table rows on screen remain
+/// byte-identical to the block text and stay selectable.
+fn plain_markdown_text_at(text: &str, decor_width: u16) -> String {
+    crate::markdown::render_markdown_selection(text, decor_width)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Extracts plain text directly from already-rendered markdown lines (with
 /// width padding stripped from right-padded code/quote rows) to avoid parsing
 /// the same markdown buffer twice during streaming.
@@ -729,6 +747,7 @@ fn append_unselectable(out: &mut Vec<std::rc::Rc<ChatProjectedLine>>, lines: Vec
             line,
             source: None,
             action: None,
+            guide_action: None,
             image: None,
         })
     }));
@@ -918,6 +937,7 @@ fn append_message_images(
                 line,
                 source: None,
                 action: None,
+                guide_action: None,
                 image: None,
             })
         }));
@@ -948,6 +968,7 @@ fn append_message_images(
                 line,
                 source: None,
                 action: exists.then(|| crate::keymap::Action::OpenImageViewer((*path).clone())),
+                guide_action: None,
                 image,
             })
         }));
@@ -959,6 +980,7 @@ fn append_blank(out: &mut Vec<std::rc::Rc<ChatProjectedLine>>) {
         line: Line::default(),
         source: None,
         action: None,
+        guide_action: None,
         image: None,
     }));
 }
@@ -992,6 +1014,7 @@ fn carry_rail_through_gaps(out: &mut [std::rc::Rc<ChatProjectedLine>]) {
                 line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
                 source: None,
                 action: None,
+                guide_action: None,
                 image: None,
             });
         }
@@ -1005,8 +1028,18 @@ fn starts_with_agent_rail(row: &ChatProjectedLine) -> bool {
         .is_some_and(|span| span.content == QUIET_RAIL)
 }
 
-/// Add rendered rows and map visible body text to a width-independent block,
-/// applying `base_char_offset` to source ranges (used by incremental streaming).
+fn starts_with_inner_guide(line: &Line<'_>) -> bool {
+    line.spans
+        .first()
+        .is_some_and(|span| span.content == QUIET_RAIL)
+        && line
+            .spans
+            .get(1)
+            .is_some_and(|span| span.content == INNER_GUIDE)
+}
+
+/// Add rendered rows and map visible body text to the message block, applying
+/// `base_char_offset` to source ranges (used by incremental streaming).
 fn append_selectable_lines_with_offset(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
     lines: Vec<Line<'static>>,
@@ -1021,11 +1054,15 @@ fn append_selectable_lines_with_offset(
     let mut source_chars_lazy: Option<Vec<char>> = None;
     for line in lines {
         let full_text = line_text(&line);
-        let (display_start, selectable) = if let Some(body) = full_text
+        let (display_start, selectable) = if let Some(after_rail) = full_text
             .strip_prefix(RAIL)
             .or_else(|| full_text.strip_prefix(QUIET_RAIL))
         {
-            (RAIL.chars().count(), body)
+            if let Some(body) = after_rail.strip_prefix(INNER_GUIDE) {
+                (RAIL.chars().count() + INNER_GUIDE.chars().count(), body)
+            } else {
+                (RAIL.chars().count(), after_rail)
+            }
         } else {
             (0, full_text.as_str())
         };
@@ -1076,16 +1113,19 @@ fn append_selectable_lines_with_offset(
             line,
             source,
             action: None,
+            guide_action: None,
             image: None,
         }));
     }
 }
 
-/// Add rendered rows and map visible body text to a width-independent block.
+/// Add rendered rows and map visible body text to the message block.
 ///
 /// The block is the rendered plain-text projection of a message. Markdown
 /// syntax is intentionally omitted from this projection, so selection copies
-/// what the user can read rather than hidden formatting markers.
+/// what the user can read rather than hidden formatting markers. Width-sensitive
+/// decorations (table compression, horizontal rules) are projected at the
+/// transcript width, keeping wrapped rows on screen selectable.
 fn append_selectable_chunk(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
     blocks: &mut Vec<ChatBlock>,
@@ -1102,11 +1142,27 @@ fn append_selectable_chunk(
     });
 }
 
-fn block_text_for_message(msg: &AiChatMessage, base: &std::path::Path) -> String {
+/// Plain-text projection a message's rows map to for selection and copy.
+///
+/// Both reasoning and regular messages project Markdown at the width their
+/// rendered column uses, so wrapped rows stay selectable.
+fn block_text_for_message(msg: &AiChatMessage, base: &std::path::Path, width: usize) -> String {
     if msg.source.as_deref() == Some("acp_reasoning") {
-        plain_markdown_text(msg.reasoning_content.as_deref().unwrap_or_default())
+        plain_markdown_text_at(
+            msg.reasoning_content.as_deref().unwrap_or_default(),
+            inner_rail_body_width(width),
+        )
     } else {
-        plain_markdown_text(&shown_content(msg, base))
+        // Tool results render one indent deeper than the message rail.
+        let decor_width = if msg.role == AiRole::Tool {
+            width.saturating_sub(QUIET_RAIL.width() + TOOL_RESULT_INDENT.width())
+        } else {
+            rail_body_width(width) as usize
+        };
+        plain_markdown_text_at(
+            &shown_content(msg, base),
+            decor_width.min(u16::MAX as usize) as u16,
+        )
     }
 }
 
@@ -1423,6 +1479,7 @@ pub(super) fn render_chat_panel(
         let block = theme::panel_block(Line::raw(""), false);
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        render_chats_chip(frame, app, area, placement);
         render_pick_session_hint(frame, inner);
         app.mention_popup_clipped = false;
         return;
@@ -1441,8 +1498,8 @@ pub(super) fn render_chat_panel(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     render_chat_title_rename_overlay(frame, app, area, placement);
-    render_approval_badge(frame, app, area);
     render_chats_chip(frame, app, area, placement);
+    render_approval_badge(frame, app, area, placement);
     if inner.width == 0 || inner.height == 0 {
         if placement == ChatPlacement::Tab {
             app.mention_popup_clipped = app.mention_popup.is_open();
@@ -1632,6 +1689,7 @@ fn context_source_color(source: crate::ai_context::ContextSource) -> ratatui::st
         crate::ai_context::ContextSource::Issues => theme::INFO,
         crate::ai_context::ContextSource::Explore => theme::WARNING,
         crate::ai_context::ContextSource::TestPoints => theme::PRIMARY,
+        crate::ai_context::ContextSource::MindMap => theme::ACCENT,
         crate::ai_context::ContextSource::Feature => theme::SUCCESS,
     }
 }
@@ -1709,65 +1767,85 @@ fn render_context_capsule_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) 
 
 /// Builds the top-border title and registers the session ID as a copy target.
 ///
-/// Segments are admitted in priority order and only when they fit before the
-/// approval badge, so the session ID outlives the agent name and sidebar hint
-/// on narrow panels instead of being clipped mid-ID.
+/// The Chats toggle sits at the top-left (painted over the leading reserved cells),
+/// the conversation title and session ID follow directly without a redundant
+/// "AI Chat" prefix, and Teshi's host-level approval badge owns the top-right.
 fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line<'static> {
-    // Block titles start after the left corner. Each chip reserve already keeps
-    // its own gap, so do not subtract a second shared gap or the session ID
-    // loses its last column on a 40-wide panel beside Manual.
     let title_x = area.x + 1;
-    let approval_reserve = approval_badge_label(app)
-        .map(|label| label.width() as u16 + 2)
-        .unwrap_or(0);
+    let approval_reserve = approval_badge_reserve(app, area, placement);
     let chats_reserve = chats_chip_reserve(app, area, placement);
-    let room = area
-        .width
-        .saturating_sub(2 + approval_reserve + chats_reserve) as usize;
+    // `title` starts at `area.x + 1` and includes the leading space reserved for
+    // the top-left Chats chip; stop before the top-right approval badge.
+    let room = area.width.saturating_sub(2 + approval_reserve) as usize;
 
-    let panel_heading = if area.width < 48 {
-        "AI "
-    } else {
-        crate::i18n::t("chat.panel.title")
-    };
-    let mut title = Line::from(Span::styled(
-        panel_heading,
-        fg(theme::FG).add_modifier(Modifier::BOLD),
-    ));
+    let mut title = Line::default();
+    if chats_reserve > 0 {
+        let pad = (chats_reserve as usize).min(room);
+        if pad > 0 {
+            title.push_span(Span::raw(" ".repeat(pad)));
+        }
+    } else if room > 0 {
+        title.push_span(Span::raw(" "));
+    }
+
     // The conversation title is the panel's identity, but the session ID must
     // stay copyable on narrow panels: reserve its room before fitting the
     // title, and truncate the title with an ellipsis when they compete.
     let conversation = app.agent().title.clone();
+    let has_session_id = app.agent().session_id().is_some();
     let id_reserve = app
         .agent()
         .session_id()
         .map(|id| id.width() + " · ".width() + 1)
         .unwrap_or(0)
-        .min(room);
+        .min(room.saturating_sub(title.width()));
     let title_room = room.saturating_sub(title.width() + id_reserve);
-    if !conversation.is_empty() && title_room > " · …".width() {
-        let text = super::truncate_str(&conversation, title_room - " · ".width());
-        let text_start = title_x + (title.width() + "· ".width()) as u16;
-        let text_width = text.width() as u16;
-        let title_rect = Rect::new(text_start, area.y, text_width.max(1), 1);
-        let hovered = app
-            .mouse_position
-            .is_some_and(|(x, y)| title_rect.contains(ratatui::layout::Position::new(x, y)));
-        let title_style = if hovered {
-            fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
-        } else {
-            fg(theme::FG)
-        };
-        app.clickable_regions
-            .push(ClickableRegion::ChatPanelTitle { rect: title_rect });
-        title.push_span(Span::styled("· ", muted()));
-        title.push_span(Span::styled(text, title_style));
-        title.push_span(Span::raw(" "));
+    let mut showed_conversation = false;
+    if !conversation.is_empty() && title_room >= 2 {
+        let text = super::truncate_str(&conversation, title_room.saturating_sub(1));
+        if !text.is_empty() {
+            let text_start = title_x + title.width() as u16;
+            let text_width = text.width() as u16;
+            let title_rect = Rect::new(text_start, area.y, text_width.max(1), 1);
+            let hovered = app
+                .mouse_position
+                .is_some_and(|(x, y)| title_rect.contains(ratatui::layout::Position::new(x, y)));
+            let title_style = if hovered {
+                fg(theme::PRIMARY).add_modifier(Modifier::BOLD)
+            } else {
+                fg(theme::FG).add_modifier(Modifier::BOLD)
+            };
+            app.clickable_regions
+                .push(ClickableRegion::ChatPanelTitle { rect: title_rect });
+            title.push_span(Span::styled(text, title_style));
+            title.push_span(Span::raw(" "));
+            showed_conversation = true;
+        }
+    } else if conversation.is_empty()
+        && placement == ChatPlacement::Embedded
+        && !has_session_id
+        && title_room >= 2
+    {
+        let fallback = crate::i18n::t("chat.panel.title").trim();
+        let text = super::truncate_str(fallback, title_room.saturating_sub(1));
+        if !text.is_empty() {
+            title.push_span(Span::styled(
+                text,
+                fg(theme::FG).add_modifier(Modifier::BOLD),
+            ));
+            title.push_span(Span::raw(" "));
+            showed_conversation = true;
+        }
     }
     if let Some(id) = app.agent().session_id().map(str::to_owned) {
         let used = title.width();
         let id_with_gap = id.width() + " ".width();
-        let prefix = [crate::i18n::t("chat.session.prefix"), "· "]
+        let prefixes: [&str; 2] = if showed_conversation {
+            [crate::i18n::t("chat.session.prefix"), "· "]
+        } else {
+            [crate::i18n::t("chat.session.prefix"), ""]
+        };
+        let prefix = prefixes
             .into_iter()
             .find(|prefix| used + prefix.width() + id_with_gap <= room);
         if let Some(prefix) = prefix {
@@ -1782,14 +1860,16 @@ fn chat_panel_title(app: &mut App, area: Rect, placement: ChatPlacement) -> Line
                 .mouse_position
                 .is_some_and(|(x, y)| rect.contains(ratatui::layout::Position::new(x, y)))
             {
-                id_style = id_style.add_modifier(Modifier::REVERSED);
+                id_style = id_style.bg(theme::HOVER_BG);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
                 action: crate::keymap::Action::AiCopySessionId,
                 modal: false,
             });
-            title.push_span(Span::styled(prefix, muted()));
+            if !prefix.is_empty() {
+                title.push_span(Span::styled(prefix, muted()));
+            }
             title.push_span(Span::styled(id, id_style));
             title.push_span(Span::raw(" "));
         }
@@ -1887,15 +1967,11 @@ fn render_chat_title_rename_overlay(
         return;
     };
     let title_x = area.x + 1;
-    let prefix_w = crate::i18n::t("chat.panel.title").width() + "· ".width();
-    let approval_reserve = approval_badge_label(app)
-        .map(|label| label.width() as u16 + 2)
-        .unwrap_or(0);
     let chats_reserve = chats_chip_reserve(app, area, placement);
-    let max_right = area
-        .right()
-        .saturating_sub(1 + approval_reserve + chats_reserve);
-    let edit_x = title_x.saturating_add(prefix_w as u16);
+    let left_offset = if chats_reserve > 0 { chats_reserve } else { 1 };
+    let approval_reserve = approval_badge_reserve(app, area, placement);
+    let max_right = area.right().saturating_sub(1 + approval_reserve);
+    let edit_x = title_x.saturating_add(left_offset);
     let avail = max_right.saturating_sub(edit_x);
     if avail < 4 {
         return;
@@ -2051,30 +2127,88 @@ fn render_native_controls(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
-/// ACP agents own their approval policy, so only built-in backends show the chip.
-fn approval_badge_label(app: &App) -> Option<String> {
-    (app.agent().backend.kind() != teshi_agent::backend::AgentBackendKind::Acp)
-        .then(|| format!(" {} ", app.effective_approval_mode().display_name()))
+/// Structured segments of Teshi's top-right host-level approval chip.
+///
+/// Shown for BOTH Native and ACP backends so Teshi's own approval policy always
+/// takes visual precedence over backend-specific controls in the bottom bar.
+struct ApprovalBadgeParts {
+    prefix: String,
+    value: String,
+    chevron: &'static str,
 }
 
-/// Draws the approval-mode chip on the panel's top border and registers it as
-/// a click target that opens the approval picker.
-fn render_approval_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some(label) = approval_badge_label(app) else {
+impl ApprovalBadgeParts {
+    fn total_width(&self) -> usize {
+        // Leading pad + prefix + value + chevron + trailing pad.
+        1 + self.prefix.width() + self.value.width() + self.chevron.width() + 1
+    }
+}
+
+fn approval_badge_parts(
+    app: &App,
+    area: Rect,
+    placement: ChatPlacement,
+) -> Option<ApprovalBadgeParts> {
+    if area.width < 14 {
+        return None;
+    }
+    let overridden = app.is_acp_policy_env_overridden();
+    let mode = app.effective_approval_mode();
+    let mode_label = super::approval_mode_label(mode);
+    let value = if overridden {
+        format!("{mode_label} ({})", crate::i18n::t("approval.badge.env"))
+    } else {
+        mode_label.to_owned()
+    };
+    let chats_reserve = chats_chip_reserve(app, area, placement);
+    let available = area.width.saturating_sub(chats_reserve + 4) as usize;
+    let full = ApprovalBadgeParts {
+        prefix: crate::i18n::t("approval.badge.prefix").to_owned(),
+        value: value.clone(),
+        chevron: " ▾",
+    };
+    if area.width >= 56 && full.total_width() <= available {
+        return Some(full);
+    }
+    let compact = ApprovalBadgeParts {
+        prefix: String::new(),
+        value: value.clone(),
+        chevron: " ▾",
+    };
+    if area.width >= 24 && compact.total_width() <= available {
+        return Some(compact);
+    }
+    let minimal = ApprovalBadgeParts {
+        prefix: String::new(),
+        value,
+        chevron: "",
+    };
+    (minimal.total_width() <= available).then_some(minimal)
+}
+
+/// Columns reserved on the top border for the top-right approval badge and its border gap.
+fn approval_badge_reserve(app: &App, area: Rect, placement: ChatPlacement) -> u16 {
+    approval_badge_parts(app, area, placement)
+        .map(|parts| parts.total_width() as u16 + 2)
+        .unwrap_or(0)
+}
+
+/// Draws Teshi's host-level approval-mode pill on the panel's top-right border
+/// and registers it as a click target that opens the approval picker.
+fn render_approval_badge(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    area: Rect,
+    placement: ChatPlacement,
+) {
+    let Some(parts) = approval_badge_parts(app, area, placement) else {
         return;
     };
-    let mode = app.effective_approval_mode();
-    let chip_bg = if mode.requires_manual_approval() {
-        theme::PRIMARY
-    } else if mode.auto_accepts() {
-        theme::WARNING
-    } else {
-        theme::ERROR
-    };
-    let width = label.width() as u16;
-    // Keep one border cell plus one gap cell to the right of the chip.
+    let width = parts.total_width() as u16;
+    // Keep one border cell plus one corner cell to the right of the pill.
     let badge_x = area.right().saturating_sub(width + 2);
-    if badge_x <= area.x {
+    let left_floor = area.x + 1 + chats_chip_reserve(app, area, placement);
+    if badge_x <= left_floor {
         return;
     }
     let col_right = badge_x + width;
@@ -2084,21 +2218,47 @@ fn render_approval_badge(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         col_right,
     });
 
-    let mut style = if mode.requires_manual_approval() {
-        muted().bg(theme::BLOCK_BG)
+    let mode = app.effective_approval_mode();
+    // Pointer hover is painted once globally by `ui::render_pointer_feedback`
+    // for `ClickableRegion::ApprovalBadge`, so render the resting pill here.
+    let line = if mode.requires_manual_approval() {
+        let bg = theme::CHAT_CHIP_BG;
+        let mut spans = vec![Span::styled(" ", Style::default().bg(bg))];
+        if !parts.prefix.is_empty() {
+            spans.push(Span::styled(
+                parts.prefix,
+                Style::default().fg(theme::MUTED).bg(bg),
+            ));
+        }
+        spans.push(Span::styled(
+            parts.value,
+            Style::default()
+                .fg(theme::FG)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if !parts.chevron.is_empty() {
+            spans.push(Span::styled(
+                parts.chevron,
+                Style::default().fg(theme::MUTED).bg(bg),
+            ));
+        }
+        spans.push(Span::styled(" ", Style::default().bg(bg)));
+        Line::from(spans)
     } else {
-        theme::chip(label.as_str(), chip_bg).style
+        let bg = if mode.auto_accepts() {
+            theme::WARNING
+        } else {
+            theme::ERROR
+        };
+        let text = format!(" {}{}{} ", parts.prefix, parts.value, parts.chevron);
+        let style = Style::default()
+            .fg(theme::CHIP_FG)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD);
+        Line::from(Span::styled(text, style))
     };
-    if app
-        .mouse_position
-        .is_some_and(|(mx, my)| my == area.y && mx >= badge_x && mx < col_right)
-    {
-        style = style.add_modifier(Modifier::REVERSED);
-    }
-    frame.render_widget(
-        Paragraph::new(Line::styled(label, style)),
-        Rect::new(badge_x, area.y, width, 1),
-    );
+    frame.render_widget(Paragraph::new(line), Rect::new(badge_x, area.y, width, 1));
 }
 
 /// Builds the title-bar Chats chip label, adding a compact background-activity
@@ -2177,9 +2337,9 @@ fn render_pick_session_hint(frame: &mut Frame<'_>, inner: Rect) {
 
 /// Title-bar toggle for the agent sidebar on the AI tab.
 ///
-/// Sits immediately left of the approval badge (or at the right edge when the
-/// badge is absent). Always shown on the AI tab — on narrow screens (< 92 cols)
-/// it opens the full-width Chats drawer so mobile users can still switch chats.
+/// Sits at the top-left of the chat border right beside the sidebar it controls.
+/// Always shown on the AI tab — on narrow screens (< 92 cols) it opens the
+/// full-width Chats drawer so mobile users can still switch chats.
 fn render_chats_chip(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement: ChatPlacement) {
     let Some(label) = chats_chip_label(app, area, placement) else {
         return;
@@ -2188,11 +2348,8 @@ fn render_chats_chip(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement
     if width == 0 {
         return;
     }
-    let approval_width = approval_badge_label(app)
-        .map(|badge| badge.width() as u16 + 2)
-        .unwrap_or(0);
-    let chip_x = area.right().saturating_sub(approval_width + width + 1);
-    if chip_x <= area.x + 1 {
+    let chip_x = area.x + 1;
+    if chip_x.saturating_add(width) >= area.right() {
         return;
     }
     let rect = Rect::new(chip_x, area.y, width, 1);
@@ -2421,6 +2578,33 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     let copy_width = (crate::markdown::CODE_COPY_LABEL.width() as u16).min(body.width);
     let end = start.saturating_add(height).min(total);
     let mouse_pos = app.mouse_position;
+    let guide_x_start = body.x.saturating_add(QUIET_RAIL.width() as u16);
+    let guide_x_end = guide_x_start
+        .saturating_add(INNER_GUIDE.width() as u16)
+        .min(body.right());
+    let hovered_toggle_action = mouse_pos.and_then(|(mx, my)| {
+        if my < body.y || my >= body.y.saturating_add((end - start) as u16) {
+            return None;
+        }
+        let index = start + usize::from(my - body.y);
+        let projected = &projection.lines[index];
+        if let Some(action) = projected
+            .action
+            .as_ref()
+            .filter(|action| is_fold_toggle_action(action))
+            && mx >= body.x
+            && mx < body.right()
+        {
+            return Some(action.clone());
+        }
+        if let Some(action) = projected.guide_action.as_ref()
+            && mx >= guide_x_start
+            && mx < guide_x_end
+        {
+            return Some(action.clone());
+        }
+        None
+    });
     let buf = frame.buffer_mut();
     for (row, index) in (start..end).enumerate() {
         let y = body.y + row as u16;
@@ -2428,7 +2612,7 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         // Fast path: when no text selection and no interactive action overlays
         // this row, render the cached `Line<'static>` straight into `buf` with
         // zero intermediate `Vec<Span>` or `Vec<Line>` allocations.
-        if selection.is_none() && projected.action.is_none() {
+        if selection.is_none() && projected.action.is_none() && projected.guide_action.is_none() {
             super::paint_line(buf, body.x, y, &projected.line, body.width);
             continue;
         }
@@ -2442,6 +2626,7 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
             let copy_block = matches!(action, crate::keymap::Action::AiCopyCodeBlock { .. });
             let copy_message = matches!(action, crate::keymap::Action::AiCopyMessage(_));
             let continue_button = matches!(action, crate::keymap::Action::AiContinueTask);
+            let fold_toggle = is_fold_toggle_action(action);
             let mut inline_copy_x = None;
             let rect = if copy_block {
                 Rect::new(body.right().saturating_sub(copy_width), y, copy_width, 1)
@@ -2499,12 +2684,37 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                         .add_modifier(Modifier::BOLD);
                 }
                 owned_override = Some(owned);
+            } else if fold_toggle && hovered_toggle_action.as_ref() == Some(action) {
+                let mut owned = borrowed_selection
+                    .take()
+                    .map(to_static_line)
+                    .unwrap_or_else(|| projected.line.clone());
+                apply_toggle_header_hover(&mut owned, body.width, action);
+                owned_override = Some(owned);
             }
             app.clickable_regions.push(ClickableRegion::ActionButton {
                 rect,
                 action: action.clone(),
                 modal: false,
             });
+        }
+        if let Some(guide_action) = &projected.guide_action {
+            let guide_w = guide_x_end.saturating_sub(guide_x_start);
+            if guide_w > 0 {
+                app.clickable_regions.push(ClickableRegion::ActionButton {
+                    rect: Rect::new(guide_x_start, y, guide_w, 1),
+                    action: guide_action.clone(),
+                    modal: false,
+                });
+            }
+            if hovered_toggle_action.as_ref() == Some(guide_action) {
+                let mut owned = owned_override
+                    .take()
+                    .or_else(|| borrowed_selection.take().map(to_static_line))
+                    .unwrap_or_else(|| projected.line.clone());
+                apply_inner_guide_hover(&mut owned, guide_action);
+                owned_override = Some(owned);
+            }
         }
         if let Some(owned) = owned_override.as_ref() {
             super::paint_line(buf, body.x, y, owned, body.width);
@@ -2962,6 +3172,65 @@ fn turn_process_summary(messages: &[AiChatMessage], turn: &crate::chat_state::Tu
     }
 }
 
+fn is_fold_toggle_action(action: &crate::keymap::Action) -> bool {
+    matches!(
+        action,
+        crate::keymap::Action::AiToggleTurn(_)
+            | crate::keymap::Action::AiToggleThought(_)
+            | crate::keymap::Action::AiToggleTools(_)
+    )
+}
+
+fn toggle_accent_color(action: &crate::keymap::Action) -> ratatui::style::Color {
+    match action {
+        crate::keymap::Action::AiToggleTools(_) => theme::WARNING,
+        _ => theme::PRIMARY,
+    }
+}
+
+fn apply_toggle_header_hover(
+    line: &mut Line<'static>,
+    body_width: u16,
+    action: &crate::keymap::Action,
+) {
+    let accent = toggle_accent_color(action);
+    let skip_rail = usize::from(
+        line.spans
+            .first()
+            .is_some_and(|span| span.content == QUIET_RAIL || span.content == RAIL),
+    );
+    for (idx, span) in line.spans.iter_mut().enumerate().skip(skip_rail) {
+        span.style = span.style.bg(theme::HOVER_BG);
+        if idx == skip_rail && (span.content.starts_with('▸') || span.content.starts_with('▾'))
+        {
+            span.style = span.style.fg(accent);
+        }
+    }
+    let current_w = line.width();
+    let target_w = usize::from(body_width);
+    if current_w < target_w {
+        line.spans.push(Span::styled(
+            " ".repeat(target_w - current_w),
+            Style::default().bg(theme::HOVER_BG),
+        ));
+    }
+}
+
+fn apply_inner_guide_hover(line: &mut Line<'static>, action: &crate::keymap::Action) {
+    if let Some(guide) = line.spans.get_mut(1)
+        && guide.content == INNER_GUIDE
+    {
+        guide.style = fg(toggle_accent_color(action));
+    }
+}
+
+fn is_foldable_process_item(msg: &AiChatMessage) -> bool {
+    matches!(
+        msg.source.as_deref(),
+        Some("acp_activity" | "acp_reasoning")
+    )
+}
+
 fn push_turn_header(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
     expanded: bool,
@@ -2969,15 +3238,20 @@ fn push_turn_header(
     turn_start: usize,
     width: usize,
 ) {
-    let prefix = if expanded { "▾ " } else { "▸ " };
-    let label = fit_activity_header(prefix, summary, rail_body_width(width) as usize);
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let mut spans = vec![Span::styled(QUIET_RAIL, fg(theme::BORDER))];
+    spans.extend(fit_activity_header_spans(
+        arrow,
+        summary,
+        None,
+        rail_body_width(width) as usize,
+        muted(),
+    ));
     out.push(std::rc::Rc::new(ChatProjectedLine {
-        line: Line::from(vec![
-            Span::styled(QUIET_RAIL, fg(theme::BORDER)),
-            Span::styled(label, muted()),
-        ]),
+        line: Line::from(spans),
         source: None,
         action: Some(crate::keymap::Action::AiToggleTurn(turn_start)),
+        guide_action: None,
         image: None,
     }));
     append_blank(out);
@@ -3210,6 +3484,9 @@ fn build_chat_projection(
                 let group_expanded =
                     agent.activity_details_expanded || agent.chat.groups.contains(&message_index);
                 let animation = if animated { tool_spinner_frame() } else { "" };
+                let next_is_fold_row = messages
+                    .get(group_end)
+                    .is_some_and(is_foldable_process_item);
                 if let Some((
                     previous,
                     previous_active,
@@ -3232,13 +3509,23 @@ fn build_chat_projection(
                 {
                     out.extend(projection.lines.iter().cloned());
                     blocks.extend(projection.blocks.iter().cloned());
+                    if group_expanded || !next_is_fold_row {
+                        append_blank(&mut out);
+                    }
                     message_index = group_end;
                     continue;
                 }
                 let line_start = out.len();
                 let block_start = blocks.len();
                 let mut chunk = Vec::new();
-                push_activity_group(&mut chunk, &group, width, group_expanded, active);
+                push_activity_group(
+                    &mut chunk,
+                    &group,
+                    width,
+                    group_expanded,
+                    active,
+                    Some(app.project.root_dir.as_path()),
+                );
                 let source = group
                     .iter()
                     .map(|message| plain_markdown_text(&message.content))
@@ -3251,6 +3538,7 @@ fn build_chat_projection(
                         line: header,
                         source: None,
                         action: Some(crate::keymap::Action::AiToggleTools(message_index)),
+                        guide_action: None,
                         image: None,
                     }));
                 }
@@ -3261,7 +3549,14 @@ fn build_chat_projection(
                     message_index,
                     source,
                 );
-                append_blank(&mut out);
+                if group_expanded {
+                    for row in out[line_start + 1..].iter_mut() {
+                        if starts_with_inner_guide(&row.line) {
+                            std::rc::Rc::make_mut(row).guide_action =
+                                Some(crate::keymap::Action::AiToggleTools(message_index));
+                        }
+                    }
+                }
                 cache.activities.insert(
                     message_index,
                     (
@@ -3284,6 +3579,9 @@ fn build_chat_projection(
                         },
                     ),
                 );
+                if group_expanded || !next_is_fold_row {
+                    append_blank(&mut out);
+                }
                 message_index = group_end;
                 continue;
             }
@@ -3317,6 +3615,11 @@ fn build_chat_projection(
                     timestamp: format_message_timestamp(msg.timestamp_ms, today),
                 });
             }
+            let is_collapsed_thought =
+                msg.source.as_deref() == Some("acp_reasoning") && !entry_expanded;
+            let next_is_fold_row = messages
+                .get(message_index + 1)
+                .is_some_and(is_foldable_process_item);
             let cacheable = !live_thought && tool_outcomes.is_some();
             if cacheable
                 && let Some(outcomes) = tool_outcomes.as_deref()
@@ -3335,6 +3638,9 @@ fn build_chat_projection(
             {
                 out.extend(cached.projection.lines.iter().cloned());
                 blocks.extend(cached.projection.blocks.iter().cloned());
+                if !is_collapsed_thought || !next_is_fold_row {
+                    append_blank(&mut out);
+                }
                 message_index += 1;
                 continue;
             }
@@ -3369,9 +3675,32 @@ fn build_chat_projection(
             let block_text = if live_thought && !entry_expanded {
                 String::new()
             } else {
-                block_text_for_message(msg, &app.project.root_dir)
+                block_text_for_message(msg, &app.project.root_dir, width)
             };
-            append_selectable_chunk(&mut out, &mut blocks, chunk, message_index, block_text);
+            let has_thought_header = entry_show_reasoning
+                && (msg.source.as_deref() == Some("acp_reasoning")
+                    || msg
+                        .reasoning_content
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty()))
+                && msg.source.as_deref() != Some("acp_activity");
+            let mut chunk_rows = chunk.into_iter();
+            if has_thought_header && let Some(header) = chunk_rows.next() {
+                out.push(std::rc::Rc::new(ChatProjectedLine {
+                    line: header,
+                    source: None,
+                    action: Some(crate::keymap::Action::AiToggleThought(message_index)),
+                    guide_action: None,
+                    image: None,
+                }));
+            }
+            append_selectable_chunk(
+                &mut out,
+                &mut blocks,
+                chunk_rows.collect(),
+                message_index,
+                block_text,
+            );
             if let Some(header_row) = header_copy_row
                 && let Some(line) = out.get_mut(line_start + header_row)
             {
@@ -3390,19 +3719,16 @@ fn build_chat_projection(
             if shows_transcript_images(msg) {
                 append_message_images(&mut out, app, &msg.content, width, msg.role);
             }
-            if entry_show_reasoning
-                && (msg.source.as_deref() == Some("acp_reasoning")
-                    || msg
-                        .reasoning_content
-                        .as_ref()
-                        .is_some_and(|s| !s.is_empty()))
-                && msg.source.as_deref() != Some("acp_activity")
-                && let Some(row) = out.get_mut(line_start)
-            {
-                std::rc::Rc::make_mut(row).action =
-                    Some(crate::keymap::Action::AiToggleThought(message_index));
+            if has_thought_header && entry_expanded {
+                for body_row in out[line_start + 1..].iter_mut() {
+                    if starts_with_inner_guide(&body_row.line) {
+                        std::rc::Rc::make_mut(body_row).guide_action =
+                            Some(crate::keymap::Action::AiToggleThought(message_index));
+                    } else {
+                        break;
+                    }
+                }
             }
-            append_blank(&mut out);
             if let Some(tool_outcomes) = tool_outcomes
                 && cacheable
             {
@@ -3422,6 +3748,9 @@ fn build_chat_projection(
                 );
             } else {
                 cache.entries.remove(&message_index);
+            }
+            if !is_collapsed_thought || !next_is_fold_row {
+                append_blank(&mut out);
             }
             message_index += 1;
         }
@@ -3477,11 +3806,13 @@ fn build_chat_projection(
                 &tail_tool_results,
                 width,
                 now,
+                Some(app.project.root_dir.as_path()),
             );
             tail_pre.push(std::rc::Rc::new(ChatProjectedLine {
                 line,
                 source: None,
                 action: Some(crate::keymap::Action::AiToggleTurn(start)),
+                guide_action: None,
                 image: None,
             }));
             append_blank(&mut tail_pre);
@@ -3509,11 +3840,13 @@ fn build_chat_projection(
                 now,
             )
         });
+        let reasoning_expanded =
+            agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX);
         push_thinking_state(
             &mut reasoning,
             agent.effective_partial_reasoning(),
             width,
-            agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX),
+            reasoning_expanded,
             live,
         );
         let first = tail_pre.len();
@@ -3521,8 +3854,16 @@ fn build_chat_projection(
         if let Some(row) = tail_pre.get_mut(first) {
             std::rc::Rc::make_mut(row).action =
                 Some(crate::keymap::Action::AiToggleThought(usize::MAX));
+            if reasoning_expanded {
+                for body_row in tail_pre[first + 1..].iter_mut() {
+                    if starts_with_inner_guide(&body_row.line) {
+                        std::rc::Rc::make_mut(body_row).guide_action =
+                            Some(crate::keymap::Action::AiToggleThought(usize::MAX));
+                    }
+                }
+            }
         }
-        if agent.partial_response().is_empty() {
+        if agent.partial_response().is_empty() || reasoning_expanded {
             append_blank(&mut tail_pre);
         }
     }
@@ -4094,6 +4435,7 @@ fn build_chat_projection(
             ]),
             source: None,
             action: Some(crate::keymap::Action::AiContinueTask),
+            guide_action: None,
             image: None,
         }));
         append_blank(&mut tail_post);
@@ -4125,6 +4467,7 @@ fn build_chat_projection(
                     line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
                     source: None,
                     action: None,
+                    guide_action: None,
                     image: None,
                 });
             }
@@ -4159,6 +4502,7 @@ fn build_chat_projection(
         line: Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))),
         source: None,
         action: None,
+        guide_action: None,
         image: None,
     });
     let projection = std::rc::Rc::new(ChatProjection {
@@ -4224,6 +4568,12 @@ pub(crate) fn selected_chat_text(app: &App) -> Option<String> {
 
 fn rail_body_width(width: usize) -> u16 {
     width.saturating_sub(RAIL.width()).min(u16::MAX as usize) as u16
+}
+
+fn inner_rail_body_width(width: usize) -> u16 {
+    width
+        .saturating_sub(QUIET_RAIL.width() + INNER_GUIDE.width())
+        .min(u16::MAX as usize) as u16
 }
 
 /// Formats a message's Unix millisecond timestamp in local time: `HH:MM` for
@@ -4324,6 +4674,33 @@ fn push_railed(
     starts
 }
 
+/// Wraps `lines` inside both the outer turn rail (`▎ `) and an expanded block's
+/// inner vertical guide (`│ `), aligning body text directly under the header label.
+fn push_inner_railed(out: &mut Vec<Line<'static>>, lines: Vec<Line<'static>>, width: usize) {
+    let body_width = inner_rail_body_width(width) as usize;
+    let outer = Span::styled(QUIET_RAIL, fg(theme::BORDER));
+    let inner = Span::styled(INNER_GUIDE, fg(theme::BORDER));
+    for line in lines {
+        for row in wrap_line_to_width(line, body_width) {
+            let mut spans = Vec::with_capacity(row.spans.len() + 2);
+            spans.push(outer.clone());
+            spans.push(inner.clone());
+            spans.extend(row.spans);
+            out.push(Line::from(spans));
+        }
+    }
+}
+
+/// Tone down regular markdown foreground to `MUTED` for expanded thinking while
+/// keeping syntax accents (inline code, headings, emphasis) intact.
+fn quiet_markdown_style(style: Style) -> Style {
+    let mut out = muted().patch(style);
+    if out.fg == Some(theme::FG) {
+        out.fg = Some(theme::MUTED);
+    }
+    out
+}
+
 /// Live estimated token count and throughput for a streaming reasoning or reply block.
 #[derive(Clone, Copy, Default)]
 struct StreamProgress {
@@ -4420,6 +4797,7 @@ fn build_live_process_line(
     tool_results: &std::collections::HashMap<&str, bool>,
     width: usize,
     now: std::time::Instant,
+    workspace_root: Option<&std::path::Path>,
 ) -> Line<'static> {
     let available = rail_body_width(width) as usize;
     let partial_reasoning = agent.effective_partial_reasoning();
@@ -4475,22 +4853,28 @@ fn build_live_process_line(
     }
 
     if let Some(msg) = running_acp_tool {
-        let summary = crate::chat_state::external_summary(msg);
+        let (summary, subject) = crate::chat_state::external_summary_in(msg, workspace_root);
         let prefix = format!("▸ {} ", tool_spinner_frame());
         let room = available.saturating_sub(prefix.width());
-        spans.push(Span::styled(prefix, fg(theme::WARNING)));
+        let fitted = fit_summary_with_subject(&summary, subject.as_deref(), room);
+        spans.push(Span::styled("▸ ", muted()));
         spans.push(Span::styled(
-            activity_summary(&summary, room),
+            format!("{} ", tool_spinner_frame()),
             fg(theme::WARNING),
         ));
+        spans.push(Span::styled(fitted, fg(theme::WARNING)));
         return Line::from(spans);
     }
 
     if let Some(call) = running_native_tool {
-        let summary = crate::chat_state::native_summary(call);
+        let summary = crate::chat_state::native_summary_in(call, workspace_root);
         let prefix = format!("▸ {} ", tool_spinner_frame());
         let room = available.saturating_sub(prefix.width());
-        spans.push(Span::styled(prefix, fg(theme::WARNING)));
+        spans.push(Span::styled("▸ ", muted()));
+        spans.push(Span::styled(
+            format!("{} ", tool_spinner_frame()),
+            fg(theme::WARNING),
+        ));
         spans.push(Span::styled(
             activity_summary(&summary, room),
             fg(theme::WARNING),
@@ -4544,14 +4928,18 @@ fn build_live_process_line(
     if pulsing {
         let prefix = format!("▸ {} ", thinking_pulse_frame());
         let room = available.saturating_sub(prefix.width());
-        spans.push(Span::styled(prefix, fg(theme::PRIMARY)));
+        spans.push(Span::styled("▸ ", muted()));
         spans.push(Span::styled(
-            fit_activity_header("", &summary, room),
-            muted(),
+            format!("{} ", thinking_pulse_frame()),
+            fg(theme::PRIMARY),
         ));
+        spans.extend(fit_activity_header_spans("", &summary, None, room, muted()));
     } else {
-        spans.push(Span::styled(
-            fit_activity_header("▸ ", &summary, available),
+        spans.extend(fit_activity_header_spans(
+            "▸ ",
+            &summary,
+            None,
+            available,
             muted(),
         ));
     }
@@ -4638,6 +5026,9 @@ fn push_message(
         && display.show_reasoning
     {
         push_thinking_state(out, reasoning, width, display.expanded, display.live);
+        if display.expanded {
+            out.push(Line::from(Span::styled(QUIET_RAIL, fg(theme::BORDER))));
+        }
     }
     let progress = msg.source.as_deref() == Some("agent_progress")
         || msg
@@ -5031,25 +5422,143 @@ fn render_queue_dock(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 }
 
+/// Fit a single summary string into `width` cells, middle-cutting `subject`
+/// (a display path) first so the filename stays visible before tail truncation.
+fn fit_summary_with_subject(summary: &str, subject: Option<&str>, width: usize) -> String {
+    let normalized = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.width() <= width {
+        return normalized;
+    }
+    if let Some(path) = subject
+        && !path.is_empty()
+        && let Some(pos) = normalized.rfind(path)
+    {
+        let over = normalized.width().saturating_sub(width);
+        let target = path.width().saturating_sub(over);
+        if let Some(cut) = crate::chat_state::middle_cut_path(path, target) {
+            let mut replaced = String::with_capacity(normalized.len());
+            replaced.push_str(&normalized[..pos]);
+            replaced.push_str(&cut);
+            replaced.push_str(&normalized[pos + path.len()..]);
+            return activity_summary(&replaced, width);
+        }
+    }
+    activity_summary(&normalized, width)
+}
+
 /// Keep failure and interruption outcomes visible before clipping less useful details.
+#[cfg(test)]
 fn fit_activity_header(prefix: &str, summary: &str, width: usize) -> String {
-    let (body, tail) = summary.split(" · ").fold(
-        (String::new(), String::new()),
-        |(mut body, mut tail), part| {
-            if part.ends_with(" failed") || part.ends_with(" interrupted") || part == "Failed" {
-                tail.push_str(&format!(" · {part}"));
+    let spans = fit_activity_header_spans(prefix, summary, None, width, muted());
+    spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+fn outcome_style(part: &str) -> Option<Style> {
+    if part.ends_with(" failed") || part == "Failed" {
+        Some(fg(theme::ERROR))
+    } else if part.ends_with(" interrupted") || part == "Interrupted" {
+        Some(fg(theme::WARNING))
+    } else if matches!(part, "Pending" | "Unconfirmed") {
+        Some(muted())
+    } else {
+        None
+    }
+}
+
+/// Styled fold-row header matching iCode's `fit_fold_row`: arrow and ` · ` separators
+/// stay muted, body clauses take `body_style`, and failure/interruption outcomes keep
+/// their semantic colours and survive narrow widths.
+fn fit_activity_header_spans(
+    arrow: &str,
+    summary: &str,
+    subject: Option<&str>,
+    width: usize,
+    body_style: Style,
+) -> Vec<Span<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut body_parts: Vec<&str> = Vec::new();
+    let mut tail_parts: Vec<(&str, Style)> = Vec::new();
+    for part in summary.split(" · ") {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(style) = outcome_style(trimmed) {
+            tail_parts.push((trimmed, style));
+        } else {
+            body_parts.push(trimmed);
+        }
+    }
+
+    let tail_width: usize = tail_parts
+        .iter()
+        .enumerate()
+        .map(|(idx, (part, _))| {
+            let sep_w = if !body_parts.is_empty() || idx > 0 {
+                " · ".width()
             } else {
-                if !body.is_empty() {
-                    body.push_str(" · ");
+                0
+            };
+            sep_w + part.width()
+        })
+        .sum();
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let arrow_w = arrow.width();
+    if arrow_w >= width {
+        return vec![Span::styled(activity_summary(arrow, width), muted())];
+    }
+    if !arrow.is_empty() {
+        spans.push(Span::styled(arrow.to_owned(), muted()));
+    }
+
+    let after_arrow = width.saturating_sub(arrow_w);
+    if tail_width >= after_arrow && !tail_parts.is_empty() {
+        // Extremely narrow width: prioritize the outcome text itself.
+        let tail_text = tail_parts
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let tail_style = tail_parts[0].1;
+        spans.push(Span::styled(
+            activity_summary(&tail_text, after_arrow),
+            tail_style,
+        ));
+        return spans;
+    }
+
+    let body_room = after_arrow.saturating_sub(tail_width);
+    if !body_parts.is_empty() && body_room > 0 {
+        let full_body = body_parts.join(" · ");
+        if full_body.width() <= body_room {
+            for (idx, part) in body_parts.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", muted()));
                 }
-                body.push_str(part);
+                spans.push(Span::styled((*part).to_owned(), body_style));
             }
-            (body, tail)
-        },
-    );
-    let room = width.saturating_sub(tail.width());
-    let head = activity_summary(&format!("{prefix}{body}"), room);
-    activity_summary(&format!("{head}{tail}"), width)
+        } else {
+            let fitted = fit_summary_with_subject(&full_body, subject, body_room);
+            for (idx, part) in fitted.split(" · ").enumerate() {
+                if idx > 0 {
+                    spans.push(Span::styled(" · ", muted()));
+                }
+                spans.push(Span::styled(part.to_owned(), body_style));
+            }
+        }
+    }
+
+    for (idx, (part, style)) in tail_parts.iter().enumerate() {
+        if !body_parts.is_empty() || idx > 0 {
+            spans.push(Span::styled(" · ", muted()));
+        }
+        spans.push(Span::styled((*part).to_owned(), *style));
+    }
+
+    spans
 }
 
 #[cfg(test)]
@@ -5071,13 +5580,47 @@ fn push_thinking_state(
         } else {
             crate::i18n::t("chat.thought")
         };
-        let header = format!("▾ {label}");
-        let mut body = vec![Line::styled(activity_summary(&header, available), muted())];
-        body.extend(
+        let suffix = live.map(stream_progress_suffix).unwrap_or_default();
+        let arrow = "▾ ";
+        let mut header_spans = Vec::new();
+        if arrow.width() + label.width() <= available {
+            header_spans.push(Span::styled(arrow, muted()));
+            header_spans.push(Span::styled(label.to_owned(), fg(theme::PRIMARY)));
+            let room = available.saturating_sub(arrow.width() + label.width());
+            if !suffix.is_empty() && room > 0 {
+                header_spans.push(Span::styled(activity_summary(&suffix, room), muted()));
+            }
+        } else {
+            header_spans.push(Span::styled(
+                activity_summary(&format!("{arrow}{label}{suffix}"), available),
+                fg(theme::PRIMARY),
+            ));
+        }
+        push_railed(out, vec![Line::from(header_spans)], RailKind::Guide, width);
+
+        let inner_width = inner_rail_body_width(width);
+        let rendered = render_markdown_width(text, inner_width);
+        let body: Vec<Line<'static>> = if rendered.is_empty() {
             text.lines()
-                .map(|line| Line::styled(line.to_owned(), muted())),
-        );
-        push_railed(out, body, RailKind::Guide, width);
+                .map(|line| Line::styled(line.to_owned(), muted()))
+                .collect()
+        } else {
+            rendered
+                .into_iter()
+                .map(|line| {
+                    Line::from(
+                        line.spans
+                            .into_iter()
+                            .map(|span| {
+                                let style = quiet_markdown_style(span.style);
+                                span.style(style)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect()
+        };
+        push_inner_railed(out, body, width);
         return;
     }
     if let Some(progress) = live {
@@ -5091,19 +5634,29 @@ fn push_thinking_state(
         push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
         return;
     }
-    // Completed thought: show a bounded static preview of the opening text.
-    let header = format!("▸ {}: ", crate::i18n::t("chat.thought"));
+    // Completed thought: lavender label (`PRIMARY`) + muted one-line preview,
+    // matching iCode's `ThinkingMessage` folded row.
+    let arrow = "▸ ";
+    let label = format!("{}:", crate::i18n::t("chat.thought"));
     let preview: String = text.chars().take(512).collect();
-    let room = available.saturating_sub(header.width());
     let normalized = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-    let preview = activity_summary(&normalized, room);
-    let mut heading = activity_summary(&header, available);
-    if !preview.is_empty() {
-        heading.push(' ');
-    }
-    let mut spans = vec![Span::styled(heading, muted())];
-    if !preview.is_empty() {
-        spans.push(Span::styled(preview, muted()));
+    let mut spans = Vec::new();
+    let head_width = arrow.width() + label.width();
+    if head_width > available {
+        spans.push(Span::styled(
+            activity_summary(&format!("{arrow}{label}"), available),
+            fg(theme::PRIMARY),
+        ));
+    } else {
+        spans.push(Span::styled(arrow, muted()));
+        spans.push(Span::styled(label, fg(theme::PRIMARY)));
+        let rest = available.saturating_sub(head_width);
+        if !normalized.is_empty() && rest > 1 {
+            spans.push(Span::styled(
+                format!(" {}", activity_summary(&normalized, rest - 1)),
+                muted(),
+            ));
+        }
     }
     push_railed(out, vec![Line::from(spans)], RailKind::Guide, width);
 }
@@ -5114,42 +5667,78 @@ fn push_activity_group(
     width: usize,
     expanded: bool,
     active: bool,
+    workspace_root: Option<&std::path::Path>,
 ) {
-    let done = group
-        .iter()
-        .filter(|m| matches!(m.reasoning_content.as_deref(), Some("completed" | "failed")))
-        .count();
-    let failed = group
-        .iter()
-        .any(|m| m.reasoning_content.as_deref() == Some("failed"));
-    let color = if failed {
-        theme::ERROR
-    } else if done == group.len() || !active {
-        theme::MUTED
-    } else {
-        theme::WARNING
-    };
-    let summary = if group.len() == 1 {
+    let available = rail_body_width(width) as usize;
+    let arrow = if expanded { "▾ " } else { "▸ " };
+    let header_line = if group.len() == 1 {
         let message = group[0];
-        let state = match message.reasoning_content.as_deref() {
-            Some("completed") => "Done",
-            Some("failed") => "Failed",
-            Some("in_progress") if active => "Running",
-            _ if !active => "Unconfirmed",
-            _ => "Pending",
-        };
-        format!("{state}  {}", crate::chat_state::external_summary(message))
+        let (summary, subject) = crate::chat_state::external_summary_in(message, workspace_root);
+        match message.reasoning_content.as_deref() {
+            Some("completed") => Line::from(fit_activity_header_spans(
+                arrow,
+                &summary,
+                subject.as_deref(),
+                available,
+                fg(theme::WARNING),
+            )),
+            Some("failed") => {
+                let with_status = format!("{summary} · Failed");
+                Line::from(fit_activity_header_spans(
+                    arrow,
+                    &with_status,
+                    subject.as_deref(),
+                    available,
+                    fg(theme::WARNING),
+                ))
+            }
+            Some("cancelled" | "canceled") => {
+                let with_status = format!("{summary} · Interrupted");
+                Line::from(fit_activity_header_spans(
+                    arrow,
+                    &with_status,
+                    subject.as_deref(),
+                    available,
+                    muted(),
+                ))
+            }
+            Some("in_progress") if active => {
+                let spinner = format!("{} ", tool_spinner_frame());
+                let room = available.saturating_sub(arrow.width() + spinner.width());
+                let fitted = fit_summary_with_subject(&summary, subject.as_deref(), room);
+                Line::from(vec![
+                    Span::styled(arrow, muted()),
+                    Span::styled(spinner, fg(theme::WARNING)),
+                    Span::styled(fitted, fg(theme::WARNING)),
+                ])
+            }
+            _ => {
+                let tail = if active { "Pending" } else { "Unconfirmed" };
+                let with_status = format!("{summary} · {tail}");
+                Line::from(fit_activity_header_spans(
+                    arrow,
+                    &with_status,
+                    subject.as_deref(),
+                    available,
+                    muted(),
+                ))
+            }
+        }
     } else {
-        crate::chat_state::process_summary(&group.iter().map(|m| (*m).clone()).collect::<Vec<_>>())
-    };
-    let mut body = vec![Line::styled(
-        fit_activity_header(
-            if expanded { "▾ " } else { "▸ " },
+        let summary = crate::chat_state::process_summary(
+            &group.iter().map(|m| (*m).clone()).collect::<Vec<_>>(),
+        );
+        Line::from(fit_activity_header_spans(
+            arrow,
             &summary,
-            rail_body_width(width) as usize,
-        ),
-        fg(color),
-    )];
+            None,
+            available,
+            fg(theme::WARNING),
+        ))
+    };
+
+    push_railed(out, vec![header_line], RailKind::Guide, width);
+
     if !expanded {
         if active
             && group.len() > 1
@@ -5160,48 +5749,109 @@ fn push_activity_group(
                 )
             })
         {
-            body.push(Line::styled(
-                activity_summary(
-                    &format!(
-                        "{} {}",
-                        tool_spinner_frame(),
-                        crate::chat_state::external_summary(message)
-                    ),
-                    rail_body_width(width) as usize,
-                ),
-                fg(theme::WARNING),
-            ));
-        }
-        push_railed(out, body, RailKind::Guide, width);
-        return;
-    }
-    for msg in group {
-        let (icon, status, tint) = match msg.reasoning_content.as_deref() {
-            Some("completed") => ("✓", "Done", theme::SUCCESS),
-            Some("failed") => ("✗", "Failed", theme::ERROR),
-            Some("in_progress") if active => (tool_spinner_frame(), "Running", theme::WARNING),
-            _ if !active => ("○", "Unconfirmed", theme::MUTED),
-            _ => ("○", "Pending", theme::MUTED),
-        };
-        let prefix = format!("{icon} {status}  ");
-        let label = activity_summary(
-            &crate::chat_state::external_summary(msg),
-            (rail_body_width(width) as usize).saturating_sub(prefix.width()),
-        );
-        let show_full_title = expanded && (msg.content.contains('\n') || label != msg.content);
-        body.push(Line::from(vec![
-            Span::styled(prefix, fg(tint)),
-            Span::styled(label, muted()),
-        ]));
-        if show_full_title {
-            body.extend(
-                msg.content
-                    .lines()
-                    .map(|line| Line::styled(format!("    {line}"), muted())),
+            let (running_summary, subject) =
+                crate::chat_state::external_summary_in(message, workspace_root);
+            let spinner = format!("  {} ", tool_spinner_frame());
+            let room = available.saturating_sub(spinner.width());
+            let fitted = fit_summary_with_subject(&running_summary, subject.as_deref(), room);
+            push_railed(
+                out,
+                vec![Line::from(vec![
+                    Span::styled(spinner, fg(theme::WARNING)),
+                    Span::styled(fitted, muted()),
+                ])],
+                RailKind::Guide,
+                width,
             );
         }
+        return;
     }
-    push_railed(out, body, RailKind::Guide, width);
+
+    let mut body: Vec<Line<'static>> = Vec::new();
+    let single = group.len() == 1;
+    for msg in group {
+        let (icon, status_tail, tint) = match msg.reasoning_content.as_deref() {
+            Some("completed") => ("✓", None, theme::SUCCESS),
+            Some("failed") => ("✗", Some(("failed", theme::ERROR)), theme::ERROR),
+            Some("cancelled" | "canceled") => {
+                ("■", Some(("interrupted", theme::WARNING)), theme::WARNING)
+            }
+            Some("in_progress") if active => (
+                tool_spinner_frame(),
+                Some(("running", theme::WARNING)),
+                theme::WARNING,
+            ),
+            _ if !active => ("○", Some(("unconfirmed", theme::MUTED)), theme::MUTED),
+            _ => ("○", Some(("pending", theme::MUTED)), theme::MUTED),
+        };
+        let (summary, _) = crate::chat_state::external_summary_in(msg, workspace_root);
+        let details = crate::chat_state::external_tool_details(msg, workspace_root);
+
+        if single && !details.fields.is_empty() {
+            // Single structured tool: avoid repeating the header summary; show the
+            // tool name + status and clean key-value parameter lines under the inner guide.
+            let title = details.tool_name.as_deref().unwrap_or(summary.as_str());
+            let mut top = vec![
+                Span::styled(format!("{icon} "), fg(tint).add_modifier(Modifier::BOLD)),
+                Span::styled(title.to_owned(), fg(theme::FG).add_modifier(Modifier::BOLD)),
+            ];
+            if let Some((label, color)) = status_tail {
+                top.push(Span::styled(" · ", muted()));
+                top.push(Span::styled(label, fg(color)));
+            }
+            body.push(Line::from(top));
+            for (key, value) in &details.fields {
+                body.push(Line::from(vec![
+                    Span::styled(format!("  {key}: "), muted()),
+                    Span::styled(value.clone(), fg(theme::FG)),
+                ]));
+            }
+            for raw in &details.raw_lines {
+                body.push(Line::styled(format!("  {raw}"), muted()));
+            }
+        } else if single {
+            // Single unstructured tool: display the full untruncated content cleanly.
+            let primary = details
+                .raw_lines
+                .first()
+                .map(String::as_str)
+                .unwrap_or(summary.as_str());
+            let mut top = vec![
+                Span::styled(format!("{icon} "), fg(tint).add_modifier(Modifier::BOLD)),
+                Span::styled(primary.to_owned(), fg(theme::FG)),
+            ];
+            if let Some((label, color)) = status_tail {
+                top.push(Span::styled(" · ", muted()));
+                top.push(Span::styled(label, fg(color)));
+            }
+            body.push(Line::from(top));
+            for extra in details.raw_lines.iter().skip(1) {
+                body.push(Line::styled(format!("  {extra}"), muted()));
+            }
+        } else {
+            // Multi-tool group: one crisp scannable row per call without redundant `Done`.
+            let mut row = vec![
+                Span::styled(format!("{icon} "), fg(tint).add_modifier(Modifier::BOLD)),
+                Span::styled(summary.clone(), fg(theme::FG)),
+            ];
+            if let Some(name) = details.tool_name.as_deref()
+                && !summary.contains(name)
+            {
+                row.push(Span::styled(format!(" · {name}"), muted()));
+            }
+            if let Some((label, color)) = status_tail {
+                row.push(Span::styled(" · ", muted()));
+                row.push(Span::styled(label, fg(color)));
+            }
+            body.push(Line::from(row));
+            if msg.content.contains('\n') {
+                for extra in &details.raw_lines {
+                    body.push(Line::styled(format!("  {extra}"), muted()));
+                }
+            }
+        }
+    }
+    push_inner_railed(out, body, width);
 }
 
 /// One status row per requested tool call, derived from the follow-up tool
@@ -5224,12 +5874,10 @@ fn tool_call_line(
         None if is_pending => ("◆", theme::WARNING),
         None => (tool_spinner_frame(), theme::WARNING),
     };
+    let summary = crate::chat_state::native_summary_in(tc, Some(app.project.root_dir.as_path()));
     let mut spans = vec![
         Span::styled(icon, fg(color).add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!(" {}", crate::chat_state::native_summary(tc)),
-            muted(),
-        ),
+        Span::styled(format!(" {summary}"), muted()),
     ];
     if let Some(ms) = tc.execution_duration_ms {
         let duration = if ms >= 1000 {
@@ -8187,24 +8835,261 @@ mod tests {
 
     use super::*;
 
+    fn buffer_row_text(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+        let mut out = String::new();
+        let mut x = buf.area.x;
+        while x < buf.area.right() {
+            let sym = buf[(x, y)].symbol();
+            out.push_str(sym);
+            x = x.saturating_add(sym.width().max(1) as u16);
+        }
+        out
+    }
+
     #[test]
     fn chat_panel_title_follows_the_ui_locale() {
-        let mut app = App::from_args().expect("app init");
-        let area = Rect::new(0, 0, 120, 1);
+        let _guard = crate::i18n::effective_locale();
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].title = "Login Flow".into();
+        let area = Rect::new(0, 0, 120, 12);
+
         crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
-        let title: String = chat_panel_title(&mut app, area, ChatPlacement::Tab)
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(title.contains("AI 对话"), "{title}");
+        let mut zh_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        zh_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let zh_top = buffer_row_text(zh_term.backend().buffer(), 0);
+        assert!(
+            !zh_top.contains("AI 对话"),
+            "AI 对话 prefix removed: {zh_top}"
+        );
+        assert!(zh_top.contains("会话"), "left Chats chip in zh: {zh_top}");
+        assert!(
+            zh_top.contains("Login Flow"),
+            "conversation title shown: {zh_top}"
+        );
+        assert!(
+            zh_top.contains("审批: 手动 ▾"),
+            "right approval badge in zh: {zh_top}"
+        );
+        assert!(
+            zh_top.find("会话").unwrap() < zh_top.find("Login Flow").unwrap()
+                && zh_top.find("Login Flow").unwrap() < zh_top.find("审批: 手动 ▾").unwrap(),
+            "order must be Chats (left) -> title -> Approval (right): {zh_top}"
+        );
+
         crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::En);
-        let english: String = chat_panel_title(&mut app, area, ChatPlacement::Tab)
-            .spans
+        let mut en_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(area.width, area.height))
+                .unwrap();
+        en_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let en_top = buffer_row_text(en_term.backend().buffer(), 0);
+        assert!(
+            !en_top.contains("AI Chat"),
+            "AI Chat prefix removed: {en_top}"
+        );
+        assert!(en_top.contains("Chats"), "left Chats chip in en: {en_top}");
+        assert!(
+            en_top.contains("Approval: Manual ▾"),
+            "right approval badge in en: {en_top}"
+        );
+        assert!(
+            en_top.find("Chats").unwrap() < en_top.find("Login Flow").unwrap()
+                && en_top.find("Login Flow").unwrap() < en_top.find("Approval: Manual ▾").unwrap(),
+            "order must be Chats (left) -> title -> Approval (right): {en_top}"
+        );
+        crate::i18n::set_effective_locale(_guard);
+    }
+
+    #[test]
+    fn top_right_approval_badge_renders_for_acp_and_native_with_semantic_tiers_and_click() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+        use teshi_agent::approval::ApprovalMode;
+        use teshi_agent::backend::AgentBackendKind;
+        use teshi_agent_runtime::backend::AgentBackendRuntime;
+
+        let previous = crate::i18n::effective_locale();
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.agents[0].title = "ACP Debug".into();
+        app.agents[0].backend = AgentBackendRuntime::new(AgentBackendKind::Acp, 1);
+
+        // 1. ACP mode still displays Teshi's own approval badge in the top-right corner.
+        crate::i18n::set_effective_locale(teshi_engine::EffectiveUiLocale::ZhCn);
+        for (mode, expected_label, expected_bg) in [
+            (ApprovalMode::Manual, "审批: 手动 ▾", theme::CHAT_CHIP_BG),
+            (ApprovalMode::Auto, "审批: 自动 ▾", theme::WARNING),
+            (ApprovalMode::Bypass, "审批: 免审批 ▾", theme::ERROR),
+        ] {
+            app.clickable_regions.clear();
+            app.agents[0].acp_approval = Some(mode);
+            let mut terminal = Terminal::new(TestBackend::new(90, 16)).unwrap();
+            terminal
+                .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let top_row = buffer_row_text(buf, 0);
+            assert!(
+                top_row.contains(expected_label),
+                "ACP top border must show {expected_label}: {top_row}"
+            );
+            let badge_hit = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ApprovalBadge {
+                        row_y,
+                        col_x,
+                        col_right,
+                    } => Some((*row_y, *col_x, *col_right)),
+                    _ => None,
+                })
+                .expect("ACP top border must register ApprovalBadge hitbox");
+            assert_eq!(badge_hit.0, 0);
+            assert_eq!(buf[(badge_hit.1, 0)].bg, expected_bg);
+
+            // Top-left Chats chip must never collide with the top-right approval badge.
+            let chats_hit = app
+                .clickable_regions
+                .iter()
+                .find_map(|region| match region {
+                    ClickableRegion::ActionButton {
+                        rect,
+                        action: crate::keymap::Action::AiToggleSidebar,
+                        ..
+                    } => Some(*rect),
+                    _ => None,
+                })
+                .expect("Chats chip must register AiToggleSidebar hitbox");
+            assert_eq!(chats_hit.x, 1, "Chats chip sits at top-left border");
+            assert!(
+                chats_hit.right() < badge_hit.1,
+                "Chats chip and ApprovalBadge must not overlap"
+            );
+        }
+
+        // 2. Clicking the top-right approval badge in ACP mode opens Teshi's approval picker.
+        let (row_y, col_x, _) = app
+            .clickable_regions
             .iter()
-            .map(|span| span.content.as_ref())
+            .find_map(|region| match region {
+                ClickableRegion::ApprovalBadge {
+                    row_y,
+                    col_x,
+                    col_right,
+                } => Some((*row_y, *col_x, *col_right)),
+                _ => None,
+            })
+            .unwrap();
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            col_x + 1,
+            row_y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            app.approval_panel_active,
+            "clicking top-right approval badge must open Teshi's approval modal"
+        );
+
+        // 3. Narrow panels step down gracefully to compact labels without overlapping.
+        app.approval_panel_active = false;
+        app.agents[0].acp_approval = Some(ApprovalMode::Auto);
+        for width in [50u16, 38u16] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 14)).unwrap();
+            terminal
+                .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+                .unwrap();
+            let top_row = buffer_row_text(terminal.backend().buffer(), 0);
+            assert!(
+                top_row.contains("自动 ▾"),
+                "narrow width {width} must keep compact approval badge: {top_row}"
+            );
+            assert!(
+                !top_row.contains("审批: 自动"),
+                "narrow width {width} should drop prefix to save space: {top_row}"
+            );
+        }
+
+        // 4. Embedded placement (MindMap side panel) omits the Chats toggle while keeping
+        //    the conversation title (or fallback when empty) and the top-right approval badge.
+        app.agents[0].title = "Embedded Thread".into();
+        let mut emb_term = Terminal::new(TestBackend::new(72, 14)).unwrap();
+        emb_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Embedded))
+            .unwrap();
+        let emb_top = buffer_row_text(emb_term.backend().buffer(), 0);
+        assert!(
+            !emb_top.contains("会话"),
+            "embedded omits Chats chip: {emb_top}"
+        );
+        assert!(emb_top.contains("Embedded Thread"), "{emb_top}");
+        assert!(emb_top.contains("审批: 自动 ▾"), "{emb_top}");
+
+        app.agents[0].title.clear();
+        emb_term
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Embedded))
+            .unwrap();
+        let emb_empty_top = buffer_row_text(emb_term.backend().buffer(), 0);
+        assert!(
+            emb_empty_top.contains("AI 对话"),
+            "empty embedded panel falls back to localized panel title: {emb_empty_top}"
+        );
+
+        // 5. Approval modal renders localized options with aligned labels and clickable descriptions.
+        app.approval_panel_active = true;
+        app.approval_panel_selection = 0;
+        let mut modal_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        modal_term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let modal_rows: Vec<String> = (0..24)
+            .map(|y| buffer_row_text(modal_term.backend().buffer(), y))
             .collect();
-        assert!(english.contains("AI Chat"), "{english}");
+        let modal_text = modal_rows.join("\n");
+        for expected in [
+            "审批模式",
+            "▶ 手动",
+            "○ 自动",
+            "  免审批",
+            "修改入队并等待用户确认（Y/N）",
+            "跳过全部审批——立即执行并应用修改",
+        ] {
+            assert!(
+                modal_text.contains(expected),
+                "approval modal missing `{expected}`:\n{modal_text}"
+            );
+        }
+        // Clicking the description row of option 2 (Bypass) selects Bypass immediately.
+        let bypass_desc_row = app
+            .clickable_regions
+            .iter()
+            .filter_map(|region| match region {
+                ClickableRegion::ApprovalOption {
+                    option_idx: 2,
+                    row_y,
+                    col_x,
+                    ..
+                } => Some((*row_y, *col_x)),
+                _ => None,
+            })
+            .nth(1)
+            .expect("description row must also expose ApprovalOption hitbox");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            bypass_desc_row.1 + 2,
+            bypass_desc_row.0,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(!app.approval_panel_active);
+        assert_eq!(app.effective_approval_mode(), ApprovalMode::Bypass);
+
+        crate::i18n::set_effective_locale(previous);
     }
 
     fn activity_test_app() -> (App, tempfile::TempDir, tempfile::TempDir) {
@@ -9355,6 +10240,202 @@ mod tests {
     }
 
     #[test]
+    fn chat_selection_covers_compressed_wide_table_rows() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "| 路径 | 大小 | 说明 |\n| --- | --- | --- |\n| ~/.cache/incremental | 57 GB | 开发编译缓存，清理 incremental 前是 92G，可删除 |\n".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        // 40 columns leave a 38-cell body: far below the table's natural
+        // width, so the renderer compresses columns and wraps cells.
+        let projection = build_chat_projection(&app, 40, 60, ChatPlacement::Tab);
+        let table_rows: Vec<_> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text = line_text(&line.line);
+                text.contains('┌') || text.contains('├') || text.contains('└') || text.contains('│')
+            })
+            .collect();
+        assert!(
+            table_rows.len() >= 5,
+            "the compressed table should still draw its borders: {} rows",
+            table_rows.len()
+        );
+        for (_, line) in &table_rows {
+            assert!(
+                line.source.is_some(),
+                "compressed table row must stay selectable: {:?}",
+                line_text(&line.line)
+            );
+        }
+
+        let (first_index, first_line) = table_rows.first().unwrap();
+        let (last_index, last_line) = table_rows.last().unwrap();
+        let selection = ChatSelection {
+            agent_id: 0,
+            anchor: projection
+                .anchor_at(
+                    *first_index,
+                    first_line.source.as_ref().unwrap().display_start,
+                )
+                .unwrap(),
+            focus: projection
+                .anchor_at(*last_index, last_line.source.as_ref().unwrap().display_end)
+                .unwrap(),
+        };
+        let copied = projection
+            .selected_text(selection)
+            .expect("a drag across the compressed table must copy");
+        assert!(
+            copied.starts_with('┌'),
+            "copy starts at the top border: {copied}"
+        );
+        assert!(copied.contains('└'), "copy ends at the bottom border");
+        // WYSIWYG: every visible table row must be contained in the copy,
+        // even though wrapped cells split text across rows.
+        for (_, line) in &table_rows {
+            let full = line_text(&line.line);
+            let visible = full
+                .strip_prefix(RAIL)
+                .or_else(|| full.strip_prefix(QUIET_RAIL))
+                .unwrap_or(full.as_str())
+                .trim_end();
+            assert!(
+                copied.contains(visible),
+                "screen row must be selectable verbatim: {visible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_selection_keeps_natural_table_copy_unchanged() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "| A | B | Note |\n| --- | --- | --- |\n| 1 | 2 | x |\n".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        // 80 columns: the table fits naturally, so the copy keeps the exact
+        // rendered box without any compression.
+        let projection = build_chat_projection(&app, 80, 20, ChatPlacement::Tab);
+        let table_rows: Vec<_> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text = line_text(&line.line);
+                text.contains('┌') || text.contains('├') || text.contains('└') || text.contains('│')
+            })
+            .collect();
+        assert_eq!(
+            table_rows.len(),
+            5,
+            "the natural table has five border rows"
+        );
+        for (_, line) in &table_rows {
+            assert!(line.source.is_some(), "natural table rows stay selectable");
+        }
+
+        let (first_index, first_line) = table_rows.first().unwrap();
+        let (last_index, last_line) = table_rows.last().unwrap();
+        let selection = ChatSelection {
+            agent_id: 0,
+            anchor: projection
+                .anchor_at(
+                    *first_index,
+                    first_line.source.as_ref().unwrap().display_start,
+                )
+                .unwrap(),
+            focus: projection
+                .anchor_at(*last_index, last_line.source.as_ref().unwrap().display_end)
+                .unwrap(),
+        };
+        // The `| --- |` separator row contributes three cells per column, so
+        // narrow columns never drop below that.
+        assert_eq!(
+            projection.selected_text(selection).as_deref(),
+            Some(
+                "┌─────┬─────┬──────┐\n│ A   │ B   │ Note │\n├─────┼─────┼──────┤\n│ 1   │ 2   │ x    │\n└─────┴─────┴──────┘"
+            )
+        );
+    }
+
+    #[test]
+    fn chat_selection_covers_table_list_fallback_rows() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "| 路径 | 大小 | 说明 |\n| --- | --- | --- |\n| ~/.cache/incremental | 57 GB | 开发编译缓存，清理 incremental 前是 92G，可删除 |\n".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        // 20 columns leave an 18-cell body: below the three-cells-per-column
+        // floor, so the table degrades to a "label: value" list.
+        let projection = build_chat_projection(&app, 20, 60, ChatPlacement::Tab);
+        let body_rows: Vec<_> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.source.as_ref().is_some_and(|source| source.block == 0))
+            .collect();
+        let label_rows: Vec<_> = body_rows
+            .iter()
+            .copied()
+            .filter(|(_, line)| {
+                let text = line_text(&line.line);
+                text.contains("路径:") || text.contains("大小:") || text.contains("说明:")
+            })
+            .collect();
+        assert_eq!(label_rows.len(), 3, "each cell becomes one label row");
+        for (_, line) in &label_rows {
+            assert!(line.source.is_some(), "fallback rows stay selectable");
+        }
+
+        // Drag from the first label row to the last body row: wrapped values
+        // still copy as whole "label: value" lines, not fragments.
+        let (first_index, first_line) = label_rows.first().unwrap();
+        let (last_index, last_line) = body_rows.last().unwrap();
+        let selection = ChatSelection {
+            agent_id: 0,
+            anchor: projection
+                .anchor_at(
+                    *first_index,
+                    first_line.source.as_ref().unwrap().display_start,
+                )
+                .unwrap(),
+            focus: projection
+                .anchor_at(*last_index, last_line.source.as_ref().unwrap().display_end)
+                .unwrap(),
+        };
+        let copied = projection
+            .selected_text(selection)
+            .expect("fallback rows must be copyable");
+        assert!(copied.contains("路径: ~/.cache/incremental"));
+        assert!(copied.contains("大小: 57 GB"));
+        assert!(copied.contains("说明: 开发编译缓存"));
+    }
+
+    #[test]
     fn chat_selection_reconstructs_source_newlines_and_reverse_drags() {
         let (mut app, _project, _store) = activity_test_app();
         app.agents[0].messages_mut().extend([
@@ -9683,7 +10764,7 @@ mod tests {
                     .unwrap();
                 let tool = rows
                     .iter()
-                    .position(|row| row.contains("Done Read project"))
+                    .position(|row| row.contains("▸ Read project"))
                     .unwrap();
                 assert!(progress < tool, "{rows:?}");
                 assert_eq!(
@@ -9912,7 +10993,7 @@ mod tests {
         for expected in [
             "Thought: Inspecting the project",
             "Answer",
-            "Done Read project",
+            "▸ Read project",
             "Thinking (8 tokens)",
         ] {
             assert!(screen.contains(expected), "Missing {expected}: {screen}");
@@ -10027,28 +11108,288 @@ mod tests {
             timestamp_ms: None,
         };
         let mut compact = Vec::new();
-        push_activity_group(&mut compact, &[&tool], 34, false, false);
+        push_activity_group(&mut compact, &[&tool], 34, false, false, None);
         let compact_text = row_texts(&compact).join("\n");
         assert!(compact_text.contains("Failed"));
         assert!(compact_text.contains('…'));
         assert!(!compact_text.contains("all its arguments"));
         assert!(compact.iter().all(|line| line.width() <= 34));
         let mut expanded = Vec::new();
-        push_activity_group(&mut expanded, &[&tool], 100, true, false);
-        assert!(row_texts(&expanded).join("\n").contains(title));
+        push_activity_group(&mut expanded, &[&tool], 100, true, false, None);
+        let expanded_text = row_texts(&expanded).join("\n");
+        assert!(expanded_text.contains(title), "{expanded_text}");
+        assert!(
+            expanded.iter().skip(1).all(starts_with_inner_guide),
+            "expanded tool rows carry the inner guide: {expanded_text}"
+        );
         let mut thoughts = Vec::new();
         push_thinking(&mut thoughts, "First line\nSecond line", 72, false);
         assert_eq!(thoughts.len(), 1);
-        assert!(
-            thoughts
-                .iter()
-                .flat_map(|line| line.spans.iter().skip(1))
-                .all(|span| span.style.fg == Some(theme::MUTED))
-        );
         assert_eq!(thoughts[0].spans[0].style.fg, Some(theme::BORDER));
+        assert_eq!(thoughts[0].spans[1].style.fg, Some(theme::MUTED));
+        assert_eq!(thoughts[0].spans[2].style.fg, Some(theme::PRIMARY));
+        assert_eq!(thoughts[0].spans[3].style.fg, Some(theme::MUTED));
         thoughts.clear();
         push_thinking(&mut thoughts, "First line\nSecond line", 72, true);
         assert_eq!(thoughts.len(), 3);
+        assert_eq!(thoughts[0].spans[2].style.fg, Some(theme::PRIMARY));
+        assert!(thoughts.iter().skip(1).all(starts_with_inner_guide));
+    }
+
+    #[test]
+    fn expanded_single_tool_avoids_duplicate_header_and_orphan_tool_name() {
+        let (mut app, project, _store) = activity_test_app();
+        let root = project.path();
+        let abs_file = root.join("crates/teshi-tui/src/ui/chat.rs");
+
+        let mut search = message(AiRole::Assistant, "grep", Some("acp_activity"));
+        search.reasoning_content = Some("completed".into());
+        search.activity = Some(teshi_agent::backend::ToolActivityInfo {
+            kind: Some("search".into()),
+            input: Some(serde_json::json!({
+                "pattern": "fn push_railed|fn wrap_line_to_width|fn push_wrapped"
+            })),
+            locations: vec![],
+        });
+
+        let mut read = message(AiRole::Assistant, "read", Some("acp_activity"));
+        read.reasoning_content = Some("completed".into());
+        read.activity = Some(teshi_agent::backend::ToolActivityInfo {
+            kind: Some("read".into()),
+            input: Some(serde_json::json!({
+                "path": abs_file.to_string_lossy().to_string()
+            })),
+            locations: vec![abs_file.to_string_lossy().to_string()],
+        });
+
+        // Collapsed single search: warm WARNING summary, no redundant `Done ` prefix.
+        let mut collapsed = Vec::new();
+        push_activity_group(&mut collapsed, &[&search], 80, false, false, Some(root));
+        assert_eq!(collapsed.len(), 1);
+        let collapsed_text = row_texts(&collapsed).join("\n");
+        assert!(collapsed_text.contains("▸ Searched for fn push_railed"));
+        assert!(!collapsed_text.contains("Done "));
+        assert!(
+            collapsed[0]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("Searched for")
+                    && span.style.fg == Some(theme::WARNING)),
+            "tool summary should use WARNING accent: {:?}",
+            collapsed[0].spans
+        );
+
+        // Expanded single search: inner guide + tool name + structured pattern field, no duplicate header.
+        let mut expanded = Vec::new();
+        push_activity_group(&mut expanded, &[&search], 80, true, false, Some(root));
+        let expanded_rows = row_texts(&expanded);
+        assert!(expanded_rows[0].starts_with("▎ ▾ Searched for "));
+        assert!(
+            expanded_rows[1..].iter().all(|row| row.starts_with("▎ │ ")),
+            "expanded rows must carry inner guide: {expanded_rows:?}"
+        );
+        assert!(
+            expanded_rows[1].contains("✓ grep"),
+            "tool badge should appear cleanly on row 1: {expanded_rows:?}"
+        );
+        assert!(
+            expanded_rows
+                .iter()
+                .any(|row| row.contains("pattern: fn push_railed")),
+            "structured pattern field should render cleanly: {expanded_rows:?}"
+        );
+        assert_eq!(
+            expanded_rows
+                .iter()
+                .filter(|row| row.contains("Searched for"))
+                .count(),
+            1,
+            "expanded single tool must not duplicate the summary line: {expanded_rows:?}"
+        );
+        assert!(
+            !expanded_rows.iter().any(|row| row.contains("Done")),
+            "expanded single tool must not repeat Done: {expanded_rows:?}"
+        );
+
+        // Collapsed single read at narrow width: relative path + middle-cut preserves `chat.rs`.
+        let mut narrow_read = Vec::new();
+        push_activity_group(&mut narrow_read, &[&read], 32, false, false, Some(root));
+        let narrow_text = row_texts(&narrow_read).join("\n");
+        assert!(
+            narrow_text.contains("chat.rs"),
+            "middle-cut path must keep filename visible: {narrow_text}"
+        );
+        assert!(
+            !narrow_text.contains(&root.to_string_lossy().to_string()),
+            "workspace root prefix should be relativized: {narrow_text}"
+        );
+
+        // Consecutive folded thoughts and tool groups stack tightly without blank rows,
+        // while expanding one adds a trailing rail-carried separator row.
+        let mut thought_a = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought_a.reasoning_content = Some("First reasoning step with `inline_code`.".into());
+        let mut thought_b = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought_b.reasoning_content = Some("Second reasoning step.".into());
+
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Check pipeline", None),
+            thought_a,
+            read,
+            thought_b,
+            search,
+            message(AiRole::Assistant, "All checked.", None),
+        ]);
+        app.agents[0].chat.turns.insert(0, true);
+
+        let compact_rows = row_texts(&build_chat_lines(&app, 96, 40, ChatPlacement::Tab));
+        let idx_t1 = compact_rows
+            .iter()
+            .position(|row| row.contains("First reasoning step"))
+            .expect("first thought");
+        let idx_r1 = compact_rows
+            .iter()
+            .position(|row| row.contains("Read crates/teshi-tui/src/ui/chat.rs"))
+            .expect("relative read row");
+        let idx_t2 = compact_rows
+            .iter()
+            .position(|row| row.contains("Second reasoning step"))
+            .expect("second thought");
+        let idx_s1 = compact_rows
+            .iter()
+            .position(|row| row.contains("Searched for fn push_railed"))
+            .expect("search row");
+        assert_eq!(
+            idx_r1,
+            idx_t1 + 1,
+            "folded rows stack tightly: {compact_rows:?}"
+        );
+        assert_eq!(
+            idx_t2,
+            idx_r1 + 1,
+            "folded rows stack tightly: {compact_rows:?}"
+        );
+        assert_eq!(
+            idx_s1,
+            idx_t2 + 1,
+            "folded rows stack tightly: {compact_rows:?}"
+        );
+
+        // Expanding thought 1 adds an inner-guided body and a breathing gap before `read`.
+        app.agents[0].chat.thoughts.insert(1);
+        let open_rows = row_texts(&build_chat_lines(&app, 96, 40, ChatPlacement::Tab));
+        let open_hdr = open_rows
+            .iter()
+            .position(|row| row.starts_with("▎ ▾ Thought"))
+            .expect("expanded thought header");
+        assert!(
+            open_rows[open_hdr + 1].starts_with("▎ │ "),
+            "expanded thought body uses inner guide: {open_rows:?}"
+        );
+        let open_r1 = open_rows
+            .iter()
+            .position(|row| row.contains("Read crates/teshi-tui/src/ui/chat.rs"))
+            .expect("read row after expanded thought");
+        assert_eq!(
+            open_rows[open_r1 - 1],
+            QUIET_RAIL,
+            "expanded thought ends with a rail-carried breathing gap: {open_rows:?}"
+        );
+    }
+
+    #[test]
+    fn fold_header_hover_and_inner_guide_click_toggle_blocks() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.active_tab = crate::app::MainTab::Ai;
+        let mut thought = message(AiRole::Assistant, "", Some("acp_reasoning"));
+        thought.reasoning_content = Some("Line one of thought\nLine two of thought".into());
+        app.agents[0].messages_mut().extend([
+            message(AiRole::User, "Inspect", None),
+            thought,
+            message(AiRole::Assistant, "Done.", None),
+        ]);
+        app.agents[0].chat.turns.insert(0, true);
+        app.agents[0].chat.thoughts.insert(1);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let body = app.chat_history_rect.expect("chat history rect");
+        let buf = terminal.backend().buffer();
+        let header_y = (body.y..body.bottom())
+            .find(|&y| {
+                let row: String = (body.x..body.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect();
+                row.contains("▾ Thought")
+            })
+            .expect("expanded thought header row");
+        let body_y = header_y + 1;
+
+        // Hovering the inner guide on a body row lights up the guide in PRIMARY and tints the header.
+        let guide_x = body.x + QUIET_RAIL.width() as u16;
+        app.mouse_position = Some((guide_x, body_y));
+        terminal
+            .draw(|f| render_chat_panel(f, &mut app, f.area(), true, ChatPlacement::Tab))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(
+            buf[(guide_x, body_y)].fg,
+            theme::PRIMARY,
+            "hovering inner guide must highlight it in PRIMARY"
+        );
+        assert_eq!(
+            buf[(guide_x, header_y)].bg,
+            theme::HOVER_BG,
+            "hovering inner guide must highlight its fold header with HOVER_BG"
+        );
+
+        // Clicking the inner guide column collapses the thought; body text stays outside that hitbox.
+        let guide_hit = app.clickable_regions.iter().find(|region| {
+            matches!(
+                region,
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: crate::keymap::Action::AiToggleThought(1),
+                    ..
+                } if rect.y == body_y && rect.x == guide_x && rect.width == 2
+            )
+        });
+        assert!(
+            guide_hit.is_some(),
+            "expanded thought body must expose a 2-cell inner-guide toggle hitbox"
+        );
+
+        // Body text to the right of the inner guide remains selectable and copies without rail chrome.
+        let text_x = guide_x + INNER_GUIDE.width() as u16;
+        let anchor_start = chat_anchor_at(&app, text_x, body_y)
+            .expect("thought body text to the right of the inner guide must stay selectable");
+        let anchor_end = chat_anchor_at(&app, text_x + "Line one of thought".len() as u16, body_y)
+            .expect("thought body end anchor must resolve");
+        app.chat_selection = Some(ChatSelection {
+            agent_id: app.selected_agent,
+            anchor: anchor_start,
+            focus: anchor_end,
+        });
+        assert_eq!(
+            selected_chat_text(&app).as_deref(),
+            Some("Line one of thought")
+        );
+
+        // Triggering the inner guide action folds the thought back to its one-line preview.
+        app.handle_action(crate::keymap::Action::AiToggleThought(1))
+            .unwrap();
+        assert!(!app.agents[0].chat.thoughts.contains(&1));
+
+        // Verify folded/expanded rendering stays within column bounds at 80, 96, 120, and 160 cols.
+        for width in [80usize, 96, 120, 160] {
+            let rows = build_chat_lines(&app, width, 30, ChatPlacement::Tab);
+            assert!(
+                rows.iter().all(|row| row.width() <= width),
+                "folded transcript must fit within {width} columns"
+            );
+        }
     }
 
     #[test]

@@ -72,7 +72,8 @@ impl PromptHistory {
         Self::default()
     }
 
-    /// Newest-last slice used by Up/Down recall.
+    /// Newest-last slice of persisted entries (used by tests).
+    #[cfg(test)]
     pub fn prompts(&self) -> &[PromptEntry] {
         &self.entries
     }
@@ -171,6 +172,40 @@ fn json_io_error(err: serde_json::Error) -> std::io::Error {
     std::io::Error::other(err)
 }
 
+/// Newest-first texts from an oldest-first prompt list matching `query`
+/// (case-insensitive substring).
+///
+/// An empty query returns every entry in newest-first order.
+pub fn filter_prompts(prompts: &[String], query: &str) -> Vec<String> {
+    let needle = query.trim().to_lowercase();
+    prompts
+        .iter()
+        .rev()
+        .filter(|text| needle.is_empty() || text.to_lowercase().contains(&needle))
+        .cloned()
+        .collect()
+}
+
+/// Scope searched by the live Ctrl+R prompt-history overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HistorySearchScope {
+    /// Only prompts sent in the active conversation (default).
+    #[default]
+    Session,
+    /// Persisted prompts across all conversations in the project.
+    All,
+}
+
+impl HistorySearchScope {
+    /// Toggles between the active session and project-wide history.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Session => Self::All,
+            Self::All => Self::Session,
+        }
+    }
+}
+
 /// Live Ctrl+R search overlay state.
 #[derive(Debug, Clone)]
 pub struct HistorySearchState {
@@ -178,22 +213,26 @@ pub struct HistorySearchState {
     pub query: String,
     /// Index into the filtered list (newest-first).
     pub selection: usize,
+    /// Active search scope (defaults to the current session).
+    pub scope: HistorySearchScope,
     /// Composer draft restored when search is cancelled.
     pub saved: crate::chat_state::DraftSnapshot,
 }
 
 impl HistorySearchState {
-    /// Opens search while remembering the draft that Up/Down or Esc should restore.
+    /// Opens search scoped to the current session while remembering the draft
+    /// that Esc should restore.
     pub fn open(saved: crate::chat_state::DraftSnapshot) -> Self {
         Self {
             query: String::new(),
             selection: 0,
+            scope: HistorySearchScope::Session,
             saved,
         }
     }
 }
 
-/// Fullscreen draft editor opened with Ctrl+O.
+/// Modal draft editor opened with Ctrl+O.
 #[derive(Debug, Clone)]
 pub struct ComposerEditorState {
     /// Editable copy of the composer draft.
@@ -204,7 +243,7 @@ pub struct ComposerEditorState {
 }
 
 impl ComposerEditorState {
-    /// Snapshots draft `text` and `cursor` into a fullscreen editor buffer.
+    /// Snapshots draft `text` and `cursor` into a modal draft editor buffer.
     ///
     /// The caller hands over the draft as it sends: placeholders already
     /// expanded, so the editor never shows a label it cannot resolve.

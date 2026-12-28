@@ -1,10 +1,12 @@
 //! Conversation-local presentation state and bounded streaming-rate samples.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::app::{AiChatMessage, AiRole};
 use teshi_core::llm::ToolCall;
+use unicode_width::UnicodeWidthStr;
 
 /// Transient controls stay with their conversation, including unsent queued drafts.
 #[derive(Debug, Default)]
@@ -58,17 +60,40 @@ pub(crate) struct Recall {
 
 /// Prompts sent in this conversation, oldest first, for composer recall.
 ///
-/// Compaction digests carry a source and are skipped; consecutive repeats
-/// collapse so holding Up never stalls on one prompt.
+/// Compaction digests carry a source and are skipped; leading attached context
+/// blocks are stripped so recall returns only the user-authored prompt;
+/// consecutive repeats collapse so holding Up never stalls on one prompt.
 pub(crate) fn sent_prompts(messages: &[AiChatMessage]) -> Vec<&str> {
     let mut prompts: Vec<&str> = Vec::new();
     for message in messages
         .iter()
         .filter(|m| m.role == AiRole::User && m.source.is_none())
     {
-        let text = message.content.as_str();
+        let text =
+            crate::ai_context::strip_attached_context_block(message.content.as_str()).trim_end();
         if !text.trim().is_empty() && prompts.last() != Some(&text) {
             prompts.push(text);
+        }
+    }
+    prompts
+}
+
+/// Prompts sent or currently queued in this conversation, oldest first.
+///
+/// Isolated to one conversation so Up/Down recall and default Ctrl+R search
+/// never leak prompts from other sessions.
+pub(crate) fn conversation_prompts(
+    messages: &[AiChatMessage],
+    queue: &VecDeque<String>,
+) -> Vec<String> {
+    let mut prompts: Vec<String> = sent_prompts(messages)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for queued in queue {
+        let text = crate::ai_context::strip_attached_context_block(queued.as_str()).trim_end();
+        if !text.trim().is_empty() && prompts.last().map(String::as_str) != Some(text) {
+            prompts.push(text.to_string());
         }
     }
     prompts
@@ -317,8 +342,147 @@ pub(crate) fn category(name: &str) -> &'static str {
     }
 }
 
-fn describe(name: &str, args: &serde_json::Value, path: Option<&str>) -> Option<String> {
-    let path = path.or_else(|| {
+/// Convert a path inside `workspace_root` into a clean relative path.
+pub(crate) fn display_path(path: &str, workspace_root: Option<&Path>) -> String {
+    let clean = scalar(path);
+    let Some(root) = workspace_root else {
+        return clean;
+    };
+    if let Ok(rel) = Path::new(&clean).strip_prefix(root) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        return if rel_str.is_empty() {
+            ".".into()
+        } else {
+            rel_str
+        };
+    }
+    let root_norm = root
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned();
+    let clean_norm = clean.replace('\\', "/");
+    if !root_norm.is_empty()
+        && let Some(rest) = clean_norm.strip_prefix(&root_norm)
+    {
+        if rest.is_empty() {
+            return ".".into();
+        }
+        if let Some(rel) = rest.strip_prefix('/') {
+            return if rel.is_empty() {
+                ".".into()
+            } else {
+                rel.to_owned()
+            };
+        }
+    }
+    clean
+}
+
+/// Replace any workspace-root prefix inside an unstructured tool title with its relative path.
+fn relativize_text(text: &str, workspace_root: Option<&Path>) -> String {
+    let clean = scalar(text);
+    let Some(root) = workspace_root else {
+        return clean;
+    };
+    let root_raw = root.to_string_lossy();
+    let root_trimmed = root_raw.trim_end_matches(['/', '\\']);
+    if root_trimmed.is_empty() {
+        return clean;
+    }
+    let with_slash = format!("{root_trimmed}/");
+    let with_backslash = format!("{root_trimmed}\\");
+    let mut out = clean.replace(&with_slash, "");
+    if with_backslash != with_slash {
+        out = out.replace(&with_backslash, "");
+    }
+    out
+}
+
+/// Extract a trailing path-like token from an unstructured tool summary (e.g. `Read src/ui/chat.rs`).
+fn trailing_path_subject(summary: &str) -> Option<String> {
+    let candidate = summary.split_whitespace().last()?;
+    if (candidate.contains('/') || candidate.contains('\\'))
+        && !candidate.contains("://")
+        && candidate.len() > 2
+    {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Shorten a path from its middle so its filename and leading directory stay readable in narrow widths.
+pub(crate) fn middle_cut_path(path: &str, max_width: usize) -> Option<String> {
+    if max_width == 0 {
+        return None;
+    }
+    if path.width() <= max_width {
+        return Some(path.to_owned());
+    }
+    let sep = if path.contains('/') {
+        '/'
+    } else if path.contains('\\') {
+        '\\'
+    } else {
+        return None;
+    };
+    let raw_parts: Vec<&str> = path.split(sep).collect();
+    if raw_parts.len() < 2 {
+        return None;
+    }
+    let absolute = raw_parts[0].is_empty();
+    let non_empty: Vec<&str> = raw_parts
+        .iter()
+        .copied()
+        .filter(|part| !part.is_empty())
+        .collect();
+    if non_empty.len() < 2 {
+        return None;
+    }
+    let file = *non_empty.last().unwrap();
+    let first = if absolute {
+        format!("{sep}{}", non_empty[0])
+    } else {
+        non_empty[0].to_owned()
+    };
+    let mut right_parts = vec![file];
+    let build = |left: &str, right: &[&str]| -> String {
+        let mut s = String::from(left);
+        s.push(sep);
+        s.push('…');
+        for part in right {
+            s.push(sep);
+            s.push_str(part);
+        }
+        s
+    };
+    if build(&first, &right_parts).width() > max_width {
+        let minimal = format!("…{sep}{file}");
+        return (minimal.width() <= max_width).then_some(minimal);
+    }
+    // Keep adding parent directories right-to-left (closest to the filename) while they fit.
+    let mut right_idx = non_empty.len().saturating_sub(2);
+    while right_idx > 0 {
+        let mut candidate = vec![non_empty[right_idx]];
+        candidate.extend_from_slice(&right_parts);
+        if build(&first, &candidate).width() <= max_width {
+            right_parts = candidate;
+            right_idx -= 1;
+        } else {
+            break;
+        }
+    }
+    Some(build(&first, &right_parts))
+}
+
+fn describe_in(
+    name: &str,
+    args: &serde_json::Value,
+    path: Option<&str>,
+    workspace_root: Option<&Path>,
+) -> Option<(String, Option<String>)> {
+    let raw_path = path.or_else(|| {
         argument(
             args,
             &[
@@ -331,30 +495,40 @@ fn describe(name: &str, args: &serde_json::Value, path: Option<&str>) -> Option<
             ],
         )
     });
-    let subject = match category(name) {
-        "reads" => format!("Read {}", scalar(path?)),
-        "edits" => format!("Edited {}", scalar(path?)),
+    let rel_path = raw_path.map(|p| display_path(p, workspace_root));
+    match category(name) {
+        "reads" => {
+            let p = rel_path?;
+            Some((format!("Read {p}"), Some(p)))
+        }
+        "edits" => {
+            let p = rel_path?;
+            Some((format!("Edited {p}"), Some(p)))
+        }
         "searches" => {
             let pattern = scalar(argument(args, &["pattern", "query", "text"])?);
-            match path {
-                Some(p) => format!("Searched for {pattern} in {}", scalar(p)),
-                None => format!("Searched for {pattern}"),
+            match rel_path {
+                Some(p) => Some((format!("Searched for {pattern} in {p}"), Some(p))),
+                None => Some((format!("Searched for {pattern}"), None)),
             }
         }
-        "commands" => format!(
-            "Ran {}",
-            scalar(argument(args, &["command", "cmd", "script"])?)
-        ),
+        "commands" => Some((
+            format!(
+                "Ran {}",
+                scalar(argument(args, &["command", "cmd", "script"])?)
+            ),
+            None,
+        )),
         // External web URLs may contain credentials: leave their agent-supplied title alone.
-        _ => return None,
-    };
-    Some(subject)
+        _ => None,
+    }
 }
 
-/// Explain a native call from its arguments, falling back to its actual tool name.
-pub(crate) fn native_summary(call: &ToolCall) -> String {
+/// Explain a native call from its arguments, relativizing paths to `workspace_root` when given.
+pub(crate) fn native_summary_in(call: &ToolCall, workspace_root: Option<&Path>) -> String {
     let args = serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
-    let path = argument(&args, &["file_path", "file_name", "path", "feature_path"]).map(scalar);
+    let path = argument(&args, &["file_path", "file_name", "path", "feature_path"])
+        .map(|p| display_path(p, workspace_root));
     let scenario = argument(&args, &["scenario_name", "old_name"]).map(scalar);
     let specific = match call.name.as_str() {
         "get_project_info" => Some("Read project overview".into()),
@@ -403,22 +577,179 @@ pub(crate) fn native_summary(call: &ToolCall) -> String {
         _ => None,
     };
     specific
-        .or_else(|| describe(&call.name, &args, None))
+        .or_else(|| describe_in(&call.name, &args, None, workspace_root).map(|(s, _)| s))
         .unwrap_or_else(|| format!("Called {}", scalar(&call.name)))
 }
 
-/// Explain an external tool only when the agent provided structured facts.
-pub(crate) fn external_summary(message: &AiChatMessage) -> String {
+/// Explain a native call from its arguments, falling back to its actual tool name.
+#[cfg(test)]
+pub(crate) fn native_summary(call: &ToolCall) -> String {
+    native_summary_in(call, None)
+}
+
+/// Explain an external tool and return any display path inside it for middle-cutting.
+pub(crate) fn external_summary_in(
+    message: &AiChatMessage,
+    workspace_root: Option<&Path>,
+) -> (String, Option<String>) {
     let details = message.activity.as_ref();
-    details
-        .and_then(|d| {
-            describe(
-                d.kind.as_deref().unwrap_or(""),
-                d.input.as_ref().unwrap_or(&serde_json::Value::Null),
-                d.locations.first().map(String::as_str),
+    if let Some(pair) = details.and_then(|d| {
+        describe_in(
+            d.kind.as_deref().unwrap_or(""),
+            d.input.as_ref().unwrap_or(&serde_json::Value::Null),
+            d.locations.first().map(String::as_str),
+            workspace_root,
+        )
+    }) {
+        return pair;
+    }
+    let summary = relativize_text(&message.content, workspace_root);
+    let subject = trailing_path_subject(&summary);
+    (summary, subject)
+}
+
+/// Structured details for an expanded external (ACP) tool activity row.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalToolDetails {
+    /// Short tool label (e.g. `grep`, `read`, `bash`) when distinct from the summary.
+    pub tool_name: Option<String>,
+    /// Key-value fields extracted from structured tool input/locations.
+    pub fields: Vec<(String, String)>,
+    /// Raw content lines when the activity has no structured fields and carries extra/multi-line text.
+    pub raw_lines: Vec<String>,
+}
+
+fn format_input_value(
+    key: &str,
+    value: &serde_json::Value,
+    workspace_root: Option<&Path>,
+) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let is_path_key = matches!(
+                key,
+                "path" | "file_path" | "file" | "feature_path" | "file_name" | "directory" | "cwd"
+            );
+            Some(if is_path_key {
+                display_path(trimmed, workspace_root)
+            } else {
+                relativize_text(trimmed, workspace_root)
+            })
+        }
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Array(items) if items.is_empty() => None,
+        serde_json::Value::Object(map) if map.is_empty() => None,
+        other => Some(scalar(&other.to_string())),
+    }
+}
+
+/// Extract structured details for an expanded ACP tool item without duplicating its header.
+pub(crate) fn external_tool_details(
+    message: &AiChatMessage,
+    workspace_root: Option<&Path>,
+) -> ExternalToolDetails {
+    let (summary, _) = external_summary_in(message, workspace_root);
+    let mut details = ExternalToolDetails::default();
+    let content_clean = scalar(&message.content);
+    let content_rel = relativize_text(&message.content, workspace_root);
+    let has_multiline_content = message.content.contains('\n');
+
+    if let Some(activity) = message.activity.as_ref() {
+        if !has_multiline_content
+            && !content_clean.is_empty()
+            && content_rel != summary
+            && content_clean.width() <= 40
+            && !content_clean.contains(' ')
+        {
+            details.tool_name = Some(content_clean.clone());
+        } else if let Some(kind) = activity
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            details.tool_name = Some(kind.to_owned());
+        }
+
+        let mut seen_keys: Vec<&str> = Vec::new();
+        if let Some(serde_json::Value::Object(map)) = activity.input.as_ref() {
+            // Put the most informative keys first so they appear at the top of the card.
+            let priority = [
+                "pattern",
+                "query",
+                "command",
+                "cmd",
+                "script",
+                "path",
+                "file_path",
+                "file",
+                "feature_path",
+                "directory",
+                "url",
+            ];
+            for key in priority {
+                if let Some(val) = map.get(key)
+                    && let Some(formatted) = format_input_value(key, val, workspace_root)
+                {
+                    details.fields.push((key.to_owned(), formatted));
+                    seen_keys.push(key);
+                }
+            }
+            for (key, val) in map {
+                if seen_keys.contains(&key.as_str()) {
+                    continue;
+                }
+                if let Some(formatted) = format_input_value(key, val, workspace_root) {
+                    details.fields.push((key.clone(), formatted));
+                }
+            }
+        }
+
+        let has_path_field = details.fields.iter().any(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "path" | "file_path" | "file" | "feature_path" | "directory"
             )
-        })
-        .unwrap_or_else(|| scalar(&message.content))
+        });
+        if !has_path_field && !activity.locations.is_empty() {
+            let locs = activity
+                .locations
+                .iter()
+                .map(|loc| display_path(loc, workspace_root))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !locs.is_empty() {
+                details.fields.push(("path".into(), locs));
+            }
+        }
+    }
+
+    if details.fields.is_empty() {
+        if has_multiline_content {
+            details.raw_lines = message
+                .content
+                .lines()
+                .map(|line| relativize_text(line, workspace_root))
+                .collect();
+        } else if !content_rel.is_empty() {
+            details.raw_lines.push(content_rel);
+        }
+    } else if has_multiline_content {
+        details.raw_lines = message
+            .content
+            .lines()
+            .map(|line| relativize_text(line, workspace_root))
+            .filter(|line| !line.is_empty())
+            .collect();
+    }
+
+    details
 }
 
 /// Summarize process calls and reserve visible space for unsuccessful outcomes.
@@ -651,5 +982,68 @@ mod tests {
             None,
             "an empty failed reply has nothing to fold and must not show an empty Activity toggle"
         );
+    }
+
+    #[test]
+    fn display_path_relativizes_and_middle_cut_preserves_filename() {
+        let root = Path::new("/home/dev/projects/teshi");
+        assert_eq!(
+            display_path(
+                "/home/dev/projects/teshi/crates/teshi-tui/src/ui/chat.rs",
+                Some(root)
+            ),
+            "crates/teshi-tui/src/ui/chat.rs"
+        );
+        assert_eq!(display_path("/home/dev/projects/teshi", Some(root)), ".");
+        assert_eq!(display_path("/etc/hosts", Some(root)), "/etc/hosts");
+
+        let rel = "crates/teshi-tui/src/ui/chat.rs";
+        assert_eq!(middle_cut_path(rel, 40).as_deref(), Some(rel));
+        let cut = middle_cut_path(rel, 20).expect("should middle-cut");
+        assert!(cut.width() <= 20, "{cut}");
+        assert!(cut.starts_with("crates/…/"), "{cut}");
+        assert!(cut.ends_with("chat.rs"), "{cut}");
+
+        let tight = middle_cut_path(rel, 12).expect("minimal ellipsis + filename");
+        assert_eq!(tight, "…/chat.rs");
+    }
+
+    #[test]
+    fn external_tool_details_separates_tool_name_and_structured_fields() {
+        let root = Path::new("/home/dev/teshi");
+        let msg = AiChatMessage {
+            role: AiRole::Assistant,
+            content: "grep".into(),
+            tool_calls: None,
+            tool_call_id: Some("call-1".into()),
+            reasoning_content: Some("completed".into()),
+            source: Some("acp_activity".into()),
+            activity: Some(teshi_agent::backend::ToolActivityInfo {
+                kind: Some("search".into()),
+                input: Some(serde_json::json!({
+                    "pattern": "fn push_railed",
+                    "path": "/home/dev/teshi/crates/teshi-tui/src/ui/chat.rs"
+                })),
+                locations: vec![],
+            }),
+            timestamp_ms: None,
+        };
+        let (summary, subject) = external_summary_in(&msg, Some(root));
+        assert_eq!(
+            summary,
+            "Searched for fn push_railed in crates/teshi-tui/src/ui/chat.rs"
+        );
+        assert_eq!(subject.as_deref(), Some("crates/teshi-tui/src/ui/chat.rs"));
+
+        let details = external_tool_details(&msg, Some(root));
+        assert_eq!(details.tool_name.as_deref(), Some("grep"));
+        assert_eq!(
+            details.fields,
+            vec![
+                ("pattern".into(), "fn push_railed".into()),
+                ("path".into(), "crates/teshi-tui/src/ui/chat.rs".into()),
+            ]
+        );
+        assert!(details.raw_lines.is_empty());
     }
 }

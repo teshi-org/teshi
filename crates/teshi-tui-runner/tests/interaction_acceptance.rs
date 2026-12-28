@@ -191,7 +191,7 @@ fn vim_boundaries_pages_and_arrow_pane_chords_work_across_tabs() {
     capture(&terminal, "vim-explore-pages");
 
     terminal.key("5").unwrap();
-    terminal.expect_text("Preview", true, 10000).unwrap();
+    terminal.expect_text("Scenario:", true, 10000).unwrap();
     prefix(&terminal, "Right");
     terminal.key("i").unwrap();
     terminal.write("hjkl q12345").unwrap();
@@ -296,9 +296,9 @@ fn five_tabs_render_at_normal_and_narrow_sizes_and_modal_owns_pointer() {
     for (tab, label, body) in [
         ("1", "Requirements [1]", "body 01"),
         ("2", "Test Points [2]", "Inspector"),
-        ("3", "AI [3]", "AI Chat"),
+        ("3", "AI [3]", "Chats"),
         ("4", "Explore [4]", "Scenario"),
-        ("5", "MindMap [5]", "Preview"),
+        ("5", "MindMap [5]", "Scenario:"),
     ] {
         terminal.resize(150, 30).unwrap();
         // Compact AI/Explore labels are substrings of the wide titles, so wait
@@ -387,10 +387,10 @@ fn pane_prefix_cancel_keeps_mindmap_preview_visible() {
     let fixture = Fixture::new();
     let terminal = fixture.launch();
     terminal.key("5").unwrap();
-    terminal.expect_text("Preview", true, 10000).unwrap();
+    terminal.expect_text("Scenario:", true, 10000).unwrap();
     prefix(&terminal, "Escape");
     capture(&terminal, "mindmap-prefix-cancel");
-    terminal.expect_text("Preview", true, 1000).unwrap();
+    terminal.expect_text("Scenario:", true, 1000).unwrap();
     fixture.unchanged();
     terminal.key("ctrl+q").unwrap();
     terminal.expect_exit(0, 10000).unwrap();
@@ -899,8 +899,8 @@ fn normal_tabs_place_navigation_left_and_details_vertically_right() {
         (
             "2",
             "Test Points MindMap (all)",
-            "Inspector [NORMAL]",
-            "Direct children:",
+            "Inspector",
+            "No test points in this project yet.",
             false,
         ),
     ] {

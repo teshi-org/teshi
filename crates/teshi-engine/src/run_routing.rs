@@ -343,7 +343,7 @@ fn build_rule(project_root: &Path, rule: RuleToml) -> Result<RunnerRule, RouteCo
     let exclude_tags = normalized(&matcher.exclude_tags);
     let kind = match (rule.builtin, rule.cmd) {
         (Some(_), Some(_)) => {
-            return Err(invalid(&name, "set either `builtin` or `cmd`, not both"))
+            return Err(invalid(&name, "set either `builtin` or `cmd`, not both"));
         }
         (None, None) => return Err(invalid(&name, "set `builtin` or `cmd`")),
         (Some(builtin), None) => {
