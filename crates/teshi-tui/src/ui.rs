@@ -18,7 +18,7 @@ use crate::highlight::{
 };
 use crate::keymap::Action;
 use teshi_core::evidence::{Evidence, SectionContent, assertion_text};
-use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, ScenarioKind};
+use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, BddStep, ScenarioKind};
 use teshi_core::gherkin_lang::{
     GherkinLanguage, GherkinLanguages, StepKeywordType, StructuralType,
 };
@@ -3695,19 +3695,18 @@ fn feature_rule_heading(feature: &BddFeature, rule: &BddRule) -> String {
 }
 
 /// Renders the feature's `Background:` steps in soft browse-mode style followed
-/// by a blank separator line. Returns the number of rows appended.
+/// by a blank separator line.
 fn push_background_context_lines(
     lines: &mut Vec<Line<'static>>,
     feature: &BddFeature,
     inner: Rect,
-) -> usize {
+) {
     let Some(background) = feature.background.as_ref() else {
-        return 0;
+        return;
     };
     if background.steps.is_empty() {
-        return 0;
+        return;
     }
-    let start = lines.len();
     push_blank_separator(lines);
     lines.push(Line::styled(
         feature_background_heading(Some(feature)),
@@ -3758,19 +3757,17 @@ fn push_background_context_lines(
         }
     }
     push_blank_separator(lines);
-    lines.len() - start
 }
 
 /// Renders the enclosing `Rule:` header, tags, and description in soft
 /// browse-mode style (matching [`push_background_context_lines`]), followed by
-/// a single blank separator line. Returns the number of rows appended.
+/// a single blank separator line.
 fn push_rule_context_lines(
     lines: &mut Vec<Line<'static>>,
     feature: &BddFeature,
     rule: &BddRule,
     inner: Rect,
-) -> usize {
-    let start = lines.len();
+) {
     push_blank_separator(lines);
     let mut header_spans = vec![Span::styled(
         feature_rule_heading(feature, rule),
@@ -3801,7 +3798,6 @@ fn push_rule_context_lines(
         ));
     }
     push_blank_separator(lines);
-    lines.len() - start
 }
 
 fn push_git_background_lines(
@@ -3874,13 +3870,13 @@ fn render_git_steps(
     area: Rect,
     scenario: &BddScenario,
     view: &teshi_core::git::FeatureGitView,
-) -> Vec<(usize, u16)> {
+) {
     let focused = app.explore_focus == ColumnFocus::Step;
     let block = explore_block("Steps (Git diff)", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
-        return Vec::new();
+        return;
     }
 
     let scenario_status = view.scenario_status(scenario);
@@ -3933,6 +3929,18 @@ fn render_git_steps(
         ),
         git_diff_status_style(scenario_status),
     ));
+    let context_step_line = |step: &BddStep, highlight: &mut StepHighlightState| {
+        // The previous hunk may have ended inside a doc string.
+        highlight.in_doc_string = false;
+        let spans = gherkin_syntax_spans(
+            &format!("  {} {}", step.keyword, step.text),
+            highlight,
+            lang,
+            None,
+        );
+        decorate_diff_row(spans, teshi_core::git::DiffStatus::Unchanged)
+    };
+    let mut remaining_steps = scenario.steps.iter().enumerate().peekable();
     if scenario_status != teshi_core::git::DiffStatus::Unchanged {
         let diff_lines = view.scenario_diff_lines(scenario).unwrap_or_default();
         let source_lines: &[teshi_core::git::GitDiffLine] = if diff_lines.is_empty() {
@@ -3959,38 +3967,27 @@ fn render_git_steps(
                 push_blank_separator(&mut lines);
                 pending_blank = false;
             }
-            let row_y = inner.y + lines.len() as u16;
+            if let Some(new_line) = diff_line.new_line_number {
+                // Git context is bounded. Fill its gaps with the current steps
+                // so every step the keyboard can reach has a rendered row.
+                while let Some((step_idx, step)) =
+                    remaining_steps.next_if(|(_, step)| step.line_number < new_line)
+                {
+                    step_rows.push((step_idx, lines.len()));
+                    lines.push(context_step_line(step, &mut highlight));
+                }
+                if let Some((step_idx, _)) =
+                    remaining_steps.next_if(|(_, step)| step.line_number == new_line)
+                {
+                    step_rows.push((step_idx, lines.len()));
+                }
+            }
             lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-            if let Some(new_line) = diff_line.new_line_number
-                && let Some(step_idx) = scenario
-                    .steps
-                    .iter()
-                    .position(|step| step.line_number == new_line)
-            {
-                step_rows.push((step_idx, row_y));
-            }
         }
-    } else {
-        for step in &scenario.steps {
-            let row_y = inner.y + lines.len() as u16;
-            let spans = gherkin_syntax_spans(
-                &format!("  {} {}", step.keyword, step.text),
-                &mut highlight,
-                lang,
-                None,
-            );
-            lines.push(decorate_diff_row(
-                spans,
-                teshi_core::git::DiffStatus::Unchanged,
-            ));
-            if let Some(step_idx) = scenario
-                .steps
-                .iter()
-                .position(|candidate| candidate.line_number == step.line_number)
-            {
-                step_rows.push((step_idx, row_y));
-            }
-        }
+    }
+    for (step_idx, step) in remaining_steps {
+        step_rows.push((step_idx, lines.len()));
+        lines.push(context_step_line(step, &mut highlight));
     }
     for deleted in view.deleted_scenarios() {
         if deleted.diff_lines.is_empty() {
@@ -4008,8 +4005,26 @@ fn render_git_steps(
             .collect();
         render_git_diff_line_refs(&deleted_body, &mut highlight, lang, &mut lines);
     }
-    render_explore_lines(frame, app, ColumnFocus::Step, inner, lines);
-    step_rows
+    // Headers and diff context shift the rendered row away from its step index.
+    let selected_row = step_rows
+        .iter()
+        .find_map(|&(step_idx, row)| (step_idx == app.explore_selected_step).then_some(row));
+    if let Some(row) = selected_row {
+        lines[row] = apply_line_background(
+            std::mem::take(&mut lines[row]),
+            explore_select_style(focused),
+        );
+    }
+    let content =
+        render_explore_lines_selected(frame, app, ColumnFocus::Step, inner, lines, selected_row);
+    for (step_idx, row) in step_rows {
+        app.clickable_regions.push(ClickableRegion::ExploreStep {
+            step_idx,
+            row_y: content.y.saturating_add(row.min(u16::MAX as usize) as u16),
+            col_x: content.x,
+            col_right: content.right(),
+        });
+    }
 }
 
 fn render_git_file_fallback(
@@ -4271,15 +4286,7 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 || feature_changed
             {
                 let scenario = scenario.clone();
-                let step_rows = render_git_steps(frame, app, area, &scenario, &view);
-                for (step_idx, row_y) in step_rows {
-                    app.clickable_regions.push(ClickableRegion::ExploreStep {
-                        step_idx,
-                        row_y,
-                        col_x: area.x,
-                        col_right: area.right(),
-                    });
-                }
+                render_git_steps(frame, app, area, &scenario, &view);
                 return;
             }
             let has_mapped_change = view
@@ -4478,20 +4485,19 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let mut lines: Vec<Line> = Vec::new();
-    let mut line_idx = inner.y;
+    let mut selected_row = None;
 
     if background_steps.is_empty() && scenario_steps.is_empty() {
         lines.push(Line::styled(
             crate::i18n::t("steps.empty"),
             Style::default().fg(theme::MUTED),
         ));
-        line_idx += 1;
     } else {
         let mut last_major: Option<Color> = None;
         if let Some(feat) = feature {
-            line_idx += push_background_context_lines(&mut lines, feat, inner) as u16;
+            push_background_context_lines(&mut lines, feat, inner);
             if let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s)) {
-                line_idx += push_rule_context_lines(&mut lines, feat, rule, inner) as u16;
+                push_rule_context_lines(&mut lines, feat, rule, inner);
             }
         }
 
@@ -4502,10 +4508,13 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 format!(" {}", scenario.tags.join(" ")),
                 Style::default().fg(theme::MUTED),
             ));
-            line_idx += 1;
         }
 
         for (i, step) in scenario_steps.iter().enumerate() {
+            let step_row = lines.len();
+            if i == app.explore_selected_step {
+                selected_row = Some(step_row);
+            }
             let kw_color = match step.keyword_type {
                 StepKeywordType::Given => {
                     last_major = Some(theme::PRIMARY);
@@ -4542,15 +4551,16 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             };
             line = pad_line_to_width(line, inner.width, trail);
             lines.push(line);
-            line_idx += 1;
             app.clickable_regions.push(ClickableRegion::ExploreStep {
                 step_idx: i,
-                row_y: line_idx - 1,
+                row_y: inner
+                    .y
+                    .saturating_add(step_row.min(u16::MAX as usize) as u16),
                 col_x: inner.x,
                 col_right: inner.right(),
             });
             if let Some(rows) = step.data_table.as_deref() {
-                line_idx += push_step_table_rows(
+                push_step_table_rows(
                     &mut lines,
                     &mut app.clickable_regions,
                     rows,
@@ -4566,14 +4576,12 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             && !scenario.examples.is_empty()
         {
             lines.push(Line::raw(""));
-            line_idx += 1;
             for table in &scenario.examples {
                 if !table.tags.is_empty() {
                     lines.push(Line::styled(
                         format!(" {}", table.tags.join(" ")),
                         Style::default().fg(theme::MUTED),
                     ));
-                    line_idx += 1;
                 }
                 lines.push(Line::styled(
                     crate::i18n::t("explore.examples"),
@@ -4581,17 +4589,14 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         .fg(theme::MUTED)
                         .add_modifier(Modifier::BOLD),
                 ));
-                line_idx += 1;
                 for row in render_gherkin_table_lines(&table.headers, &table.rows) {
                     lines.push(Line::raw(format!("   {row}")));
-                    line_idx += 1;
                 }
             }
         }
     }
 
-    let _ = line_idx;
-    render_explore_lines(frame, app, ColumnFocus::Step, inner, lines);
+    render_explore_lines_selected(frame, app, ColumnFocus::Step, inner, lines, selected_row);
 }
 
 /// Indent that lines a step's data table up with the step body.
@@ -4607,7 +4612,7 @@ fn step_table_indent(keyword_pad: usize, keyword: &str) -> usize {
 ///
 /// The first row is the header. Every rendered row becomes an
 /// [`ClickableRegion::ExploreStep`] hit target for `step_idx`, so clicking a
-/// table cell selects the step that owns it. Returns the number of rows added.
+/// table cell selects the step that owns it.
 fn push_step_table_rows(
     lines: &mut Vec<Line<'static>>,
     regions: &mut Vec<ClickableRegion>,
@@ -4616,12 +4621,11 @@ fn push_step_table_rows(
     inner: Rect,
     step_idx: Option<usize>,
     style: Style,
-) -> u16 {
+) {
     let Some((headers, body)) = rows.split_first() else {
-        return 0;
+        return;
     };
     let prefix = " ".repeat(indent);
-    let mut appended = 0;
 
     for row in render_gherkin_table_lines(headers, body) {
         let line = pad_line_to_width(
@@ -4633,14 +4637,14 @@ fn push_step_table_rows(
         if let Some(step_idx) = step_idx {
             regions.push(ClickableRegion::ExploreStep {
                 step_idx,
-                row_y: inner.y + (lines.len() as u16).saturating_sub(1),
+                row_y: inner
+                    .y
+                    .saturating_add((lines.len() - 1).min(u16::MAX as usize) as u16),
                 col_x: inner.x,
                 col_right: inner.right(),
             });
         }
-        appended += 1;
     }
-    u16::try_from(appended).unwrap_or(u16::MAX)
 }
 
 fn render_gherkin_table_lines(headers: &[String], rows: &[Vec<String>]) -> Vec<String> {
@@ -19562,6 +19566,179 @@ Feature: Rule only
         assert!(screen.contains("+ Feature: New title"));
         assert!(screen.contains("-     Given a backup exists"));
         assert!(screen.contains("+     Given a snapshot exists"));
+    }
+
+    fn assert_explore_step_keys_reveal_selection(mut app: App, variant: &str) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use std::time::Duration;
+
+        struct SingleEvent(Option<Event>);
+        impl crate::TerminalEventSource for SingleEvent {
+            fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.take())
+            }
+        }
+
+        app.explore_focus = ColumnFocus::Step;
+        app.explore_details_collapsed = true;
+        let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        let navigation = (1..12)
+            .map(|step| ('j', step))
+            .chain((0..11).rev().map(|step| ('k', step)));
+        for (key, expected_step) in navigation {
+            let mut input = SingleEvent(Some(Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::NONE,
+            ))));
+            crate::drain_terminal_events(
+                &mut app,
+                &mut input,
+                Duration::ZERO,
+                None,
+                &mut false,
+                &mut false,
+            )
+            .unwrap();
+            assert_eq!(app.explore_selected_step, expected_step, "{variant}: {key}");
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let label = format!("selectable step {expected_step:02}");
+            let (x, y) = cell_at_text(&terminal, &label)
+                .unwrap_or_else(|| panic!("{variant}: {key} should bring {label} into view"));
+            assert_eq!(
+                terminal.backend().buffer()[(x, y)].bg,
+                crate::theme::CURSOR_BG,
+                "{variant}: {key} should highlight {label}"
+            );
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ExploreStep { step_idx, row_y, .. }
+                        if *step_idx == expected_step && *row_y == y
+                )),
+                "{variant}: {label} must have a matching click target"
+            );
+        }
+    }
+
+    fn explore_navigation_steps() -> String {
+        (0..12)
+            .map(|index| format!("    Given selectable step {index:02}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn explore_step_keys_highlight_and_reveal_steps_with_feature_header_diff() {
+        use teshi_core::git::{
+            FeatureGitStatusModel, FileGitStatus, GitFileDiff, map_feature_git_diff,
+        };
+
+        let steps = explore_navigation_steps();
+        let current = format!("Feature: New title\n  Scenario: Example\n{steps}");
+        let previous = format!("Feature: Old title\n  Scenario: Example\n{steps}");
+        for with_diff in [false, true] {
+            let mut app = App::from_args().unwrap();
+            let path = PathBuf::from("steps.feature");
+            app.project.features = vec![gherkin::parse_feature(&current, path.clone())];
+            if with_diff {
+                app.git_status = FeatureGitStatusModel {
+                    available: true,
+                    current: vec![map_feature_git_diff(
+                        path,
+                        FileGitStatus::Modified,
+                        GitFileDiff::from_contents(Some(&previous), Some(&current)),
+                    )],
+                    ..Default::default()
+                };
+            }
+            assert_explore_step_keys_reveal_selection(
+                app,
+                if with_diff {
+                    "Feature header diff"
+                } else {
+                    "plain Steps"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn explore_step_keys_reveal_steps_after_a_tall_data_table() {
+        let rows: String = (0..20)
+            .map(|index| format!("      | item {index:02} |\n"))
+            .collect();
+        let steps = explore_navigation_steps().replacen(
+            "selectable step 00\n",
+            &format!("selectable step 00\n{rows}"),
+            1,
+        );
+        let source = format!("Feature: Tables\n  Scenario: Rows\n{steps}");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(&source, "table.feature".into())];
+
+        assert_explore_step_keys_reveal_selection(app, "long data table");
+    }
+
+    #[test]
+    fn explore_step_keys_reveal_steps_outside_a_git_description_hunk() {
+        let project = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(project.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_PREFIX")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=.git/disabled-hooks",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let path = project.path().join("descriptions.feature");
+        let steps = explore_navigation_steps();
+        let original =
+            format!("Feature: Descriptions\n  Scenario: Example\n    Old description\n{steps}");
+        let updated = original.replace("Old description", "New description");
+        git(&["init", "-q"]);
+        std::fs::write(&path, original).unwrap();
+        git(&["add", "descriptions.feature"]);
+        git(&["commit", "-qm", "Add description"]);
+        std::fs::write(&path, &updated).unwrap();
+        let mut app = App::from_args().unwrap();
+        app.project.root_dir = project.path().to_path_buf();
+        app.project.features = vec![gherkin::parse_feature(&updated, path)];
+        app.git_status = teshi_core::git::load_feature_git_status(&app.project);
+        let view = app.git_status.current_at(0).expect("Git Feature view");
+        let scenario = app.project.features[0].scenario_at(0).unwrap();
+        let hunk_lines = view
+            .scenario_diff_lines(scenario)
+            .expect("description hunk");
+        assert!(
+            hunk_lines
+                .iter()
+                .any(|line| line.text.contains("New description"))
+        );
+        assert!(
+            !hunk_lines
+                .iter()
+                .any(|line| line.text.contains("selectable step 11"))
+        );
+        assert!(app.explore_changed_steps().is_empty());
+
+        assert_explore_step_keys_reveal_selection(app, "Scenario description diff");
     }
 
     #[test]
