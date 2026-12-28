@@ -39341,6 +39341,26 @@ pub(crate) mod tests {
         assert!(display.contains("Codex (codex-acp)"));
         assert!(!display.contains("Alpha Agent"));
 
+        let result_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::AgentProfileRow { rect, index: 0 } => Some(*rect),
+                _ => None,
+            })
+            .expect("matching registry entry");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            result_rect.x,
+            result_rect.bottom(),
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.agent_profile_panel_selection, 0,
+            "clicking blank space below the only match must keep that match selected"
+        );
+
         app.handle_action(Action::AgentPanelSearchClear).unwrap();
         assert_eq!(app.filtered_registry_agents().len(), 2);
     }

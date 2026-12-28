@@ -9905,13 +9905,7 @@ fn render_acp_agent_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let scroll = selected_line
         .saturating_add(per_row)
         .saturating_sub(list_area.height as usize);
-    let count = match app.agent_panel_mode {
-        crate::app::AgentPanelMode::SelectBackend => app.installed_acp_agents.len() + 1,
-        crate::app::AgentPanelMode::InstalledAcp => app.installed_acp_agents.len(),
-        crate::app::AgentPanelMode::Registry => app.acp_registry_agents.len(),
-        crate::app::AgentPanelMode::List => 0,
-    };
-    for index in 0..count {
+    for index in 0..lines.len() / per_row {
         if let Some(rect) = visible_content_rows(list_area, index * per_row, per_row, scroll) {
             app.clickable_regions
                 .push(ClickableRegion::AgentProfileRow { rect, index });
