@@ -21,6 +21,14 @@ fn test_config() -> AcpClientConfig {
     }
 }
 
+fn process_test_config() -> AcpClientConfig {
+    AcpClientConfig {
+        // The Python fixture has to start before it can answer initialize.
+        initialize_timeout: Duration::from_secs(5),
+        ..test_config()
+    }
+}
+
 #[test]
 fn prompts_have_no_default_turn_timeout() {
     assert_eq!(AcpClientConfig::default().prompt_timeout, None);
@@ -1415,7 +1423,7 @@ for raw in sys.stdin:
             .acquire(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
             )
@@ -1425,7 +1433,7 @@ for raw in sys.stdin:
             .acquire(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
             )
@@ -1484,7 +1492,7 @@ for raw in sys.stdin:
             .acquire(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
             )
@@ -1537,7 +1545,7 @@ for raw in sys.stdin:
             .acquire_with_mode(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
                 mode,
@@ -1563,7 +1571,7 @@ for raw in sys.stdin:
             pool.acquire_with_mode(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
                 mode,
@@ -1571,7 +1579,7 @@ for raw in sys.stdin:
             pool.acquire_with_mode(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
                 mode,
@@ -1579,7 +1587,7 @@ for raw in sys.stdin:
             pool.acquire_with_mode(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
                 mode,
@@ -1646,7 +1654,7 @@ for raw in sys.stdin:
             .acquire_with_mode(
                 key.clone(),
                 command.clone(),
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
                 teshi_acp::AcpPoolMode::Exclusive {
@@ -2969,21 +2977,22 @@ for raw in sys.stdin:
         let key3 = teshi_acp::AcpConnectionKey::from_command("shared", &cmd3, None);
 
         let c1 = pool
-            .acquire(key1.clone(), cmd1, test_config(), PermissionPolicy::Auto, None)
+            .acquire(key1.clone(), cmd1, process_test_config(), PermissionPolicy::Auto, None)
             .await
             .unwrap();
+        let c2 = pool
+            .acquire(key2.clone(), cmd2, process_test_config(), PermissionPolicy::Auto, None)
+            .await
+            .unwrap();
+        let c3 = pool
+            .acquire(key3.clone(), cmd3, process_test_config(), PermissionPolicy::Auto, None)
+            .await
+            .unwrap();
+        // Finish starting the fixtures before making them eligible for idle eviction.
         drop(c1);
         tokio::time::sleep(Duration::from_millis(15)).await;
-        let c2 = pool
-            .acquire(key2.clone(), cmd2, test_config(), PermissionPolicy::Auto, None)
-            .await
-            .unwrap();
         drop(c2);
         tokio::time::sleep(Duration::from_millis(15)).await;
-        let c3 = pool
-            .acquire(key3.clone(), cmd3, test_config(), PermissionPolicy::Auto, None)
-            .await
-            .unwrap();
         drop(c3);
 
         let cap_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -3007,7 +3016,7 @@ for raw in sys.stdin:
             .acquire_with_mode(
                 key_excl,
                 cmd_excl,
-                test_config(),
+                process_test_config(),
                 PermissionPolicy::Auto,
                 None,
                 teshi_acp::AcpPoolMode::exclusive_warm(),
