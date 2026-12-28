@@ -3,7 +3,10 @@ use teshi_core::diagnostics::{Entry, Id, Operation};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, Sender},
+};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -2050,6 +2053,24 @@ struct GitStatusRefreshResult {
     model: teshi_core::git::FeatureGitStatusModel,
 }
 
+struct GitIgnorePaths {
+    repository_root: PathBuf,
+    revision: u64,
+    paths: Arc<[PathBuf]>,
+}
+
+struct GitStatusProbe {
+    head_changed: bool,
+    ignore_stamps: HashMap<PathBuf, FileStamp>,
+}
+
+#[derive(Default)]
+struct GitStatusWatch {
+    rx: Option<Receiver<GitStatusProbe>>,
+    ignore_paths: Option<GitIgnorePaths>,
+    ignore_stamps: Option<HashMap<PathBuf, FileStamp>>,
+}
+
 /// A concrete buffer mutation to apply when the user accepts the change.
 #[derive(Debug, Clone)]
 pub enum AgentMutation {
@@ -2539,6 +2560,8 @@ pub struct App {
     pub git_status: teshi_core::git::FeatureGitStatusModel,
     /// Latest background Git projection result, if a refresh is in flight.
     git_status_rx: Option<Receiver<GitStatusRefreshResult>>,
+    /// Lightweight background Git input checks on the external-change cadence.
+    git_status_watch: GitStatusWatch,
     /// Whether a newer Git projection should start after the current worker exits.
     git_status_refresh_requested: bool,
     /// Earliest time at which a refresh requested by an editor mutation may run.
@@ -3834,6 +3857,7 @@ impl App {
         self.tp_feature_snapshot = None;
         self.git_status = prepared.git_status;
         self.git_status_rx = None;
+        self.git_status_watch = GitStatusWatch::default();
         self.git_status_refresh_requested = false;
         self.git_status_deadline_clear();
         self.git_status_revision = 0;
@@ -5885,6 +5909,7 @@ impl App {
             || self.buffer_diagnostics_dirty_since.is_some()
             || self.buffer_diagnostics_rx.is_some()
             || self.git_status_rx.is_some()
+            || self.git_status_watch.rx.is_some()
             || self.git_status_refresh_requested
             || self
                 .history_index_worker
@@ -6137,6 +6162,7 @@ impl App {
             project,
             git_status,
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -6478,6 +6504,7 @@ impl App {
             project,
             git_status,
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -6805,6 +6832,7 @@ impl App {
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -13605,6 +13633,7 @@ impl App {
             return false;
         }
         self.last_external_check = Instant::now();
+        self.start_git_status_probe();
         // Requirement folders are a project-scoped view of their own file, unrelated to the
         // Feature buffer the prompt asks about, so they keep syncing while it is open.
         let mut changed = self.authoring_ui.poll_organization_changes();
@@ -14121,6 +14150,8 @@ impl App {
     }
 
     fn start_git_status_refresh(&mut self) {
+        // An older probe may have sampled HEAD before this projection.
+        self.git_status_watch.rx = None;
         self.git_status_refresh_requested = false;
         self.git_status_refresh_deadline = None;
         let revision = self.git_status_revision;
@@ -14155,9 +14186,101 @@ impl App {
         });
     }
 
-    /// Applies the latest completed background Git projection without blocking
-    /// the TUI event loop.
+    fn start_git_status_probe(&mut self) {
+        if self.git_status_watch.rx.is_some()
+            || self.git_status_rx.is_some()
+            || self.git_status_refresh_requested
+        {
+            return;
+        }
+        let Some(root) = self.git_status.repository_root.clone() else {
+            return;
+        };
+        let ignore_paths = self.git_ignore_paths(&root);
+        let previous_head = self.git_status.head_revision.clone();
+        let (tx, rx) = mpsc::channel();
+        self.git_status_watch.rx = Some(rx);
+        std::thread::spawn(move || {
+            let head_changed =
+                teshi_core::git::read_head_revision(&root).is_ok_and(|head| head != previous_head);
+            let ignore_stamps = ignore_paths
+                .iter()
+                .filter_map(|path| FileStamp::capture(path).map(|stamp| (path.clone(), stamp)))
+                .collect();
+            let _ = tx.send(GitStatusProbe {
+                head_changed,
+                ignore_stamps,
+            });
+        });
+    }
+
+    fn git_ignore_paths(&mut self, root: &Path) -> Arc<[PathBuf]> {
+        let revision = self
+            .lazy_features
+            .as_ref()
+            .map_or(self.git_status_revision, |catalog| catalog.revision);
+        if let Some(cached) = &self.git_status_watch.ignore_paths
+            && cached.repository_root == root
+            && cached.revision == revision
+        {
+            return cached.paths.clone();
+        }
+        // A rule can live in an ancestor of any Feature in the catalog,
+        // including above the project root and outside the selected file.
+        let mut directories = HashSet::from([root]);
+        let feature_parents = self
+            .project
+            .features
+            .iter()
+            .map(|feature| feature.file_path.as_path())
+            .chain(
+                self.lazy_features
+                    .iter()
+                    .flat_map(|catalog| catalog.paths.iter().map(PathBuf::as_path)),
+            )
+            .filter_map(Path::parent);
+        for directory in std::iter::once(self.project.root_dir.as_path()).chain(feature_parents) {
+            for ancestor in directory
+                .ancestors()
+                .take_while(|path| path.starts_with(root))
+            {
+                if !directories.insert(ancestor) {
+                    break;
+                }
+            }
+        }
+        let paths: Arc<[PathBuf]> = directories
+            .into_iter()
+            .map(|dir| dir.join(".gitignore"))
+            .collect();
+        self.git_status_watch.ignore_paths = Some(GitIgnorePaths {
+            repository_root: root.to_path_buf(),
+            revision,
+            paths: paths.clone(),
+        });
+        paths
+    }
+
+    /// Applies external Git input changes and completed projections without
+    /// blocking the TUI event loop.
     pub fn poll_git_status(&mut self) -> bool {
+        if let Some(rx) = self.git_status_watch.rx.take() {
+            match rx.try_recv() {
+                Ok(probe) => {
+                    if probe.head_changed
+                        || self.git_status_watch.ignore_stamps.as_ref()
+                            != Some(&probe.ignore_stamps)
+                    {
+                        // Refresh once on the first sample as well, to cover
+                        // changes between projection startup and the first probe.
+                        self.git_status_watch.ignore_stamps = Some(probe.ignore_stamps);
+                        self.refresh_git_status();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.git_status_watch.rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         let Some(rx) = self.git_status_rx.take() else {
             self.maybe_start_git_status_refresh();
             return false;
@@ -14179,6 +14302,11 @@ impl App {
             if self.accepts_project_event(&refresh.project_stamp)
                 && refresh.revision == self.git_status_revision
             {
+                if self.git_status.head_revision != refresh.model.head_revision
+                    || self.git_status.statuses != refresh.model.statuses
+                {
+                    self.bump_git_status_revision();
+                }
                 self.git_status = refresh.model;
                 self.git_status_refresh_requested = false;
                 self.normalize_explore_selection();
@@ -28982,6 +29110,7 @@ impl App {
         self.git_status =
             teshi_core::git::FeatureGitStatusModel::empty_for_project(&self.project, scope);
         self.git_status_rx = None;
+        self.git_status_watch = GitStatusWatch::default();
         self.git_status_refresh_requested = false;
         self.git_status_deadline_clear();
         self.git_status_revision = 0;
@@ -46913,6 +47042,7 @@ pub(crate) mod tests {
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -47238,6 +47368,7 @@ Feature: B
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -47620,6 +47751,180 @@ Feature: B
         assert!(app.external_change_prompt.is_none());
 
         let _ = fs::remove_file(path);
+    }
+
+    fn git_refresh_fixture_command(root: &Path, args: &[&str]) -> Vec<u8> {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_PREFIX")
+            .args([
+                "-c",
+                "core.hooksPath=.git/disabled-hooks",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("Git must be available for the commit refresh fixture");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn await_feature_git_status(
+        app: &mut App,
+        path: &Path,
+        expected: teshi_core::git::FileGitStatus,
+    ) -> teshi_core::git::FileGitStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_lazy_features();
+            app.poll_git_status();
+            app.poll_external_feature_changes();
+            let actual = app.git_status.file_status_at_path(path);
+            if (app.git_status.available && actual == expected) || Instant::now() >= deadline {
+                return actual;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_external_git_commit_clears_explore_diff() {
+        use teshi_core::git::FileGitStatus;
+
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let path = project.path().join("sample.feature");
+        let git = |args: &[&str]| git_refresh_fixture_command(project.path(), args);
+        git(&["init"]);
+        fs::write(
+            &path,
+            "Feature: Sample\n  Scenario: Example\n    Given original\n",
+        )
+        .unwrap();
+        git(&["add", "sample.feature"]);
+        git(&["commit", "-m", "Add sample Feature"]);
+
+        let mut app = App::from_project_directory(
+            project.path(),
+            crate::config::AppConfig {
+                default_provider: None,
+                providers: Default::default(),
+            },
+            true,
+            false,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        await_catalog(&mut app, 1);
+        load_catalog_file(&mut app, 0);
+
+        assert_eq!(
+            await_feature_git_status(&mut app, &path, FileGitStatus::Unmodified),
+            FileGitStatus::Unmodified
+        );
+        assert!(app.git_status.available);
+
+        let updated = "Feature: Sample\n  Scenario: Example\n    Given edited step\n";
+        fs::write(&path, updated).unwrap();
+        assert_eq!(
+            await_feature_git_status(&mut app, &path, FileGitStatus::Modified),
+            FileGitStatus::Modified
+        );
+        assert_eq!(app.buffer.as_string(), updated);
+        assert!(!app.explore_changed_steps().is_empty());
+
+        let stamp_before_commit = super::FileStamp::capture(&path);
+        git(&["add", "sample.feature"]);
+        git(&["commit", "-m", "Edit sample Feature"]);
+        assert!(git(&["status", "--porcelain", "--", "sample.feature"]).is_empty());
+        assert_eq!(super::FileStamp::capture(&path), stamp_before_commit);
+
+        assert_eq!(
+            await_feature_git_status(&mut app, &path, FileGitStatus::Unmodified),
+            FileGitStatus::Unmodified,
+            "Explore should clear the Git status after a commit without a Feature file change"
+        );
+        assert!(app.explore_changed_steps().is_empty());
+    }
+
+    #[test]
+    fn test_external_gitignore_refreshes_explore_without_switching_features() {
+        use teshi_core::git::FileGitStatus::{Unmodified, Untracked};
+
+        let repository = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let git = |args: &[&str]| git_refresh_fixture_command(repository.path(), args);
+        let project = repository.path().join("features");
+        let subdir = project.join("subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        let root_ignore = repository.path().join(".gitignore");
+        git(&["init"]);
+        fs::write(&root_ignore, "# Ignore rules\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "Add ignore rules"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let selected = project.join("sample.feature");
+        let nested = subdir.join("other.feature");
+        for path in [&selected, &nested] {
+            fs::write(
+                path,
+                "Feature: Sample\n  Scenario: Example\n    Given a step\n",
+            )
+            .unwrap();
+        }
+        let mut app = App::from_project_directory(
+            &project,
+            crate::config::AppConfig {
+                default_provider: None,
+                providers: Default::default(),
+            },
+            true,
+            false,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        await_catalog(&mut app, 2);
+        load_catalog_file(&mut app, 0);
+        assert_eq!(app.project.features[0].file_path, selected);
+        assert_eq!(
+            await_feature_git_status(&mut app, &selected, Untracked),
+            Untracked
+        );
+        assert_eq!(app.git_status.file_status_at_path(&nested), Untracked);
+
+        fs::write(&root_ignore, "/features/sample.feature\n").unwrap();
+        assert!(git(&["status", "--porcelain", "--", "features/sample.feature"]).is_empty());
+        assert_eq!(
+            await_feature_git_status(&mut app, &selected, Unmodified),
+            Unmodified,
+            "an ignore rule in the repository root clears the selected Feature marker"
+        );
+        assert!(app.explore_changed_steps().is_empty());
+
+        let nested_ignore = subdir.join(".gitignore");
+        fs::write(&nested_ignore, "other.feature\n").unwrap();
+        assert_eq!(
+            await_feature_git_status(&mut app, &nested, Unmodified),
+            Unmodified,
+            "an ignore file in a different catalog directory clears its marker"
+        );
+        fs::remove_file(nested_ignore).unwrap();
+        assert_eq!(
+            await_feature_git_status(&mut app, &nested, Untracked),
+            Untracked
+        );
+        assert_eq!(app.project.features[0].file_path, selected);
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
     }
 
     #[test]

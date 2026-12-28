@@ -29,6 +29,32 @@ fn git_command(command: impl AsRef<OsStr>) -> Command {
     git
 }
 
+/// Reads the commit ID at `HEAD` in the given repository, including linked
+/// worktrees. An unborn branch has no commit ID.
+///
+/// # Errors
+///
+/// Returns an error if Git cannot run or reports a repository error.
+pub fn read_head_revision(repository_root: &Path) -> Result<Option<String>, GitError> {
+    let output = git_command("git")
+        .current_dir(repository_root)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .map_err(|error| GitError::new(format!("could not read Git HEAD: {error}")))?;
+    if output.status.success() {
+        return Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        ));
+    }
+    if output.status.code() == Some(1) && output.stderr.is_empty() {
+        return Ok(None);
+    }
+    Err(GitError::new(format!(
+        "could not read Git HEAD: {}",
+        compact_process_message(&String::from_utf8_lossy(&output.stderr))
+    )))
+}
+
 /// Working-tree status of a Feature file relative to `HEAD`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileGitStatus {
@@ -627,6 +653,8 @@ pub struct FeatureGitStatusModel {
     pub scope: GitProjectScope,
     /// Discovered repository root, if Git discovery succeeded.
     pub repository_root: Option<PathBuf>,
+    /// Commit ID observed before reading status and diffs through the Git CLI.
+    pub head_revision: Option<String>,
     /// Whether a repository adapter was available for this project.
     pub available: bool,
     /// Non-fatal repository or per-file diagnostic.
@@ -709,12 +737,19 @@ pub fn load_feature_git_status_with_scope_and_content_overrides(
             return model;
         }
     };
-    load_feature_git_status_with_repository_and_scope_and_content_overrides(
+    // Sample before projecting status, so a commit made during the projection
+    // will still be detected by the next HEAD check.
+    let head_revision = read_head_revision(repository.repository_root())
+        .ok()
+        .flatten();
+    let mut model = load_feature_git_status_with_repository_and_scope_and_content_overrides(
         project,
         &repository,
         scope,
         content_overrides,
-    )
+    );
+    model.head_revision = head_revision;
+    model
 }
 
 /// Loads Git status through an injected repository implementation.
