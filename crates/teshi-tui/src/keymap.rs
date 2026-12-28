@@ -465,7 +465,7 @@ pub enum Action {
     AiDeleteWord,
     /// Delete from the composer caret to the line start (Ctrl+U).
     AiDeleteToLineStart,
-    /// Open Ctrl+R prompt-history search over persisted drafts.
+    /// Open Ctrl+R prompt-history search (defaults to current conversation).
     AiHistorySearchOpen,
     /// Move the history-search highlight up.
     AiHistorySearchPrev,
@@ -473,6 +473,10 @@ pub enum Action {
     AiHistorySearchNext,
     /// Apply the highlighted history entry to the composer.
     AiHistorySearchSelect,
+    /// Apply a specific match row (by filtered index) to the composer.
+    AiHistorySearchPick(usize),
+    /// Toggle Ctrl+R search scope between current session and all project chats.
+    AiHistorySearchToggleScope,
     /// Close history search and restore the interrupted draft.
     AiHistorySearchDismiss,
     /// Insert a character into the history-search query.
@@ -955,6 +959,7 @@ impl Action {
                     Some(Self::AiHistorySearchNext)
                 }
                 (KeyCode::Char('r'), KeyModifiers::CONTROL) => Some(Self::AiHistorySearchNext),
+                (KeyCode::Tab, _) | (KeyCode::BackTab, _) => Some(Self::AiHistorySearchToggleScope),
                 (KeyCode::Backspace, _) => Some(Self::AiHistorySearchBackspace),
                 (KeyCode::Char(ch), modifiers)
                     if !ch.is_control()

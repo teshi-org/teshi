@@ -60,17 +60,40 @@ pub(crate) struct Recall {
 
 /// Prompts sent in this conversation, oldest first, for composer recall.
 ///
-/// Compaction digests carry a source and are skipped; consecutive repeats
-/// collapse so holding Up never stalls on one prompt.
+/// Compaction digests carry a source and are skipped; leading attached context
+/// blocks are stripped so recall returns only the user-authored prompt;
+/// consecutive repeats collapse so holding Up never stalls on one prompt.
 pub(crate) fn sent_prompts(messages: &[AiChatMessage]) -> Vec<&str> {
     let mut prompts: Vec<&str> = Vec::new();
     for message in messages
         .iter()
         .filter(|m| m.role == AiRole::User && m.source.is_none())
     {
-        let text = message.content.as_str();
+        let text =
+            crate::ai_context::strip_attached_context_block(message.content.as_str()).trim_end();
         if !text.trim().is_empty() && prompts.last() != Some(&text) {
             prompts.push(text);
+        }
+    }
+    prompts
+}
+
+/// Prompts sent or currently queued in this conversation, oldest first.
+///
+/// Isolated to one conversation so Up/Down recall and default Ctrl+R search
+/// never leak prompts from other sessions.
+pub(crate) fn conversation_prompts(
+    messages: &[AiChatMessage],
+    queue: &VecDeque<String>,
+) -> Vec<String> {
+    let mut prompts: Vec<String> = sent_prompts(messages)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for queued in queue {
+        let text = crate::ai_context::strip_attached_context_block(queued.as_str()).trim_end();
+        if !text.trim().is_empty() && prompts.last().map(String::as_str) != Some(text) {
+            prompts.push(text.to_string());
         }
     }
     prompts

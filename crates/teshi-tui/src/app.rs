@@ -10546,22 +10546,27 @@ impl App {
         }
     }
 
-    /// Prompts available to Up/Down recall: persisted MRU, falling back to this
-    /// conversation's sent user messages when the store is empty.
+    /// Prompts available to Up/Down recall: strictly isolated to the current
+    /// conversation's sent and queued user prompts.
     fn recall_prompt_list(&self) -> Vec<String> {
-        let persisted: Vec<String> = self
-            .prompt_history
-            .prompts()
-            .iter()
-            .map(|entry| entry.text.clone())
-            .collect();
-        if !persisted.is_empty() {
-            return persisted;
+        crate::chat_state::conversation_prompts(self.agent().messages(), &self.agent().chat.queue)
+    }
+
+    /// Filtered prompt-history matches (newest-first) for the Ctrl+R overlay.
+    ///
+    /// Defaults to the active conversation (`Session`) and only queries the
+    /// project-wide store when the user explicitly toggles to `All`.
+    pub(crate) fn history_search_matches(
+        &self,
+        query: &str,
+        scope: crate::prompt_history::HistorySearchScope,
+    ) -> Vec<String> {
+        match scope {
+            crate::prompt_history::HistorySearchScope::Session => {
+                crate::prompt_history::filter_prompts(&self.recall_prompt_list(), query)
+            }
+            crate::prompt_history::HistorySearchScope::All => self.prompt_history.search(query),
         }
-        crate::chat_state::sent_prompts(self.agent().messages())
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
     }
 
     /// Steps the composer through persisted (or session) prompts like shell
@@ -10692,7 +10697,7 @@ impl App {
         }
     }
 
-    /// Opens Ctrl+R history search over the project prompt MRU.
+    /// Opens Ctrl+R history search scoped by default to the current conversation.
     fn open_history_search(&mut self) {
         if self.history_search.is_some() || self.composer_editor.is_some() {
             return;
@@ -10707,7 +10712,7 @@ impl App {
         self.history_search = Some(crate::prompt_history::HistorySearchState::open(saved));
         self.slash_suggestion_active = false;
         self.reset_mention_popup();
-        self.status = "Prompt history · Enter select · Esc cancel".into();
+        self.status = "Prompt history (current chat) · Enter select · Tab all · Esc cancel".into();
     }
 
     /// Opens the fullscreen draft editor on the draft as it would send it.
@@ -21268,14 +21273,34 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AiHistorySearchNext => {
-                if let Some(query) = self.history_search.as_ref().map(|search| search.query.clone())
+                if let Some((query, scope)) = self
+                    .history_search
+                    .as_ref()
+                    .map(|search| (search.query.clone(), search.scope))
                 {
-                    let count = self.prompt_history.search(&query).len();
+                    let count = self.history_search_matches(&query, scope).len();
                     if count > 0
                         && let Some(search) = self.history_search.as_mut()
                     {
                         search.selection = (search.selection + 1).min(count - 1);
                     }
+                }
+                self.quit_pending_confirm = false;
+            }
+            Action::AiHistorySearchToggleScope => {
+                if let Some(search) = self.history_search.as_mut() {
+                    search.scope = search.scope.toggle();
+                    search.selection = 0;
+                    self.status = match search.scope {
+                        crate::prompt_history::HistorySearchScope::Session => {
+                            "Prompt history (current chat) · Enter select · Tab all · Esc cancel"
+                                .into()
+                        }
+                        crate::prompt_history::HistorySearchScope::All => {
+                            "Prompt history (all chats) · Enter select · Tab current · Esc cancel"
+                                .into()
+                        }
+                    };
                 }
                 self.quit_pending_confirm = false;
             }
@@ -21296,9 +21321,28 @@ impl App {
             Action::AiHistorySearchSelect => {
                 if let Some(search) = self.history_search.take() {
                     let text = self
-                        .prompt_history
-                        .search(&search.query)
+                        .history_search_matches(&search.query, search.scope)
                         .get(search.selection)
+                        .cloned();
+                    let agent_idx = self.selected_agent;
+                    if let Some(text) = text {
+                        self.restore_ai_draft(agent_idx, &text);
+                        self.agent_mut().chat.recall = None;
+                        self.status = "Inserted prompt from history".into();
+                    } else {
+                        let saved = search.saved;
+                        self.write_ai_draft(agent_idx, saved.text, saved.images, saved.pastes);
+                        self.status = "No history match".into();
+                    }
+                    self.focus_ai_input();
+                }
+                self.quit_pending_confirm = false;
+            }
+            Action::AiHistorySearchPick(index) => {
+                if let Some(search) = self.history_search.take() {
+                    let text = self
+                        .history_search_matches(&search.query, search.scope)
+                        .get(index)
                         .cloned();
                     let agent_idx = self.selected_agent;
                     if let Some(text) = text {
@@ -38619,24 +38663,64 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn history_search_selects_persisted_prompt_and_esc_restores_draft() {
+    fn history_search_defaults_to_current_session_toggles_to_all_and_esc_restores_draft() {
         let (mut app, _project, _store) = slash_test_app();
         app.active_tab = MainTab::Ai;
         app.ai_input_focused = true;
-        app.prompt_history.record("alpha prompt").unwrap();
-        app.prompt_history.record("beta prompt").unwrap();
+        // Project-wide history contains prompts from other sessions.
+        app.prompt_history.record("other session prompt").unwrap();
+        app.prompt_history.record("beta project prompt").unwrap();
+        // Current session only sent "session alpha".
+        app.agent_mut().messages_mut().push(AiChatMessage {
+            role: AiRole::User,
+            content: "session alpha".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
         app.agent_mut().input.set_text("draft".to_string());
 
         app.handle_action(Action::AiHistorySearchOpen).unwrap();
-        assert!(app.history_search.is_some());
+        let search = app.history_search.as_ref().expect("history search open");
+        assert_eq!(
+            search.scope,
+            crate::prompt_history::HistorySearchScope::Session
+        );
+        assert_eq!(
+            app.history_search_matches("", search.scope),
+            vec!["session alpha".to_string()],
+            "default Ctrl+R scope shows only the active session's prompts"
+        );
+
+        // Filtering for another session's prompt yields nothing in Session scope.
         app.handle_action(Action::AiHistorySearchInsert('b'))
             .unwrap();
+        assert!(
+            app.history_search_matches("b", crate::prompt_history::HistorySearchScope::Session)
+                .is_empty()
+        );
+
+        // Toggling scope (Tab) switches to All chats and surfaces project-wide prompts.
+        app.handle_action(Action::AiHistorySearchToggleScope)
+            .unwrap();
+        assert_eq!(
+            app.history_search.as_ref().unwrap().scope,
+            crate::prompt_history::HistorySearchScope::All
+        );
         app.handle_action(Action::AiHistorySearchSelect).unwrap();
         assert!(app.history_search.is_none());
-        assert_eq!(app.agent().input.text(), "beta prompt");
+        assert_eq!(app.agent().input.text(), "beta project prompt");
 
+        // Reopening defaults back to Session scope and Esc restores the live draft.
         app.agent_mut().input.set_text("again".to_string());
         app.handle_action(Action::AiHistorySearchOpen).unwrap();
+        assert_eq!(
+            app.history_search.as_ref().unwrap().scope,
+            crate::prompt_history::HistorySearchScope::Session
+        );
         app.handle_action(Action::AiHistorySearchDismiss).unwrap();
         assert_eq!(app.agent().input.text(), "again");
     }
@@ -39913,6 +39997,97 @@ pub(crate) mod tests {
         assert!(app.agent().chat.recall.is_some());
         assert_eq!(app.take_ai_draft(), "earlier");
         assert!(app.agent().chat.recall.is_none());
+    }
+
+    #[test]
+    fn test_up_down_recall_and_ctrl_r_are_isolated_per_conversation() {
+        let (mut app, _project, _store) = recall_test_app(&[
+            ("session1 first", None),
+            (
+                "<attached_context>\n### [Explore] Login\nctx\n</attached_context>\n\nsession1 with ctx",
+                None,
+            ),
+        ]);
+        app.agent_mut()
+            .chat
+            .queue
+            .push_back("session1 queued".to_string());
+        // Project-wide history also has unrelated prompts from prior chats.
+        app.prompt_history.record("stale project prompt").unwrap();
+        app.prompt_history.record("session1 first").unwrap();
+
+        // Session 1 recalls its own queued + sent prompts (stripping attached_context),
+        // never pulling "stale project prompt".
+        set_draft(&mut app, "s1 draft");
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "session1 queued");
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "session1 with ctx");
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "session1 first");
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "session1 first");
+
+        // Open a brand-new conversation (Session 2): Up arrow must NOT leak Session 1
+        // or project-wide prompts.
+        app.handle_action(Action::AgentNew).unwrap();
+        app.ai_input_focused = true;
+        set_draft(&mut app, "s2 draft");
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "s2 draft");
+        assert!(app.agent().chat.recall.is_none());
+
+        // Ctrl+R in Session 2 defaults to empty session history (no leakage from Session 1).
+        app.handle_action(Action::AiHistorySearchOpen).unwrap();
+        assert!(
+            app.history_search_matches("", crate::prompt_history::HistorySearchScope::Session)
+                .is_empty()
+        );
+        app.handle_action(Action::AiHistorySearchDismiss).unwrap();
+
+        // Once Session 2 has its own sent prompt, Up/Down and Ctrl+R see ONLY Session 2's prompt.
+        app.agent_mut().messages_mut().push(AiChatMessage {
+            role: AiRole::User,
+            content: "session2 only".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "session2 only");
+        app.handle_action(Action::AiCursorUp).unwrap();
+        assert_eq!(app.agent().input.text(), "session2 only");
+
+        // Clicking a row in Ctrl+R picks that prompt directly.
+        app.handle_action(Action::AiHistorySearchOpen).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let row_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|r| match r {
+                ClickableRegion::ActionButton {
+                    rect,
+                    action: Action::AiHistorySearchPick(0),
+                    modal: true,
+                } => Some(*rect),
+                _ => None,
+            })
+            .expect("history search match row is clickable");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            row_rect.x,
+            row_rect.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(app.history_search.is_none());
+        assert_eq!(app.agent().input.text(), "session2 only");
     }
 
     fn session_id_title_app() -> (App, tempfile::TempDir, tempfile::TempDir) {

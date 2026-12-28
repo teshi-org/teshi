@@ -8883,12 +8883,14 @@ fn render_session_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
 /// Ctrl+R prompt-history search overlay.
 fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    use crate::prompt_history::HistorySearchScope;
     let Some(search) = app.history_search.as_ref() else {
         return;
     };
-    let matches = app.prompt_history.search(&search.query);
-    let selection = search.selection.min(matches.len().saturating_sub(1));
     let query = search.query.clone();
+    let scope = search.scope;
+    let matches = app.history_search_matches(&query, scope);
+    let selection = search.selection.min(matches.len().saturating_sub(1));
 
     // A command-palette shape: a share of the screen with an absolute cap, so
     // the list stops widening on very large terminals. Percent axes ignore the
@@ -8901,7 +8903,25 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
     app.modal_card_rect = Some(popup);
     dialog::dim_backdrop(frame, area);
     frame.render_widget(Clear, popup);
-    let block = theme::popup_block(" Prompt history ");
+
+    let title = crate::i18n::t("chat.history.title");
+    let scope_label = match scope {
+        HistorySearchScope::Session => crate::i18n::t("chat.history.scope.session"),
+        HistorySearchScope::All => crate::i18n::t("chat.history.scope.all"),
+    };
+    let scope_style = match scope {
+        HistorySearchScope::Session => Style::default()
+            .fg(theme::PRIMARY)
+            .add_modifier(Modifier::BOLD),
+        HistorySearchScope::All => Style::default()
+            .fg(theme::INFO)
+            .add_modifier(Modifier::BOLD),
+    };
+    let show_scope_badge = (title.width() + scope_label.width() + 4) <= usize::from(popup.width);
+    let mut block = theme::popup_block(title);
+    if show_scope_badge {
+        block = block.title_top(Line::styled(scope_label, scope_style).right_aligned());
+    }
     let [query_row, list, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(1),
@@ -8909,6 +8929,22 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
     ])
     .areas(block.inner(popup));
     frame.render_widget(block, popup);
+
+    if show_scope_badge {
+        let scope_w = scope_label.width() as u16;
+        if popup.width > scope_w + 2 {
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect: Rect::new(
+                    popup.right().saturating_sub(scope_w + 1),
+                    popup.y,
+                    scope_w,
+                    1,
+                ),
+                action: Action::AiHistorySearchToggleScope,
+                modal: true,
+            });
+        }
+    }
     app.clickable_regions.push(ClickableRegion::ModalList {
         rect: list,
         up: Action::AiHistorySearchPrev,
@@ -8918,7 +8954,7 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
     let caret = if query.is_empty() { " " } else { "" };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("Filter: ", theme::muted()),
+            Span::styled(crate::i18n::t("chat.history.filter"), theme::muted()),
             Span::styled(query.clone(), theme::input_style(true)),
             Span::styled(
                 caret,
@@ -8930,15 +8966,24 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if matches.is_empty() {
-        lines.push(Line::styled("No matches", theme::muted()));
+        let empty_msg = if query.trim().is_empty() && scope == HistorySearchScope::Session {
+            crate::i18n::t("chat.history.empty.session")
+        } else {
+            crate::i18n::t("chat.history.empty.all")
+        };
+        lines.push(Line::styled(empty_msg, theme::muted()));
     } else {
         let visible = list.height as usize;
         let start = selection.saturating_sub(visible.saturating_sub(1));
-        for (index, text) in matches.iter().enumerate().skip(start).take(visible) {
-            let preview: String = text
-                .chars()
-                .take(popup.width.saturating_sub(4) as usize)
-                .collect();
+        for (offset, (index, text)) in matches
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+            .enumerate()
+        {
+            let flattened = text.replace("\r\n", " ↵ ").replace('\n', " ↵ ");
+            let preview = ellipsize_to_cols(&flattened, list.width.saturating_sub(2));
             let marker = if index == selection { "▸ " } else { "  " };
             let style = if index == selection {
                 theme::selected_row(true)
@@ -8946,20 +8991,39 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
                 Style::default()
             };
             lines.push(Line::styled(format!("{marker}{preview}"), style));
+            let row_y = list.y + offset as u16;
+            if row_y < list.bottom() {
+                app.clickable_regions.push(ClickableRegion::ActionButton {
+                    rect: Rect::new(list.x, row_y, list.width, 1),
+                    action: Action::AiHistorySearchPick(index),
+                    modal: true,
+                });
+            }
         }
     }
     frame.render_widget(
         Paragraph::new(Text::from(theme::popup_rows(lines, list.width))),
         list,
     );
+    let scope_toggle_label = match scope {
+        HistorySearchScope::Session => crate::i18n::t("chat.history.toggle_all"),
+        HistorySearchScope::All => crate::i18n::t("chat.history.toggle_session"),
+    };
     render_action_bar(
         frame,
         &mut app.clickable_regions,
         footer,
         "",
         &[
-            ("Enter select  ", Action::AiHistorySearchSelect),
-            ("Esc cancel", Action::AiHistorySearchDismiss),
+            (
+                crate::i18n::t("chat.history.select"),
+                Action::AiHistorySearchSelect,
+            ),
+            (scope_toggle_label, Action::AiHistorySearchToggleScope),
+            (
+                crate::i18n::t("chat.history.cancel"),
+                Action::AiHistorySearchDismiss,
+            ),
         ],
         true,
     );
