@@ -477,7 +477,8 @@ fn testpoint_insert_keeps_command_text_and_saves_without_approving_or_switching_
         assert_eq!(fixture.point(0)["review_state"], "proposed");
         terminal.expect_text("[INSERT]", true, 2000).unwrap();
         terminal.key("Escape").unwrap();
-        terminal.expect_text("[NORMAL]", true, 2000).unwrap();
+        terminal.expect_text("[INSERT]", false, 2000).unwrap();
+        terminal.expect_text("NORMAL", true, 2000).unwrap();
         // Step focus back to the 2D MindMap canvas and verify Normal-mode navigation.
         terminal.key("Shift+Tab").unwrap();
         terminal
@@ -677,8 +678,9 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
         .unwrap()
         .lines()
         .find_map(|line| {
-            let (_, rest) = line.split_once("id: ")?;
-            rest.split_whitespace().next().map(str::to_string)
+            line.split_whitespace()
+                .find(|token| token.starts_with("point-"))
+                .map(str::to_string)
         })
         .expect("inspected test point id missing");
     let inspected_idx: usize = inspected_id
@@ -691,7 +693,8 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
     terminal.key("End").unwrap();
     terminal.write("Z").unwrap();
     terminal.key("Escape").unwrap();
-    terminal.expect_text("[NORMAL]", true, 2000).unwrap();
+    terminal.expect_text("[INSERT]", false, 2000).unwrap();
+    terminal.expect_text("NORMAL", true, 2000).unwrap();
     terminal.key("s").unwrap();
     fixture.wait(&terminal, "narrow-save-persisted", || {
         fixture.point(inspected_idx)["objective"] == expected_objective

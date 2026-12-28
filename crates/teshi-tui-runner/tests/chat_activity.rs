@@ -360,7 +360,7 @@ fn refined_dock_keeps_model_controls_and_narrow_composers_accessible() {
                 &format!("responsive chat layout at width {width}"),
                 10000,
                 |screen| {
-                    let sidebar_visible = screen.contains("╭ Chats");
+                    let sidebar_visible = screen.contains("Filter chats");
                     let layout_ok = if width >= 92 {
                         sidebar_visible
                     } else if width >= 44 {

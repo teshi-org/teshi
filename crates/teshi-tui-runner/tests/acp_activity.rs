@@ -103,7 +103,7 @@ fn acp_reply_color_and_event_order_in_real_terminal() {
     let screen = terminal.screen().unwrap();
     let progress = screen.find("I will inspect the project").unwrap();
     // Activity headers collapse runs of whitespace into single spaces.
-    let tool = screen.find("Done Read project").unwrap();
+    let tool = screen.find("Read project").unwrap();
     let final_reply = screen.find("Inspection finished").unwrap();
     assert!(progress < tool && tool < final_reply, "{screen}");
     assert_eq!(screen.matches("Read project").count(), 1);
@@ -350,14 +350,14 @@ fn fake_acp_activity_compact_expanded_and_narrow() {
     // Expanded calls are titled by the location they touched.
     terminal.expect_text("hello", true, 15000).unwrap();
     terminal
-        .expect_text("Done Read src/sample.rs", true, 15000)
+        .expect_text("Read src/sample.rs", true, 15000)
         .unwrap();
     terminal.expect_text("Unconfirmed", true, 15000).unwrap();
     terminal.screenshot(&output.join("expanded.svg")).unwrap();
     terminal.write("/details").unwrap();
     terminal.key("Enter").unwrap();
     terminal
-        .expect_text("Done Read src/sample.rs", false, 15000)
+        .expect_text("Read src/sample.rs", false, 15000)
         .unwrap();
     terminal.resize(48, 28).unwrap();
     terminal.expect_text("tool calls", true, 15000).unwrap();
