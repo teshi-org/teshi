@@ -460,6 +460,18 @@ fn plain_markdown_text(text: &str) -> String {
         .join("\n")
 }
 
+/// Width-aware variant of [`plain_markdown_text`]: width-sensitive
+/// decorations (table compression, horizontal rules) target `decor_width`
+/// instead of staying natural-width, so wrapped table rows on screen remain
+/// byte-identical to the block text and stay selectable.
+fn plain_markdown_text_at(text: &str, decor_width: u16) -> String {
+    crate::markdown::render_markdown_selection(text, decor_width)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Extracts plain text directly from already-rendered markdown lines (with
 /// width padding stripped from right-padded code/quote rows) to avoid parsing
 /// the same markdown buffer twice during streaming.
@@ -1026,8 +1038,8 @@ fn starts_with_inner_guide(line: &Line<'_>) -> bool {
             .is_some_and(|span| span.content == INNER_GUIDE)
 }
 
-/// Add rendered rows and map visible body text to a width-independent block,
-/// applying `base_char_offset` to source ranges (used by incremental streaming).
+/// Add rendered rows and map visible body text to the message block, applying
+/// `base_char_offset` to source ranges (used by incremental streaming).
 fn append_selectable_lines_with_offset(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
     lines: Vec<Line<'static>>,
@@ -1107,11 +1119,13 @@ fn append_selectable_lines_with_offset(
     }
 }
 
-/// Add rendered rows and map visible body text to a width-independent block.
+/// Add rendered rows and map visible body text to the message block.
 ///
 /// The block is the rendered plain-text projection of a message. Markdown
 /// syntax is intentionally omitted from this projection, so selection copies
-/// what the user can read rather than hidden formatting markers.
+/// what the user can read rather than hidden formatting markers. Width-sensitive
+/// decorations (table compression, horizontal rules) are projected at the
+/// transcript width, keeping wrapped rows on screen selectable.
 fn append_selectable_chunk(
     out: &mut Vec<std::rc::Rc<ChatProjectedLine>>,
     blocks: &mut Vec<ChatBlock>,
@@ -1128,11 +1142,27 @@ fn append_selectable_chunk(
     });
 }
 
-fn block_text_for_message(msg: &AiChatMessage, base: &std::path::Path) -> String {
+/// Plain-text projection a message's rows map to for selection and copy.
+///
+/// Both reasoning and regular messages project Markdown at the width their
+/// rendered column uses, so wrapped rows stay selectable.
+fn block_text_for_message(msg: &AiChatMessage, base: &std::path::Path, width: usize) -> String {
     if msg.source.as_deref() == Some("acp_reasoning") {
-        plain_markdown_text(msg.reasoning_content.as_deref().unwrap_or_default())
+        plain_markdown_text_at(
+            msg.reasoning_content.as_deref().unwrap_or_default(),
+            inner_rail_body_width(width),
+        )
     } else {
-        plain_markdown_text(&shown_content(msg, base))
+        // Tool results render one indent deeper than the message rail.
+        let decor_width = if msg.role == AiRole::Tool {
+            width.saturating_sub(QUIET_RAIL.width() + TOOL_RESULT_INDENT.width())
+        } else {
+            rail_body_width(width) as usize
+        };
+        plain_markdown_text_at(
+            &shown_content(msg, base),
+            decor_width.min(u16::MAX as usize) as u16,
+        )
     }
 }
 
@@ -3645,7 +3675,7 @@ fn build_chat_projection(
             let block_text = if live_thought && !entry_expanded {
                 String::new()
             } else {
-                block_text_for_message(msg, &app.project.root_dir)
+                block_text_for_message(msg, &app.project.root_dir, width)
             };
             let has_thought_header = entry_show_reasoning
                 && (msg.source.as_deref() == Some("acp_reasoning")
@@ -10207,6 +10237,202 @@ mod tests {
             wide.selected_text(selection).as_deref(),
             Some("Answer with CJK 内容 and a long tail")
         );
+    }
+
+    #[test]
+    fn chat_selection_covers_compressed_wide_table_rows() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "| 路径 | 大小 | 说明 |\n| --- | --- | --- |\n| ~/.cache/incremental | 57 GB | 开发编译缓存，清理 incremental 前是 92G，可删除 |\n".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        // 40 columns leave a 38-cell body: far below the table's natural
+        // width, so the renderer compresses columns and wraps cells.
+        let projection = build_chat_projection(&app, 40, 60, ChatPlacement::Tab);
+        let table_rows: Vec<_> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text = line_text(&line.line);
+                text.contains('┌') || text.contains('├') || text.contains('└') || text.contains('│')
+            })
+            .collect();
+        assert!(
+            table_rows.len() >= 5,
+            "the compressed table should still draw its borders: {} rows",
+            table_rows.len()
+        );
+        for (_, line) in &table_rows {
+            assert!(
+                line.source.is_some(),
+                "compressed table row must stay selectable: {:?}",
+                line_text(&line.line)
+            );
+        }
+
+        let (first_index, first_line) = table_rows.first().unwrap();
+        let (last_index, last_line) = table_rows.last().unwrap();
+        let selection = ChatSelection {
+            agent_id: 0,
+            anchor: projection
+                .anchor_at(
+                    *first_index,
+                    first_line.source.as_ref().unwrap().display_start,
+                )
+                .unwrap(),
+            focus: projection
+                .anchor_at(*last_index, last_line.source.as_ref().unwrap().display_end)
+                .unwrap(),
+        };
+        let copied = projection
+            .selected_text(selection)
+            .expect("a drag across the compressed table must copy");
+        assert!(
+            copied.starts_with('┌'),
+            "copy starts at the top border: {copied}"
+        );
+        assert!(copied.contains('└'), "copy ends at the bottom border");
+        // WYSIWYG: every visible table row must be contained in the copy,
+        // even though wrapped cells split text across rows.
+        for (_, line) in &table_rows {
+            let full = line_text(&line.line);
+            let visible = full
+                .strip_prefix(RAIL)
+                .or_else(|| full.strip_prefix(QUIET_RAIL))
+                .unwrap_or(full.as_str())
+                .trim_end();
+            assert!(
+                copied.contains(visible),
+                "screen row must be selectable verbatim: {visible:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_selection_keeps_natural_table_copy_unchanged() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "| A | B | Note |\n| --- | --- | --- |\n| 1 | 2 | x |\n".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        // 80 columns: the table fits naturally, so the copy keeps the exact
+        // rendered box without any compression.
+        let projection = build_chat_projection(&app, 80, 20, ChatPlacement::Tab);
+        let table_rows: Vec<_> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                let text = line_text(&line.line);
+                text.contains('┌') || text.contains('├') || text.contains('└') || text.contains('│')
+            })
+            .collect();
+        assert_eq!(
+            table_rows.len(),
+            5,
+            "the natural table has five border rows"
+        );
+        for (_, line) in &table_rows {
+            assert!(line.source.is_some(), "natural table rows stay selectable");
+        }
+
+        let (first_index, first_line) = table_rows.first().unwrap();
+        let (last_index, last_line) = table_rows.last().unwrap();
+        let selection = ChatSelection {
+            agent_id: 0,
+            anchor: projection
+                .anchor_at(
+                    *first_index,
+                    first_line.source.as_ref().unwrap().display_start,
+                )
+                .unwrap(),
+            focus: projection
+                .anchor_at(*last_index, last_line.source.as_ref().unwrap().display_end)
+                .unwrap(),
+        };
+        // The `| --- |` separator row contributes three cells per column, so
+        // narrow columns never drop below that.
+        assert_eq!(
+            projection.selected_text(selection).as_deref(),
+            Some(
+                "┌─────┬─────┬──────┐\n│ A   │ B   │ Note │\n├─────┼─────┼──────┤\n│ 1   │ 2   │ x    │\n└─────┴─────┴──────┘"
+            )
+        );
+    }
+
+    #[test]
+    fn chat_selection_covers_table_list_fallback_rows() {
+        let (mut app, _project, _store) = activity_test_app();
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: "| 路径 | 大小 | 说明 |\n| --- | --- | --- |\n| ~/.cache/incremental | 57 GB | 开发编译缓存，清理 incremental 前是 92G，可删除 |\n".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        // 20 columns leave an 18-cell body: below the three-cells-per-column
+        // floor, so the table degrades to a "label: value" list.
+        let projection = build_chat_projection(&app, 20, 60, ChatPlacement::Tab);
+        let body_rows: Vec<_> = projection
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.source.as_ref().is_some_and(|source| source.block == 0))
+            .collect();
+        let label_rows: Vec<_> = body_rows
+            .iter()
+            .copied()
+            .filter(|(_, line)| {
+                let text = line_text(&line.line);
+                text.contains("路径:") || text.contains("大小:") || text.contains("说明:")
+            })
+            .collect();
+        assert_eq!(label_rows.len(), 3, "each cell becomes one label row");
+        for (_, line) in &label_rows {
+            assert!(line.source.is_some(), "fallback rows stay selectable");
+        }
+
+        // Drag from the first label row to the last body row: wrapped values
+        // still copy as whole "label: value" lines, not fragments.
+        let (first_index, first_line) = label_rows.first().unwrap();
+        let (last_index, last_line) = body_rows.last().unwrap();
+        let selection = ChatSelection {
+            agent_id: 0,
+            anchor: projection
+                .anchor_at(
+                    *first_index,
+                    first_line.source.as_ref().unwrap().display_start,
+                )
+                .unwrap(),
+            focus: projection
+                .anchor_at(*last_index, last_line.source.as_ref().unwrap().display_end)
+                .unwrap(),
+        };
+        let copied = projection
+            .selected_text(selection)
+            .expect("fallback rows must be copyable");
+        assert!(copied.contains("路径: ~/.cache/incremental"));
+        assert!(copied.contains("大小: 57 GB"));
+        assert!(copied.contains("说明: 开发编译缓存"));
     }
 
     #[test]

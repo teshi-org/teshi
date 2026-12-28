@@ -227,7 +227,18 @@ the project root.
 
 Declare the optional `evidence` capability in the v1 handshake. Each event
 describes one operation. A new `kind` creates a filter in TUI Run Details.
-Sections use built-in renderers and never load code from the runner.
+Sections use built-in renderers. The Explore pane shows each operation as a
+foldable card with failed checks first. For a CLI operation use `kind: "cli"`,
+a `Command` section in `code` or `text` format, and a `key_value` section with
+an integer `exit_code` (or `exit`). Name output sections `stdout` and `stderr`.
+The card displays the exit code as reported, including expected nonzero exits.
+
+Put checks in an `assertions` section of the operation, or send them later as
+a separate evidence record with `parent_id` set to the operation's `id`.
+The reference must resolve to a single top-level operation in the same case
+and run. Explore shows the whole card on the steps of the operation and its
+checks. Missing or ambiguous references leave the checks independent.
+The original records, their step IDs and their order remain in the run report.
 
 ```json
 {"type":"evidence","id":"cmd-1","case_id":"f0:s1","step_id":"f0:s1:L13","kind":"cli","title":"Collect records","duration_ms":27,"redacted":true,"sections":[{"title":"Exit","format":"assertions","data":[{"name":"exit code","passed":true,"expected":0,"actual":0}]},{"title":"Output","format":"json","source":{"type":"file","path":"payloads/records.json","size_bytes":23}}]}

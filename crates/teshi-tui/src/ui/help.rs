@@ -660,7 +660,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `Shift+Enter` / `Ctrl+J` | 插入换行 |
 | `Ctrl+V` / `Alt+V` / 右键 | 粘贴文本或剪贴板截图（有选区时右键为复制） |
 | `Ctrl+R` | 搜索历史提示词 |
-| `Ctrl+O` | 打开全屏草稿编辑器 |
+| `Ctrl+O` | 打开草稿编辑器弹窗 |
 | `Esc` | 返回浏览模式 |
 | `Tab` / `Shift+Tab` | 在聊天记录、输入框与发送/中断按钮之间循环切换焦点 |
 
@@ -713,7 +713,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `Shift+Enter` / `Ctrl+J` | Insert newline |
 | `Ctrl+V` / `Alt+V` / Right-click | Paste text or attach clipboard image (right-click copies when text is selected) |
 | `Ctrl+R` | Search persisted prompt history |
-| `Ctrl+O` | Open fullscreen draft editor |
+| `Ctrl+O` | Open draft editor modal |
 | `Esc` | Return to Normal mode |
 | `Tab` / `Shift+Tab` | Cycle focus across transcript, composer input, and Send/Stop button |
 

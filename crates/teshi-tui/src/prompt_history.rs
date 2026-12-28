@@ -193,7 +193,7 @@ impl HistorySearchState {
     }
 }
 
-/// Fullscreen draft editor opened with Ctrl+O.
+/// Modal draft editor opened with Ctrl+O.
 #[derive(Debug, Clone)]
 pub struct ComposerEditorState {
     /// Editable copy of the composer draft.
@@ -204,7 +204,7 @@ pub struct ComposerEditorState {
 }
 
 impl ComposerEditorState {
-    /// Snapshots draft `text` and `cursor` into a fullscreen editor buffer.
+    /// Snapshots draft `text` and `cursor` into a modal draft editor buffer.
     ///
     /// The caller hands over the draft as it sends: placeholders already
     /// expanded, so the editor never shows a label it cannot resolve.

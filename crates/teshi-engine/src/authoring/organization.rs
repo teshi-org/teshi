@@ -604,7 +604,7 @@ pub fn load_requirement_organization(
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RequirementOrganization::default())
+            return Ok(RequirementOrganization::default());
         }
         Err(e) => return Err(e.into()),
     };

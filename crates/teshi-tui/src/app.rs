@@ -1494,15 +1494,16 @@ pub enum RunDetailTab {
 
 impl RunDetailTab {
     /// Tab label without its count.
-    pub(crate) const fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
+        use crate::i18n::t;
         match self {
-            Self::Screenshots => "Screenshots",
-            Self::All => "All",
+            Self::Screenshots => t("evidence.screenshots"),
+            Self::All => t("evidence.all"),
             Self::Custom(_) => "Evidence",
-            Self::Api => "API",
-            Self::Metrics => "Metrics",
-            Self::Logs => "Logs",
-            Self::Files => "Files",
+            Self::Api => t("evidence.api"),
+            Self::Metrics => t("evidence.metrics"),
+            Self::Logs => t("evidence.logs"),
+            Self::Files => t("evidence.files"),
         }
     }
 }
@@ -15241,11 +15242,11 @@ impl App {
                     if let Some(summary) = self.explore_run_summary.as_mut() {
                         summary.failed = summary.failed.saturating_add(1);
                     }
-                    // Some runners publish skipped steps after the failure. Only
-                    // correct the live cursor if it followed those skipped steps.
+                    // A runner can report cleanup or skipped steps after the failure.
+                    // Keep a user-pinned tab and otherwise show the first failed step.
                     if key == self.current_detail_key()
                         && !self.explore_details_tab_pinned
-                        && self.detail_selection_status() == RunStatus::Skipped
+                        && self.detail_selection_status() != RunStatus::Failed
                         && let Some(failed) = self.current_detail().and_then(|detail| {
                             detail
                                 .steps
@@ -15584,7 +15585,15 @@ impl App {
                         .entry(key)
                         .or_insert_with(|| empty_running_detail(item.case_id.clone()));
                     detail.timeline.run_id = self.explore_history.active_run_id.clone();
+                    let reveal_card = item.failed() || detail.timeline.records.is_empty();
                     detail.timeline.push(item);
+                    if reveal_card
+                        && key == self.current_detail_key()
+                        && !self.explore_details_tab_pinned
+                    {
+                        self.explore_details_selection = self.initial_detail_item();
+                        self.explore_details_reveal = true;
+                    }
                 }
                 return;
             }
@@ -15847,10 +15856,7 @@ impl App {
             self.save_sidebar_workspace(true);
         }
         self.explore_focus = ColumnFocus::Details;
-        self.explore_details_selection = 0;
-        self.explore_details_scroll = 0;
-        self.explore_details_reveal = true;
-        self.explore_details_tab_pinned = false;
+        self.reset_detail_selection();
         self.normalize_detail_tab();
     }
 
@@ -15881,6 +15887,7 @@ impl App {
             && self.explore_selected_step == 0
         {
             self.explore_selected_step = self.initial_scenario_step();
+            self.explore_details_selection = self.initial_detail_item();
         }
     }
 
@@ -16372,6 +16379,13 @@ impl App {
             && tabs.contains(&RunDetailTab::Api)
         {
             Some(RunDetailTab::Api)
+        } else if !self.explore_details_tab_pinned
+            && tabs.first() == Some(&RunDetailTab::All)
+            && tabs
+                .iter()
+                .any(|tab| matches!(tab, RunDetailTab::Custom(_)))
+        {
+            Some(RunDetailTab::All)
         } else if tabs.contains(&self.explore_details_tab) {
             Some(self.explore_details_tab)
         } else {
@@ -16408,7 +16422,7 @@ impl App {
             Some(RunDetailTab::Logs) => self.detail_logs().count(),
             Some(RunDetailTab::Files) => self.detail_files().len(),
             Some(tab @ (RunDetailTab::All | RunDetailTab::Custom(_))) => {
-                self.timeline_rows(tab).count()
+                self.timeline_items(tab).len()
             }
             None => 0,
         }
@@ -16518,7 +16532,11 @@ impl App {
                     self.explore_details_expanded.insert(id, u8::MAX);
                 }
             }
-            Some(RunDetailTab::All | RunDetailTab::Custom(_)) => self.explore_detail_primary(),
+            Some(RunDetailTab::All | RunDetailTab::Custom(_)) => {
+                if !self.toggle_card() {
+                    self.explore_detail_primary();
+                }
+            }
             Some(RunDetailTab::Screenshots | RunDetailTab::Files | RunDetailTab::Metrics) => {
                 self.status = "This artifact has no folded detail".into();
             }
@@ -16541,13 +16559,7 @@ impl App {
         self.normalize_detail_tab();
         let selection = self.explore_details_selection;
         match self.active_detail_tab() {
-            Some(tab @ (RunDetailTab::All | RunDetailTab::Custom(_))) => {
-                let inspector = self
-                    .timeline_rows(tab)
-                    .nth(selection)
-                    .map(|(d, r)| crate::run_inspector::Inspector::new(self, r.view(d), false));
-                self.run_inspector = inspector;
-            }
+            Some(RunDetailTab::All | RunDetailTab::Custom(_)) => self.inspect_timeline_item(),
             Some(RunDetailTab::Screenshots) => {
                 let Some(shot) = self.detail_screenshots().get(selection).cloned() else {
                     return;
@@ -16702,10 +16714,7 @@ impl App {
                 .detail_metrics()
                 .get(selection)
                 .map(runner::RunMetric::format_summary),
-            Some(tab @ (RunDetailTab::All | RunDetailTab::Custom(_))) => self
-                .timeline_rows(tab)
-                .nth(selection)
-                .map(|(d, r)| r.view(d).title),
+            Some(RunDetailTab::All | RunDetailTab::Custom(_)) => self.copy_timeline_text(),
             Some(RunDetailTab::Logs) => self
                 .detail_logs()
                 .nth(selection)
@@ -17249,8 +17258,9 @@ impl App {
             ColumnFocus::Details => ColumnFocus::Details,
         };
         if self.explore_focus == ColumnFocus::Details {
-            self.explore_details_selection = 0;
+            self.explore_details_selection = self.initial_detail_item();
             self.explore_details_scroll = 0;
+            self.explore_details_reveal = true;
             self.normalize_detail_tab();
         }
     }
@@ -17279,9 +17289,9 @@ impl App {
 
     fn reset_detail_selection(&mut self) {
         self.run_inspector = None;
-        self.explore_details_selection = 0;
-        self.explore_details_scroll = 0;
         self.explore_details_tab_pinned = false;
+        self.explore_details_selection = self.initial_detail_item();
+        self.explore_details_scroll = 0;
         self.explore_details_reveal = true;
     }
 
@@ -27448,6 +27458,8 @@ impl App {
             self.handle_action(Action::SettingsPanelClose)?;
         } else if self.authoring_ui.requirement_picker_open {
             self.close_requirement_picker();
+        } else if self.auth_panel_active {
+            self.handle_action(Action::AuthPanelClose)?;
         } else if self.approval_panel_active {
             self.approval_panel_active = false;
         } else if self.session_panel_active {
@@ -27900,6 +27912,8 @@ impl App {
                         self.explore_detail_primary();
                     } else if is_double {
                         self.handle_action(Action::ExploreDetailEnter)?;
+                    } else {
+                        self.toggle_card();
                     }
                 }
             }

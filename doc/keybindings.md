@@ -98,7 +98,7 @@ work while the prompt is open, and a left click closes it.
 | `[` / `]` | Run Details: previous (older) / next (newer) run for the selected scenario |
 | `H` | Run Details: open/close the run-history selector |
 | Enter | Inspect an HTTP exchange, log or metric in fullscreen, view a screenshot or open a file |
-| Space | Toggle all inline previews for the selected HTTP exchange |
+| Space | Expand or collapse the selected evidence card or section, or toggle all previews for the selected HTTP exchange |
 | Alt+1…7 | Toggle a numbered HTTP section independently |
 | `Y` | Copy a redacted HTTP request as a POSIX shell cURL example |
 | `o` | Open the selected Run Details artifact or HTTP URL in the system opener |
@@ -136,10 +136,15 @@ timestamp for the latest run when space is tight. Click it or press `H` to open 
 moves, `Enter` opens the highlighted run, `L` jumps to the newest, and `Esc`
 closes it. Inner tabs appear only for content families that exist:
 **Screenshots**, **API**, **Metrics**, **Logs**, **Files** and one tab per
-runner evidence kind. On a failed step the pane prefers a kind with a failed
-check unless you have selected a tab manually. **All** interleaves records
-in arrival order for mixed content and external evidence. Press `Enter` on a timeline row for the
-fullscreen inspector or `y` to copy its title. Select a file-backed text
+independent runner evidence kind. On a failed step the pane prefers a kind with
+a failed check unless you have selected a tab manually. **All** interleaves
+operations in arrival order. A single external family needs no tab strip.
+
+External evidence cards show the command and its linked checks together.
+Failed comparisons expand above folded output. Select a header with `j/k`
+and press `Space`, or click the header to toggle it. Output previews show up
+to 12 lines. Press `Enter` for the fullscreen inspector and `Tab` to switch
+sections. Press `y` to copy the selected command, section content or row title. Select a file-backed text
 section to load up to 8 MiB locally. Press `o` on an image section to view it.
 `j/k` selects a row inside the active family. Changing the Steps selection
 updates the pane immediately without moving focus.

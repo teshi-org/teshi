@@ -1839,6 +1839,9 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
         )
         || app.workspace_panel.is_active()
         || app.dir_picker.is_active()
+        || app.history_search.is_some()
+        || app.composer_editor.is_some()
+        || app.run_inspector.is_some()
     {
         return;
     }
@@ -1922,7 +1925,9 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
         (width, spec.height.resolve(area.height, rows))
     };
     let panel = super::overlay::centered(area, width, height);
+    app.modal_card_rect = Some(panel);
     app.clickable_regions.clear();
+    super::dialog::dim_backdrop(frame, area);
     super::clear_to(frame, panel, theme::DIALOG_BG);
     let title = if changes {
         crate::i18n::t("chat.pending.title")

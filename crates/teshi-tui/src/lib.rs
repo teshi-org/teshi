@@ -43,6 +43,7 @@ mod prompt_history;
 mod runner;
 
 pub use runner::{RUN_BLOCKED_EXIT_CODE, RunBlocked};
+mod json_highlight;
 mod run_history;
 mod run_inspector;
 mod run_timeline;
@@ -1272,6 +1273,14 @@ pub(crate) fn drain_terminal_events(
         *needs_redraw |= app.handle_mouse_scroll_burst(kind, col, row, modifiers, count)?;
     }
     if pending_resize.is_some() {
+        if app.active_tab == app::MainTab::Explore
+            && app.explore_focus == app::ColumnFocus::Details
+            && app
+                .selected_timeline_item()
+                .is_some_and(|item| item.part.is_some())
+        {
+            app.explore_details_reveal = true;
+        }
         *needs_redraw = true;
     }
     if let Some((col, row, modifiers)) = pending_mouse_move {

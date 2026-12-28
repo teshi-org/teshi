@@ -124,6 +124,8 @@ pub fn visible_on_step(scope: Option<&str>, selected: Option<&str>) -> bool {
 pub struct RunnerEvidence {
     pub id: String,
     pub case_id: String,
+    /// Optional id of the owning operation in the same case and run.
+    pub parent_id: Option<String>,
     pub step_id: Option<String>,
     pub kind: String,
     pub title: String,
@@ -188,6 +190,7 @@ impl RunnerEvidence {
             .into_iter()
             .all(|s| label(s))
             && item.kind.len() <= 64
+            && item.parent_id.as_deref().is_none_or(label)
             && item.step_id.as_deref().is_none_or(label)
             && item.status.as_deref().is_none_or(label)
             && item.summary.as_deref().is_none_or(label)

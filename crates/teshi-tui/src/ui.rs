@@ -25,10 +25,11 @@ use teshi_core::gherkin_lang::{
 use teshi_core::highlight::{HighlightKind, highlight_line_spans};
 
 pub(crate) mod chat;
-mod dialog;
+pub(crate) mod dialog;
 pub(crate) mod help;
-mod overlay;
+pub(crate) mod overlay;
 mod pointer_controls;
+mod run_cards;
 
 use dialog::{Dialog, DialogButton, FormDialog, FormField, ListDialog};
 use theme::ButtonTone;
@@ -733,10 +734,6 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     app.ai_sidebar_hit_cache.items.clear();
     app.action_overflow_groups.clear();
     app.expire_inspector();
-    if let Some(view) = &mut app.run_inspector {
-        view.render(frame);
-        return;
-    }
 
     let [tabs_row, content_row, footer_row] = Layout::default()
         .direction(Direction::Vertical)
@@ -878,6 +875,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         )
         || app.workspace_panel.is_active()
         || app.dir_picker.is_active()
+        || app.run_inspector.is_some()
     {
         // Modal rendering replaces the interactive layer, not just its pixels.
         app.clickable_regions.clear();
@@ -979,6 +977,11 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         // targets; covered list rows must not change the captured target.
         app.clickable_regions.clear();
         render_delete_confirmation(frame, app, frame.area());
+    }
+    if let Some(view) = &mut app.run_inspector {
+        app.clickable_regions.clear();
+        let panel = view.render(frame, frame.area());
+        app.modal_card_rect = Some(panel);
     }
     render_pointer_feedback(frame, app);
 }
@@ -4702,7 +4705,8 @@ fn render_external_change_prompt(frame: &mut Frame<'_>, app: &mut App, area: Rec
     // Message + blank separator + action row, inside two borders.
     let rows = body_rows as u16 + 4;
     let popup = overlay::centered(area, width, spec.height.resolve(area.height, rows));
-
+    app.modal_card_rect = Some(popup);
+    dialog::dim_backdrop(frame, area);
     frame.render_widget(Clear, popup);
     let block = theme::popup_block(title);
     let inner = block.inner(popup);
@@ -5318,8 +5322,10 @@ fn render_screenshot_overlay(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     if !app.screenshot.visible || area.is_empty() {
         return;
     }
-    clear_to_surface(frame, area);
     let popup = image_viewer_rect(area);
+    app.modal_card_rect = Some(popup);
+    dialog::dim_backdrop(frame, area);
+    frame.render_widget(Clear, popup);
     let standalone = app.screenshot.origin == crate::image_view::ScreenshotOrigin::Image;
     let noun = if standalone { "image" } else { "capture" };
     let total = app.screenshot.refs.len();
@@ -6381,8 +6387,13 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     }
     let selection = app.explore_details_selection;
 
-    // Two fixed rows: selected step/status/run history, then inner tabs.
-    let header_height = 2.min(body_area.height);
+    // A case-only card has no step context or other tabs to put on a second row.
+    let single_card_family = matches!(tabs.as_slice(), [crate::app::RunDetailTab::Custom(_)]);
+    let header_height = if single_card_family && case_only {
+        1
+    } else {
+        2.min(body_area.height)
+    };
     let header_area = Rect {
         height: header_height,
         ..body_area
@@ -6492,8 +6503,8 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
         Paragraph::new(Text::from(truncate_lines(header, header_area.width))),
         header_area,
     );
-    if !app.explore_edit_mode && header_height == 2 {
-        for hit in tab_hits {
+    if !app.explore_edit_mode {
+        for hit in tab_hits.into_iter().filter(|_| header_height == 2) {
             app.clickable_regions
                 .push(ClickableRegion::ExploreDetailTab {
                     tab: hit.tab,
@@ -6747,53 +6758,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
             let content = match active_tab {
                 Some(
                     tab @ (crate::app::RunDetailTab::All | crate::app::RunDetailTab::Custom(_)),
-                ) => {
-                    let mut content = DetailContent::default();
-                    let width = content_area.width;
-                    for (index, (d, row)) in app.timeline_rows(tab).enumerate() {
-                        let view = row.view(d);
-                        let start = lines.len();
-                        let selected = index == selection;
-                        if selected {
-                            content.selected_line = Some(start);
-                        }
-                        let (mark, color) = if view.failed {
-                            ("✗", theme::ERROR)
-                        } else {
-                            ("•", theme::FG)
-                        };
-                        let text =
-                            truncate_string_to_cols(&format!("{mark} {}", view.title), width);
-                        lines.push(select_detail_line(
-                            Line::styled(text, Style::default().fg(color)),
-                            selected,
-                            width,
-                        ));
-                        if let crate::run_timeline::Row::Custom(i) = row {
-                            let item = &d.timeline.records[*i];
-                            let subtitle = item.summary.clone().unwrap_or_else(|| {
-                                item.sections
-                                    .iter()
-                                    .map(|s| s.title.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(" · ")
-                            });
-                            lines.push(pad_detail_line(
-                                Line::styled(
-                                    truncate_string_to_cols(&format!("  {subtitle}"), width),
-                                    theme::muted(),
-                                ),
-                                width,
-                            ));
-                        }
-                        content.items.push(DetailItemRange {
-                            index,
-                            start,
-                            end: lines.len(),
-                        });
-                    }
-                    content
-                }
+                ) => run_cards::render(&mut lines, app, tab, message_width),
                 Some(crate::app::RunDetailTab::Screenshots) => {
                     let shots = app.detail_screenshots();
                     push_screenshot_rows(
@@ -6827,8 +6792,15 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
             let mut offset = app.explore_details_scroll.min(max_offset);
             if app.explore_details_reveal {
                 if let Some(line) = content.selected_line {
+                    // Leave room below a focused card for its first failed comparison.
                     if line < offset {
                         offset = line;
+                    } else if matches!(
+                        active_tab,
+                        Some(crate::app::RunDetailTab::All | crate::app::RunDetailTab::Custom(_))
+                    ) && line + 6 > offset + viewport_height
+                    {
+                        offset = line.min(max_offset);
                     } else if line >= offset + viewport_height {
                         offset = line + 1 - viewport_height;
                     }
@@ -7184,10 +7156,18 @@ fn detail_tabs_line(
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut hits = Vec::new();
     let mut used = 0usize;
+    if matches!(tabs, [crate::app::RunDetailTab::Custom(_)]) {
+        return (Line::default(), hits);
+    }
     let mut labels = tabs
         .iter()
         .map(|tab| {
-            let count = app.detail_item_count_for(Some(*tab));
+            let count = match tab {
+                crate::app::RunDetailTab::All | crate::app::RunDetailTab::Custom(_) => {
+                    app.timeline_rows(*tab).count()
+                }
+                _ => app.detail_item_count_for(Some(*tab)),
+            };
             truncate_string_to_cols(
                 &format!(" {} {count} ", app.detail_tab_label(*tab)),
                 width.saturating_sub(1),
@@ -8014,6 +7994,21 @@ fn render_detail_actions(
                     ActionTone::Warning,
                 ));
             }
+        } else if let Some(item) = app
+            .selected_timeline_item()
+            .filter(|item| item.part.is_some())
+        {
+            let toggle = t(if item.expanded {
+                "explore.run.collapse"
+            } else {
+                "explore.run.expand"
+            });
+            controls.push(ActionItem::new(
+                toggle,
+                toggle,
+                Action::ExploreDetailToggle,
+                ActionTone::Info,
+            ));
         } else if tab == RunDetailTab::Screenshots {
             controls.push(ActionItem::new(
                 "Open [o]",
@@ -8026,7 +8021,7 @@ fn render_detail_actions(
             RunDetailTab::Api => "Copy URL [y]",
             RunDetailTab::Logs => "Copy line [y]",
             RunDetailTab::Metrics => "Copy metric [y]",
-            RunDetailTab::All | RunDetailTab::Custom(_) => "Copy title [y]",
+            RunDetailTab::All | RunDetailTab::Custom(_) => t("evidence.copy"),
             RunDetailTab::Screenshots | RunDetailTab::Files => "Copy path [y]",
         };
         controls.push(ActionItem::new(
@@ -8152,10 +8147,9 @@ fn push_json_lines(lines: &mut Vec<Line<'static>>, value: &serde_json::Value, wi
     let _ = serde_json::to_writer_pretty(&mut writer, value);
     let text = String::from_utf8(writer.buf).unwrap_or_else(|_| value.to_string());
     for line in text.lines().take(PREVIEW_ROWS) {
-        lines.push(pad_detail_line(
-            Line::styled(format!("   {line}"), Style::default().fg(theme::MUTED)),
-            width,
-        ));
+        let mut highlighted = crate::json_highlight::line(line, 0, width as usize);
+        highlighted.spans.insert(0, Span::raw("   "));
+        lines.push(pad_detail_line(highlighted, width));
     }
     if writer.truncated {
         lines.push(pad_detail_line(
@@ -8380,6 +8374,7 @@ fn render_auth_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // height cap and leaves the backdrop margin on every screen.
     let content_rows = lines.len() as u16 + 3;
     let panel_area = overlay::OverlaySpec::form(60, 8, 20).rect(area, (0, content_rows));
+    app.modal_card_rect = Some(panel_area);
     dialog::dim_backdrop(frame, area);
     frame.render_widget(Clear, panel_area);
 
@@ -8904,7 +8899,8 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
     };
     let popup = HISTORY_SEARCH.rect(area, (0, 0));
     app.modal_card_rect = Some(popup);
-    clear_to(frame, area, theme::OVERLAY_BG);
+    dialog::dim_backdrop(frame, area);
+    frame.render_widget(Clear, popup);
     let block = theme::popup_block(" Prompt history ");
     let [query_row, list, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -8913,6 +8909,11 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
     ])
     .areas(block.inner(popup));
     frame.render_widget(block, popup);
+    app.clickable_regions.push(ClickableRegion::ModalList {
+        rect: list,
+        up: Action::AiHistorySearchPrev,
+        down: Action::AiHistorySearchNext,
+    });
 
     let caret = if query.is_empty() { " " } else { "" };
     frame.render_widget(
@@ -8964,20 +8965,17 @@ fn render_history_search_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect)
     );
 }
 
-/// Fullscreen draft editor opened with Ctrl+O.
+/// Modal draft editor opened with Ctrl+O.
 fn render_composer_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let Some(editor) = app.composer_editor.as_ref() else {
         return;
     };
-    let popup_w = area.width.saturating_sub(4).max(40).min(area.width);
-    let popup_h = area.height.saturating_sub(4).max(12).min(area.height);
-    let popup = Rect::new(
-        area.x + (area.width.saturating_sub(popup_w)) / 2,
-        area.y + (area.height.saturating_sub(popup_h)) / 2,
-        popup_w,
-        popup_h,
-    );
-    clear_to(frame, area, theme::OVERLAY_BG);
+    const COMPOSER_EDITOR_SPEC: overlay::OverlaySpec =
+        overlay::OverlaySpec::viewer(84, 40, 120, 75, 12, 36);
+    let popup = COMPOSER_EDITOR_SPEC.rect(area, (0, 0));
+    app.modal_card_rect = Some(popup);
+    dialog::dim_backdrop(frame, area);
+    frame.render_widget(Clear, popup);
     // Editing one folded paste titles the box with the label it stands behind.
     let title = match editor.paste {
         Some(number) => app.agent().input_pastes.label(number).map_or_else(
@@ -9193,6 +9191,7 @@ fn render_approval_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let panel_area = Rect::new(panel_x, panel_y, panel_w, panel_h);
     app.modal_card_rect = Some(panel_area);
 
+    dialog::dim_backdrop(frame, area);
     frame.render_widget(Clear, panel_area);
 
     let block = theme::popup_block(if app.is_acp_policy_env_overridden() {
@@ -12766,6 +12765,8 @@ fn render_requirements_overlay(frame: &mut Frame<'_>, app: &mut App, area: Rect)
         let rows = wrapped.len() as u16 + 3;
         let panel_area =
             overlay::OverlaySpec::prompt(72, 8, rows.max(8)).rect(area, (0, rows.max(8)));
+        app.modal_card_rect = Some(panel_area);
+        dialog::dim_backdrop(frame, area);
         frame.render_widget(Clear, panel_area);
         let block = theme::popup_block(crate::i18n::t("req.overlay.scope.title"));
         let [content, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)])
@@ -16119,6 +16120,204 @@ mod truncate_tests {
     }
 
     #[test]
+    fn history_search_keeps_dimmed_backdrop_visible_instead_of_clearing_fullscreen() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = true;
+
+        let mut base = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        base.draw(|frame| render(frame, &mut app)).unwrap();
+        let base_top_bg = base.backend().buffer()[(0, 0)].bg;
+
+        app.handle_action(Action::AiHistorySearchOpen).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (left, top, right, bottom) =
+            card_bounds(buffer, " Prompt history ").expect("history search card renders");
+        assert!(top > 0 && left > 0 && bottom + 1 < 36 && right + 1 < 140);
+
+        let top_row: String = (0..140).map(|x| buffer[(x, 0)].symbol()).collect();
+        let bottom_row: String = (0..140).map(|x| buffer[(x, 35)].symbol()).collect();
+        assert!(
+            top_row.contains("Explore"),
+            "top tab bar stays visible behind Ctrl+R: {top_row}"
+        );
+        assert!(
+            bottom_row.contains("Exit"),
+            "footer stays visible behind Ctrl+R: {bottom_row}"
+        );
+        assert_ne!(
+            buffer[(0, 0)].bg,
+            crate::theme::OVERLAY_BG,
+            "backdrop is dimmed, not wiped with OVERLAY_BG"
+        );
+        assert_ne!(
+            buffer[(0, 0)].bg,
+            base_top_bg,
+            "backdrop outside the card is dimmed"
+        );
+    }
+
+    #[test]
+    fn composer_editor_renders_as_centered_modal_card_over_dimmed_backdrop() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = true;
+        app.handle_action(Action::AiComposerEditorOpen).unwrap();
+        assert!(app.composer_editor.is_some());
+
+        let mut terminal = Terminal::new(TestBackend::new(200, 60)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let (left, top, right, bottom) =
+            card_bounds(buffer, " Draft editor ").expect("draft editor card renders");
+        let width = right - left + 1;
+        let height = bottom - top + 1;
+        assert_eq!(width, 120, "84% width capped at 120 columns");
+        assert_eq!(height, 36, "75% height capped at 36 rows");
+        assert_eq!(
+            app.modal_card_rect,
+            Some(ratatui::layout::Rect::new(left, top, width, height))
+        );
+
+        let top_row: String = (0..200).map(|x| buffer[(x, 0)].symbol()).collect();
+        let bottom_row: String = (0..200).map(|x| buffer[(x, 59)].symbol()).collect();
+        assert!(
+            top_row.contains("Explore"),
+            "top tab bar stays visible behind Ctrl+O: {top_row}"
+        );
+        assert!(
+            bottom_row.contains("Exit"),
+            "footer stays visible behind Ctrl+O: {bottom_row}"
+        );
+        assert_ne!(
+            buffer[(0, 0)].bg,
+            crate::theme::OVERLAY_BG,
+            "Ctrl+O backdrop is dimmed, not wiped with OVERLAY_BG"
+        );
+    }
+
+    #[test]
+    fn screenshot_overlay_keeps_dimmed_backdrop_visible_in_gutter() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = crate::app::MainTab::Explore;
+
+        let mut base = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        base.draw(|frame| render(frame, &mut app)).unwrap();
+        // Column 0 of content row (y = 1) draws the left panel border "╭".
+        let base_corner = base.backend().buffer()[(0, 1)].clone();
+        assert_eq!(base_corner.symbol(), "╭");
+
+        app.screenshot.visible = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let overlay_corner = &terminal.backend().buffer()[(0, 1)];
+        assert_eq!(
+            overlay_corner.symbol(),
+            "╭",
+            "gutter keeps underlying pane border instead of wiping content_row"
+        );
+        assert_ne!(
+            overlay_corner.fg, base_corner.fg,
+            "gutter content is dimmed behind the floating viewer"
+        );
+    }
+
+    #[test]
+    fn run_inspector_renders_as_modal_card_and_closes_on_backdrop_or_button() {
+        use crossterm::event::{Event, MouseEvent};
+        let root = tempfile::tempdir().unwrap();
+        let mut app = failure_review_app(root.path());
+        app.handle_action(Action::MoveUp).unwrap();
+        app.explore_details_tab = crate::app::RunDetailTab::Api;
+        app.explore_focus = ColumnFocus::Details;
+        app.handle_action(Action::ExploreDetailEnter).unwrap();
+        assert!(app.run_inspector.is_some());
+
+        let mut terminal = Terminal::new(TestBackend::new(140, 36)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let top_row: String = (0..140).map(|x| buffer[(x, 0)].symbol()).collect();
+        let bottom_row: String = (0..140).map(|x| buffer[(x, 35)].symbol()).collect();
+        assert!(
+            top_row.contains("Explore"),
+            "tabs remain visible behind inspector modal: {top_row}"
+        );
+        assert!(
+            bottom_row.contains("Exit"),
+            "footer remains visible behind inspector modal: {bottom_row}"
+        );
+        let card = app.modal_card_rect.expect("inspector records modal card");
+        assert!(
+            card.x > 0 && card.y > 0 && card.right() < 140 && card.bottom() < 36,
+            "inspector floats inside the viewport: {card:?}"
+        );
+        assert!(cell_at_text(&terminal, "expected 200 · actual 401").is_some());
+
+        // Clicking the Esc hint inside the modal card closes the inspector.
+        let (esc_x, esc_y) = cell_at_text(&terminal, "Esc").expect("Esc hint inside card");
+        assert!(card.contains(ratatui::layout::Position::new(esc_x, esc_y)));
+        assert!(app.inspector_event(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: esc_x,
+            row: esc_y,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(app.run_inspector.is_none());
+
+        // Reopen and click the dimmed backdrop outside the card to close it.
+        app.handle_action(Action::ExploreDetailEnter).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(app.inspector_event(&Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        })));
+        assert!(app.run_inspector.is_none());
+    }
+
+    #[test]
+    fn approval_and_auth_modals_dim_backdrop_and_dismiss_on_outside_click() {
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.active_tab = crate::app::MainTab::Ai;
+
+        let mut base = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        base.draw(|frame| render(frame, &mut app)).unwrap();
+        let base_top_fg = base.backend().buffer()[(2, 0)].fg;
+
+        app.approval_panel_active = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert_ne!(
+            terminal.backend().buffer()[(2, 0)].fg,
+            base_top_fg,
+            "approval modal dims the backdrop"
+        );
+        app.approval_panel_active = false;
+
+        app.auth_panel_active = true;
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(app.modal_card_rect.is_some());
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            0,
+            0,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(
+            !app.auth_panel_active,
+            "clicking dimmed backdrop outside Auth Management closes it"
+        );
+    }
+
+    #[test]
     fn auth_overview_hugs_its_lines_on_a_large_terminal() {
         let mut app = App::from_args().expect("app init");
         app.set_ui_locale(teshi_engine::UiLocalePreference::En);
@@ -17085,6 +17284,92 @@ mod truncate_tests {
             screen.contains("The expected column was missing"),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn run_details_group_cross_step_checks_and_fold_file_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = clickable_detail_app(dir.path());
+        app.explore_focus = ColumnFocus::Details;
+        let detail = app.explore_case_details.get_mut(&(0, 0)).unwrap();
+        detail.exchanges.clear();
+        detail.attachments.clear();
+        detail.logs.clear();
+        detail.status = RunStatus::Failed;
+        detail.steps[0].status = Some("failed".into());
+        let run = teshi_engine::replay_evidence::ReplayEvidenceRun::create(dir.path()).unwrap();
+        detail.timeline.run_id = Some(run.id().to_string());
+        let payloads = dir
+            .path()
+            .join(".teshi/runs")
+            .join(run.id())
+            .join("payloads");
+        std::fs::create_dir_all(&payloads).unwrap();
+        std::fs::write(payloads.join("reply.json"), r#"{"records":[2,3,5]}"#).unwrap();
+        for value in [
+            serde_json::json!({"id":"other","kind":"cli","title":"other","status":"passed",
+                "sections":[{"format":"text","title":"stdout","data":"hidden"}]}),
+            serde_json::json!({"id":"check","parent_id":"cmd","step_id":"f0:s1:L4","kind":"validation","title":"Check",
+                "sections":[{"format":"assertions","title":"Checks","data":[
+                    {"name":"exit","expected":1,"actual":1,"passed":true},
+                    {"name":"records","expected":4,"actual":3,"passed":false}]}]}),
+            serde_json::json!({"id":"cmd","step_id":"f0:s1:L3","kind":"cli","title":"Count",
+                "sections":[{"format":"code","title":"Command","data":"tool list"},
+                    {"format":"json","title":"stdout","source":{"type":"file","path":"payloads/reply.json"}},
+                    {"format":"key_value","title":"Process","data":{"exit":1}}]}),
+        ] {
+            let mut value = value;
+            value["type"] = "evidence".into();
+            value["redacted"] = true.into();
+            value["case_id"] = "f0:s1".into();
+            detail
+                .timeline
+                .push(teshi_core::evidence::RunnerEvidence::from_event(&value).unwrap());
+        }
+        app.focus_run_details();
+        assert_eq!(app.explore_details_selection, 1);
+        assert_eq!(app.detail_tabs().len(), 1);
+        for width in [55, 158] {
+            let text = draw_detail_screen(&mut app, width, 35);
+            assert!(
+                !text.contains("hidden") && !text.contains("\"records\""),
+                "{text}"
+            );
+            let mut remainder = text.as_str();
+            for label in [
+                "$ tool list",
+                "Exit code 1",
+                "✗ records",
+                "Expected  4",
+                "Actual  3",
+                "✓ exit",
+                "Standard output",
+            ] {
+                remainder = remainder
+                    .split_once(label)
+                    .unwrap_or_else(|| panic!("missing {label}: {text}"))
+                    .1;
+            }
+        }
+        let header = detail_region_rect(&app, |region| {
+            matches!(region, ClickableRegion::ExploreDetailItem { index: 3, .. })
+        });
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            header.x + 3,
+            header.y,
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert!(draw_detail_screen(&mut app, 158, 35).contains("\"records\""));
+        assert_eq!(
+            app.copy_timeline_text().unwrap(),
+            "{\n  \"records\": [\n    2,\n    3,\n    5\n  ]\n}"
+        );
+        app.explore_detail_toggle();
+        assert!(!draw_detail_screen(&mut app, 158, 35).contains("\"records\""));
+        app.handle_action(Action::ExploreDetailEnter).unwrap();
+        assert!(draw_detail_screen(&mut app, 158, 35).contains("\"records\""));
     }
 
     #[test]

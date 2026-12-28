@@ -1,6 +1,7 @@
-//! Fullscreen, read-only snapshot. Local plaintext lives only in this modal.
+//! Modal, read-only evidence snapshot. Local plaintext lives only in this modal.
 //! Closing the modal drops the snapshot without touching history or the card cache.
 
+use crate::run_timeline::{Preview, section_label};
 use crate::{
     app::{App, MainTab},
     i18n::t,
@@ -14,16 +15,49 @@ use ratatui::{
     layout::{Position, Rect},
     style::Style,
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Clear, Paragraph},
 };
 use std::time::{Duration, Instant};
-use teshi_core::evidence::{Evidence, SectionContent};
+use teshi_core::evidence::{Evidence, RunnerSection, Section, SectionContent};
 use unicode_width::UnicodeWidthStr;
 
+/// One bounded reader shared by the folded preview, inspector and copy action.
+pub(crate) fn section_text(
+    section: &RunnerSection,
+    root: &std::path::Path,
+    id: Option<&str>,
+) -> Option<Preview> {
+    let mut json = matches!(section.format.as_str(), "json" | "key_value");
+    let text = if let Some(src) = &section.source
+        && !matches!(section.format.as_str(), "image" | "file")
+    {
+        let raw = teshi_engine::replay_evidence::read_section(root, id?, &src.path).ok()?;
+        if section.format == "json" {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(value) => format!("{value:#}"),
+                Err(_) => {
+                    json = false;
+                    raw
+                }
+            }
+        } else {
+            section.file_text(raw)?
+        }
+    } else {
+        Section {
+            title: &section.title,
+            content: SectionContent::Custom(section),
+        }
+        .text()
+    };
+    Some(Preview { text, json })
+}
+
 struct Page {
+    json: bool,
     title: String,
     text: String,
-    file: Option<teshi_core::evidence::RunnerSection>,
+    file: Option<RunnerSection>,
 }
 
 pub(crate) struct Inspector {
@@ -33,6 +67,7 @@ pub(crate) struct Inspector {
     sections: Vec<Page>,
     run: Option<(std::path::PathBuf, String)>,
     body: String,
+    json: bool,
     section: usize,
     offsets: Vec<usize>,
     row: usize,
@@ -41,10 +76,21 @@ pub(crate) struct Inspector {
     searching: bool,
     notice: String,
     buttons: Vec<(Rect, KeyCode)>,
+    panel: Rect,
+    body_height: u16,
 }
 
 impl Inspector {
     pub(crate) fn new(app: &App, evidence: Evidence<'_>, private: bool) -> Self {
+        Self::open(app, evidence, private, None)
+    }
+
+    pub(crate) fn open(
+        app: &App,
+        evidence: Evidence<'_>,
+        private: bool,
+        target: Option<usize>,
+    ) -> Self {
         let mut inspector = Self {
             origin: (app.current_detail_key(), app.explore_selected_step),
             expires: private.then(|| Instant::now() + Duration::from_secs(30)),
@@ -54,16 +100,25 @@ impl Inspector {
                 .and_then(|d| d.timeline.run_id.clone())
                 .map(|id| (app.project.root_dir.clone(), id)),
             body: String::new(),
+            json: false,
             sections: evidence
                 .sections
                 .iter()
                 .map(|s| Page {
-                    title: s.title.into(),
+                    title: match s.content {
+                        SectionContent::Custom(section) => section_label(section).into(),
+                        _ => s.title.into(),
+                    },
+                    json: match s.content {
+                        SectionContent::Json(_) | SectionContent::KeyValue(_) => true,
+                        SectionContent::Custom(section) => {
+                            matches!(section.format.as_str(), "json" | "key_value")
+                        }
+                        _ => false,
+                    },
                     text: s.text(),
                     file: match s.content {
-                        teshi_core::evidence::SectionContent::Custom(section)
-                            if section.source.is_some() =>
-                        {
+                        SectionContent::Custom(section) if section.source.is_some() => {
                             Some(section.clone())
                         }
                         _ => None,
@@ -78,6 +133,8 @@ impl Inspector {
             searching: false,
             notice: String::new(),
             buttons: Vec::new(),
+            panel: Rect::default(),
+            body_height: 0,
         };
         // Keep the runner's section order, but land on the first failed comparison.
         let failure = evidence
@@ -85,6 +142,16 @@ impl Inspector {
             .iter()
             .enumerate()
             .find_map(|(section, page)| {
+                if let SectionContent::Custom(s) = page.content
+                    && s.format == "assertions"
+                {
+                    return s
+                        .data
+                        .as_array()?
+                        .iter()
+                        .position(|check| check["passed"] == false)
+                        .map(|row| (section, row));
+                }
                 let SectionContent::Assertions(items) = page.content else {
                     return None;
                 };
@@ -93,7 +160,9 @@ impl Inspector {
                     .position(|item| !item.passed)
                     .map(|row| (section, row))
             });
-        let (section, row) = failure.unwrap_or_default();
+        let (section, row) = failure
+            .filter(|(section, _)| target.is_none_or(|index| index == *section))
+            .unwrap_or((target.unwrap_or_default(), 0));
         inspector.select(section);
         inspector.row = row.min(inspector.offsets.len() - 1);
         inspector
@@ -106,17 +175,21 @@ impl Inspector {
     fn select(&mut self, index: usize) {
         self.section = index;
         let page = &self.sections[index];
+        self.json = page.json;
         self.body = match &page.file {
-            Some(section) if !matches!(section.format.as_str(), "image" | "file") => self
-                .run
-                .as_ref()
-                .zip(section.source.as_ref())
-                .and_then(|((root, id), src)| {
-                    let text =
-                        teshi_engine::replay_evidence::read_section(root, id, &src.path).ok()?;
-                    section.file_text(text)
-                })
-                .unwrap_or_else(|| format!("{}\nUnavailable, invalid or over 8 MiB", page.text)),
+            Some(section) if !matches!(section.format.as_str(), "image" | "file") => {
+                let preview = self
+                    .run
+                    .as_ref()
+                    .and_then(|(root, id)| section_text(section, root, Some(id)));
+                if let Some(preview) = preview {
+                    self.json = preview.json;
+                    preview.text
+                } else {
+                    self.json = false;
+                    format!("{}\n{}", page.text, t("evidence.unavailable"))
+                }
+            }
             _ => page.text.clone(),
         };
         let body = &self.body;
@@ -153,34 +226,50 @@ impl Inspector {
         self.notice = t("inspect.no_match").into();
     }
 
-    /// Draw the evidence and rebuild pointer targets for this frame only.
-    pub(crate) fn render(&mut self, frame: &mut Frame<'_>) {
+    /// Draw the evidence as a centered modal card and rebuild pointer targets for this frame only.
+    pub(crate) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) -> Rect {
         self.buttons.clear();
-        let area = frame.area();
-        let line = |y| Rect::new(area.x, y, area.width, 1);
-        if area.height < 3 {
-            return;
+        const INSPECTOR_SPEC: crate::ui::overlay::OverlaySpec =
+            crate::ui::overlay::OverlaySpec::viewer(90, 50, 140, 85, 10, 48);
+        let panel = INSPECTOR_SPEC.rect(area, (0, 0));
+        self.panel = panel;
+        self.body_height = 0;
+        if panel.width < 12 || panel.height < 5 {
+            return panel;
         }
+        crate::ui::dialog::dim_backdrop(frame, area);
+        frame.render_widget(Clear, panel);
+
         let label = if self.private() {
             t("inspect.private")
         } else {
             t("inspect.title")
         };
-        frame.render_widget(
-            Paragraph::new(format!(
-                " {label} | {}",
-                crate::ui::truncate_middle(
-                    &self.title,
-                    (area.width as usize).saturating_sub(label.width() + 4)
-                )
-            ))
-            .style(if self.private() {
-                theme::status_style(crate::app::RunStatus::Failed)
-            } else {
-                theme::topbar_style()
-            }),
-            line(area.y),
+        let title_text = format!(
+            " {label} | {} ",
+            crate::ui::truncate_middle(
+                &self.title,
+                (panel.width as usize).saturating_sub(label.width() + 7)
+            )
         );
+        let block = if self.private() {
+            theme::dialog_block(
+                Line::styled(
+                    title_text,
+                    theme::status_style(crate::app::RunStatus::Failed),
+                ),
+                true,
+            )
+        } else {
+            theme::dialog_block(title_text, false)
+        };
+        let inner = block.inner(panel);
+        frame.render_widget(block, panel);
+        if inner.width == 0 || inner.height < 3 {
+            return panel;
+        }
+
+        let line = |y| Rect::new(inner.x, y, inner.width, 1);
         frame.render_widget(
             Paragraph::new(format!(
                 " {} / {}  {}   {} {} / {}",
@@ -192,13 +281,20 @@ impl Inspector {
                 self.offsets.len()
             ))
             .style(theme::muted()),
-            line(area.y + 1),
+            line(inner.y),
         );
-        let extent = area.height - 3;
-        let bar = self.offsets.len() > extent as usize && area.width > 1;
-        let cols = area.width.saturating_sub(u16::from(bar));
+        let extent = inner.height - 2;
+        self.body_height = extent;
+        let bar = self.offsets.len() > extent as usize && inner.width > 1;
+        let cols = inner.width.saturating_sub(u16::from(bar));
         let mut can_pan = self.column > 0;
-        for (y, row) in (area.y + 2..area.bottom() - 1).zip(self.row..self.offsets.len()) {
+        for (y, row) in (inner.y + 1..inner.bottom() - 1).zip(self.row..self.offsets.len()) {
+            if self.json {
+                let line = crate::json_highlight::line(self.line(row), self.column, cols as usize);
+                can_pan |= line.width() > cols as usize;
+                frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, cols, 1));
+                continue;
+            }
             let text = self
                 .line(row)
                 .chars()
@@ -215,23 +311,23 @@ impl Inspector {
             };
             frame.render_widget(
                 Paragraph::new(text).style(style),
-                Rect::new(area.x, y, cols, 1),
+                Rect::new(inner.x, y, cols, 1),
             );
         }
         if bar {
             theme::paint_scrollbar(
                 frame.buffer_mut(),
-                Rect::new(area.right() - 1, area.y + 2, 1, extent),
+                Rect::new(inner.right() - 1, inner.y + 1, 1, extent),
                 self.offsets.len(),
                 self.row,
                 theme::ScrollAxis::Vertical,
                 theme::ThumbState::Idle,
             );
         }
-        let footer = line(area.bottom() - 1);
+        let footer = line(inner.bottom() - 1);
         let hint = if self.searching {
             // Keep the end of a long search visible while typing.
-            let mut remaining = area.width.saturating_sub(3) as usize;
+            let mut remaining = inner.width.saturating_sub(3) as usize;
             let mut start = self.query.len();
             for (i, ch) in self.query.char_indices().rev() {
                 let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
@@ -305,6 +401,7 @@ impl Inspector {
                 .style(Style::default().bg(theme::FOOTER_BG).fg(theme::FOOTER_DESC)),
             footer,
         );
+        panel
     }
 }
 
@@ -335,17 +432,27 @@ impl App {
         let clicked;
         let event = if let Event::Mouse(mouse) = event
             && mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && let Some((_, code)) = view
-                .buttons
-                .iter()
-                .find(|(rect, _)| rect.contains(Position::new(mouse.column, mouse.row)))
         {
-            clicked = Event::Key(KeyEvent::new(*code, KeyModifiers::NONE));
-            &clicked
+            let pos = Position::new(mouse.column, mouse.row);
+            if let Some((_, code)) = view.buttons.iter().find(|(rect, _)| rect.contains(pos)) {
+                clicked = Event::Key(KeyEvent::new(*code, KeyModifiers::NONE));
+                &clicked
+            } else if !view.panel.is_empty() && !view.panel.contains(pos) {
+                // Clicking the dimmed backdrop outside the modal card closes it.
+                self.run_inspector = None;
+                return true;
+            } else {
+                event
+            }
         } else {
             event
         };
-        let page = usize::from(self.terminal_rows.saturating_sub(3)).max(1);
+        let page = usize::from(if view.body_height > 0 {
+            view.body_height
+        } else {
+            self.terminal_rows.saturating_sub(4)
+        })
+        .max(1);
         let count = view.sections.len();
         let mut delta = 0;
         match event {

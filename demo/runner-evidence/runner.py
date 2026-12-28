@@ -23,18 +23,20 @@ def run(case, directory):
     # Only run this fixed, public fixture. Never interpolate a feature into a shell.
     code = "import json; print(json.dumps({'records': [2, 3, 5]}))"
     start = time.monotonic()
-    child = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True,
+    child = subprocess.run([sys.executable, "-I", "-"], input=code, capture_output=True,
                            text=True, timeout=10, check=False)
     elapsed = round((time.monotonic() - start) * 1000)
     payload = directory / "payloads" / "records.json"
     payload.parent.mkdir(exist_ok=True)
     payload.write_text(child.stdout, encoding="utf-8")
-    emit("evidence", case_id=case_id, id="command", kind="cli", title="Collect records",
-         summary=f"Python process exited with {child.returncode}", duration_ms=elapsed,
+    emit("evidence", **command, id="command", kind="cli", title="Collect records",
+         status="passed" if child.returncode == 0 else "failed", duration_ms=elapsed,
          redacted=True, sections=[
-             {"title": "Source", "format": "code", "data": code},
+             {"title": "Command", "format": "code", "data": "python -I -"},
              {"title": "Output", "format": "json", "source": {
                  "type": "file", "path": "payloads/records.json", "size_bytes": payload.stat().st_size}},
+             {"title": "Stderr", "format": "text", "data": child.stderr},
+             {"title": "Source", "format": "code", "data": code},
              {"title": "Process", "format": "key_value", "data": {"exit": child.returncode}},
          ])
     emit("end_step", **command, status="passed" if child.returncode == 0 else "failed")
@@ -43,7 +45,7 @@ def run(case, directory):
     emit("metric", **step, name="Records", value=count, expected="3", passed=count == 3)
     passed = child.returncode == 0 and count == 3
     status = "passed" if passed else "failed"
-    emit("evidence", **step, id="check", kind="validation", title="Check result",
+    emit("evidence", **step, id="check", parent_id="command", kind="validation", title="Check result",
          status=status, redacted=True, sections=[
              {"title": "Checks", "format": "assertions", "data": [
                  {"name": "Record count", "expected": 3, "actual": count, "passed": count == 3},
