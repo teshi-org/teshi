@@ -419,7 +419,8 @@ fn testpoint_field_pointer_edits_the_clicked_field_at_normal_and_narrow_sizes() 
             terminal.expect_text("[INSERT]", true, 2000).unwrap();
             terminal.key("End").unwrap();
             terminal.write("Z").unwrap();
-            terminal.key("Escape").unwrap();
+            // Enter commits field edits (Esc cancels/discards).
+            terminal.key("Enter").unwrap();
             // Wait for the editor to leave INSERT before the NORMAL save key.
             terminal.expect_text("[INSERT]", false, 2000).unwrap();
             terminal.key("s").unwrap();
@@ -611,7 +612,7 @@ fn testpoint_review_filter_batch_and_save_buttons_persist_their_targets() {
     terminal.key("i").unwrap();
     terminal.key("End").unwrap();
     terminal.write("Z").unwrap();
-    terminal.key("Escape").unwrap();
+    terminal.key("Enter").unwrap();
     terminal.expect_text("[INSERT]", false, 2000).unwrap();
     terminal.key("s").unwrap();
     fixture.wait(&terminal, "save", || {
@@ -692,7 +693,7 @@ fn testpoint_narrow_review_controls_resize_and_modal_input_own_the_pointer() {
     terminal.key("i").unwrap();
     terminal.key("End").unwrap();
     terminal.write("Z").unwrap();
-    terminal.key("Escape").unwrap();
+    terminal.key("Enter").unwrap();
     terminal.expect_text("[INSERT]", false, 2000).unwrap();
     terminal.expect_text("NORMAL", true, 2000).unwrap();
     terminal.key("s").unwrap();

@@ -191,14 +191,22 @@ fn last_cell(screen: &str, text: &str) -> Option<(usize, usize)> {
 fn click_footer(terminal: &Terminal, label: &str) {
     terminal
         .click_where(&format!("footer {label:?}"), WAIT_MS, |screen| {
-            // Distinguish a modal Close action from the still-visible background agent toolbar.
-            let label = if label == "Close" && screen.contains("Close [Esc]") {
-                "Close [Esc]"
-            } else {
-                label
+            // Distinguish modal action buttons from background bars and the
+            // global bottom status strip (which mirrors status messages).
+            let label = match label {
+                "Close" if screen.contains("Close [Esc]") => "Close [Esc]",
+                "Confirm" if screen.contains("Confirm [Enter]") => "Confirm [Enter]",
+                "Reload" if screen.contains("Reload [Enter]") => "Reload [Enter]",
+                _ => label,
             };
+            let line_count = screen.lines().count();
+            let above_status: String = screen
+                .lines()
+                .take(line_count.saturating_sub(1))
+                .collect::<Vec<_>>()
+                .join("\n");
             // Footers render below the content, which may repeat the label.
-            last_cell(screen, label)
+            last_cell(&above_status, label)
         })
         .unwrap();
 }

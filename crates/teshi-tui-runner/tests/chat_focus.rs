@@ -114,6 +114,11 @@ fn text_y_attr(tag: &str) -> Option<&str> {
 /// Windows ConPTY skips writing untouched spaces on initial render and emits an
 /// explicit `' '` after the mode badge shifts footer text left and back right,
 /// turning `>Settings</text>` into `>Settings </text>` with identical pixels.
+fn non_footer_lines(screen: &str) -> Vec<&str> {
+    let lines: Vec<&str> = screen.lines().collect();
+    lines[..lines.len().saturating_sub(1)].to_vec()
+}
+
 fn idle_visuals_restored(
     before_svg: &str,
     current_svg: &str,
@@ -123,7 +128,9 @@ fn idle_visuals_restored(
     if before_svg == current_svg {
         return true;
     }
-    if before_screen != current_screen {
+    // Global status messages on the bottom strip change when focusing an
+    // unconfigured composer ("LLM not configured..."); check the UI above it.
+    if non_footer_lines(before_screen) != non_footer_lines(current_screen) {
         return false;
     }
     let before_tags = svg_tags(before_svg);
