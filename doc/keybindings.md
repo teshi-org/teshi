@@ -368,10 +368,12 @@ Working/Settled shelves), or the Working/Settled shelf headers — and wrap at t
 ends; `Space` expands or collapses the focused shelf or workspace; on a group's
 `+N more` row it reveals 3 more conversations, and the `Collapse` row resets
 that group to 3 visible conversations in one step (fewer only when it holds
-fewer); `h`/Left collapses an expanded workspace or moves to the parent row;
-`l`/Right expands a collapsed workspace or shelf, enters the first child of an expanded
-workspace or shelf, or returns focus to the chat from a leaf card. Expanding or
-collapsing a workspace keeps focus on its header. `Enter` toggles
+fewer); `h`/Left climbs to the parent level without collapsing (`Active` group
+headers climb symmetrically to the first shelf header); `l`/Right enters the first
+child of an expanded shelf or workspace, glides to the next visible lower-level
+entry when the current shelf or workspace is collapsed (without auto-expanding it),
+or returns focus to the chat from a leaf card. Expanding or collapsing a workspace
+keeps focus on its header. `Enter` toggles
 headers/`+N more` or opens the composer from a card; `i` jumps straight to the
 composer and `Esc` asks to quit Teshi.
 Clicking a conversation, workspace header, or shelf header focuses the sidebar

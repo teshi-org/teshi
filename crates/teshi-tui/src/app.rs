@@ -2401,9 +2401,10 @@ pub(crate) enum AiSidebarSection {
 /// Focused row in the AI sidebar tree when keyboard-browsing (`h/j/k/l` + `Space`).
 ///
 /// Navigation is hierarchical: `j`/`k` move only among siblings at the cursor's
-/// level. `h` collapses an open workspace before climbing to the parent row,
-/// and `l` opens a collapsed workspace before entering its first child.
-/// `Space` expands or collapses children without changing level.
+/// level. `h` climbs to the parent level and `l` descends to the first expanded
+/// child — or glides to the next visible lower-level entry when the current
+/// shelf/workspace is collapsed, without auto-expanding it. `Space` and `Enter`
+/// expand or collapse headers without changing level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AiSidebarCursor {
     /// Working or Settled shelf header (`运行中` / `已收尾`).
@@ -9096,15 +9097,27 @@ impl App {
             .collect()
     }
 
-    /// Flat list of every focusable sidebar row (used to validate a stored cursor).
+    /// Flat list of every focusable sidebar row in visual screen order
+    /// (`Active -> Working shelf/groups -> Settled shelf/groups`), used to
+    /// validate a stored cursor.
     pub(crate) fn ai_sidebar_nav_items(&self) -> Vec<AiSidebarCursor> {
         let sections = self.agent_sidebar_sections();
-        let mut items = self.ai_sidebar_shelf_items();
+        let mut items = Vec::new();
         for section in [
             AiSidebarSection::Active,
             AiSidebarSection::Working,
             AiSidebarSection::Settled,
         ] {
+            match section {
+                AiSidebarSection::Working if !sections.working.is_empty() => {
+                    items.push(AiSidebarCursor::Shelf(AiSidebarSection::Working));
+                }
+                // Settled drawer chrome is always docked, even when empty.
+                AiSidebarSection::Settled => {
+                    items.push(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
+                }
+                AiSidebarSection::Active | AiSidebarSection::Working => {}
+            }
             for group in self.sidebar_groups_for_section(&sections, section) {
                 if !group.label.is_empty() {
                     items.push(AiSidebarCursor::GroupHeader {
@@ -9198,7 +9211,17 @@ impl App {
                 }
             }
         }
-        items.into_iter().next()
+        if let Some(first_agent) = self.agent_sidebar_visible_order().into_iter().next() {
+            let item = AiSidebarCursor::Agent(first_agent);
+            if items.contains(&item) {
+                return Some(item);
+            }
+        }
+        self.ai_sidebar_group_header_items()
+            .into_iter()
+            .next()
+            .or_else(|| self.ai_sidebar_shelf_items().into_iter().next())
+            .or_else(|| items.into_iter().next())
     }
 
     /// Resolve the live focused cursor in the AI sidebar tree.
@@ -9281,22 +9304,16 @@ impl App {
             | Some(AiSidebarCursor::GroupLess { section, key }) => {
                 Some(AiSidebarCursor::GroupHeader { section, key })
             }
-            Some(AiSidebarCursor::GroupHeader { section, key })
-                if !self.ai_sidebar_collapsed_groups.contains(&key) =>
-            {
-                self.toggle_ai_sidebar_workspace(section, key);
-                return;
-            }
-            Some(AiSidebarCursor::GroupHeader { section, .. })
-                if matches!(
-                    section,
-                    AiSidebarSection::Working | AiSidebarSection::Settled
-                ) =>
-            {
-                Some(AiSidebarCursor::Shelf(section))
-            }
-            // Active has no shelf chrome; shelves are already the top level.
-            Some(AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::Shelf(_)) | None => None,
+            Some(AiSidebarCursor::GroupHeader { section, .. }) => match section {
+                AiSidebarSection::Working | AiSidebarSection::Settled => {
+                    Some(AiSidebarCursor::Shelf(section))
+                }
+                // Active has no shelf chrome; climb to the first shelf header
+                // so `h`/`l` stay symmetric between L1 (groups) and L0 (shelves).
+                AiSidebarSection::Active => self.ai_sidebar_shelf_items().into_iter().next(),
+            },
+            // Shelves are already the top level.
+            Some(AiSidebarCursor::Shelf(_)) | None => None,
         };
         if let Some(parent) = parent {
             self.ai_sidebar_cursor = Some(parent);
@@ -9313,41 +9330,54 @@ impl App {
                     AiSidebarSection::Settled => self.ai_sidebar_settled_expanded,
                     AiSidebarSection::Active => true,
                 };
-                if !expanded {
-                    self.toggle_ai_sidebar_focused_item();
-                    return;
-                }
-                let sections = self.agent_sidebar_sections();
-                let first_child = self
-                    .sidebar_groups_for_section(&sections, section)
-                    .into_iter()
-                    .find_map(|group| {
-                        if group.label.is_empty() {
-                            group.indices.first().copied().map(AiSidebarCursor::Agent)
-                        } else {
-                            Some(AiSidebarCursor::GroupHeader {
-                                section,
-                                key: group.key,
-                            })
-                        }
+                let first_child = if expanded {
+                    let sections = self.agent_sidebar_sections();
+                    self.sidebar_groups_for_section(&sections, section)
+                        .into_iter()
+                        .find_map(|group| {
+                            if group.label.is_empty() {
+                                group.indices.first().copied().map(AiSidebarCursor::Agent)
+                            } else {
+                                Some(AiSidebarCursor::GroupHeader {
+                                    section,
+                                    key: group.key,
+                                })
+                            }
+                        })
+                } else {
+                    None
+                };
+                // Never auto-expand a collapsed shelf on `l`: glide to the
+                // next visible lower-level entry instead.
+                let target = first_child
+                    .or_else(|| self.ai_sidebar_group_header_items().into_iter().next())
+                    .or_else(|| {
+                        self.agent_sidebar_visible_order()
+                            .into_iter()
+                            .next()
+                            .map(AiSidebarCursor::Agent)
                     });
-                if let Some(child) = first_child {
+                if let Some(child) = target {
                     self.apply_ai_sidebar_cursor(child);
                 }
             }
             Some(AiSidebarCursor::GroupHeader { section, key }) => {
-                if self.ai_sidebar_collapsed_groups.contains(&key) {
-                    self.toggle_ai_sidebar_workspace(section, key);
-                    return;
-                }
-                let sections = self.agent_sidebar_sections();
-                let first_agent = self
-                    .sidebar_groups_for_section(&sections, section)
-                    .into_iter()
-                    .find(|group| group.key == key)
-                    .and_then(|group| group.indices.first().copied());
-                if let Some(first_idx) = first_agent {
-                    self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(first_idx));
+                let first_agent = if !self.ai_sidebar_collapsed_groups.contains(&key) {
+                    let sections = self.agent_sidebar_sections();
+                    self.sidebar_groups_for_section(&sections, section)
+                        .into_iter()
+                        .find(|group| group.key == key)
+                        .and_then(|group| group.indices.first().copied())
+                } else {
+                    None
+                };
+                // Never auto-expand a collapsed workspace on `l`: glide to the
+                // first visible conversation card instead.
+                let target = first_agent
+                    .or_else(|| self.agent_sidebar_visible_order().into_iter().next())
+                    .map(AiSidebarCursor::Agent);
+                if let Some(agent) = target {
+                    self.apply_ai_sidebar_cursor(agent);
                 }
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
@@ -35907,7 +35937,7 @@ pub(crate) mod tests {
             assert!(app.ai_sidebar_focused);
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(6)));
 
-            // `h` first climbs from the card to its header, then collapses it.
+            // `h` climbs from the card to its header without collapsing it.
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             let header_key = match app.ai_sidebar_cursor.clone() {
                 Some(AiSidebarCursor::GroupHeader {
@@ -35917,7 +35947,9 @@ pub(crate) mod tests {
                 other => panic!("expected Active GroupHeader cursor, got {other:?}"),
             };
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
-            app.handle_action(Action::AiSidebarCollapse).unwrap();
+
+            // `Space` collapses the focused workspace header.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::GroupHeader {
@@ -35934,9 +35966,19 @@ pub(crate) mod tests {
             let saved = crate::session::GlobalSidebarState::load().expect("global sidebar saved");
             assert!(saved.collapsed_groups.contains(&header_key));
 
-            // `l` expands the workspace and keeps its header selected.
-            let header = app.ai_sidebar_cursor.clone();
+            // `l` on a collapsed workspace does NOT auto-expand it: it glides
+            // straight to the next visible conversation card (index 7).
             app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(7)));
+
+            // `Space` on the workspace header expands it again and persists state.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
+                section: AiSidebarSection::Active,
+                key: header_key.clone(),
+            });
+            let header = app.ai_sidebar_cursor.clone();
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
             assert_eq!(app.ai_sidebar_cursor, header);
             assert_eq!(app.agent_sidebar_visible_order(), visible);
@@ -36441,7 +36483,7 @@ pub(crate) mod tests {
                 Some(AiSidebarCursor::GroupHeader { .. })
             ));
 
-            // h collapses a Settled workspace before climbing to its shelf.
+            // h climbs straight from a Settled workspace to its shelf without collapsing it.
             app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
                 section: AiSidebarSection::Settled,
                 key: app
@@ -36458,24 +36500,38 @@ pub(crate) mod tests {
             });
             let header = app.ai_sidebar_cursor.clone();
             app.handle_action(Action::AiSidebarCollapse).unwrap();
-            assert_eq!(app.ai_sidebar_cursor, header);
-            assert!(!app.agent_sidebar_visible_order().contains(&2));
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+            );
+            assert!(app.ai_sidebar_settled_expanded);
+            assert!(app.agent_sidebar_visible_order().contains(&2));
+            // Space collapses the shelf without changing level.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            // l on a collapsed shelf does NOT expand it; it glides to the first
+            // visible workspace header (Active) instead.
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    ..
+                })
+            ));
+            // h from Active's group header climbs symmetrically back to the shelf level.
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
-                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Working))
             );
-            assert!(app.ai_sidebar_settled_expanded);
-            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
-            assert!(!app.ai_sidebar_settled_expanded);
-            // Right expands a collapsed shelf without moving the cursor.
-            app.handle_action(Action::AiSidebarExpand).unwrap();
+            // Shelf-level j/k wraps between Working and Settled when Working exists.
+            app.handle_action(Action::AiSidebarNext).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
             );
-            assert!(app.ai_sidebar_settled_expanded);
-            // Shelf-level j/k wraps between Working and Settled when Working exists.
             app.handle_action(Action::AiSidebarNext).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
@@ -36486,12 +36542,48 @@ pub(crate) mod tests {
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
             );
-            // l enters the first workspace of the expanded shelf, then expands it.
+            // Space expands the Settled shelf; l enters its first workspace without collapsing it.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(app.ai_sidebar_settled_expanded);
             app.handle_action(Action::AiSidebarExpand).unwrap();
             assert_eq!(app.ai_sidebar_cursor, header);
             app.handle_action(Action::AiSidebarExpand).unwrap();
-            assert_eq!(app.ai_sidebar_cursor, header);
-            assert!(app.agent_sidebar_visible_order().contains(&2));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(2)));
+        });
+    }
+
+    #[test]
+    fn default_sidebar_cursor_skips_collapsed_settled_shelf_when_active_exists() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            app.ai_chat_empty = false;
+            app.ai_sidebar_settled_expanded = false;
+
+            // Index 0 is settled (collapsed), index 1 is an active conversation.
+            app.agents[0].settled = true;
+            let active = AgentThread::new(1, "Active chat");
+            app.agents.push(active);
+            app.selected_agent = 0;
+
+            app.handle_action(Action::FocusPrevColumn).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
+
+            // Even when moving directly to the collapsed Settled shelf, `l` does
+            // not auto-expand it and glides down to the Active workspace header.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    ..
+                })
+            ));
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
         });
     }
 

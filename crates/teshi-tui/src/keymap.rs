@@ -1721,9 +1721,9 @@ impl Action {
         }
 
         // A focused Chat sidebar is a hierarchical tree: j/k move among
-        // same-level siblings. h/l collapse or expand workspaces before moving
-        // between levels. Space toggles the focused header, Enter activates a
-        // header or card, and i jumps to the composer.
+        // same-level siblings. h/l switch levels without auto-expanding or
+        // collapsing shelves/workspaces. Space toggles the focused header,
+        // Enter activates a header or card, and i jumps to the composer.
         if context.ai_sidebar_focused
             && !context.ai_input_focused
             && context.active_tab == MainTab::Ai

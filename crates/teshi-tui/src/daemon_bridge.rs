@@ -616,7 +616,15 @@ impl App {
         {
             self.selected_agent = pos;
         } else {
-            self.selected_agent = self.selected_agent.min(self.agents.len().saturating_sub(1));
+            let clamped = self.selected_agent.min(self.agents.len().saturating_sub(1));
+            self.selected_agent = if self.agents.get(clamped).is_some_and(|a| !a.settled) {
+                clamped
+            } else {
+                self.agents
+                    .iter()
+                    .position(|a| !a.settled)
+                    .unwrap_or(clamped)
+            };
         }
 
         let active_change_ids: std::collections::HashSet<String> = pending_file_changes
@@ -2909,6 +2917,67 @@ mod tests {
         assert_eq!(app.selected_agent, 0);
         assert_eq!(app.agents[0].daemon_session_id.as_deref(), Some("sess-b"));
         assert_eq!(app.agents[1].daemon_session_id.as_deref(), Some("sess-c"));
+    }
+
+    #[test]
+    fn reconcile_daemon_snapshot_prefers_first_non_settled_session() {
+        use teshi_agent_daemon::{ServerMessage, manager::SessionManager};
+
+        crate::session::with_temp_session_dir(|_| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+
+            let mut app = test_app_in_dir(project.path(), store.path());
+            app.persist_sidebar_state = false;
+            let mut manager = SessionManager::new(0);
+            for (id, settled) in [("sess-settled", true), ("sess-active", false)] {
+                manager
+                    .handle_command(
+                        "test-client",
+                        DaemonCommand::CreateSession {
+                            session_id: Some(id.into()),
+                            project_root: Some(project.path().to_path_buf()),
+                            member_dir: None,
+                            workspace_id: None,
+                            unassigned_dir: false,
+                            backend_kind: AgentBackendKind::Native,
+                            backend_selected: false,
+                            acp_agent_id: None,
+                            profile_id: None,
+                        },
+                    )
+                    .unwrap();
+                if settled {
+                    manager
+                        .handle_command(
+                            "test-client",
+                            DaemonCommand::SetSettled {
+                                session_id: id.into(),
+                                settled: true,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            let ServerMessage::FullSnapshot {
+                sidebar, sessions, ..
+            } = manager.full_snapshot()
+            else {
+                panic!("expected session snapshot");
+            };
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions[0].settled);
+            assert!(!sessions[1].settled);
+
+            app.selected_agent = 0;
+            app.reconcile_daemon_snapshot(sidebar, sessions);
+            assert_eq!(app.selected_agent, 1);
+            assert_eq!(
+                app.agents[app.selected_agent].daemon_session_id.as_deref(),
+                Some("sess-active")
+            );
+        });
     }
 
     #[test]

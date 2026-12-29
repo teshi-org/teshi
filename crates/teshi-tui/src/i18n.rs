@@ -1028,7 +1028,7 @@ fn en(key: &str) -> Option<&'static str> {
         "mode.chats" => "[CHATS] ",
         "chat.hint.chats_normal" => "Esc then j/k scroll",
         "chat.hint.chats_browse" => {
-            "j/k move · h/l/Space fold · Enter open · n attention · s settle · / search · z settled"
+            "j/k move · h/l level · Space fold · Enter open · n attention · s settle · / search · z settled"
         }
         "chat.hint.chats_search" => "Type to filter chats · ↑↓ select · Enter open · Esc clear",
         "chat.hint.normal_sidebar" => {
@@ -2725,7 +2725,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "mode.chats" => "[会话] ",
         "chat.hint.chats_normal" => "Esc 后 j/k 滚动",
         "chat.hint.chats_browse" => {
-            "j/k 移动 · h/l/Space 折叠 · Enter 打开 · n 需关注 · s 收尾 · / 搜索 · z 已收尾"
+            "j/k 移动 · h/l 切层级 · Space 折叠 · Enter 打开 · n 需关注 · s 收尾 · / 搜索 · z 已收尾"
         }
         "chat.hint.chats_search" => "输入筛选会话 · ↑↓ 选择 · Enter 打开 · Esc 清除",
         "chat.hint.normal_sidebar" => {

@@ -915,7 +915,7 @@ Visualizes shared step prefixes as a collapsible trie, with a live scenario prev
 | `j/k` / `↑/↓` | 上下滚动对话记录 |
 | `Ctrl+U` / `Ctrl+D` | 半页向上 / 向下滚动 |
 | `h` / `Ctrl+W h` | 焦点移至左侧会话列表 |
-| `h` / `←`、`l` / `→` | 在会话列表中折叠、展开选中的工作区，或在层级间移动 |
+| `h` / `←`、`l` / `→` | 在会话列表中切换层级（折叠项按 `l` 不会自动展开，直接滑向下一可见层级） |
 | `j/k` / `↑/↓`、`Space` | 在会话列表中上下移动或切换展开状态。「还有 N 条」每次多显示 3 条，「收起」恢复为 3 条 |
 | `Ctrl+G` | 折叠 / 展开左侧会话列表 |
 | `[` / `]` | 切换上一个 / 下一个会话 |
@@ -968,7 +968,7 @@ Multi-conversation AI workspace supporting Native models and ACP agents, collaps
 | `j/k` / `↑/↓` | Scroll transcript vertically |
 | `Ctrl+U` / `Ctrl+D` | Half-page scroll up / down |
 | `h` / `Ctrl+W h` | Move focus to the Chats sidebar |
-| `h` / `←`, `l` / `→` | Collapse or expand the selected workspace, or navigate between levels in the Chats sidebar |
+| `h` / `←`, `l` / `→` | Navigate between levels in the Chats sidebar (`l` skips collapsed headers without auto-expanding) |
 | `j/k` / `↑/↓`, `Space` | Move up/down or toggle the focused row in the Chats sidebar. `+N more` reveals 3 more and `Collapse` resets the group to 3 |
 | `Ctrl+G` | Show / hide Chats sidebar |
 | `[` / `]` | Previous / next conversation |
