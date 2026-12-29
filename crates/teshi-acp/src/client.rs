@@ -1880,7 +1880,13 @@ impl<W: AsyncWrite + Unpin + Send + 'static> AcpClient<W> {
                             let decision = async {
                                 match policy {
                                     PermissionPolicy::Manual => match &host {
-                                        Some(h) => h.request_permission(&options).await,
+                                        Some(h) => {
+                                            h.request_with_summary(
+                                                &options,
+                                                permission_summary(&params["toolCall"]),
+                                            )
+                                            .await
+                                        }
                                         None => Err(AcpError::PermissionFailed(
                                             "manual permission has no host".into(),
                                         )),
@@ -2386,6 +2392,42 @@ impl<W> Drop for AcpClient<W> {
     }
 }
 
+/// Only surface tool identity and execution targets. Do not forward arbitrary
+/// raw input (which may contain file contents, environment or credentials).
+fn permission_summary(tool: &Value) -> String {
+    let mut parts = Vec::new();
+    let mut add = |value: &Value| {
+        let raw = match value {
+            Value::String(s) => s.clone(),
+            Value::Array(args) => args
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => return,
+        };
+        let text: String = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        if !text.trim().is_empty() && !parts.contains(&text) {
+            parts.push(text);
+        }
+    };
+    add(&tool["kind"]);
+    add(&tool["title"]);
+    let input = &tool["rawInput"];
+    for key in ["command", "cmd", "path", "filePath", "file_path", "cwd"] {
+        add(&input[key]);
+    }
+    if let Some(locations) = tool["locations"].as_array() {
+        for loc in locations.iter().take(4) {
+            add(&loc["path"]);
+        }
+    }
+    bounded_detail(&parts.join("  ·  ")).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2456,5 +2498,16 @@ mod tests {
             ),
             vec![docs]
         );
+    }
+    #[test]
+    fn permission_summary_uses_only_execution_details() {
+        let tool = serde_json::json!({"kind":"execute", "title":"Shell",
+        "rawInput":{"command":["cat", "中文.txt"],"env":{"token":"secret"}},
+        "locations":[{"path":"/tmp/中文.txt"}]});
+        assert_eq!(
+            permission_summary(&tool),
+            "execute  ·  Shell  ·  cat 中文.txt  ·  /tmp/中文.txt"
+        );
+        assert!(permission_summary(&Value::Null).is_empty());
     }
 }

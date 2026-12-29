@@ -489,6 +489,220 @@ pub(crate) fn diff_style(kind: DiffStatus) -> Style {
     })
 }
 
+/// Highlight style for in-pane `/` search matches (`active` = currently focused match).
+pub(crate) fn search_match_style(active: bool) -> Style {
+    if active {
+        Style::default()
+            .fg(SCREEN_BG)
+            .bg(WARNING)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(FG)
+            .bg(TAB_ACTIVE_BG)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+/// Resolved runtime theme applied to the rendered frame buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectiveTheme {
+    Dark,
+    Light,
+    HighContrast,
+    Ansi,
+    NoColor,
+}
+
+/// Resolves a user [`teshi_engine::UiThemePreference`] against the `NO_COLOR`
+/// environment convention (<https://no-color.org/>).
+pub(crate) fn resolve_theme(pref: teshi_engine::UiThemePreference) -> EffectiveTheme {
+    match pref {
+        teshi_engine::UiThemePreference::Auto => {
+            if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+                EffectiveTheme::NoColor
+            } else {
+                EffectiveTheme::Dark
+            }
+        }
+        teshi_engine::UiThemePreference::Dark => EffectiveTheme::Dark,
+        teshi_engine::UiThemePreference::Light => EffectiveTheme::Light,
+        teshi_engine::UiThemePreference::HighContrast => EffectiveTheme::HighContrast,
+        teshi_engine::UiThemePreference::Ansi => EffectiveTheme::Ansi,
+        teshi_engine::UiThemePreference::NoColor => EffectiveTheme::NoColor,
+    }
+}
+
+/// Applies the active non-default theme across the painted frame buffer in one
+/// pass so every pane, modal, scrollbar, and highlight stays consistent while
+/// keeping the default Dark theme zero-overhead.
+pub(crate) fn apply_frame_theme(buf: &mut ratatui::buffer::Buffer, theme: EffectiveTheme) {
+    if theme == EffectiveTheme::Dark {
+        return;
+    }
+    match theme {
+        EffectiveTheme::Dark => {}
+        EffectiveTheme::NoColor => {
+            for cell in &mut buf.content {
+                let emphasize = is_highlight_bg(cell.bg);
+                cell.set_fg(Color::Reset);
+                cell.set_bg(Color::Reset);
+                if emphasize {
+                    cell.modifier.insert(Modifier::REVERSED);
+                }
+            }
+        }
+        EffectiveTheme::Light => {
+            for cell in &mut buf.content {
+                cell.set_fg(map_light(cell.fg, false));
+                cell.set_bg(map_light(cell.bg, true));
+            }
+        }
+        EffectiveTheme::HighContrast => {
+            for cell in &mut buf.content {
+                cell.set_fg(map_high_contrast(cell.fg, false));
+                cell.set_bg(map_high_contrast(cell.bg, true));
+            }
+        }
+        EffectiveTheme::Ansi => {
+            for cell in &mut buf.content {
+                cell.set_fg(map_ansi(cell.fg, false));
+                cell.set_bg(map_ansi(cell.bg, true));
+            }
+        }
+    }
+}
+
+fn is_highlight_bg(color: Color) -> bool {
+    matches!(
+        color,
+        CURSOR_BG
+            | TAB_ACTIVE_BG
+            | SIDEBAR_FOCUSED_BG
+            | EDITOR_SELECTION_BG
+            | WARNING
+            | PRIMARY
+            | SUCCESS
+            | ERROR
+            | INFO
+            | ACCENT
+            | WARNING_MUTED
+            | ERROR_MUTED
+            | SCROLL_THUMB
+            | SCROLL_THUMB_HOVER
+            | SCROLL_THUMB_ACTIVE
+    )
+}
+
+fn map_light(color: Color, is_bg: bool) -> Color {
+    match color {
+        SCREEN_BG | DIALOG_BG | SCROLL_TRACK_BG if is_bg => Color::Rgb(0xF7, 0xF7, 0xF5),
+        SIDEBAR_BG if is_bg => Color::Rgb(0xEF, 0xEF, 0xEC),
+        TOPBAR_BG | FOOTER_BG if is_bg => Color::Rgb(0xE8, 0xE5, 0xF0),
+        BLOCK_BG | CURRENT_LINE_BG if is_bg => Color::Rgb(0xE9, 0xE9, 0xE6),
+        CHAT_USER_BG if is_bg => Color::Rgb(0xEE, 0xEA, 0xF5),
+        CHAT_CHIP_BG | ACTION_CHIP_BG if is_bg => Color::Rgb(0xE3, 0xDF, 0xEE),
+        ACTION_CHIP_PRIMARY_BG if is_bg => Color::Rgb(0xDF, 0xD6, 0xF6),
+        ACTION_CHIP_SUCCESS_BG if is_bg => Color::Rgb(0xD8, 0xF2, 0xE2),
+        ACTION_CHIP_INFO_BG if is_bg => Color::Rgb(0xD6, 0xEC, 0xF8),
+        ACTION_CHIP_WARNING_BG if is_bg => Color::Rgb(0xFA, 0xE8, 0xD2),
+        ACTION_CHIP_DANGER_BG if is_bg => Color::Rgb(0xFA, 0xDC, 0xDF),
+        TAB_ACTIVE_BG if is_bg => Color::Rgb(0xD8, 0xCE, 0xF2),
+        HOVER_BG | OVERLAY_BG if is_bg => Color::Rgb(0xDF, 0xDF, 0xDC),
+        SELECTION_INACTIVE_BG if is_bg => Color::Rgb(0xDC, 0xDC, 0xE4),
+        SIDEBAR_FOCUSED_BG if is_bg => Color::Rgb(0xCF, 0xC8, 0xE6),
+        EDITOR_SELECTION_BG if is_bg => Color::Rgb(0xC9, 0xC2, 0xEC),
+        CURSOR_BG => Color::Rgb(0x5B, 0x45, 0xB8),
+        CURSOR_FG | CHIP_FG => Color::Rgb(0xFF, 0xFF, 0xFF),
+        FG | FOOTER_DESC => Color::Rgb(0x1E, 0x1E, 0x24),
+        TAB_INACTIVE => Color::Rgb(0x4A, 0x4A, 0x55),
+        MUTED => Color::Rgb(0x63, 0x63, 0x70),
+        BORDER => Color::Rgb(0xA6, 0xA6, 0xB2),
+        PRIMARY => Color::Rgb(0x65, 0x38, 0xC9),
+        PRIMARY_MUTED => Color::Rgb(0x7B, 0x56, 0xBF),
+        SECONDARY => Color::Rgb(0x4E, 0x4E, 0xA8),
+        ACCENT => Color::Rgb(0xB8, 0x1D, 0x7A),
+        SUCCESS => Color::Rgb(0x15, 0x7F, 0x3D),
+        WARNING | WARNING_MUTED => Color::Rgb(0xB4, 0x53, 0x09),
+        DRAFT_YELLOW => Color::Rgb(0x9A, 0x67, 0x00),
+        ERROR | ERROR_MUTED => Color::Rgb(0xC6, 0x28, 0x28),
+        INFO => Color::Rgb(0x03, 0x69, 0xA1),
+        SYNTAX_STRING => Color::Rgb(0x8A, 0x4B, 0x08),
+        SCROLL_THUMB => Color::Rgb(0xAE, 0xAE, 0xBA),
+        SCROLL_THUMB_HOVER => Color::Rgb(0x88, 0x88, 0x98),
+        SCROLL_THUMB_ACTIVE => Color::Rgb(0x68, 0x68, 0x78),
+        Color::Rgb(0xC7, 0xAE, 0xFF) => Color::Rgb(0x65, 0x38, 0xC9),
+        Color::Rgb(r, g, b) if is_bg && r < 0x30 && g < 0x30 && b < 0x30 => {
+            Color::Rgb(0xEE, 0xEE, 0xEA)
+        }
+        other => other,
+    }
+}
+
+fn map_high_contrast(color: Color, is_bg: bool) -> Color {
+    match color {
+        SCREEN_BG | DIALOG_BG | SIDEBAR_BG | SCROLL_TRACK_BG if is_bg => {
+            Color::Rgb(0x00, 0x00, 0x00)
+        }
+        TOPBAR_BG | FOOTER_BG | BLOCK_BG | CURRENT_LINE_BG | CHAT_USER_BG if is_bg => {
+            Color::Rgb(0x10, 0x10, 0x10)
+        }
+        FG | FOOTER_DESC | TAB_INACTIVE => Color::Rgb(0xFF, 0xFF, 0xFF),
+        MUTED => Color::Rgb(0xCC, 0xCC, 0xCC),
+        BORDER => Color::Rgb(0xA0, 0xA0, 0xA0),
+        PRIMARY => Color::Rgb(0xD7, 0xAF, 0xFF),
+        SUCCESS => Color::Rgb(0x5F, 0xFF, 0x5F),
+        WARNING => Color::Rgb(0xFF, 0xD7, 0x00),
+        ERROR => Color::Rgb(0xFF, 0x55, 0x55),
+        INFO => Color::Rgb(0x5F, 0xFF, 0xFF),
+        CURSOR_BG => Color::Rgb(0xFF, 0xFF, 0xFF),
+        CURSOR_FG | CHIP_FG => Color::Rgb(0x00, 0x00, 0x00),
+        other => other,
+    }
+}
+
+fn map_ansi(color: Color, is_bg: bool) -> Color {
+    match color {
+        SCREEN_BG | DIALOG_BG | SIDEBAR_BG | SCROLL_TRACK_BG | BLOCK_BG | CHAT_USER_BG if is_bg => {
+            Color::Reset
+        }
+        TOPBAR_BG
+        | FOOTER_BG
+        | CHAT_CHIP_BG
+        | ACTION_CHIP_BG
+        | HOVER_BG
+        | OVERLAY_BG
+        | CURRENT_LINE_BG
+        | SELECTION_INACTIVE_BG
+        | SIDEBAR_FOCUSED_BG
+        | ACTION_CHIP_PRIMARY_BG
+        | ACTION_CHIP_SUCCESS_BG
+        | ACTION_CHIP_INFO_BG
+        | ACTION_CHIP_WARNING_BG
+        | ACTION_CHIP_DANGER_BG
+            if is_bg =>
+        {
+            Color::Black
+        }
+        TAB_ACTIVE_BG | EDITOR_SELECTION_BG if is_bg => Color::DarkGray,
+        CURSOR_BG => Color::Blue,
+        CURSOR_FG | CHIP_FG => Color::Black,
+        FG | FOOTER_DESC => Color::Reset,
+        MUTED | BORDER | TAB_INACTIVE | SCROLL_THUMB | SCROLL_THUMB_HOVER | SCROLL_THUMB_ACTIVE => {
+            Color::DarkGray
+        }
+        PRIMARY | PRIMARY_MUTED | SECONDARY | Color::Rgb(0xC7, 0xAE, 0xFF) => Color::Magenta,
+        ACCENT => Color::LightMagenta,
+        SUCCESS => Color::Green,
+        WARNING | WARNING_MUTED | DRAFT_YELLOW | SYNTAX_STRING => Color::Yellow,
+        ERROR | ERROR_MUTED => Color::Red,
+        INFO => Color::Cyan,
+        Color::Rgb(_, _, _) if is_bg => Color::Reset,
+        Color::Rgb(_, _, _) => Color::Gray,
+        other => other,
+    }
+}
+
 /// Minimum vertical thumb length. Proportional geometry collapses to a single
 /// row on very long content, which is hard to see and to grab.
 const MIN_SCROLLBAR_THUMB: usize = 3;

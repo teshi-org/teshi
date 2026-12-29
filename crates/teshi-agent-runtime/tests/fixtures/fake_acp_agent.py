@@ -642,6 +642,8 @@ for line in sys.stdin:
                     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " world"}}}})
             send({"jsonrpc": "2.0", "id": 91, "method": "session/request_permission", "params": {
                 "sessionId": "fake-session",
+                "toolCall": {"toolCallId": "check", "kind": "execute", "title": "Shell",
+                             "rawInput": {"command": "cat sample.feature"}},
                 "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}]}})
             # Wait for Teshi's permission response. If it errors or cancels, mimic an agent that gives up.
             response_container = {"value": None}

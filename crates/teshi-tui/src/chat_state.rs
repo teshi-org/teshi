@@ -19,10 +19,10 @@ pub(crate) struct ChatState {
     pub messages_revision: u64,
     /// Per-turn overrides of the default collapsed completed-process view.
     pub turns: HashMap<usize, bool>,
-    /// Reasoning messages explicitly opened by the user.
-    pub thoughts: HashSet<usize>,
-    /// Individual external tool groups opened inside an expanded turn.
-    pub groups: HashSet<usize>,
+    /// Per-message overrides of the global details preference.
+    pub thoughts: HashMap<usize, bool>,
+    /// Per-group overrides of the global details preference.
+    pub groups: HashMap<usize, bool>,
     /// Messages waiting for a successful completion, in submission order.
     pub queue: VecDeque<String>,
     /// Only a normal completion permits automatically submitting the next draft.

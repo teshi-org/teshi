@@ -538,26 +538,8 @@ impl App {
             .file_matches(path, &self.feature_tags.selected)
     }
 
-    /// Scenario indices that Scenario-pane navigation may land on.
-    ///
-    /// For a deleted Feature those are HEAD scenarios. For a live Feature the
-    /// tag filter restricts current AST indices; when the filter is off,
-    /// HEAD-deleted scenarios follow as trailing indices so MoveUp/MoveDown
-    /// still reaches them. An active filter hides deleted scenarios so Steps
-    /// stay aligned with matching tags.
-    pub(crate) fn explore_visible_scenario_indices(&self) -> Vec<usize> {
-        if let Some(deleted_idx) = self.explore_selected_deleted_feature {
-            let count = self
-                .git_status
-                .deleted
-                .get(deleted_idx)
-                .map(|view| view.deleted_scenarios().count())
-                .unwrap_or(0);
-            return (0..count).collect();
-        }
-        let Some(feature) = self.project.features.get(self.explore_selected_feature) else {
-            return Vec::new();
-        };
+    /// Live scenarios shared by navigation and execution. Deleted rows are display-only.
+    pub(crate) fn filtered_scenario_indices(&self, feature: &BddFeature) -> Vec<usize> {
         let requirement_filter = self.authoring_ui.requirement_filter.as_ref();
         let matching = requirement_filter.and_then(|filter| filter.get(&feature.file_path));
         let matches_requirement = |index: &usize| {
@@ -593,9 +575,33 @@ impl App {
                 .filter(matches_requirement)
                 .collect();
         }
-        if requirement_filter.is_some() {
-            return (0..current_count).filter(matches_requirement).collect();
+        (0..current_count).filter(matches_requirement).collect()
+    }
+
+    /// Scenario indices that Scenario-pane navigation may land on.
+    ///
+    /// For a deleted Feature those are HEAD scenarios. For a live Feature the
+    /// tag filter restricts current AST indices; when the filter is off,
+    /// HEAD-deleted scenarios follow as trailing indices so MoveUp/MoveDown
+    /// still reaches them. An active filter hides deleted scenarios so Steps
+    /// stay aligned with matching tags.
+    pub(crate) fn explore_visible_scenario_indices(&self) -> Vec<usize> {
+        if let Some(deleted_idx) = self.explore_selected_deleted_feature {
+            let count = self
+                .git_status
+                .deleted
+                .get(deleted_idx)
+                .map(|view| view.deleted_scenarios().count())
+                .unwrap_or(0);
+            return (0..count).collect();
         }
+        let Some(feature) = self.project.features.get(self.explore_selected_feature) else {
+            return Vec::new();
+        };
+        if self.filter_active() || self.authoring_ui.requirement_filter.is_some() {
+            return self.filtered_scenario_indices(feature);
+        }
+        let current_count = feature.scenario_count();
         let deleted_count = self
             .git_status
             .current_at(self.explore_selected_feature)

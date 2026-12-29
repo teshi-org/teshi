@@ -152,6 +152,14 @@ pub enum Action {
     AiCopyMessage(usize),
     /// Jump chat history scroll so the target projected row sits at the top.
     AiJumpToLine(usize),
+    /// Jump to the previous user turn anchor in chat history (`{` / `Alt+[`).
+    AiTurnPrev,
+    /// Jump to the next user turn anchor in chat history (`}` / `Alt+]`).
+    AiTurnNext,
+    /// Open the in-conversation `/` search bar in chat history.
+    AiChatSearchStart,
+    /// Jump to the next/previous match of the active chat search (`n`/`N`).
+    AiChatSearchStep(isize),
     /// Rescan Feature files while preserving unsaved buffers.
     RefreshFeatures,
     /// Pan the focused Explore pane without moving keyboard focus.
@@ -311,6 +319,10 @@ pub enum Action {
     TpEnterInsert,
     /// Commit the field or inline box edit and return to Normal mode.
     TpExitInsert,
+    /// Discard a pending inline or inspector edit.
+    TpCancelInsert,
+    /// Select another linked scenario and scroll it into view.
+    TpStepScenario(isize),
     /// Add a child test point beneath the selected node (`a`).
     TpAddChild,
     /// Add a sibling test point alongside the selected node (`n` / `O`).
@@ -325,6 +337,10 @@ pub enum Action {
     TpRedo,
     /// Collapse or expand the selected MindMap branch (`Space`).
     TpToggleCollapse,
+    /// Collapse all branch nodes on the Test Points canvas (`C`).
+    TpCollapseAll,
+    /// Expand all branch nodes on the Test Points canvas (`E`).
+    TpExpandAll,
     /// Scaffold or link a `.feature` scenario for the selected test point (`g`).
     TpGenerateFeature,
     /// Reverse-extract unlinked Scenarios from `.feature` files into Test Points (`S`).
@@ -378,8 +394,11 @@ pub enum Action {
     /// Move focus one visual column left; from Run Details this returns to Steps.
     ExploreLeft,
     RunScenario,
+    StopRun,
+    RerunFailed,
     AiSuggest,
     EnterEdit,
+    ToggleFeatureSource,
     /// Focus the Run Details pane without running anything.
     FocusRunDetails,
     /// Collapse or expand the Explore Run Details pane.
@@ -406,6 +425,10 @@ pub enum Action {
     ExploreCopyPath,
     /// Copy a masked HTTP request as a POSIX curl command.
     ExploreCopyCurl,
+    /// Copy a complete structured failure/run report for the selected scenario (`C`).
+    ExploreCopyFailureReport,
+    /// Cycle Explore status filter (`All` → `Failed` → `Unrun`) with `f`.
+    ExploreCycleStatusFilter,
     /// Expand or hide redacted HTTP fields in Explore run details.
     ToggleInspectorPlaintext,
     // Step keyword picker overlay
@@ -826,6 +849,16 @@ pub enum Action {
     PrevTab,
     /// Autocomplete the active `:` Ex command prefix (`Tab`).
     CommandLineAutocomplete,
+    /// Recall the previous command in `:` history (`Up`).
+    CommandLineHistoryPrev,
+    /// Recall the next command in `:` history (`Down`).
+    CommandLineHistoryNext,
+    /// Open the global fuzzy Command Palette (`F2` / `Alt+P`).
+    CommandPaletteOpen,
+    /// Close the global fuzzy Command Palette.
+    CommandPaletteClose,
+    /// Execute a filtered Command Palette item by visible index.
+    CommandPaletteExecute(usize),
 }
 
 impl Action {
@@ -1001,8 +1034,44 @@ impl Action {
                 {
                     Some(Self::AiClipboardPaste)
                 }
+                (KeyCode::Char('w'), KeyModifiers::CONTROL)
+                | (KeyCode::Char('\u{17}'), _)
+                | (KeyCode::Backspace, KeyModifiers::CONTROL)
+                | (KeyCode::Backspace, KeyModifiers::ALT) => Some(Self::AiBackspaceWord),
+                (KeyCode::Delete, KeyModifiers::CONTROL) | (KeyCode::Delete, KeyModifiers::ALT) => {
+                    Some(Self::AiDeleteWord)
+                }
+                (KeyCode::Char('u'), KeyModifiers::CONTROL) | (KeyCode::Char('\u{15}'), _) => {
+                    Some(Self::AiDeleteToLineStart)
+                }
                 (KeyCode::Backspace, _) => Some(Self::AiBackspace),
                 (KeyCode::Delete, _) => Some(Self::AiDelete),
+                (KeyCode::Left, modifiers)
+                    if modifiers.contains(KeyModifiers::SHIFT)
+                        && (modifiers.contains(KeyModifiers::CONTROL)
+                            || modifiers.contains(KeyModifiers::ALT)) =>
+                {
+                    Some(Self::AiSelectWordLeft)
+                }
+                (KeyCode::Right, modifiers)
+                    if modifiers.contains(KeyModifiers::SHIFT)
+                        && (modifiers.contains(KeyModifiers::CONTROL)
+                            || modifiers.contains(KeyModifiers::ALT)) =>
+                {
+                    Some(Self::AiSelectWordRight)
+                }
+                (KeyCode::Left, modifiers)
+                    if modifiers.contains(KeyModifiers::CONTROL)
+                        || modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    Some(Self::AiCursorWordLeft)
+                }
+                (KeyCode::Right, modifiers)
+                    if modifiers.contains(KeyModifiers::CONTROL)
+                        || modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    Some(Self::AiCursorWordRight)
+                }
                 (KeyCode::Left, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
                     Some(Self::AiSelectLeft)
                 }
@@ -1019,6 +1088,12 @@ impl Action {
                 (KeyCode::Right, _) => Some(Self::AiCursorRight),
                 (KeyCode::Up, _) => Some(Self::AiCursorUp),
                 (KeyCode::Down, _) => Some(Self::AiCursorDown),
+                (KeyCode::Home, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
+                    Some(Self::AiSelectHome)
+                }
+                (KeyCode::End, modifiers) if modifiers.contains(KeyModifiers::SHIFT) => {
+                    Some(Self::AiSelectEnd)
+                }
                 (KeyCode::Home, _) => Some(Self::AiCursorHome),
                 (KeyCode::End, _) => Some(Self::AiCursorEnd),
                 (KeyCode::Char('o'), KeyModifiers::CONTROL) => Some(Self::AiComposerEditorDismiss),
@@ -1182,7 +1257,10 @@ impl Action {
         // ACP permission prompt intercepts list navigation and the decision.
         // Mirrors Zed's agent permission panel: move, Enter to allow once,
         // w to remember for this workspace or folder, Esc to reject.
-        if context.acp_permission_pending {
+        if context.acp_permission_pending
+            && !context.ai_interrupt_confirm
+            && !context.agent_profile_panel_active
+        {
             return match (event.code, event.modifiers) {
                 (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
                     Some(Self::AcpPermissionUp)
@@ -1445,12 +1523,23 @@ impl Action {
                 (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => {
                     Some(Self::StepKeywordPickerDown)
                 }
+                (KeyCode::Char('g'), KeyModifiers::NONE) => Some(Self::SwitchKeyword("Given")),
+                (KeyCode::Char('w'), KeyModifiers::NONE) => Some(Self::SwitchKeyword("When")),
+                (KeyCode::Char('t'), KeyModifiers::NONE) => Some(Self::SwitchKeyword("Then")),
+                (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::SwitchKeyword("And")),
+                (KeyCode::Char('b'), KeyModifiers::NONE) => Some(Self::SwitchKeyword("But")),
                 (KeyCode::Enter, _) => Some(Self::StepKeywordPickerConfirm),
                 _ => None,
             };
         }
 
         // Step text input mode
+        if context.active_tab == MainTab::Explore
+            && context.explore_edit_mode
+            && event.code == KeyCode::F(4)
+        {
+            return Some(Self::ToggleFeatureSource);
+        }
         if context.step_input_active && context.active_tab != MainTab::Requirements {
             return match (event.code, event.modifiers) {
                 (KeyCode::Esc, _) => Some(Self::ClearInputState),
@@ -1491,7 +1580,15 @@ impl Action {
         // and overlays above all return first, so they keep their input; the
         // prompt beats pane chords, tab navigation, and every tab arm.
         if context.command_line_active {
+            use crate::authoring_tab::CursorMotion;
             return match (event.code, event.modifiers) {
+                (KeyCode::Left, _) => Some(Self::OverlayCursor(CursorMotion::Left)),
+                (KeyCode::Right, _) => Some(Self::OverlayCursor(CursorMotion::Right)),
+                (KeyCode::Up, _) => Some(Self::CommandLineHistoryPrev),
+                (KeyCode::Down, _) => Some(Self::CommandLineHistoryNext),
+                (KeyCode::Home, _) => Some(Self::OverlayCursor(CursorMotion::Home)),
+                (KeyCode::End, _) => Some(Self::OverlayCursor(CursorMotion::End)),
+                (KeyCode::Delete, _) => Some(Self::OverlayDelete),
                 (KeyCode::Esc, _) => Some(Self::CommandLineCancel),
                 (KeyCode::Enter, _) => Some(Self::CommandLineConfirm),
                 (KeyCode::Tab, _) => Some(Self::CommandLineAutocomplete),
@@ -1549,6 +1646,10 @@ impl Action {
         // Active modals return earlier, so they keep ownership of input.
         if matches!(event.code, KeyCode::Char('w' | 'W')) && event.modifiers == KeyModifiers::ALT {
             return Some(Self::WorkspacePanelLocate);
+        }
+        // Toggle the top-bar workspace directory lock from the keyboard (`Alt+L`).
+        if matches!(event.code, KeyCode::Char('l' | 'L')) && event.modifiers == KeyModifiers::ALT {
+            return Some(Self::WorkspaceToggleLock);
         }
         // Ctrl+G controls the shared requirement tree and the AI sidebar. The Gherkin
         // editor keeps the chord as Set Given.
@@ -1709,6 +1810,19 @@ impl Action {
                     Some(Self::AiScrollTop)
                 }
                 (KeyCode::Char('g'), KeyModifiers::NONE) => Some(Self::PendingChar('g')),
+                (KeyCode::Char('/'), KeyModifiers::NONE) => Some(Self::AiChatSearchStart),
+                (KeyCode::Char('{'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                | (KeyCode::Char('['), KeyModifiers::ALT) => Some(Self::AiTurnPrev),
+                (KeyCode::Char('}'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                | (KeyCode::Char(']'), KeyModifiers::ALT) => Some(Self::AiTurnNext),
+                (KeyCode::Char('N'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    Some(Self::AiChatSearchStep(-1))
+                }
+                (KeyCode::Char('n'), KeyModifiers::NONE)
+                    if context.active_tab == MainTab::MindMap =>
+                {
+                    Some(Self::AiChatSearchStep(1))
+                }
                 (KeyCode::Enter, _) | (KeyCode::Char(' '), KeyModifiers::NONE)
                     if context.ai_composer_button_focused =>
                 {
@@ -1788,6 +1902,8 @@ impl Action {
                 // and `e` stays free for Vim's word-end motion in the source view.
                 if context.requirements_editor_mode == RequirementsEditorMode::Preview {
                     return match (event.code, event.modifiers) {
+                        (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
+                        (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
                         (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
                             Some(Self::MoveUp)
                         }
@@ -1908,12 +2024,15 @@ impl Action {
                         (KeyCode::Char('$'), KeyModifiers::SHIFT)
                         | (KeyCode::Char('$'), KeyModifiers::NONE)
                         | (KeyCode::End, _) => Some(Self::ReqVimLineEnd),
+                        (KeyCode::Char('n'), KeyModifiers::NONE) => Some(Self::ReqNewTestPoint),
                         (KeyCode::Char('y'), KeyModifiers::NONE) => Some(Self::ReqVimVisualYank),
                         (KeyCode::Char('d'), KeyModifiers::NONE) => Some(Self::ReqVimVisualDelete),
                         _ => None,
                     };
                 }
                 return match (event.code, event.modifiers) {
+                    (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
+                    (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
                     (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE) => {
                         Some(Self::MoveLeft)
                     }
@@ -1994,9 +2113,8 @@ impl Action {
                 match context.requirements_linked_mode {
                     LinkedMindMapMode::InlineEdit => {
                         return match (event.code, event.modifiers) {
-                            (KeyCode::Esc, _) | (KeyCode::Enter, KeyModifiers::NONE) => {
-                                Some(Self::TpExitInsert)
-                            }
+                            (KeyCode::Esc, _) => Some(Self::TpCancelInsert),
+                            (KeyCode::Enter, KeyModifiers::NONE) => Some(Self::TpExitInsert),
                             (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
                             (KeyCode::Left, _) => Some(Self::MoveLeft),
                             (KeyCode::Right, _) => Some(Self::MoveRight),
@@ -2033,6 +2151,12 @@ impl Action {
                             }
                             (KeyCode::Char(' '), KeyModifiers::NONE) => {
                                 Some(Self::TpToggleCollapse)
+                            }
+                            (KeyCode::Char('C'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                                Some(Self::TpCollapseAll)
+                            }
+                            (KeyCode::Char('E'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                                Some(Self::TpExpandAll)
                             }
                             (KeyCode::Char('i'), KeyModifiers::NONE)
                             | (KeyCode::Char('e'), KeyModifiers::NONE)
@@ -2084,6 +2208,8 @@ impl Action {
                 }
             }
             return match (event.code, event.modifiers) {
+                (KeyCode::Tab, _) => Some(Self::FocusNextColumn),
+                (KeyCode::BackTab, _) => Some(Self::FocusPrevColumn),
                 // The linked test point list has no horizontal motion, so h/l
                 // change panes there instead of reaching the tree commands.
                 (KeyCode::Left, _) | (KeyCode::Char('h'), KeyModifiers::NONE)
@@ -2147,9 +2273,8 @@ impl Action {
         if context.active_tab == MainTab::TestPoints {
             if context.test_points_editing {
                 return match (event.code, event.modifiers) {
-                    (KeyCode::Esc, _) | (KeyCode::Enter, KeyModifiers::NONE) => {
-                        Some(Self::TpExitInsert)
-                    }
+                    (KeyCode::Esc, _) => Some(Self::TpCancelInsert),
+                    (KeyCode::Enter, KeyModifiers::NONE) => Some(Self::TpExitInsert),
                     (KeyCode::Enter, KeyModifiers::SHIFT) => Some(Self::Insert('\n')),
                     (KeyCode::Char('s'), KeyModifiers::CONTROL) => Some(Self::Save),
                     (KeyCode::Left, _) => Some(Self::MoveLeft),
@@ -2213,6 +2338,11 @@ impl Action {
                 };
             }
             return match (event.code, event.modifiers) {
+                (KeyCode::PageUp, _) => Some(Self::PageUp),
+                (KeyCode::PageDown, _) => Some(Self::PageDown),
+                (KeyCode::Char('/'), KeyModifiers::NONE) => Some(Self::TpFeSearchStart),
+                (KeyCode::Char('['), KeyModifiers::NONE) => Some(Self::TpStepScenario(-1)),
+                (KeyCode::Char(']'), KeyModifiers::NONE) => Some(Self::TpStepScenario(1)),
                 (KeyCode::Home, _) if context.test_points_focus == TestPointsFocus::Details => {
                     Some(Self::MoveHome)
                 }
@@ -2243,6 +2373,12 @@ impl Action {
                     Some(Self::MoveDown)
                 }
                 (KeyCode::Char(' '), KeyModifiers::NONE) => Some(Self::TpToggleCollapse),
+                (KeyCode::Char('C'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    Some(Self::TpCollapseAll)
+                }
+                (KeyCode::Char('E'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    Some(Self::TpExpandAll)
+                }
                 (KeyCode::Enter, _) if context.test_points_focus == TestPointsFocus::Excerpts => {
                     Some(Self::TpFollowExcerpt)
                 }
@@ -2318,6 +2454,10 @@ impl Action {
                 }
                 (KeyCode::Char(' '), KeyModifiers::NONE) => Some(Self::ExploreDetailToggle),
                 (KeyCode::Char('r'), KeyModifiers::NONE) => Some(Self::RunScenario),
+                (KeyCode::Char('R'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    Some(Self::RerunFailed)
+                }
+                (KeyCode::Char('x'), KeyModifiers::NONE) => Some(Self::StopRun),
                 (KeyCode::Char('d'), KeyModifiers::NONE) => Some(Self::ExploreToggleDetails),
                 (KeyCode::Char('p'), KeyModifiers::NONE) => Some(Self::ToggleInspectorPlaintext),
                 (KeyCode::Char('o'), KeyModifiers::NONE) => Some(Self::ExploreOpenExternal),
@@ -2325,6 +2465,10 @@ impl Action {
                 (KeyCode::Char('Y'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
                     Some(Self::ExploreCopyCurl)
                 }
+                (KeyCode::Char('C'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                    Some(Self::ExploreCopyFailureReport)
+                }
+                (KeyCode::Char('f'), KeyModifiers::NONE) => Some(Self::ExploreCycleStatusFilter),
                 (KeyCode::Char('a'), KeyModifiers::NONE) => Some(Self::AiSuggest),
                 (KeyCode::Char('e'), KeyModifiers::NONE) => Some(Self::EnterEdit),
                 (KeyCode::Char('1'), KeyModifiers::NONE) => {
@@ -2732,7 +2876,7 @@ mod tests {
         }
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), context),
-            Some(Action::TpExitInsert)
+            Some(Action::TpCancelInsert)
         );
         assert_eq!(
             Action::from_key_event(
@@ -4329,7 +4473,14 @@ mod tests {
         );
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), context),
-            None
+            Some(Action::FocusNextColumn)
+        );
+        assert_eq!(
+            Action::from_key_event(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                context
+            ),
+            Some(Action::FocusPrevColumn)
         );
         assert_eq!(
             Action::from_key_event(
@@ -5452,7 +5603,7 @@ mod tests {
             tree_key(KeyCode::Enter, KeyModifiers::NONE),
             Some(Action::TpInlineEdit)
         );
-        assert_ne!(
+        assert_eq!(
             tree_key(KeyCode::Char('/'), KeyModifiers::NONE),
             Some(Action::TpFeSearchStart)
         );
@@ -5688,7 +5839,7 @@ mod tests {
         );
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), inline),
-            Some(Action::TpExitInsert)
+            Some(Action::TpCancelInsert)
         );
         assert_eq!(
             Action::from_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), inline),

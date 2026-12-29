@@ -1803,8 +1803,10 @@ fn manual_permission_with_host_continues_after_user_allows() {
                 if let AgentBackendEvent::PermissionRequest {
                     request_id: id,
                     options,
+                    summary,
                 } = &event
                 {
+                    assert!(summary.contains("cat sample.feature"));
                     assert_eq!(options.len(), 1, "expected one option; got {options:?}");
                     assert_eq!(options[0].display_label(), "Allow once");
                     request_id = Some(*id);
@@ -2342,6 +2344,7 @@ fn manual_permission_host_is_restored_across_reconnect_after_failure() {
             Ok(Some(AgentBackendEvent::PermissionRequest {
                 request_id: id,
                 options,
+                ..
             })) => {
                 assert!(!options.is_empty());
                 request_id = Some(id);

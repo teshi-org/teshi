@@ -120,6 +120,9 @@ impl SessionStatus {
 /// A parked ACP `session/request_permission` prompt awaiting any client's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermissionView {
+    /// Tool identity and execution targets from the permission request.
+    #[serde(default)]
+    pub summary: String,
     /// Request ID scoped to the active backend.
     pub request_id: u64,
     /// Options offered by the external ACP agent.

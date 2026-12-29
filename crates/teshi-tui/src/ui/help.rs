@@ -43,6 +43,14 @@ pub struct HelpGuideState {
     pub doc_locale: EffectiveUiLocale,
     pub tree_rect: Option<Rect>,
     pub doc_rect: Option<Rect>,
+    /// Whether the Help `/` search input is actively editing.
+    pub search_active: bool,
+    /// Query buffer for `/` search across all Help topics.
+    pub search_query: crate::authoring_tab::LineInput,
+    /// Matched `(topic_index, rendered_row_index)` entries across all topics.
+    pub search_matches: Vec<(usize, usize)>,
+    /// Active match index inside `search_matches`.
+    pub search_match_idx: Option<usize>,
 }
 
 impl Default for HelpGuideState {
@@ -56,6 +64,10 @@ impl Default for HelpGuideState {
             doc_locale: EffectiveUiLocale::En,
             tree_rect: None,
             doc_rect: None,
+            search_active: false,
+            search_query: crate::authoring_tab::LineInput::default(),
+            search_matches: Vec::new(),
+            search_match_idx: None,
         }
     }
 }
@@ -74,10 +86,19 @@ impl HelpGuideState {
         self.focus_doc = false;
         self.doc_scroll = 0;
         self.doc_locale = crate::i18n::effective_locale();
+        self.clear_search();
     }
 
     pub fn close(&mut self) {
         self.active = false;
+        self.clear_search();
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_active = false;
+        self.search_query.clear();
+        self.search_matches.clear();
+        self.search_match_idx = None;
     }
 
     pub fn select_topic(&mut self, index: usize) {
@@ -94,6 +115,91 @@ impl HelpGuideState {
             EffectiveUiLocale::En => EffectiveUiLocale::ZhCn,
             EffectiveUiLocale::ZhCn => EffectiveUiLocale::En,
         };
+        if !self.search_query.text().trim().is_empty() {
+            self.refresh_search(true);
+        }
+    }
+
+    fn doc_wrap_width(&self) -> u16 {
+        self.doc_rect
+            .map_or(60, |r| r.width.saturating_sub(3).max(20))
+    }
+
+    /// Recomputes matches across all topics and optionally jumps to the first match.
+    pub fn refresh_search(&mut self, jump: bool) {
+        let needle = self.search_query.text().trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_matches.clear();
+            self.search_match_idx = None;
+            return;
+        }
+        let width = self.doc_wrap_width();
+        let mut matches = Vec::new();
+        for topic in 0..TOPIC_COUNT {
+            let md = topic_markdown(topic, self.doc_locale);
+            let lines = crate::markdown::render_markdown_width(md, width);
+            for (row, line) in lines.iter().enumerate() {
+                let plain: String = line
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                if plain.to_lowercase().contains(&needle) {
+                    matches.push((topic, row));
+                }
+            }
+        }
+        self.search_matches = matches;
+        if self.search_matches.is_empty() {
+            self.search_match_idx = None;
+            return;
+        }
+        let idx = if jump {
+            self.search_matches
+                .iter()
+                .position(|&(t, _)| t == self.selected_topic)
+                .unwrap_or(0)
+        } else {
+            self.search_match_idx
+                .map_or(0, |i| i.min(self.search_matches.len() - 1))
+        };
+        self.search_match_idx = Some(idx);
+        let (topic, row) = self.search_matches[idx];
+        self.selected_topic = topic;
+        self.doc_scroll = row.saturating_sub(2);
+    }
+
+    /// Jumps to the next/previous match across all Help topics.
+    pub fn step_search(&mut self, delta: isize) {
+        if self.search_query.text().trim().is_empty() {
+            return;
+        }
+        if self.search_matches.is_empty() {
+            self.refresh_search(true);
+            return;
+        }
+        let len = self.search_matches.len();
+        let next = match self.search_match_idx {
+            Some(cur) => (cur as isize + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.search_match_idx = Some(next);
+        let (topic, row) = self.search_matches[next];
+        self.selected_topic = topic;
+        self.doc_scroll = row.saturating_sub(2);
+    }
+
+    fn topic_match_count(&self, topic: usize) -> usize {
+        self.search_matches
+            .iter()
+            .filter(|&&(t, _)| t == topic)
+            .count()
     }
 
     pub fn scroll_doc(&mut self, delta: isize) {
@@ -146,7 +252,11 @@ pub(super) fn render_help_guide(frame: &mut Frame<'_>, app: &mut App, area: Rect
     };
     let close_label = crate::i18n::t("settings.close_btn");
 
-    let block = theme::dialog_block(
+    let focus_hint = match ui_locale {
+        EffectiveUiLocale::ZhCn => " Tab 切换窗格 · / 搜索 ",
+        EffectiveUiLocale::En => " Tab switch pane · / search ",
+    };
+    let mut block = theme::dialog_block(
         Line::styled(
             title,
             Style::default()
@@ -168,6 +278,9 @@ pub(super) fn render_help_guide(frame: &mut Frame<'_>, app: &mut App, area: Rect
     .title_bottom(
         Line::styled(lang_subtitle.clone(), Style::default().fg(theme::PRIMARY)).right_aligned(),
     );
+    if (focus_hint.width() + lang_subtitle.width() + 4) <= usize::from(panel.width) {
+        block = block.title_bottom(Line::styled(focus_hint, theme::muted()).left_aligned());
+    }
     let inner = block.inner(panel);
     frame.render_widget(block, panel);
 
@@ -204,6 +317,18 @@ pub(super) fn render_help_guide(frame: &mut Frame<'_>, app: &mut App, area: Rect
     if inner.width < 12 || inner.height < 3 {
         return;
     }
+
+    let show_search = (app.help_guide.search_active
+        || !app.help_guide.search_query.text().trim().is_empty())
+        && inner.height >= 4;
+    let inner = if show_search {
+        let [search_row, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(inner);
+        render_help_search_bar(frame, app, search_row);
+        rest
+    } else {
+        inner
+    };
 
     // On narrow phone widths (< 52 cols), stack topics above the doc body so
     // Markdown remains readable instead of being squeezed into 20 columns.
@@ -281,58 +406,131 @@ const GUIDE_GROUPS: &[GuideGroup] = &[
     },
 ];
 
+fn render_help_search_bar(frame: &mut Frame<'_>, app: &App, rect: Rect) {
+    let query = app.help_guide.search_query.text();
+    let count = app.help_guide.search_matches.len();
+    let count_text = if query.trim().is_empty() {
+        String::new()
+    } else if count == 0 {
+        "  no match".to_string()
+    } else {
+        let cur = app
+            .help_guide
+            .search_match_idx
+            .map_or(1, |i| i + 1)
+            .min(count);
+        format!("  {cur}/{count}")
+    };
+    let hint = if app.help_guide.search_active {
+        "  Enter jump · Esc clear"
+    } else {
+        "  n/N next/prev · / edit · Esc clear"
+    };
+    let mut spans = vec![Span::styled(
+        " /",
+        Style::default()
+            .fg(theme::PRIMARY)
+            .bg(theme::FOOTER_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.help_guide.search_active {
+        let (before, after) = app.help_guide.search_query.split_at_cursor();
+        spans.push(Span::styled(
+            before.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+        spans.push(Span::styled(
+            "▏",
+            Style::default().fg(theme::PRIMARY).bg(theme::FOOTER_BG),
+        ));
+        spans.push(Span::styled(
+            after.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+    } else {
+        spans.push(Span::styled(
+            query.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+    }
+    if !count_text.is_empty() {
+        let color = if count == 0 {
+            theme::ERROR
+        } else {
+            theme::SUCCESS
+        };
+        spans.push(Span::styled(
+            count_text,
+            Style::default()
+                .fg(color)
+                .bg(theme::FOOTER_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(hint, theme::muted().bg(theme::FOOTER_BG)));
+    let line = super::pad_line_to_width(
+        super::truncate_line_to_cols(Line::from(spans), rect.width),
+        rect.width,
+        Style::default().bg(theme::FOOTER_BG),
+    );
+    frame.render_widget(Paragraph::new(line), rect);
+}
+
 fn render_topic_tree(
     frame: &mut Frame<'_>,
     app: &mut App,
     area: Rect,
     ui_locale: EffectiveUiLocale,
 ) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
     let focused = !app.help_guide.focus_doc;
     let mouse = app.mouse_position;
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(TOPIC_COUNT + GUIDE_GROUPS.len());
-    let mut row_offset = 0u16;
+    let has_search = !app.help_guide.search_query.text().trim().is_empty();
+    let mut all_rows: Vec<(Option<usize>, Line<'static>)> =
+        Vec::with_capacity(TOPIC_COUNT + GUIDE_GROUPS.len());
+    let mut selected_row_idx = 0usize;
 
     for group in GUIDE_GROUPS {
-        let row_y = area.y + row_offset;
-        if row_y >= area.bottom() {
-            break;
-        }
         let group_title = match ui_locale {
             EffectiveUiLocale::ZhCn => group.zh,
             EffectiveUiLocale::En => group.en,
         };
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            Span::styled("▼", Style::default().fg(theme::FG)),
-            Span::styled(
-                group_title.to_string(),
-                Style::default().fg(theme::FG).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        row_offset += 1;
+        all_rows.push((
+            None,
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled("▼", Style::default().fg(theme::FG)),
+                Span::styled(
+                    group_title.to_string(),
+                    Style::default().fg(theme::FG).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+        ));
 
         for (pos, &topic_idx) in group.topics.iter().enumerate() {
-            let row_y = area.y + row_offset;
-            if row_y >= area.bottom() {
-                break;
-            }
             let is_last = pos + 1 == group.topics.len();
             let selected = topic_idx == app.help_guide.selected_topic;
-            let row_rect = Rect::new(area.x, row_y, area.width, 1);
-            let hovered = mouse
-                .is_some_and(|(mx, my)| row_rect.contains(ratatui::layout::Position::new(mx, my)));
-            app.clickable_regions.push(ClickableRegion::ActionButton {
-                rect: row_rect,
-                action: Action::HelpSelectTopic(topic_idx),
-                modal: true,
-            });
-
+            if selected {
+                selected_row_idx = all_rows.len();
+            }
             let branch = if is_last {
                 " └── "
             } else {
                 " ├── "
             };
             let label = topic_label(topic_idx, ui_locale);
+            let match_count = if has_search {
+                app.help_guide.topic_match_count(topic_idx)
+            } else {
+                0
+            };
+            let suffix = if match_count > 0 {
+                format!(" ({match_count})")
+            } else {
+                String::new()
+            };
             let label_style = if selected {
                 if focused {
                     Style::default()
@@ -345,21 +543,81 @@ fn render_topic_tree(
                         .bg(theme::SELECTION_INACTIVE_BG)
                         .add_modifier(Modifier::BOLD)
                 }
-            } else if hovered {
-                Style::default().fg(theme::FG).bg(theme::HOVER_BG)
+            } else if match_count > 0 {
+                Style::default()
+                    .fg(theme::SUCCESS)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(theme::FG)
             };
 
-            lines.push(Line::from(vec![
+            let mut spans = vec![
                 Span::styled(branch, Style::default().fg(theme::BORDER)),
                 Span::styled(label.to_string(), label_style),
-            ]));
-            row_offset += 1;
+            ];
+            if !suffix.is_empty() {
+                spans.push(Span::styled(
+                    suffix,
+                    if selected {
+                        label_style
+                    } else {
+                        Style::default().fg(theme::WARNING)
+                    },
+                ));
+            }
+            all_rows.push((Some(topic_idx), Line::from(spans)));
         }
     }
 
-    frame.render_widget(Paragraph::new(theme::popup_rows(lines, area.width)), area);
+    let total = all_rows.len();
+    let visible = usize::from(area.height);
+    let has_bar = total > visible && area.width > 3;
+    let content_w = area.width.saturating_sub(u16::from(has_bar));
+    let start = if total <= visible {
+        0
+    } else {
+        selected_row_idx
+            .saturating_sub(visible.saturating_sub(2))
+            .min(total - visible)
+    };
+
+    let mut visible_lines = Vec::with_capacity(visible);
+    for (rel, (topic_opt, mut line)) in all_rows.into_iter().skip(start).take(visible).enumerate() {
+        let row_y = area.y + rel as u16;
+        if let Some(topic_idx) = topic_opt {
+            let row_rect = Rect::new(area.x, row_y, content_w, 1);
+            let hovered = mouse
+                .is_some_and(|(mx, my)| row_rect.contains(ratatui::layout::Position::new(mx, my)));
+            if hovered && topic_idx != app.help_guide.selected_topic {
+                for span in &mut line.spans {
+                    span.style = span.style.bg(theme::HOVER_BG);
+                }
+            }
+            app.clickable_regions.push(ClickableRegion::ActionButton {
+                rect: row_rect,
+                action: Action::HelpSelectTopic(topic_idx),
+                modal: true,
+            });
+        }
+        visible_lines.push(line);
+    }
+
+    let tree_rect = Rect::new(area.x, area.y, content_w, area.height);
+    frame.render_widget(
+        Paragraph::new(theme::popup_rows(visible_lines, content_w)),
+        tree_rect,
+    );
+    if has_bar {
+        let bar = Rect::new(area.x + content_w, area.y, 1, area.height);
+        theme::paint_scrollbar(
+            frame.buffer_mut(),
+            bar,
+            total,
+            start,
+            theme::ScrollAxis::Vertical,
+            theme::ThumbState::Idle,
+        );
+    }
 }
 
 fn render_topic_doc(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -397,6 +655,19 @@ fn render_topic_doc(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Center the leading H1 heading to match iCode's GuideDialog document header.
     if let Some(first) = rendered.first_mut() {
         *first = first.clone().centered();
+    }
+    let query = app.help_guide.search_query.text().trim();
+    if !query.is_empty() {
+        let active_row = app
+            .help_guide
+            .search_match_idx
+            .and_then(|i| app.help_guide.search_matches.get(i).copied())
+            .filter(|&(topic, _)| topic == app.help_guide.selected_topic)
+            .map(|(_, row)| row);
+        for (row, line) in rendered.iter_mut().enumerate() {
+            let owned = std::mem::take(line);
+            *line = super::highlight_line_matches(owned, query, active_row == Some(row));
+        }
     }
 
     let max_scroll = rendered.len().saturating_sub(doc_area.height as usize);
@@ -519,7 +790,8 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `j/k` 或 `↑/↓` | 上下选择功能、场景、步骤或运行详情项 |
 | `h/l` 或 `←/→` | 展开/折叠目录，或在各栏之间移动焦点 |
 | `/` | 搜索功能名称与路径（支持点 `✓` 确认 / `✗` 清除） |
-| `r` | 功能树中运行该功能的可见场景，其他栏中只运行当前场景 |
+| `r` | 运行文件或目录中符合筛选条件的场景，其他栏中只运行当前场景 |
+| `R` / `x` | 仅重跑当前范围内的失败场景 / 停止运行 |
 | `a` | 将场景和执行记录附到灵犀草稿，保留已有输入，不自动发送 |
 | `d` | 收起 / 展开运行详情面板（按项目记忆；编辑态点击右上角芯片切换） |
 | `Ctrl+G` | 打开 / 关闭需求联动选择弹窗 |
@@ -541,6 +813,7 @@ Teshi combines **intuitive GUI mouse controls** with **fast Vim navigation**. Th
 | `Ctrl+J` / `Ctrl+K` | 向下 / 向上移动步骤块 |
 | `Space` / `Ctrl+Space` | 折叠当前场景 / 全部场景 |
 | `u` / `Ctrl+R` | 撤销 / 重做 |
+| `F4` | 切换自由源码编辑，可修改标签、表格、DocString 和空场景 |
 | `F5` / `Ctrl+S` / `Esc` | 后台运行 / 保存 / 返回浏览模式 |
 "#
         }
@@ -558,7 +831,8 @@ On a failed scenario, the first visit selects a matching failed step. Press `Ent
 | `j/k` or `↑/↓` | Navigate features, scenarios, steps, or detail items |
 | `h/l` or `←/→` | Expand/collapse directories or move focus across panes |
 | `/` | Search features by title or path (click `✓` to commit, `✗` to clear) |
-| `r` | Run the visible scenarios in Files, or just the selected scenario in other panes |
+| `r` | Run matching scenarios in a file or directory, or the selected scenario in other panes |
+| `R` / `x` | Rerun failures in scope / stop the run |
 | `a` | Attach this scenario and run to an editable AI draft without submitting it |
 | `d` | Collapse/expand Run Details (persisted per project; use header chip in editor) |
 | `Ctrl+G` | Open or close the requirement-link picker modal |
@@ -580,6 +854,7 @@ On a failed scenario, the first visit selects a matching failed step. Press `Ent
 | `Ctrl+J` / `Ctrl+K` | Move step block down / up |
 | `Space` / `Ctrl+Space` | Fold current scenario / fold all |
 | `u` / `Ctrl+R` | Undo / redo |
+| `F4` | Toggle free-form editing for tags, tables, DocStrings and empty scenarios |
 | `F5` / `Ctrl+S` / `Esc` | Run in background / save / return to browse |
 "#
         }
@@ -754,7 +1029,7 @@ When an ACP agent asks for permission:
 ## 关联测试点
 
 在文档预览或关联区按 `a` 添加测试点。请先按 `Ctrl+S` 保存需求草稿。
-输入标题后按 `Enter` 保存。按 `Esc` 结束输入时会保留非空标题，空标题取消本次操作。
+输入标题后按 `Enter` 保存。按 `Esc` 取消本次编辑。
 在关联区按 `e` 编辑导图，`h/j/k/l` 移动，`i` 改名，`Space` 折叠或展开，`Esc` 返回预览。
 
 ## 预览与 Vim 源码编辑
@@ -789,7 +1064,7 @@ Three-pane requirement library and Markdown editor: **Tree** on the left, **Prev
 ## Linked Test Points
 
 Save the requirement with `Ctrl+S`. Press `a` in the document preview or linked pane to add a point.
-Press `Enter` to save the title. `Esc` also keeps a nonempty title. A blank title cancels the change.
+Press `Enter` to save the title. `Esc` discards the edit. A blank title cancels the change.
 In the linked pane, use `e` to edit the map, `h/j/k/l` to move, `i` to rename, `Space` to fold or expand and `Esc` to return.
 
 ## Preview & Vim Markdown Editor
@@ -816,6 +1091,9 @@ In the linked pane, use `e` to edit the map, `h/j/k/l` to move, `i` to rename, `
 | `Tab` / `Shift+Tab` / `Ctrl+W h/l` | 在 2D 导图画布、右侧字段与需求来源链接区之间切换焦点 |
 | `b` / `Ctrl+G` | 打开 / 关闭需求联动选择弹窗（弹窗内支持 `/` 搜索、`Enter` 联动、`o` 跳转到需求、`x` 取消联动） |
 | `Space` | 折叠 / 展开当前分支子树 |
+| `/` | 搜索测试点，↑↓ 切换匹配项，Enter 定位，Esc 清除 |
+| `PageUp` / `PageDown` | 滚动详情，`[` / `]` 切换关联场景 |
+| `Enter` / `Esc` | 编辑时保存 / 取消 |
 | `a` | 新增子测试点并原地编辑（输入含 `/` 时自动拆分为多级分支） |
 | `n` / `O` | 新增同级测试点并原地编辑 |
 | `i` / `e` / `Enter` | 原地编辑当前节点标题、分类分支名或右侧激活字段；在需求链接区跳转到需求 |
@@ -844,6 +1122,9 @@ The top-bar **Requirement link badge** (click or press `Ctrl+G` / `b` to open th
 | `Tab` / `Shift+Tab` / `Ctrl+W h/l` | Cycle focus between Canvas, Inspector Fields, and Requirement Links |
 | `b` / `Ctrl+G` | Open or close the requirement-link picker modal (supports `/` search, `Enter` to link, `o` to open Requirements, `x` to unlink) |
 | `Space` | Collapse or expand the selected branch |
+| `/` | Find a point, cycle matches with arrows, Enter selects, Esc clears |
+| `PageUp` / `PageDown` | Scroll Inspector. Use `[` / `]` to select linked scenarios |
+| `Enter` / `Esc` | Save / cancel an edit |
 | `a` | Add child test point and edit inline (using `/` auto-splits nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |
 | `i` / `e` / `Enter` | Edit node title or branch inline (or active Inspector field; follow link in Requirements) |
@@ -993,5 +1274,47 @@ Every major Teshi workflow works smoothly with the mouse, with live hover tintin
 - **Backdrop dismiss**: Click the dimmed backdrop outside any non-destructive picker, settings card, or this User Guide to close it.
 "#
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn help_search_jumps_across_topics_and_narrow_tree_scrolls_with_bar() {
+        let mut app = App::from_args().expect("app init");
+        app.help_guide.open_for_tab(MainTab::Explore);
+        app.help_guide.doc_locale = EffectiveUiLocale::En;
+        app.help_guide.search_query = crate::authoring_tab::LineInput::new("scrollbar");
+        app.help_guide.refresh_search(true);
+        assert!(
+            !app.help_guide.search_matches.is_empty(),
+            "search should find matches across topics"
+        );
+        let first_idx = app.help_guide.search_match_idx;
+        if app.help_guide.search_matches.len() > 1 {
+            app.help_guide.step_search(1);
+            assert_ne!(app.help_guide.search_match_idx, first_idx);
+        }
+
+        // Narrow stacked layout scrolls the topic tree to keep topic 7 visible.
+        app.help_guide.clear_search();
+        app.help_guide.select_topic(TOPIC_COUNT - 1);
+        let mut terminal = Terminal::new(TestBackend::new(46, 18)).unwrap();
+        terminal
+            .draw(|frame| render_help_guide(frame, &mut app, frame.area()))
+            .unwrap();
+        let tree_rect = app.help_guide.tree_rect.expect("tree rect rendered");
+        let buf = terminal.backend().buffer();
+        let tree_text: String = (tree_rect.y..tree_rect.bottom())
+            .flat_map(|y| (tree_rect.x..tree_rect.right()).map(move |x| buf[(x, y)].symbol()))
+            .collect();
+        assert!(
+            tree_text.contains("Mouse") || tree_text.contains("鼠标"),
+            "selected last topic must scroll into view on narrow screen: {tree_text}"
+        );
     }
 }

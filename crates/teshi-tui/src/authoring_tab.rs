@@ -434,6 +434,14 @@ pub struct AuthoringUiState {
     /// Query whose filtered tree is displayed; committed after the debounce.
     applied_search_query: String,
     pending_search: Option<Instant>,
+    /// Live text typed into the document editor's `/` search bar.
+    pub doc_search_query: LineInput,
+    /// Whether the document editor's `/` search bar is capturing input.
+    pub doc_search_active: bool,
+    /// Matched line indices (preview rows in Preview mode, buffer lines in Browse mode).
+    pub doc_search_matches: Vec<usize>,
+    /// Active match index inside `doc_search_matches`.
+    pub doc_search_match_idx: Option<usize>,
     undo_stack: Vec<RequirementsEditSnapshot>,
     redo_stack: Vec<RequirementsEditSnapshot>,
     yank_register: String,
@@ -529,9 +537,19 @@ impl AuthoringUiState {
         }
         let query = self.applied_search_query.trim().to_lowercase();
         if !query.is_empty() {
-            index
-                .documents
-                .retain(|doc| requirement_matches_search(doc, &query));
+            let bodies: HashMap<&str, &str> = self
+                .artifacts
+                .as_ref()
+                .map(|a| {
+                    a.documents
+                        .iter()
+                        .map(|d| (d.meta.id.as_str(), d.body.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            index.documents.retain(|doc| {
+                requirement_matches_search(doc, bodies.get(doc.id.as_str()).copied(), &query)
+            });
         }
         index
     }
@@ -714,7 +732,7 @@ impl AuthoringUiState {
         let mut end = 0;
         // Reserve a trailing cell so the insertion cursor remains visible at line end.
         for (col, ch) in text.chars().chain(std::iter::once(' ')).enumerate() {
-            let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
             if cells + size > width && col > start {
                 out.push((row, start, col));
                 start = col;
@@ -895,7 +913,7 @@ impl AuthoringUiState {
         let mut display_col = 0usize;
         let mut char_col = 0usize;
         for ch in text.chars() {
-            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
             if display_col + width > rel_x {
                 break;
             }
@@ -1024,12 +1042,68 @@ impl AuthoringUiState {
         self.editor_mode == RequirementsEditorMode::Preview
     }
 
+    /// Markdown can remove markers, combine paragraphs and wrap a line into
+    /// multiple rows. Prefer nearby matching text, with relative progress as
+    /// a fallback for image rows and other generated content.
+    fn corresponding_row(&self, row: usize, to_source: bool) -> usize {
+        let source_len = self.buffer.line_count().max(1);
+        let preview_len = self.preview.lines.len().max(1);
+        let (from, to) = if to_source {
+            (preview_len, source_len)
+        } else {
+            (source_len, preview_len)
+        };
+        let estimate = (row.saturating_mul(to) / from).min(to - 1);
+        let text_at = |source: bool, index| {
+            let text = if source {
+                self.buffer.line(index)
+            } else {
+                self.preview_line_text(index)
+            };
+            text.trim()
+                .trim_start_matches(['#', '-', '*', '•', '>', ' '])
+                .trim()
+                .to_owned()
+        };
+        let anchor = text_at(!to_source, row.min(from - 1));
+        if !anchor.is_empty() {
+            for delta in 0..=64 {
+                for candidate in [estimate.checked_sub(delta), Some(estimate + delta)]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&n| n < to)
+                {
+                    let text = text_at(to_source, candidate);
+                    if !text.is_empty()
+                        && (text == anchor || text.contains(&anchor) || anchor.contains(&text))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        estimate
+    }
+
     /// Leaves the preview for Vim Normal mode over the source without starting an edit.
     pub fn enter_edit_view(&mut self) {
         if self.is_previewing() && self.selected_document_id.is_some() {
             self.clear_preview_selection();
             self.editor_mode = RequirementsEditorMode::Browse;
-            // Bring the cursor back into view, wherever the preview was scrolled.
+            if !self.preview.lines.is_empty()
+                && self.preview.document_id == self.selected_document_id
+            {
+                let row = self.corresponding_row(self.preview_scroll, true);
+                self.wrap_editor_rows(self.preview.width.max(1));
+                self.scroll_row = self.display_row_for_cursor(row, 0).unwrap_or(row);
+                if self.cursor_row < row
+                    || self.cursor_row >= row + usize::from(self.pane_areas[1].height.max(1))
+                {
+                    self.cursor_row = row;
+                    self.cursor_col = 0;
+                    self.desired_col = 0;
+                }
+            }
             self.rendered_cursor = None;
         }
     }
@@ -1039,6 +1113,13 @@ impl AuthoringUiState {
     /// The buffer is kept as is: unsaved edits show in the preview and stay
     /// pending until they are saved or discarded.
     pub fn enter_preview(&mut self) {
+        if !self.is_previewing()
+            && !self.preview.lines.is_empty()
+            && self.preview.document_id == self.selected_document_id
+            && let Some(&(row, _, _)) = self.editor_display_rows.get(self.scroll_row)
+        {
+            self.preview_scroll = self.corresponding_row(row, false);
+        }
         self.insert_session_undo = false;
         self.vertical_motion = None;
         self.selection_anchor = None;
@@ -1070,7 +1151,7 @@ impl AuthoringUiState {
         let mut cells = 0;
         let mut col = start;
         for ch in text.chars().skip(start).take(end - start) {
-            let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            let size = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
             if cells + size > x {
                 break;
             }
@@ -1083,6 +1164,7 @@ impl AuthoringUiState {
     /// Enters text input when a document is selected.
     pub fn enter_insert_mode(&mut self) {
         if self.selected_document_id.is_some() {
+            self.enter_edit_view();
             if !self.insert_session_undo {
                 self.push_edit_undo();
                 self.insert_session_undo = true;
@@ -1382,6 +1464,10 @@ impl AuthoringUiState {
             search_active: false,
             applied_search_query: String::new(),
             pending_search: None,
+            doc_search_query: LineInput::default(),
+            doc_search_active: false,
+            doc_search_matches: Vec::new(),
+            doc_search_match_idx: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             yank_register: String::new(),
@@ -2459,11 +2545,17 @@ impl AuthoringUiState {
             (Some(a), Some(e)) => (a, e),
             _ => return None,
         };
-        if anchor == end {
-            return None;
-        }
-        let body = self.buffer.as_string();
-        line_col_range_to_char_range(&body, anchor, end)
+        // VisualLine stores both endpoints at column zero, even on one line.
+        let (start, finish) = if self.editor_mode == RequirementsEditorMode::VisualLine {
+            let last = anchor.0.max(end.0);
+            (
+                (anchor.0.min(end.0), 0),
+                (last, self.buffer.line_len_chars(last)),
+            )
+        } else {
+            (anchor, end)
+        };
+        line_col_range_to_char_range(&self.buffer.as_string(), start, finish)
     }
 
     /// Builds a valid [`teshi_core::authoring::RequirementLink`] for the currently selected
@@ -3045,7 +3137,7 @@ impl AuthoringUiState {
                         .chars()
                         .skip(start)
                         .take(self.cursor_col - start)
-                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
+                        .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1))
                         .sum()
                 });
             let step = delta.unsigned_abs();
@@ -3060,7 +3152,7 @@ impl AuthoringUiState {
             let mut column = start;
             let mut consumed = 0;
             for ch in self.buffer.line(row).chars().skip(start).take(end - start) {
-                let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+                let width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
                 if consumed + width > cells {
                     break;
                 }
@@ -3315,10 +3407,26 @@ fn visible_document_ids(
 
 /// Case-insensitive substring match over the requirement fields a user can see:
 /// title, relative path, and stable document id. `query` is already lowercased.
-fn requirement_matches_search(doc: &RequirementDocumentMeta, query: &str) -> bool {
+fn requirement_matches_search(
+    doc: &RequirementDocumentMeta,
+    body: Option<&str>,
+    query: &str,
+) -> bool {
     doc.title.to_lowercase().contains(query)
         || doc.path.to_lowercase().contains(query)
         || doc.id.to_lowercase().contains(query)
+        || doc
+            .iteration
+            .as_deref()
+            .is_some_and(|it| it.to_lowercase().contains(query))
+        || doc
+            .priority
+            .is_some_and(|p| p.to_string().to_lowercase().contains(query))
+        || doc
+            .tags
+            .iter()
+            .any(|tag| tag.to_lowercase().contains(query))
+        || body.is_some_and(|text| text.to_lowercase().contains(query))
 }
 
 /// Flat document rows for an active search, so every match stays visible even
@@ -3786,6 +3894,260 @@ impl App {
         }
         true
     }
+}
+
+impl AuthoringUiState {
+    pub(crate) fn clear_doc_search(&mut self) {
+        self.doc_search_active = false;
+        self.doc_search_query.clear();
+        self.doc_search_matches.clear();
+        self.doc_search_match_idx = None;
+    }
+
+    pub(crate) fn refresh_doc_search(&mut self, jump_to_first: bool) -> Option<(usize, usize)> {
+        let query = self.doc_search_query.text().trim().to_lowercase();
+        if query.is_empty() {
+            self.doc_search_matches.clear();
+            self.doc_search_match_idx = None;
+            return None;
+        }
+        let matches: Vec<usize> = if self.is_previewing() {
+            if self.preview.lines.is_empty() {
+                let width = self.pane_areas[1].width.saturating_sub(2).max(20) as usize;
+                let _ = self.refresh_preview(width, 1);
+            }
+            self.preview
+                .lines
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, line)| {
+                    let plain: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    plain.to_lowercase().contains(&query).then_some(idx)
+                })
+                .collect()
+        } else {
+            (0..self.buffer.line_count())
+                .filter(|&row| self.buffer.line_cow(row).to_lowercase().contains(&query))
+                .collect()
+        };
+        self.doc_search_matches = matches;
+        if self.doc_search_matches.is_empty() {
+            self.doc_search_match_idx = None;
+            return Some((0, 0));
+        }
+        let idx = if jump_to_first {
+            0
+        } else {
+            self.doc_search_match_idx
+                .map_or(0, |i| i.min(self.doc_search_matches.len() - 1))
+        };
+        self.doc_search_match_idx = Some(idx);
+        let target = self.doc_search_matches[idx];
+        self.jump_doc_to_match(target, &query);
+        Some((idx + 1, self.doc_search_matches.len()))
+    }
+
+    pub(crate) fn step_doc_search(&mut self, delta: isize) -> Option<(usize, usize)> {
+        let query = self.doc_search_query.text().trim().to_lowercase();
+        if query.is_empty() {
+            return None;
+        }
+        if self.doc_search_matches.is_empty() {
+            return self.refresh_doc_search(true);
+        }
+        let len = self.doc_search_matches.len();
+        let next = match self.doc_search_match_idx {
+            Some(cur) => (cur as isize + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.doc_search_match_idx = Some(next);
+        let target = self.doc_search_matches[next];
+        self.jump_doc_to_match(target, &query);
+        Some((next + 1, len))
+    }
+
+    fn jump_doc_to_match(&mut self, line_idx: usize, query_lower: &str) {
+        if self.is_previewing() {
+            self.preview_scroll = line_idx.saturating_sub(2);
+        } else {
+            let row = line_idx.min(self.buffer.line_count().saturating_sub(1));
+            let line = self.buffer.line_cow(row);
+            let col = line
+                .to_lowercase()
+                .find(query_lower)
+                .map(|byte| line.to_lowercase()[..byte].chars().count())
+                .unwrap_or(0)
+                .min(self.buffer.line_len_chars(row));
+            self.cursor_row = row;
+            self.cursor_col = col;
+            if let Some(display_row) = self.display_row_for_cursor(row, col) {
+                self.scroll_row = display_row.saturating_sub(2);
+            }
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn handle_requirement_doc_search_key(&mut self, event: KeyEvent) -> bool {
+        if self.active_tab != MainTab::Requirements
+            || self.authoring_ui.focus != RequirementsFocus::Editor
+            || !matches!(
+                self.authoring_ui.editor_mode,
+                RequirementsEditorMode::Preview | RequirementsEditorMode::Browse
+            )
+            || self.authoring_ui.requirement_picker_open
+            || self.authoring_ui.overlay_active()
+            || self.pending_delete.is_some()
+            || self.quit_pending_confirm
+            || self.ai_interrupt_confirm
+            || self.command_line.is_some()
+            || self.auth_panel_active
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.help_guide.active
+            || self.agent_profile_panel_active
+            || self.change_summary_visible
+            || self.scenario_dropdown_open
+            || self.step_keyword_picker.is_some()
+            || self.step_input_active
+            || self.generation_scope_prompt.is_some()
+            || self.has_external_change_prompt()
+            || self.has_agent_change_prompt()
+            || self.has_acp_permission_prompt()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+        {
+            return false;
+        }
+        if !self.authoring_ui.doc_search_active {
+            if event.code == KeyCode::Char('/') && event.modifiers == KeyModifiers::NONE {
+                self.authoring_ui.doc_search_active = true;
+                self.authoring_ui
+                    .doc_search_query
+                    .move_cursor(CursorMotion::End);
+                return true;
+            }
+            if !self.authoring_ui.doc_search_query.text().trim().is_empty() {
+                match (event.code, event.modifiers) {
+                    (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                        if let Some((cur, total)) = self.authoring_ui.step_doc_search(1) {
+                            self.status = if total == 0 {
+                                "No match in document".into()
+                            } else {
+                                format!("Match {cur}/{total}")
+                            };
+                        }
+                        return true;
+                    }
+                    (KeyCode::Char('N'), KeyModifiers::SHIFT | KeyModifiers::NONE) => {
+                        if let Some((cur, total)) = self.authoring_ui.step_doc_search(-1) {
+                            self.status = if total == 0 {
+                                "No match in document".into()
+                            } else {
+                                format!("Match {cur}/{total}")
+                            };
+                        }
+                        return true;
+                    }
+                    (KeyCode::Esc, _) => {
+                        self.authoring_ui.clear_doc_search();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            return false;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            return match event.code {
+                KeyCode::Char('u') => {
+                    self.authoring_ui.doc_search_query.clear();
+                    self.authoring_ui.refresh_doc_search(true);
+                    true
+                }
+                _ => {
+                    self.authoring_ui.doc_search_active = false;
+                    false
+                }
+            };
+        }
+        match event.code {
+            KeyCode::Esc => {
+                self.authoring_ui.clear_doc_search();
+                true
+            }
+            KeyCode::Enter => {
+                self.authoring_ui.doc_search_active = false;
+                if let Some((cur, total)) = self.authoring_ui.refresh_doc_search(true) {
+                    self.status = if total == 0 {
+                        "No match in document".into()
+                    } else {
+                        format!("Match {cur}/{total}")
+                    };
+                }
+                true
+            }
+            KeyCode::Backspace => {
+                self.authoring_ui.doc_search_query.backspace();
+                self.authoring_ui.refresh_doc_search(true);
+                true
+            }
+            KeyCode::Delete => {
+                self.authoring_ui.doc_search_query.delete();
+                self.authoring_ui.refresh_doc_search(true);
+                true
+            }
+            KeyCode::Left => {
+                self.authoring_ui
+                    .doc_search_query
+                    .move_cursor(CursorMotion::Left);
+                true
+            }
+            KeyCode::Right => {
+                self.authoring_ui
+                    .doc_search_query
+                    .move_cursor(CursorMotion::Right);
+                true
+            }
+            KeyCode::Home => {
+                self.authoring_ui
+                    .doc_search_query
+                    .move_cursor(CursorMotion::Home);
+                true
+            }
+            KeyCode::End => {
+                self.authoring_ui
+                    .doc_search_query
+                    .move_cursor(CursorMotion::End);
+                true
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && (event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT) =>
+            {
+                self.authoring_ui.doc_search_query.insert(ch);
+                self.authoring_ui.refresh_doc_search(true);
+                true
+            }
+            _ => true,
+        }
+    }
 
     pub(crate) fn handle_requirement_search_key(&mut self, event: KeyEvent) -> bool {
         if self.active_tab != MainTab::Requirements
@@ -4088,6 +4450,26 @@ pub(crate) mod tests {
         let text = preview_text(&state);
         assert!(text.contains(&"second".to_string()), "{text:?}");
         assert!(!text.iter().any(|line| line.contains("**")), "{text:?}");
+    }
+
+    #[test]
+    fn long_preview_and_source_preserve_reading_position() {
+        let mut state = AuthoringUiState::empty();
+        state.selected_document_id = Some("doc-1".into());
+        state.buffer = EditorBuffer::from_string(
+            (0..100)
+                .map(|n| format!("- row {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        state.refresh_preview(60, 1);
+        state.preview_scroll = 40;
+        state.enter_edit_view();
+        assert!(state.cursor_row.abs_diff(40) <= 2);
+        state.enter_insert_mode();
+        state.exit_insert_mode();
+        state.enter_preview();
+        assert!(state.preview_scroll.abs_diff(40) <= 2);
     }
 
     #[test]
@@ -4502,6 +4884,22 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(tp.review_state, ReviewState::Approved);
         assert_eq!(tp.requirement_links.len(), 1);
+
+        state.enter_edit_view();
+        state.enter_visual_line();
+        state
+            .create_test_point_from_selection()
+            .expect("whole line");
+        let points = &state.artifacts.as_ref().unwrap().test_points.test_points;
+        assert_eq!(points.last().unwrap().objective, body);
+        state.buffer = EditorBuffer::from_string("第一行\n第二行\n第三行".into());
+        state.selection_anchor = Some((1, 0));
+        state.selection_end = Some((0, 0));
+        state
+            .create_test_point_from_selection()
+            .expect("reverse lines");
+        let points = &state.artifacts.as_ref().unwrap().test_points.test_points;
+        assert_eq!(points.last().unwrap().objective, "第一行\n第二行");
     }
 
     #[test]
@@ -5844,6 +6242,63 @@ pub(crate) mod tests {
                 teshi_core::authoring::RequirementProjectFilter::All
             );
             assert!(!ui_b.select_document_by_id(&doc_a));
+        });
+    }
+
+    #[test]
+    fn tree_search_matches_tags_priority_and_body_and_doc_search_steps_matches() {
+        with_isolated_app_data(|| {
+            let store = tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            let project = tempdir().unwrap();
+
+            let mut ui = AuthoringUiState::load_from_project(project.path(), store.path());
+            let doc_id = ui.create_document("auth.md", "Auth Spec").unwrap();
+            ui.buffer = EditorBuffer::from_string(
+                "# Auth Spec\n\nFirst needle line\nMiddle text\nSecond NEEDLE line\n".to_string(),
+            );
+            ui.buffer_dirty = true;
+            ui.save_current_document(project.path()).unwrap();
+            let mut artifacts = ui.artifacts.clone().unwrap();
+            let doc_meta = artifacts
+                .index
+                .documents
+                .iter_mut()
+                .find(|d| d.id == doc_id)
+                .unwrap();
+            doc_meta.tags.insert("security".to_string());
+            doc_meta.priority = Some(teshi_core::authoring::RequirementPriority::P0);
+            ui.artifacts = Some(artifacts);
+            ui.rebuild_tree();
+
+            for query in ["security", "p0", "middle text"] {
+                ui.search_query = LineInput::new(query);
+                ui.commit_requirement_search();
+                assert!(
+                    ui.tree_labels.contains_key(&format!("req-doc:{doc_id}")),
+                    "tree search should match {query}"
+                );
+            }
+            ui.clear_search();
+
+            // Document search in Preview mode.
+            ui.editor_mode = RequirementsEditorMode::Preview;
+            ui.doc_search_query = LineInput::new("needle");
+            let first = ui.refresh_doc_search(true).unwrap();
+            assert_eq!(first, (1, 2));
+            let second = ui.step_doc_search(1).unwrap();
+            assert_eq!(second, (2, 2));
+            let wrapped = ui.step_doc_search(-1).unwrap();
+            assert_eq!(wrapped, (1, 2));
+
+            // Document search in Browse mode moves cursor to matched lines.
+            ui.editor_mode = RequirementsEditorMode::Browse;
+            let browse_first = ui.refresh_doc_search(true).unwrap();
+            assert_eq!(browse_first, (1, 2));
+            assert_eq!(ui.cursor_row, 2);
+            let browse_second = ui.step_doc_search(1).unwrap();
+            assert_eq!(browse_second, (2, 2));
+            assert_eq!(ui.cursor_row, 4);
         });
     }
 }

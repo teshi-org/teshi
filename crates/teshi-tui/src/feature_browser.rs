@@ -12,12 +12,39 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::app::{App, ColumnFocus, MainTab};
 use crate::authoring_tab::{CursorMotion, LineInput};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ExploreStatusFilter {
+    #[default]
+    All,
+    Failed,
+    Unrun,
+}
+
+impl ExploreStatusFilter {
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::All => Self::Failed,
+            Self::Failed => Self::Unrun,
+            Self::Unrun => Self::All,
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Failed => "Failed",
+            Self::Unrun => "Unrun",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FeatureBrowser {
     pub(crate) query: LineInput,
     pub(crate) searching: bool,
     applied_query: String,
     pending_search: Option<Instant>,
+    pub(crate) status_filter: ExploreStatusFilter,
     pub(crate) directory: Option<String>,
     expanded: BTreeSet<String>,
     rows: RefCell<Option<(u64, Rc<Vec<Row>>)>>,
@@ -112,13 +139,24 @@ impl App {
         let mut key = std::collections::hash_map::DefaultHasher::new();
         self.project.root_dir.hash(&mut key);
         self.feature_discovery_root.hash(&mut key);
+        let has_query = !self.feature_browser_filter_query().is_empty();
+        has_query.hash(&mut key);
         if let Some(catalog) = &self.lazy_features {
             catalog.revision.hash(&mut key);
+            if has_query || self.feature_browser.status_filter != ExploreStatusFilter::All {
+                self.project.features.len().hash(&mut key);
+            }
         } else {
             self.project.features.len().hash(&mut key);
             for feature in &self.project.features {
                 feature.file_path.hash(&mut key);
                 feature.name.hash(&mut key);
+                if has_query {
+                    for scenario in feature.all_scenarios() {
+                        scenario.name.hash(&mut key);
+                        scenario.steps.len().hash(&mut key);
+                    }
+                }
             }
         }
         self.git_status.deleted.len().hash(&mut key);
@@ -127,6 +165,16 @@ impl App {
         }
         let files_key = key.finish();
         self.feature_browser_filter_query().hash(&mut key);
+        self.feature_browser.status_filter.hash(&mut key);
+        if self.feature_browser.status_filter != ExploreStatusFilter::All {
+            let mut statuses: Vec<_> = self
+                .explore_case_status
+                .iter()
+                .map(|(&(f, s), &st)| (f, s, st as u8))
+                .collect();
+            statuses.sort_unstable();
+            statuses.hash(&mut key);
+        }
         self.feature_browser.expanded.hash(&mut key);
         self.authoring_ui.requirement_filter_revision.hash(&mut key);
         self.feature_tags.selected.hash(&mut key);
@@ -200,6 +248,66 @@ impl App {
     }
 
     /// Returns the maximum display width of the most recently resolved tree.
+    fn feature_matches_status_filter(
+        &self,
+        index: usize,
+        deleted: bool,
+        absolute: &std::path::Path,
+    ) -> bool {
+        use crate::app::RunStatus;
+        match self.feature_browser.status_filter {
+            ExploreStatusFilter::All => true,
+            ExploreStatusFilter::Failed => {
+                if deleted {
+                    return false;
+                }
+                let feature_idx = if self.lazy_features.is_some() {
+                    self.project
+                        .features
+                        .iter()
+                        .position(|f| f.file_path == absolute)
+                } else {
+                    Some(index)
+                };
+                feature_idx.is_some_and(|fi| {
+                    self.explore_case_status
+                        .iter()
+                        .any(|(&(f, _), &st)| f == fi && st == RunStatus::Failed)
+                })
+            }
+            ExploreStatusFilter::Unrun => {
+                if deleted {
+                    return false;
+                }
+                let feature_idx = if self.lazy_features.is_some() {
+                    self.project
+                        .features
+                        .iter()
+                        .position(|f| f.file_path == absolute)
+                } else {
+                    Some(index)
+                };
+                let Some(fi) = feature_idx else {
+                    // Unloaded lazy feature has not been run yet.
+                    return true;
+                };
+                let Some(feature) = self.project.features.get(fi) else {
+                    return true;
+                };
+                let scenario_count = feature.all_scenarios().len();
+                if scenario_count == 0 {
+                    return true;
+                }
+                (0..scenario_count).any(|si| {
+                    matches!(
+                        self.explore_case_status.get(&(fi, si)).copied(),
+                        None | Some(RunStatus::Idle | RunStatus::NotStarted)
+                    )
+                })
+            }
+        }
+    }
+
     pub(crate) fn feature_browser_width(&self) -> usize {
         self.feature_browser.width.get()
     }
@@ -210,18 +318,56 @@ impl App {
             .feature_discovery_root
             .as_deref()
             .unwrap_or(&self.project.root_dir);
+        let feature_searchable = |path: &str, feature: &teshi_core::BddFeature| {
+            let mut text = format!("{}\n{}", path.to_lowercase(), feature.name.to_lowercase());
+            if let Some(bg) = &feature.background {
+                for step in &bg.steps {
+                    text.push('\n');
+                    text.push_str(&step.text.to_lowercase());
+                }
+            }
+            for scenario in feature.all_scenarios() {
+                text.push('\n');
+                text.push_str(&scenario.name.to_lowercase());
+                for step in &scenario.steps {
+                    text.push('\n');
+                    text.push_str(&step.text.to_lowercase());
+                }
+            }
+            text
+        };
+        let has_query = !self.feature_browser_filter_query().is_empty();
         if let Some(catalog) = &self.lazy_features {
+            let loaded_by_path: HashMap<&std::path::Path, &teshi_core::BddFeature> = self
+                .project
+                .features
+                .iter()
+                .map(|f| (f.file_path.as_path(), f))
+                .collect();
             for (index, file_path) in catalog.paths.iter().enumerate() {
                 let path = teshi_engine::path_util::display_relative(display_root, file_path);
-                let searchable = path.to_lowercase();
+                let searchable = if let Some(feature) = loaded_by_path.get(file_path.as_path()) {
+                    feature_searchable(&path, feature)
+                } else if has_query {
+                    const MAX_SEARCH_BYTES: u64 = 256 * 1024;
+                    let content = std::fs::metadata(file_path)
+                        .ok()
+                        .filter(|meta| meta.len() <= MAX_SEARCH_BYTES)
+                        .and_then(|_| std::fs::read_to_string(file_path).ok());
+                    match content {
+                        Some(raw) => format!("{}\n{}", path.to_lowercase(), raw.to_lowercase()),
+                        None => path.to_lowercase(),
+                    }
+                } else {
+                    path.to_lowercase()
+                };
                 files.insert((path, false), (index, searchable, file_path.clone()));
             }
         } else {
             for (index, feature) in self.project.features.iter().enumerate() {
                 let path =
                     teshi_engine::path_util::display_relative(display_root, &feature.file_path);
-                let searchable =
-                    format!("{}\n{}", path.to_lowercase(), feature.name.to_lowercase());
+                let searchable = feature_searchable(&path, feature);
                 files.insert(
                     (path, false),
                     (index, searchable, feature.file_path.clone()),
@@ -255,6 +401,24 @@ impl App {
             .collect()
     }
 
+    /// Include collapsed descendants, keeping the same text search as the browser.
+    pub(crate) fn feature_directory_paths(
+        &self,
+        directory: &str,
+    ) -> std::collections::HashSet<std::path::PathBuf> {
+        let query = self.feature_browser_filter_query().to_lowercase();
+        let prefix = format!("{directory}/");
+        self.build_feature_browser_files()
+            .into_iter()
+            .filter(|file| {
+                !file.deleted
+                    && file.path.replace('\\', "/").starts_with(&prefix)
+                    && file.searchable.contains(&query)
+            })
+            .map(|file| file.absolute)
+            .collect()
+    }
+
     fn build_feature_browser_rows(&self) -> Vec<Row> {
         let query = self.feature_browser_filter_query().to_lowercase();
         let files = self.feature_browser.files.borrow();
@@ -280,6 +444,9 @@ impl App {
                 continue;
             }
             if self.filter_active() && !self.feature_path_matches_filter(absolute) {
+                continue;
+            }
+            if !self.feature_matches_status_filter(*index, *deleted, absolute) {
                 continue;
             }
             if !query.is_empty() && !searchable.contains(&query) {

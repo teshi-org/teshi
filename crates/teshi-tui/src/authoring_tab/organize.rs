@@ -129,6 +129,12 @@ impl LineInput {
         self.composer.insert_char(ch);
     }
 
+    /// Insert a single-line clipboard value as one undo operation.
+    pub(crate) fn paste(&mut self, text: &str) {
+        self.composer
+            .insert(text, crate::composer::EditUnit::Atomic);
+    }
+
     /// Removes the character before the cursor.
     pub fn backspace(&mut self) {
         self.composer.backspace();
@@ -142,6 +148,11 @@ impl LineInput {
     /// Moves the cursor without editing.
     pub fn move_cursor(&mut self, motion: CursorMotion) {
         self.move_cursor_select(motion, false);
+    }
+
+    /// Clears the line input text and resets the cursor.
+    pub fn clear(&mut self) {
+        self.composer.set_text(String::new());
     }
 }
 

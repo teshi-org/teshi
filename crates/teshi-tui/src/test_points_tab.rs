@@ -734,6 +734,7 @@ pub struct TestPointsUiState {
     pub fe_visible: bool,
     pub selected_excerpt_index: usize,
     pub selected_scenario_ref_index: usize,
+    pub(crate) reveal_scenario: bool,
     pub scroll_offsets: [usize; 3],
     pub exec_statuses: HashMap<String, TestPointExecStatus>,
     pub collapsed_dirs: HashSet<String>,
@@ -796,6 +797,7 @@ impl TestPointsUiState {
             fe_visible: true,
             selected_excerpt_index: 0,
             selected_scenario_ref_index: 0,
+            reveal_scenario: false,
             scroll_offsets: [0; 3],
             exec_statuses: HashMap::new(),
             collapsed_dirs: HashSet::new(),
@@ -1957,6 +1959,73 @@ impl TestPointsUiState {
     }
 
     /// Delete the selected leaf or entire branch subtree (`d` / `Delete`).
+    /// Collapses every branch node beneath the root on the 2D canvas.
+    pub fn collapse_all(&mut self, artifacts: Option<&AuthoringArtifacts>) -> usize {
+        let mut added = 0usize;
+        let branch_ids: Vec<String> = self
+            .placed_nodes
+            .iter()
+            .filter(|n| matches!(n.kind, TpNodeKind::Branch { .. }))
+            .map(|n| n.id.clone())
+            .collect();
+        for id in branch_ids {
+            if self.collapsed_dirs.insert(id) {
+                added += 1;
+            }
+        }
+        self.rebuild_tree(artifacts);
+        self.ensure_selected_visible(self.canvas_viewport.0, self.canvas_viewport.1);
+        added
+    }
+
+    /// Expands all collapsed branches on the 2D canvas.
+    pub fn expand_all(&mut self, artifacts: Option<&AuthoringArtifacts>) -> usize {
+        let count = self.collapsed_dirs.len();
+        self.collapsed_dirs.clear();
+        self.rebuild_tree(artifacts);
+        self.ensure_selected_visible(self.canvas_viewport.0, self.canvas_viewport.1);
+        count
+    }
+
+    /// Returns `(1-based selected node index, total visible placed nodes)`.
+    pub fn node_position_count(&self) -> (usize, usize) {
+        let total = self.placed_nodes.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        let pos = self
+            .selected_node_id
+            .as_ref()
+            .and_then(|id| self.placed_nodes.iter().position(|n| &n.id == id))
+            .map_or(1, |idx| idx + 1);
+        (pos, total)
+    }
+
+    /// If the selected node is a branch containing multiple test points, returns
+    /// `(node_id, label, test_point_count)` so the caller can require confirmation.
+    pub fn selected_branch_delete_summary(
+        &self,
+        artifacts: &AuthoringArtifacts,
+    ) -> Option<(String, String, usize)> {
+        let node = self.selected_node()?;
+        let TpNodeKind::Branch { path } = &node.kind else {
+            return None;
+        };
+        let count = artifacts
+            .test_points
+            .test_points
+            .iter()
+            .filter(|t| {
+                if !self.tp_in_scope(t) {
+                    return false;
+                }
+                let segs = t.hierarchy_path.as_slice();
+                segs.len() >= path.len() && segs[..path.len()] == path[..]
+            })
+            .count();
+        (count > 1).then(|| (node.id.clone(), node.label.clone(), count))
+    }
+
     pub fn delete_selected(&mut self, artifacts: &mut AuthoringArtifacts) -> Option<String> {
         let node = self.selected_node()?.clone();
         match node.kind {
@@ -2369,8 +2438,55 @@ impl TestPointsUiState {
             .map(|row| row.title.as_str())
     }
 
+    /// Jump without filtering the tree: branch edits must not affect hidden matches.
+    pub(crate) fn find_canvas_point(
+        &mut self,
+        artifacts: &AuthoringArtifacts,
+        delta: isize,
+    ) -> bool {
+        let query = self.fe_search.text().trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        let matches: Vec<_> = filtered_test_points(
+            &artifacts.test_points.test_points,
+            &self.exec_statuses,
+            self.review_filter,
+            self.fe_filter.as_deref(),
+        )
+        .into_iter()
+        .filter(|tp| {
+            self.tp_in_scope(tp)
+                && [&tp.id, &tp.title, &tp.objective]
+                    .into_iter()
+                    .chain(tp.hierarchy_path.as_slice())
+                    .any(|text| text.to_lowercase().contains(&query))
+        })
+        .collect();
+        if matches.is_empty() {
+            return false;
+        }
+        let current = matches
+            .iter()
+            .position(|tp| Some(&tp.id) == self.selected_test_point_id.as_ref());
+        let index = current.map_or(0, |i| {
+            (i as isize + delta).rem_euclid(matches.len() as isize) as usize
+        });
+        let tp = matches[index];
+        let segments = tp.hierarchy_path.as_slice();
+        self.collapsed_dirs.remove("root");
+        for depth in 1..=segments.len() {
+            self.collapsed_dirs
+                .remove(&format!("dir:{}", segments[..depth].join("/")));
+        }
+        self.rebuild_tree(Some(artifacts));
+        self.select_node_by_id(&format!("tp:{}", tp.id), Some(artifacts))
+    }
+
     pub fn begin_fe_search(&mut self) {
-        self.focus = TestPointsFocus::FeList;
+        if self.focus != TestPointsFocus::FeList {
+            self.focus = TestPointsFocus::Tree;
+        }
         self.fe_search_active = true;
         self.fe_search.move_cursor(CursorMotion::End);
     }

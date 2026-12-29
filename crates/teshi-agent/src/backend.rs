@@ -94,6 +94,7 @@ pub enum AgentBackendEvent {
     /// The frontend answers through the backend with the matching
     /// `request_id`; the turn stays parked until it does.
     PermissionRequest {
+        summary: String,
         request_id: u64,
         options: Vec<PermissionChoice>,
     },

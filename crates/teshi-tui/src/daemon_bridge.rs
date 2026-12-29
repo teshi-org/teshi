@@ -215,6 +215,7 @@ impl AgentThread {
             snap.pending_permission
                 .as_ref()
                 .map(|p| AcpPermissionPrompt {
+                    summary: p.summary.clone(),
                     request_id: p.request_id,
                     options: p.options.clone(),
                     selected: prev_selected.min(p.options.len().saturating_sub(1)),
@@ -1020,6 +1021,7 @@ impl App {
                         );
                     }
                     self.agents[idx].pending_acp_permission = Some(AcpPermissionPrompt {
+                        summary: permission.summary,
                         request_id: permission.request_id,
                         options: permission.options,
                         selected: 0,
@@ -2390,6 +2392,7 @@ mod tests {
             // Simulate one active background agent waiting for permission.
             app.agents[0].status = AiStatus::AwaitingApproval;
             app.agents[0].pending_acp_permission = Some(AcpPermissionPrompt {
+                summary: String::new(),
                 request_id: 1,
                 options: vec![],
                 selected: 0,
@@ -3420,6 +3423,7 @@ mod tests {
                         event: DaemonEvent::PermissionRequested {
                             session_id: "s-osc777".into(),
                             permission: teshi_agent_daemon::PendingPermissionView {
+                                summary: String::new(),
                                 request_id: 1,
                                 options: vec![teshi_agent::backend::PermissionChoice {
                                     id: "allow".into(),
@@ -3477,6 +3481,7 @@ mod tests {
                 event: DaemonEvent::PermissionRequested {
                     session_id: "s-osc777".into(),
                     permission: teshi_agent_daemon::PendingPermissionView {
+                        summary: String::new(),
                         request_id: 2,
                         options: vec![teshi_agent::backend::PermissionChoice {
                             id: "allow".into(),
