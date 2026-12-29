@@ -3,16 +3,16 @@
 Tracked defects that are quarantined so CI can gate releases. Each entry names the
 test that documents the intended contract and how to re-enable it.
 
-## Bracketed paste loses characters
+## Bracketed paste on Windows ConPTY
 
-The VT / ConPTY input path delivers a bracketed paste as individual key events
-instead of one paste event, and a run of those keys is dropped while a frame is in
-flight. Pasting `second line` produces `secline` in the requirement editor.
+The Windows VT path has previously displayed `secline` after a paste of
+`second line` preceded by a tab. On Linux the saved file, undo and redo
+were byte-exact. A literal tab in the source view moved the terminal cursor
+outside the expected cell. The source view now paints one space for each tab
+while retaining the original character in the document.
 
-- Contract test: `vim_bracketed_multiline_unicode_paste_is_one_history_operation`
-  in `crates/teshi-tui-runner/tests/requirements_vim.rs`.
-- Status: skipped unless `TESHI_RUN_KNOWN_DEFECT_PASTE=1` is set.
-- Regression window: present since `f271c4a`; the parser itself keeps split reads
-  intact (`bracketed_paste_survives_a_split_read`).
-- Fix direction: keep the paste payload intact between the reader thread and the
-  event loop instead of degrading it to key events.
+The Linux PTY runs `vim_bracketed_multiline_unicode_paste_is_one_history_operation`
+in `crates/teshi-tui-runner/tests/requirements_vim.rs` with the other ignored
+CLI acceptance tests. On Windows set `TESHI_RUN_KNOWN_DEFECT_PASTE=1` to run
+the same contract. Verify both the file contents and the reopened view
+before removing the Windows guard.
