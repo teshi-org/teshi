@@ -526,7 +526,12 @@ pub fn spawn_runner_with_control(
         .get("project_root")
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    let evidence = teshi_engine::replay_evidence::ReplayEvidenceRun::create(&project)?;
+    // Visual runners publish each screenshot to direct manifest readers immediately.
+    let evidence = if config.require_visual_evidence {
+        teshi_engine::replay_evidence::ReplayEvidenceRun::create(&project)?
+    } else {
+        teshi_engine::replay_evidence::ReplayEvidenceRun::create_streaming(&project)?
+    };
     let run_id = evidence.id().to_string();
     let (tx, rx) = mpsc::channel();
     let (cancel_tx, cancel_rx) = mpsc::channel();
@@ -755,52 +760,61 @@ fn run_child(
     // The published plan owns step identity for adapters that report a source
     // line instead, so one execution is never counted as a planned gap twice.
     let mut planned: HashMap<String, std::collections::BTreeSet<u64>> = HashMap::new();
+    let mut features = HashMap::new();
     for case in &request.cases {
         let path = if Path::new(&case.feature_path).is_absolute() {
             PathBuf::from(&case.feature_path)
         } else {
             root.join(&case.feature_path)
         };
-        if let Ok(source) = std::fs::read_to_string(&path) {
-            let feature = teshi_core::parse_feature(&source, path);
-            if let Some(scenario) = feature
+        if let Some(feature) = features
+            .entry(path.clone())
+            .or_insert_with(|| {
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .map(|source| teshi_core::parse_feature(&source, path))
+            })
+            .as_ref()
+            && let Some(scenario) = feature
                 .all_scenarios()
                 .into_iter()
                 .find(|s| s.name == case.scenario)
+        {
+            let nonvisual_case = !config.require_visual_evidence
+                || request
+                    .meta
+                    .get("runner_mode")
+                    .is_some_and(|mode| mode == "cli")
+                || feature
+                    .tags
+                    .iter()
+                    .chain(&scenario.tags)
+                    .any(|tag| matches!(tag.trim_start_matches('@'), "cli" | "logic" | "unit"))
+                || matches!(
+                    teshi_core::scenario_engine_mode(feature, scenario),
+                    teshi_core::EngineMode::Api
+                );
+            if nonvisual_case {
+                nonvisual.insert(case.id.clone());
+            }
+            // Specialized TUI runners expand Examples and publish their own plan.
+            if !Path::new(&case.feature_path)
+                .with_extension("tui.json")
+                .is_file()
             {
-                let nonvisual_case =
-                    !config.require_visual_evidence
-                        || request
-                            .meta
-                            .get("runner_mode")
-                            .is_some_and(|mode| mode == "cli")
-                        || feature.tags.iter().chain(&scenario.tags).any(|tag| {
-                            matches!(tag.trim_start_matches('@'), "cli" | "logic" | "unit")
-                        })
-                        || matches!(
-                            teshi_core::scenario_engine_mode(&feature, scenario),
-                            teshi_core::EngineMode::Api
-                        );
-                if nonvisual_case {
-                    nonvisual.insert(case.id.clone());
-                }
-                // Specialized TUI runners expand Examples and publish their own plan.
-                if !Path::new(&case.feature_path)
-                    .with_extension("tui.json")
-                    .is_file()
-                {
-                    for step in teshi_core::scenario_steps(&feature, scenario) {
-                        planned
-                            .entry(case.id.clone())
-                            .or_default()
-                            .insert(step.line_number as u64);
-                        evidence.record(serde_json::json!({"type":"planned_step","case_id":case.id,"step_id":format!("{}:L{}",case.id,step.line_number),
+                for step in teshi_core::scenario_steps(feature, scenario) {
+                    planned
+                        .entry(case.id.clone())
+                        .or_default()
+                        .insert(step.line_number as u64);
+                    evidence.record(serde_json::json!({"type":"planned_step","case_id":case.id,"step_id":format!("{}:L{}",case.id,step.line_number),
                             "step_line":step.line_number,"feature":case.feature_path,"screenshot_required":!nonvisual_case}))?;
-                    }
                 }
             }
         }
     }
+    evidence.checkpoint()?;
+    drop(features);
     let stdout_file = std::fs::File::create(directory.join("stdout.ndjson"))?;
     let stderr_file = std::fs::File::create(directory.join("stderr.txt"))?;
     let evidence = std::sync::Arc::new(std::sync::Mutex::new(evidence));
@@ -2917,8 +2931,15 @@ mod tests {
                 require_visual_evidence: false,
             }
         };
-        let request = RunRequest::run(Vec::new(), HashMap::new());
-        let (rx, cancel, _run_id) =
+        let project = tempfile::tempdir().unwrap();
+        let request = RunRequest::run(
+            Vec::new(),
+            HashMap::from([(
+                "project_root".into(),
+                project.path().to_string_lossy().into_owned(),
+            )]),
+        );
+        let (rx, cancel, run_id) =
             spawn_runner_with_control(config, request).expect("spawn runner");
         std::thread::sleep(Duration::from_millis(100));
         cancel.send(()).expect("send cancellation");
@@ -2928,6 +2949,15 @@ mod tests {
         assert!(
             matches!(event, RunEvent::RunnerExit { success: false, .. }),
             "unexpected cancellation event: {event:?}"
+        );
+        let snapshot =
+            teshi_engine::replay_evidence::load_replay_run(project.path(), &run_id).unwrap();
+        assert_eq!(snapshot.test_status, "interrupted");
+        assert!(
+            snapshot
+                .events
+                .iter()
+                .any(|event| event["type"] == "runner_exit")
         );
     }
 

@@ -64,6 +64,16 @@ missing outcomes into the manifest when the run completes or is interrupted.
 
 ## External runners
 
+For external command batches, the host appends normalized events to a temporary
+`events.ndjson` journal before forwarding them. It checkpoints `run.json` and
+`summary.json` after planning, on incoming events about once a second, and at
+completion. If an append fails, the host switches to full snapshots for the
+current and subsequent events. It keeps the journal until a snapshot succeeds.
+The replay reader merges complete journal lines beyond the running snapshot.
+If the writer dies, recovery keeps the recorded events, ignores a
+partial last line and marks the run interrupted. The final snapshot is
+self-contained and the host removes the journal after publishing it.
+
 The NDJSON host retains stdout, stderr, assertion events, and the process exit
 code in the same run. It supplies `meta.evidence_run_directory` so specialized
 adapters write artifacts directly into that run instead of creating duplicates.

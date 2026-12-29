@@ -29,7 +29,9 @@ tags = ["@web-ui"]
 [[runners]]
 name = "pytest"
 cmd = "python"
-args = ["-m", "my_runner"]
+# Install python/teshi-pytest into this interpreter. Add "-n", "4" before
+# "tests" for independent cases with the parallel extra installed.
+args = ["-m", "teshi_pytest", "tests"]
 cwd = "."
 [runners.match]
 paths = ["features/backend/**/*.feature"]

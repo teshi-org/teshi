@@ -39483,6 +39483,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn interleaved_runner_steps_belong_to_their_case_in_explore() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.explore_case_map.insert("a".into(), (0, 0));
+        app.explore_case_map.insert("b".into(), (0, 1));
+        for line in [
+            r#"{"type":"start_run","total":2}"#,
+            r#"{"type":"start_case","case_id":"a"}"#,
+            r#"{"type":"start_step","case_id":"a","step_id":"L3","text":"first"}"#,
+            r#"{"type":"start_case","case_id":"b"}"#,
+            r#"{"type":"start_step","case_id":"b","step_id":"L3","text":"second"}"#,
+            r#"{"type":"end_step","case_id":"b","step_id":"L3","status":"passed"}"#,
+            r#"{"type":"case_passed","case_id":"b"}"#,
+            r#"{"type":"end_step","case_id":"a","step_id":"L3","status":"failed","message":"failed first"}"#,
+            r#"{"type":"case_failed","case_id":"a","error":{"message":"failed first"}}"#,
+        ] {
+            app.apply_run_event(crate::runner::parse_event_line(line).unwrap());
+        }
+        let summary = app.explore_run_summary.as_ref().unwrap();
+        assert_eq!((summary.passed, summary.failed), (1, 1));
+        let first = &app.explore_case_details[&(0, 0)];
+        let second = &app.explore_case_details[&(0, 1)];
+        assert_eq!(first.steps[0].status.as_deref(), Some("failed"));
+        assert_eq!(second.steps[0].status.as_deref(), Some("passed"));
+        assert_eq!(first.steps[0].message.as_deref(), Some("failed first"));
+        assert!(second.steps[0].message.is_none());
+    }
+
+    #[test]
     fn tui_runner_failure_events_preserve_step_and_screen_attachment_in_explore() {
         let (mut app, _project, _store) = slash_test_app();
         app.explore_case_map.insert("f0:s0".into(), (0, 0));
