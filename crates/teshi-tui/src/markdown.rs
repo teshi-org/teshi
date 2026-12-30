@@ -5,6 +5,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme;
 
+mod mermaid;
+
 /// Bullet glyphs for unordered lists, cycled by nesting depth.
 const BULLETS: [&str; 5] = ["• ", "▪ ", "‣ ", "⭑ ", "◦ "];
 
@@ -40,8 +42,8 @@ fn heading_style(level: usize) -> Style {
 struct BlockCtx {
     /// Target width in cells; `0` disables full-width padding.
     width: usize,
-    /// Width target for width-sensitive decorations (table compression and
-    /// horizontal-rule length) even when `width` is `0`; `0` keeps them at
+    /// Width target for tables, diagrams, and horizontal rules even when
+    /// `width` is `0`. A target of `0` keeps them at
     /// natural width. Screen rendering passes the same value as `width`;
     /// selection-text projections pass the transcript body width so wrapped
     /// table rows stay byte-identical to the rendered transcript.
@@ -57,8 +59,9 @@ struct BlockCtx {
 /// Renders a Markdown text string into styled `ratatui` lines.
 ///
 /// Supports block-level elements (headings, nested lists, blockquotes, fenced
-/// code blocks, tables, and paragraphs) and inline formatting (bold, italic,
-/// inline code, links, and strikethrough). Surfaces are not padded to a fixed
+/// code blocks including Mermaid diagrams, tables, and paragraphs) and inline
+/// formatting (bold, italic, inline code, links, and strikethrough).
+/// Surfaces are not padded to a fixed
 /// width; use [`render_markdown_width`] when the target width is known.
 ///
 /// # Examples
@@ -158,9 +161,8 @@ pub(crate) fn code_block_source(markdown: &str, index: usize) -> Option<String> 
 }
 
 /// Renders Markdown for a selection/copy projection: like [`render_markdown`]
-/// it adds no full-width padding, but width-sensitive decorations (table
-/// compression, horizontal rules) target `decor_width` so wrapped table rows
-/// match the rendered transcript byte-for-byte at that width.
+/// it adds no full-width padding, but tables, diagrams, and horizontal rules
+/// target `decor_width` so selections match the rendered transcript.
 pub(crate) fn render_markdown_selection(text: &str, decor_width: u16) -> Vec<Line<'static>> {
     let text = strip_think_tags(text);
     render_blocks(
@@ -302,8 +304,16 @@ fn skip_empty_lines(text: &str) -> usize {
     count
 }
 
+/// Mermaid needs the whole fence before the chat stream can commit any rows.
+pub(crate) fn is_mermaid_fence(info: &str) -> bool {
+    info.split_whitespace()
+        .next()
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+}
+
 fn try_fenced_code_block(text: &str, ctx: BlockCtx) -> Option<BlockResult> {
-    let first_line = text.lines().next()?;
+    let mut rows = text.split_inclusive('\n');
+    let first_line = rows.next()?;
     let trimmed = first_line.trim_start();
     if !trimmed.starts_with("```") && !trimmed.starts_with("~~~") {
         return None;
@@ -315,26 +325,25 @@ fn try_fenced_code_block(text: &str, ctx: BlockCtx) -> Option<BlockResult> {
     }
 
     // Extract language from the info string after the fence opener
-    let lang = &trimmed[fence_len..].trim();
+    let lang = trimmed[fence_len..].trim();
     let has_lang = !lang.is_empty();
 
-    // Clamp to text length: if there is no trailing '\n', first_line consumes the whole text.
-    let mut consumed = (first_line.len() + 1).min(text.len());
+    // Count original bytes (including CRLF) but keep the code lines unpadded.
+    let mut consumed = first_line.len();
     let mut code_lines: Vec<String> = Vec::new();
-    let rest = &text[consumed..];
+    let mut closed = false;
 
-    for line in rest.lines() {
+    for row in rows {
+        consumed += row.len();
+        let line = row.trim_end_matches(['\r', '\n']);
         let t = line.trim_start();
-        if t.chars().take_while(|&c| c == fence_char).count() >= fence_len {
-            consumed += line.len() + 1;
+        let count = t.chars().take_while(|&c| c == fence_char).count();
+        if count >= fence_len && t[count..].trim().is_empty() {
+            closed = true;
             break;
         }
         code_lines.push(line.to_string());
-        consumed += line.len() + 1;
     }
-
-    // Clamp consumed to text length.
-    consumed = consumed.min(text.len());
 
     let surface = Style::default().bg(theme::BLOCK_BG);
     let code_style = surface.fg(theme::FG);
@@ -365,7 +374,15 @@ fn try_fenced_code_block(text: &str, ctx: BlockCtx) -> Option<BlockResult> {
                 .saturating_add(CODE_COPY_LABEL.width());
     out.push(surface_line(top));
 
-    for code in align_box_diagrams(code_lines) {
+    // Keep source and copy metadata independent of the width-specific drawing.
+    let display = if !is_mermaid_fence(lang) {
+        align_box_diagrams(code_lines)
+    } else if closed {
+        mermaid::render(&source, ctx.decor_width).unwrap_or(code_lines)
+    } else {
+        code_lines
+    };
+    for code in display {
         out.push(surface_line(vec![
             Span::styled(CODE_LEFT_PAD, surface),
             Span::styled(code, code_style),

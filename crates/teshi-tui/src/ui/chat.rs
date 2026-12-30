@@ -4258,8 +4258,13 @@ fn build_chat_projection(
                                 t.bytes().take_while(|&b| b == fence_byte).count() >= fence_len
                                     || is_box_diagram_line(l)
                             });
-                            if fence_len >= 3 && !has_closing_or_box {
-                                let lang = trimmed[fence_len..].trim();
+                            let lang = trimmed[fence_len..].trim();
+                            // Keep Mermaid in the live suffix so closing the fence
+                            // can replace all source rows with the finished diagram.
+                            if fence_len >= 3
+                                && !has_closing_or_box
+                                && !crate::markdown::is_mermaid_fence(lang)
+                            {
                                 let surface = Style::default().bg(theme::BLOCK_BG);
                                 let mut top = vec![Span::styled("  ", surface)];
                                 if !lang.is_empty() {
@@ -7484,6 +7489,34 @@ mod tests {
         let cold_lines: Vec<String> = cold_proj.lines.iter().map(|r| line_text(&r.line)).collect();
 
         assert_eq!(incremental_lines, cold_lines);
+    }
+
+    #[test]
+    fn streaming_mermaid_replaces_source_when_the_fence_closes() {
+        let (mut app, _project, _settings) = activity_test_app();
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0].activity_details_expanded = true;
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "diagram", None));
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("```mermaid\ngraph LR\nA --> B\n");
+        let open = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        assert!(
+            open.blocks
+                .find(usize::MAX)
+                .unwrap()
+                .text
+                .contains("A --> B")
+        );
+
+        app.agents[0].partial_response_mut().push_str("```\n\nDone");
+        let closed = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        let text = &closed.blocks.find(usize::MAX).unwrap().text;
+        assert!(text.contains("│ A │") && text.contains("│ B │"), "{text}");
+        assert!(!text.contains("A --> B"));
+        assert!(text.contains("Done"));
     }
 
     #[test]

@@ -157,6 +157,28 @@ Refs may be a document ID, relative path, or unique title. `edit` without `--fil
 Project association, per-project delivery states, and portable snapshots are documented
 in [Requirements shared across projects](requirement-projects.md).
 
+#### Mermaid diagrams
+
+In the Requirements preview and AI chat, mark a fenced code block with
+`mermaid` to draw a diagram directly in the terminal. For example, paste
+this block into a requirement and return to Preview.
+
+````markdown
+```mermaid
+flowchart LR
+    A[Draft] --> B{Reviewed?}
+    B -->|Yes| C[Ready]
+    B -->|No| A
+```
+````
+
+Teshi renders a subset of Mermaid offline, including flowcharts, sequence
+diagrams, state diagrams, class diagrams, and mind maps. Chat shows the source
+until the closing fence arrives. If a diagram fails to render, exceeds the
+layout limits, or cannot fit the pane, Teshi shows the source. Widen the pane
+to give the diagram more room. The chat block's `[copy]` button always copies
+the Mermaid source.
+
 ### Test Points
 
 Review tab for non-Gherkin verification intents stored in `testpoints/testpoints.json`:
