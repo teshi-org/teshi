@@ -1,11 +1,14 @@
 //! Project-scoped, durable replay events and screenshot evidence.
 
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use teshi_core::replay_evidence::EvidenceTracker;
 
 /// Persisted run identity and incremental events shared by CLI and GPUI hosts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,7 +207,17 @@ pub fn summarize_run_snapshot(snapshot: &ReplayRunSnapshot) -> ReplayRunSummary 
 pub struct ReplayEvidenceRun {
     directory: PathBuf,
     snapshot: ReplayRunSnapshot,
+    tracker: EvidenceTracker,
+    journal: Journal,
+    last_save: Instant,
     _owner: fs::File,
+}
+
+enum Journal {
+    Disabled,
+    Streaming(fs::File),
+    // A partial line may follow valid events newer than the last checkpoint.
+    AwaitingCheckpoint,
 }
 
 /// New runs and all associated payloads are written here.
@@ -358,10 +371,38 @@ impl ReplayEvidenceRun {
         let run = Self {
             directory,
             snapshot,
+            tracker: EvidenceTracker::default(),
+            journal: Journal::Disabled,
+            last_save: Instant::now(),
             _owner: owner,
         };
         run.save()?;
         Ok(run)
+    }
+
+    /// Create a run with an append-only journal for high-volume external events.
+    /// Readers merge its tail with the latest snapshot until completion.
+    ///
+    /// # Errors
+    /// Returns an error when the run or journal cannot be created.
+    pub fn create_streaming(project: &Path) -> Result<Self> {
+        let mut run = Self::create(project)?;
+        run.journal =
+            Journal::Streaming(fs::File::create_new(run.directory.join("events.ndjson"))?);
+        Ok(run)
+    }
+
+    /// Publish the full execution plan before handing control to the runner.
+    ///
+    /// # Errors
+    /// Returns an error when either snapshot cannot be written.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        self.save()?;
+        if matches!(self.journal, Journal::AwaitingCheckpoint) {
+            self.close_journal();
+        }
+        self.last_save = Instant::now();
+        Ok(())
     }
 
     /// Run identifier for polling and history selection.
@@ -398,14 +439,7 @@ impl ReplayEvidenceRun {
         }
         if event["type"] == "step_screenshot"
             && event["capture_status"] == "not_applicable"
-            && self.snapshot.events.iter().any(|planned| {
-                planned["type"] == "planned_step"
-                    && planned["screenshot_required"] == true
-                    && planned["case_id"] == event["case_id"]
-                    && planned["step_id"] == event["step_id"]
-                    && planned["attempt"].as_u64().unwrap_or(1)
-                        == event["attempt"].as_u64().unwrap_or(1)
-            })
+            && self.tracker.requires_capture(&event)
         {
             event["capture_status"] = json!("failed");
             event["message"] = json!("required_ui_capture_cannot_be_not_applicable");
@@ -449,7 +483,7 @@ impl ReplayEvidenceRun {
             } else {
                 case.to_string()
             };
-            let counts = teshi_core::replay_evidence::summarize_case(&self.snapshot.events, &case);
+            let counts = self.tracker.case_summary(&case);
             let test = if event["type"] == "case_passed" || event["status"] == "passed" {
                 "passed"
             } else if event["type"] == "case_blocked" {
@@ -491,10 +525,32 @@ impl ReplayEvidenceRun {
         if event["type"] == "end_run" {
             self.finalize_missing();
         }
+        let running = self.snapshot.test_status == "running";
+        if running {
+            if let Journal::Streaming(file) = &mut self.journal {
+                // One complete line per normalized event. An interrupted last
+                // write can be discarded without losing earlier results.
+                let mut line = serde_json::to_vec(&event)?;
+                line.push(b'\n');
+                if file.write_all(&line).is_err() {
+                    // Never append to a torn line. Persist this event and all
+                    // subsequent events directly in the snapshot instead.
+                    self.journal = Journal::AwaitingCheckpoint;
+                }
+            }
+        }
+        self.tracker.record(&event);
         self.snapshot.events.push(event);
         self.refresh();
-        self.save()?;
-        if self.snapshot.test_status != "running" {
+        if !running
+            || !matches!(self.journal, Journal::Streaming(_))
+            || self.last_save.elapsed() >= Duration::from_secs(1)
+        {
+            self.checkpoint()?;
+        }
+        if !running {
+            // Only retire the journal once the terminal snapshot is durable.
+            self.close_journal();
             let index_path = self.directory.join("index.json");
             if index_path.is_file() {
                 let mut index: Value = serde_json::from_slice(&fs::read(&index_path)?)?;
@@ -507,17 +563,23 @@ impl ReplayEvidenceRun {
         Ok(())
     }
 
+    fn close_journal(&mut self) {
+        if !matches!(self.journal, Journal::Disabled) {
+            self.journal = Journal::Disabled;
+            let _ = fs::remove_file(self.directory.join("events.ndjson"));
+        }
+    }
+
     fn finalize_missing(&mut self) {
-        let mut missing = teshi_core::replay_evidence::missing_capture_rows(&self.snapshot.events);
-        for event in &mut missing {
-            event["recorded_at"] = json!(capture_timestamp());
+        let missing = timestamped_missing_captures(&self.snapshot.events);
+        for event in &missing {
+            self.tracker.record(event);
         }
         self.snapshot.events.extend(missing);
     }
 
     fn refresh(&mut self) {
-        self.snapshot.evidence =
-            teshi_core::replay_evidence::summarize(&self.snapshot.events, None);
+        self.snapshot.evidence = self.tracker.summary().clone();
         self.snapshot.acceptance_status = self
             .snapshot
             .evidence
@@ -588,9 +650,53 @@ impl Drop for ReplayEvidenceRun {
             self.snapshot.test_status = "interrupted".into();
             self.finalize_missing();
             self.refresh();
-            let _ = self.save();
+            if self.save().is_ok() {
+                self.close_journal();
+            }
         }
     }
+}
+
+fn timestamped_missing_captures(events: &[Value]) -> Vec<Value> {
+    let mut missing = teshi_core::replay_evidence::missing_capture_rows(events);
+    for event in &mut missing {
+        event["recorded_at"] = json!(capture_timestamp());
+    }
+    missing
+}
+
+// Each streaming checkpoint contains an exact prefix of the journal. Terminal
+// snapshots also include synthesized missing captures and need no journal.
+fn read_tail(path: &Path, snapshot: &mut ReplayRunSnapshot) -> Result<()> {
+    let journal = path.with_file_name("events.ndjson");
+    let metadata = match journal.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(metadata.is_file(), "invalid replay journal");
+    let file = match fs::File::open(journal) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let prefix = snapshot.events.len();
+    for index in 0.. {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        if index >= prefix {
+            let event: Value = serde_json::from_slice(&line)?;
+            if event["type"] == "target_identity" {
+                snapshot.target_version = event.clone();
+            }
+            snapshot.events.push(event);
+        }
+    }
+    Ok(())
 }
 
 fn public_event(event: &Value) -> bool {
@@ -669,6 +775,12 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
                     snapshot.events.retain(public_event);
                     return Ok(snapshot);
                 }
+                read_tail(&path, &mut snapshot)?;
+                snapshot.events.retain(public_event);
+                let missing = timestamped_missing_captures(&snapshot.events);
+                snapshot.events.extend(missing);
+                snapshot.evidence = teshi_core::replay_evidence::summarize(&snapshot.events, None);
+                snapshot.evidence_status = snapshot.evidence.status().into();
                 snapshot.status = "interrupted".into();
                 snapshot.test_status = "interrupted".into();
                 snapshot.acceptance_status = "interrupted".into();
@@ -676,6 +788,7 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
                     json!({"type":"end_run","status":"interrupted", "reason":"writer_exited"}),
                 );
                 write_atomic(&path, &snapshot)?;
+                let _ = fs::remove_file(path.with_file_name("events.ndjson"));
                 let _ = write_atomic(
                     &path.with_file_name("summary.json"),
                     &summarize_run_snapshot(&snapshot),
@@ -688,6 +801,8 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
                         write_atomic(&index_path, &index)?;
                     }
                 }
+            } else {
+                read_tail(&path, &mut snapshot)?;
             }
         }
     }
@@ -702,39 +817,14 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
                 }
             }
         }
-        snapshot.evidence = teshi_core::replay_evidence::summarize(&snapshot.events, None);
+        let mut tracker = EvidenceTracker::default();
+        for event in &snapshot.events {
+            tracker.record(event);
+        }
+        snapshot.evidence = tracker.summary().clone();
         snapshot.acceptance_status = snapshot.evidence.acceptance(&snapshot.test_status).into();
         snapshot.status = snapshot.acceptance_status.clone();
         snapshot.evidence_status = snapshot.evidence.status().into();
-        let case_ids: std::collections::BTreeSet<_> = snapshot
-            .events
-            .iter()
-            .filter(|event| matches!(event["type"].as_str(), Some("case_passed" | "case_failed")))
-            .filter_map(|event| event["case_id"].as_str())
-            .collect();
-        let cases: std::collections::BTreeMap<String, _> = case_ids
-            .into_iter()
-            .map(|id| {
-                (
-                    id.to_string(),
-                    teshi_core::replay_evidence::summarize_case(&snapshot.events, id),
-                )
-            })
-            .collect();
-        let examples: std::collections::BTreeMap<String, _> = snapshot
-            .events
-            .iter()
-            .filter(|event| event["type"] == "end_example")
-            .filter_map(|event| {
-                event["case_id"]
-                    .as_str()
-                    .map(|id| format!("{id}:example-{}", event["example_line"]))
-            })
-            .map(|id| {
-                let counts = teshi_core::replay_evidence::summarize_case(&snapshot.events, &id);
-                (id, counts)
-            })
-            .collect();
         for event in &mut snapshot.events {
             if !matches!(
                 event["type"].as_str(),
@@ -744,12 +834,9 @@ pub fn load_replay_run(project: &Path, id: &str) -> Result<ReplayRunSnapshot> {
             }
             let case = event["case_id"].as_str().unwrap_or_default();
             let counts = if event["type"] == "end_example" {
-                examples.get(&format!("{case}:example-{}", event["example_line"]))
+                tracker.case_summary(&format!("{case}:example-{}", event["example_line"]))
             } else {
-                cases.get(case)
-            };
-            let Some(counts) = counts else {
-                continue;
+                tracker.case_summary(case)
             };
             let test = if event["type"] == "case_passed" || event["status"] == "passed" {
                 "passed"
@@ -927,11 +1014,13 @@ pub fn validate_replay_image(bytes: &[u8]) -> Result<()> {
 }
 
 fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    use std::io::Write;
     let mut temporary =
         tempfile::NamedTempFile::new_in(path.parent().context("manifest has no parent")?)?;
-    serde_json::to_writer_pretty(&mut temporary, value)?;
-    temporary.flush()?;
+    {
+        let mut writer = BufWriter::new(&mut temporary);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()?;
+    }
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -1197,6 +1286,104 @@ mod tests {
             image["screenshot_file"].as_str().unwrap()
         )
         .is_err());
+    }
+
+    #[test]
+    fn failed_append_keeps_the_tail_until_a_full_checkpoint_succeeds() {
+        let project = tempfile::tempdir().unwrap();
+        let mut run = ReplayEvidenceRun::create_streaming(project.path()).unwrap();
+        let journal = run.directory().join("events.ndjson");
+        let manifest = run.directory().join("run.json");
+        run.record(json!({"type":"start_run"})).unwrap();
+
+        // Simulate a torn write followed by a write error on the same journal.
+        let mut lines = fs::read(&journal).unwrap();
+        lines.extend_from_slice(b"{\"type\":");
+        fs::write(&journal, &lines).unwrap();
+        run.journal = Journal::Streaming(fs::File::open(&journal).unwrap());
+        // Block the fallback checkpoint too. Recovery still needs the valid prefix.
+        let previous = run.directory().join("previous.json");
+        fs::rename(&manifest, &previous).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert!(run
+            .record(json!({"type":"start_case","case_id":"a"}))
+            .is_err());
+        assert_eq!(fs::read(&journal).unwrap(), lines);
+        fs::remove_dir(&manifest).unwrap();
+        fs::rename(previous, &manifest).unwrap();
+        let live = load_replay_run(project.path(), run.id()).unwrap();
+        assert_eq!(live.events, vec![json!({"type":"start_run"})]);
+
+        run.record(json!({"type":"case_passed","case_id":"a"}))
+            .unwrap();
+        assert!(!journal.exists());
+        run.record(json!({"type":"start_case","case_id":"b"}))
+            .unwrap();
+        let live = load_replay_run(project.path(), run.id()).unwrap();
+        assert_eq!(live.events, run.snapshot().events);
+        assert_eq!(live.events.len(), 4);
+        assert_eq!(live.events[1]["type"], "start_case");
+    }
+
+    #[test]
+    fn streaming_tail_survives_crash_and_ignores_partial_last_line() {
+        let project = tempfile::tempdir().unwrap();
+        let mut run = ReplayEvidenceRun::create_streaming(project.path()).unwrap();
+        run.record(json!({"type":"planned_step","case_id":"a","step_id":"s"}))
+            .unwrap();
+        run.checkpoint().unwrap();
+        let path = run.directory().join("run.json");
+        let prefix = fs::read(&path).unwrap();
+        run.record(json!({"type":"start_step","case_id":"a","step_id":"s"}))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), prefix);
+        let live = load_replay_run(project.path(), run.id()).unwrap();
+        assert_eq!(live.events, run.snapshot().events);
+        assert_eq!(live.evidence.missing, 1);
+        let id = run.id().to_owned();
+        let journal = run.directory().join("events.ndjson");
+        let mut lines = fs::read(&journal).unwrap();
+        lines.extend_from_slice(b"{\"type\":");
+        drop(run);
+        fs::write(path, prefix).unwrap();
+        fs::write(journal, lines).unwrap();
+        for _ in 0..2 {
+            let recovered = load_replay_run(project.path(), &id).unwrap();
+            assert_eq!(recovered.status, "interrupted");
+            assert_eq!(recovered.events.len(), 4);
+            assert_eq!(recovered.events[2]["capture_status"], "missing");
+            let timestamp = recovered.events[2]["recorded_at"].as_str().unwrap();
+            assert!(chrono::DateTime::parse_from_rfc3339(timestamp).is_ok());
+            assert_eq!(recovered.events[3]["reason"], "writer_exited");
+        }
+    }
+
+    #[test]
+    fn interleaved_cases_keep_independent_coverage_across_checkpoints() {
+        let project = tempfile::tempdir().unwrap();
+        let mut run = ReplayEvidenceRun::create_streaming(project.path()).unwrap();
+        for case in ["a", "b"] {
+            run.record(json!({"type":"planned_step","case_id":case,"step_id":"s","screenshot_required":case=="a"})).unwrap();
+        }
+        run.checkpoint().unwrap();
+        for case in ["b", "a"] {
+            run.record(json!({"type":"step_screenshot","case_id":case,"step_id":"s","capture_status":"not_applicable"})).unwrap();
+            run.record(json!({"type":"case_passed","case_id":case}))
+                .unwrap();
+        }
+        run.record(json!({"type":"end_run","passed":2})).unwrap();
+        let live = run.snapshot();
+        assert_eq!(live.events[3]["acceptance_status"], "passed");
+        assert_eq!(live.events[5]["acceptance_status"], "incomplete");
+        assert_eq!(live.evidence.failed, 1);
+        assert_eq!(live.evidence.not_applicable, 1);
+        let path = run.directory().join("run.json");
+        let saved: ReplayRunSnapshot = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved.events, live.events);
+        assert_eq!(saved.evidence, live.evidence);
+        let directory = run.directory().to_owned();
+        drop(run);
+        assert!(!directory.join("events.ndjson").exists());
     }
 
     #[test]

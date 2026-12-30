@@ -245,23 +245,25 @@ fn clipped_footer_blank_space_does_not_trigger_hidden_action() {
         .expect_text("Tree   Doc   Linked", true, 10000)
         .unwrap();
     let screen = terminal.screen().unwrap();
-    let footer = screen.lines().nth(15).unwrap();
-    let blank = footer
-        .find("Exit")
-        .and_then(|exit_col| footer[..exit_col].rfind(|c| c != ' ').map(|end| end + 2))
-        .unwrap_or_else(|| {
-            footer
-                .chars()
-                .collect::<Vec<_>>()
-                .iter()
-                .rposition(|c| *c != ' ')
-                .map(|i| i + 1)
-                .unwrap_or(0)
-        });
-    assert!(blank < 50, "no unused footer cell: {screen}");
+    // Requirements actions live on the pane's bottom action row (row 14),
+    // while row 16 is the global app strip packed with Settings/Help/Exit.
+    let footer_row_idx = 13usize;
+    let footer = screen.lines().nth(footer_row_idx).unwrap();
+    let chars: Vec<char> = footer.chars().collect();
+    let inner_end = chars.iter().rposition(|c| *c == '│').unwrap_or(chars.len());
+    let blank_idx = chars[..inner_end]
+        .iter()
+        .rposition(|c| *c == ' ')
+        .expect("no unused footer cell");
+    assert!(
+        blank_idx > 0 && blank_idx < 49,
+        "no unused footer cell: {screen}"
+    );
+    let col = blank_idx + 1;
+    let row = footer_row_idx + 1;
     let before = fs::read(store.join("_teshi.json")).ok();
     terminal
-        .write(&format!("\x1b[<0;{};16M\x1b[<0;{};16m", blank, blank))
+        .write(&format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m"))
         .unwrap();
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(

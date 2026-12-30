@@ -97,6 +97,39 @@ pub fn validated_window_size(width: u32, height: u32) -> Option<(u32, u32)> {
     }
 }
 
+/// Persisted color theme preference for the TUI.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UiThemePreference {
+    /// Follow `NO_COLOR` when set; otherwise use the default Dark theme.
+    #[default]
+    Auto,
+    /// Default dark 24-bit palette.
+    Dark,
+    /// High-legibility light 24-bit palette for bright terminals.
+    Light,
+    /// Pure black/white high-contrast palette.
+    HighContrast,
+    /// Native 16-color ANSI palette inheriting the host terminal scheme.
+    Ansi,
+    /// Monochrome mode with all foreground/background colors cleared.
+    NoColor,
+}
+
+impl UiThemePreference {
+    /// Cycles through all theme preferences for the Settings picker and palette.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Dark,
+            Self::Dark => Self::Light,
+            Self::Light => Self::HighContrast,
+            Self::HighContrast => Self::Ansi,
+            Self::Ansi => Self::NoColor,
+            Self::NoColor => Self::Auto,
+        }
+    }
+}
+
 /// Persisted UI preferences (window geometry is handled by the window-state plugin on desktop).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -124,12 +157,21 @@ pub struct AppSettings {
     /// Apply the selected requirement to the other authoring views.
     #[serde(default = "default_requirement_linkage")]
     pub requirement_linkage: bool,
+    /// Whether the TUI pins the Exit button to the bottom-right footer.
+    ///
+    /// Missing keys default to `true` so existing installs keep the button
+    /// discoverable. `Ctrl+Q` and `:q` always remain active.
+    #[serde(default = "default_show_exit_button")]
+    pub show_exit_button: bool,
     /// TUI display language preference (`system` / `en` / `zh-CN`).
     ///
     /// Also drives which `features/<locale>/` directory opens when language
     /// subdirectories exist. Missing keys default to following the OS.
     #[serde(default)]
     pub ui_locale: UiLocalePreference,
+    /// TUI color theme preference (`auto` / `dark` / `light` / `high_contrast` / `ansi` / `no_color`).
+    #[serde(default)]
+    pub ui_theme: UiThemePreference,
     /// Maximum conversation cards shown per workspace group in the AI sidebar
     /// before `+N more` collapses the rest.
     ///
@@ -151,13 +193,19 @@ impl Default for AppSettings {
             requirements_views: HashMap::new(),
             inject_prompt_sections: default_inject_prompt_sections(),
             requirement_linkage: default_requirement_linkage(),
+            show_exit_button: default_show_exit_button(),
             ui_locale: UiLocalePreference::default(),
+            ui_theme: UiThemePreference::default(),
             ai_sidebar_group_limit: default_ai_sidebar_group_limit(),
         }
     }
 }
 
 fn default_requirement_linkage() -> bool {
+    true
+}
+
+fn default_show_exit_button() -> bool {
     true
 }
 
@@ -1166,6 +1214,34 @@ mod tests {
             fs::create_dir_all(&project).unwrap();
             remember_project_parent(&project).unwrap();
             assert!(!load_settings().unwrap().inject_prompt_sections);
+        });
+    }
+
+    #[test]
+    fn show_exit_button_setting_round_trips_and_defaults_on() {
+        with_isolated_env(|| {
+            let tmp = TempDir::new().unwrap();
+            let app = tmp.path().join("app");
+            unsafe { std::env::set_var(TESHI_APP_DATA_DIR_ENV, &app) };
+            fs::create_dir_all(&app).unwrap();
+
+            // Missing file defaults to showing the exit button.
+            assert!(load_settings().unwrap().show_exit_button);
+
+            // Older settings files without the key also default to true.
+            fs::write(app.join("settings.json"), r#"{"ui_locale":"en"}"#).unwrap();
+            assert!(load_settings().unwrap().show_exit_button);
+
+            let mut settings = load_settings().unwrap();
+            settings.show_exit_button = false;
+            save_settings(&settings).unwrap();
+            assert!(!load_settings().unwrap().show_exit_button);
+
+            // An unrelated load-modify-save write preserves the switch.
+            let project = tmp.path().join("project");
+            fs::create_dir_all(&project).unwrap();
+            remember_project_parent(&project).unwrap();
+            assert!(!load_settings().unwrap().show_exit_button);
         });
     }
 

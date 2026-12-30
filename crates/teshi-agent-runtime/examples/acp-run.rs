@@ -160,6 +160,7 @@ fn pump_turn(backend: &mut AgentBackendRuntime, started: Instant, deadline: Inst
                     AgentBackendEvent::PermissionRequest {
                         request_id,
                         options,
+                        ..
                     } => {
                         let labels: Vec<_> = options
                             .iter()

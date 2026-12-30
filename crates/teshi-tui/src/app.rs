@@ -3,7 +3,10 @@ use teshi_core::diagnostics::{Entry, Id, Operation};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, Sender},
+};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -42,6 +45,14 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("resume", "Resume the most recent session"),
     ("retry", "Continue an interrupted ACP task"),
     ("copy", "Copy last N assistant responses to clipboard"),
+    (
+        "copy-code",
+        "Copy code block N from the last assistant response",
+    ),
+    (
+        "auth",
+        "Authenticate or manage credentials for the active provider",
+    ),
     ("paste", "Paste clipboard text or image into the composer"),
     ("fold", "Expand or collapse the latest turn's process"),
     ("details", "Expand or collapse thinking and tool details"),
@@ -303,6 +314,7 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 /// A pending ACP `session/request_permission` prompt for one agent.
 #[derive(Debug, Clone)]
 pub struct AcpPermissionPrompt {
+    pub summary: String,
     pub request_id: u64,
     pub options: Vec<teshi_agent::backend::PermissionChoice>,
     pub selected: usize,
@@ -2050,6 +2062,24 @@ struct GitStatusRefreshResult {
     model: teshi_core::git::FeatureGitStatusModel,
 }
 
+struct GitIgnorePaths {
+    repository_root: PathBuf,
+    revision: u64,
+    paths: Arc<[PathBuf]>,
+}
+
+struct GitStatusProbe {
+    head_changed: bool,
+    ignore_stamps: HashMap<PathBuf, FileStamp>,
+}
+
+#[derive(Default)]
+struct GitStatusWatch {
+    rx: Option<Receiver<GitStatusProbe>>,
+    ignore_paths: Option<GitIgnorePaths>,
+    ignore_stamps: Option<HashMap<PathBuf, FileStamp>>,
+}
+
 /// A concrete buffer mutation to apply when the user accepts the change.
 #[derive(Debug, Clone)]
 pub enum AgentMutation {
@@ -2371,9 +2401,10 @@ pub(crate) enum AiSidebarSection {
 /// Focused row in the AI sidebar tree when keyboard-browsing (`h/j/k/l` + `Space`).
 ///
 /// Navigation is hierarchical: `j`/`k` move only among siblings at the cursor's
-/// level. `h` collapses an open workspace before climbing to the parent row,
-/// and `l` opens a collapsed workspace before entering its first child.
-/// `Space` expands or collapses children without changing level.
+/// level. `h` climbs to the parent level and `l` descends to the first expanded
+/// child — or glides to the next visible lower-level entry when the current
+/// shelf/workspace is collapsed, without auto-expanding it. `Space` and `Enter`
+/// expand or collapse headers without changing level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AiSidebarCursor {
     /// Working or Settled shelf header (`运行中` / `已收尾`).
@@ -2515,6 +2546,14 @@ pub(crate) struct TpFeatureSnapshot {
     pub(crate) project: BddProject,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeLevel {
+    #[default]
+    Info,
+    Success,
+    Error,
+}
+
 pub struct App {
     // ── Multi-file project ──────────────────────────────────────────
     pub project: BddProject,
@@ -2539,6 +2578,8 @@ pub struct App {
     pub git_status: teshi_core::git::FeatureGitStatusModel,
     /// Latest background Git projection result, if a refresh is in flight.
     git_status_rx: Option<Receiver<GitStatusRefreshResult>>,
+    /// Lightweight background Git input checks on the external-change cadence.
+    git_status_watch: GitStatusWatch,
     /// Whether a newer Git projection should start after the current worker exits.
     git_status_refresh_requested: bool,
     /// Earliest time at which a refresh requested by an editor mutation may run.
@@ -2588,6 +2629,8 @@ pub struct App {
     pub dirty: bool,
     pub status: String,
     pub step_input_active: bool,
+    /// Free-form input shares the editor buffer, dirty state and undo stack.
+    pub(crate) feature_source_mode: bool,
     step_input_row: usize,
     step_input_min_col: usize,
     pub step_keyword_picker: Option<StepKeywordPicker>,
@@ -2612,6 +2655,20 @@ pub struct App {
     pub(crate) chat_scrollbar: Option<ScrollbarBar>,
     /// Last rendered `(agent_id, max_scroll_offset)` for the active chat history.
     pub(crate) chat_max_scroll: Option<(usize, usize)>,
+    /// Projected line indices of user messages from the last chat render.
+    pub(crate) chat_user_anchor_lines: Vec<usize>,
+    /// Whether the inline `/` search input in AI chat history is actively editing.
+    pub(crate) chat_search_active: bool,
+    /// Query buffer for in-conversation `/` search.
+    pub(crate) chat_search_query: crate::authoring_tab::LineInput,
+    /// Projected line indices matching `chat_search_query`.
+    pub(crate) chat_search_matches: Vec<usize>,
+    /// Active index into `chat_search_matches`.
+    pub(crate) chat_search_match_idx: Option<usize>,
+    /// Whether the MindMap tree `/` filter bar is capturing input.
+    pub(crate) mindmap_search_active: bool,
+    /// Query buffer for the MindMap tree `/` filter.
+    pub(crate) mindmap_search_query: crate::authoring_tab::LineInput,
     /// Pointer offset below the thumb top while the scrollbar is being dragged.
     pub(crate) chat_scrollbar_grab: Option<u16>,
     /// Vertical scrollbars registered during the last render pass across Explore, MindMap, and Test Points.
@@ -2673,6 +2730,8 @@ pub struct App {
     /// Project `[[runners]]` routing, or the configuration error shown on run.
     pub run_routes: Result<teshi_engine::run_routing::RunRoutes, String>,
     runner_rx: Option<Receiver<RunEvent>>,
+    /// Timestamp when the current Explore run started, for live elapsed timer display.
+    pub(crate) explore_run_started_at: Option<Instant>,
     /// True when a bounded `poll_runner_events` cycle left more runner events queued.
     pub(crate) runner_has_backlog: bool,
     runner_cancel: Option<Sender<()>>,
@@ -2723,6 +2782,9 @@ pub struct App {
     pub explore_feature_scenario_memory: HashMap<usize, usize>,
     pub explore_scenario_step_memory: HashMap<(usize, usize), usize>,
     pub explore_case_map: HashMap<String, (usize, usize)>,
+    /// Requested cases while running, only failures after the runner exits.
+    /// Keep their paths across lazy file switches that reset numeric indices.
+    explore_run_cases: Vec<RunCase>,
     pub explore_case_status: HashMap<(usize, usize), RunStatus>,
     pub explore_case_details: HashMap<(usize, usize), CaseDetail>,
     /// Persisted runs backing the pane when the current session has no live
@@ -2773,6 +2835,8 @@ pub struct App {
     pub(crate) daemon_client: Option<teshi_agent_daemon::DaemonClient>,
     /// Whether the WebSocket link to the user-level daemon is currently healthy.
     pub(crate) daemon_connected: bool,
+    /// Saved selection to resolve by ID once the daemon supplies the open tabs.
+    pub(crate) daemon_initial_selection: Option<String>,
     /// Poll immediately after a daemon or standalone backend exhausts its batch.
     pub(crate) agent_has_backlog: bool,
     /// Persistent non-blocking daemon status notice (e.g., build mismatch).
@@ -2828,6 +2892,8 @@ pub struct App {
     /// Width in cells of the last rendered composer text area. Zero before the
     /// first frame; vertical caret movement falls back to logical lines then.
     pub composer_text_width: u16,
+    /// Width in cells of the last rendered fullscreen Ctrl+O draft editor body.
+    pub composer_editor_text_width: u16,
     /// Height in rows of the last rendered frame. Zero before the first frame;
     /// a paste then folds by its line count against a normal terminal height.
     pub(crate) terminal_rows: u16,
@@ -2907,13 +2973,24 @@ pub struct App {
     pub quit_panel_selection: usize,
     /// Whether the "Interrupt the current run?" confirmation is open.
     pub ai_interrupt_confirm: bool,
+    /// The thread and backend explicitly chosen before opening the interrupt dialog.
+    pub(crate) pending_backend_switch: Option<(usize, Option<crate::acp_agents::InstalledAgent>)>,
     /// Which button is focused in the interrupt panel: 0 = Interrupt, 1 = Continue.
     pub ai_interrupt_selection: usize,
     /// The open `:` command line, or `None` when the prompt is closed.
     pub command_line: Option<crate::authoring_tab::LineInput>,
+    /// History of executed `:` Ex commands (oldest → newest).
+    command_line_history: Vec<String>,
+    /// Current cursor inside `command_line_history` while recalling with Up/Down.
+    command_line_history_idx: Option<usize>,
+    /// Global fuzzy Command Palette modal state (`F2` / `Alt+P`).
+    pub(crate) command_palette: crate::command_palette::CommandPaletteState,
     /// Temporary one-shot status message (e.g. "AI applied filter: @smoke").
     pub status_message: Option<String>,
-    /// When the status message should be cleared (3-second lifespan).
+    pub(crate) notice_level: NoticeLevel,
+    /// Legacy writers still assign status directly. Only publish a change once.
+    published_status: String,
+    /// When the status message should be cleared.
     status_message_deadline: Option<Instant>,
     /// Set when an external feature refresh failed and retained the old project.
     feature_refresh_incomplete: bool,
@@ -2935,6 +3012,13 @@ pub struct App {
     /// Mirrors [`teshi_engine::AppSettings::requirement_linkage`] and is loaded
     /// by the interactive loop so unit tests stay isolated from user settings.
     pub requirement_linkage: bool,
+    /// Whether the TUI pins the Exit button to the bottom-right footer.
+    ///
+    /// Mirrors [`teshi_engine::AppSettings::show_exit_button`] and is loaded
+    /// by the interactive loop so unit tests stay isolated from user settings.
+    pub show_exit_button: bool,
+    /// Mirrors [`teshi_engine::AppSettings::ui_theme`] and is loaded from user settings on startup.
+    pub ui_theme: teshi_engine::UiThemePreference,
     /// Persisted UI locale preference (`system` / `en` / `zh-CN`).
     ///
     /// `App::from_project_directory` reads it once because Feature discovery
@@ -3834,6 +3918,7 @@ impl App {
         self.tp_feature_snapshot = None;
         self.git_status = prepared.git_status;
         self.git_status_rx = None;
+        self.git_status_watch = GitStatusWatch::default();
         self.git_status_refresh_requested = false;
         self.git_status_deadline_clear();
         self.git_status_revision = 0;
@@ -3872,6 +3957,7 @@ impl App {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.step_input_active = false;
+        self.feature_source_mode = false;
         self.step_input_row = 0;
         self.step_input_min_col = 0;
         self.step_keyword_picker = None;
@@ -3889,6 +3975,7 @@ impl App {
         self.dirty = false;
         self.run_routes = prepared.run_routes;
         self.runner_rx = None;
+        self.explore_run_started_at = None;
         self.runner_cancel = None;
         self.pending_agent_changes.clear();
         self.pending_change_diffs.clear();
@@ -3912,6 +3999,7 @@ impl App {
         self.explore_feature_scenario_memory.clear();
         self.explore_scenario_step_memory.clear();
         self.explore_case_map.clear();
+        self.explore_run_cases.clear();
         self.explore_case_status.clear();
         self.explore_case_details.clear();
         self.last_focused_context = None;
@@ -5879,12 +5967,14 @@ impl App {
 
     /// Whether short-lived UI debounce or expiry timers are pending.
     pub fn has_pending_timers(&self) -> bool {
-        self.feature_browser.has_pending_search()
+        self.daemon_sessions_loading()
+            || self.feature_browser.has_pending_search()
             || self.authoring_ui.has_pending_search()
             || self.status_message_deadline.is_some()
             || self.buffer_diagnostics_dirty_since.is_some()
             || self.buffer_diagnostics_rx.is_some()
             || self.git_status_rx.is_some()
+            || self.git_status_watch.rx.is_some()
             || self.git_status_refresh_requested
             || self
                 .history_index_worker
@@ -5904,10 +5994,17 @@ impl App {
         Ok(Self::empty(crate::config::load_config()?))
     }
 
-    /// Builds the editor state from parsed CLI arguments.
+    /// Builds a standalone editor from parsed CLI arguments.
     pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
-        let mut app = if let Some(reference) = cli.workspace.as_deref() {
-            Self::from_workspace_cli(cli, reference.trim())?
+        let mut app = Self::load_cli_project(cli)?;
+        app.restore_startup_sidebar();
+        Ok(app)
+    }
+
+    /// Load the project before choosing the owner of conversation history.
+    pub(crate) fn load_cli_project(cli: &crate::cli::Cli) -> Result<Self> {
+        if let Some(reference) = cli.workspace.as_deref() {
+            Self::from_workspace_cli(cli, reference.trim())
         } else {
             let config_root = cli
                 .paths
@@ -5931,14 +6028,14 @@ impl App {
                     cli.recursive,
                     true,
                     requirements_root,
-                )?
+                )
             } else {
                 let paths: Vec<PathBuf> = cli.paths.iter().map(PathBuf::from).collect();
                 let feature_file = paths
                     .iter()
                     .find(|p| p.extension().is_some_and(|ext| ext == "feature"));
                 if let Some(p) = feature_file {
-                    Self::from_file(p, config, requirements_root)?
+                    Self::load_feature_file(p, config, requirements_root)
                 } else {
                     match paths.iter().find(|p| p.is_dir()) {
                         Some(p) => Self::from_project_directory(
@@ -5947,17 +6044,21 @@ impl App {
                             cli.recursive,
                             false,
                             requirements_root,
-                        )?,
-                        None => Self::empty_with_requirements(config, requirements_root),
+                        ),
+                        None => Ok(Self::empty_with_requirements(config, requirements_root)),
                     }
                 }
             }
-        };
-        // Only leave the right chat pane blank on initial launch when there are
-        // multiple conversations or restored history to choose from in the sidebar.
-        app.ai_chat_empty =
-            app.agents.len() > 1 || app.agents.iter().any(|a| !a.messages().is_empty());
-        Ok(app)
+        }
+    }
+
+    /// Restore local UI preferences in both modes. Only standalone windows
+    /// need to read the transcripts that the daemon would otherwise replace.
+    pub(crate) fn restore_startup_sidebar(&mut self) {
+        self.restore_sidebar_workspace();
+        self.show_selection_warning();
+        self.ai_chat_empty =
+            self.agents.len() > 1 || self.agents.iter().any(|a| !a.messages().is_empty());
     }
 
     fn from_workspace_cli(cli: &crate::cli::Cli, reference: &str) -> Result<Self> {
@@ -6073,7 +6174,7 @@ impl App {
         } else {
             gherkin::parse_project_shallow(discovery_root)
         };
-        Self::from_loaded_directory(
+        let mut app = Self::from_loaded_directory(
             dir,
             discovery_root,
             config,
@@ -6081,7 +6182,10 @@ impl App {
             requirements_root,
             project,
             None,
-        )
+        )?;
+        app.restore_sidebar_workspace();
+        app.show_selection_warning();
+        Ok(app)
     }
 
     fn from_loaded_directory(
@@ -6137,6 +6241,7 @@ impl App {
             project,
             git_status,
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -6170,6 +6275,7 @@ impl App {
             // Overwritten below once buffer count is known.
             status: String::new(),
             step_input_active: false,
+            feature_source_mode: false,
             step_input_row: 0,
             step_input_min_col: 0,
             step_keyword_picker: None,
@@ -6185,6 +6291,13 @@ impl App {
             chat_history_rect: None,
             chat_scrollbar: None,
             chat_max_scroll: None,
+            chat_user_anchor_lines: Vec::new(),
+            chat_search_active: false,
+            chat_search_query: crate::authoring_tab::LineInput::default(),
+            chat_search_matches: Vec::new(),
+            chat_search_match_idx: None,
+            mindmap_search_active: false,
+            mindmap_search_query: crate::authoring_tab::LineInput::default(),
             chat_scrollbar_grab: None,
             vertical_scrollbars: Vec::new(),
             vertical_scrollbar_grab: None,
@@ -6216,6 +6329,7 @@ impl App {
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            explore_run_started_at: None,
             runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
@@ -6246,6 +6360,7 @@ impl App {
             explore_feature_scenario_memory: HashMap::new(),
             explore_scenario_step_memory: HashMap::new(),
             explore_case_map: HashMap::new(),
+            explore_run_cases: Vec::new(),
             explore_case_status: HashMap::new(),
             explore_case_details: HashMap::new(),
             explore_history: Default::default(),
@@ -6276,6 +6391,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -6304,6 +6420,7 @@ impl App {
             ai_composer_button_focused: false,
             attention_jump_watch: None,
             composer_text_width: 0,
+            composer_editor_text_width: 80,
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
@@ -6340,17 +6457,25 @@ impl App {
             last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
+            command_line_history: Vec::new(),
+            command_line_history_idx: None,
+            command_palette: crate::command_palette::CommandPaletteState::default(),
             quit_panel_selection: 0,
             ai_interrupt_confirm: false,
+            pending_backend_switch: None,
             ai_interrupt_selection: 0,
             status_message: None,
             feature_refresh_incomplete: false,
             status_message_deadline: None,
+            published_status: String::new(),
+            notice_level: Default::default(),
             version: String::new(),
             config,
             auth_panel_active: false,
             inject_prompt_sections: true,
             requirement_linkage: true,
+            show_exit_button: true,
+            ui_theme: teshi_engine::UiThemePreference::Auto,
             ui_locale: teshi_engine::UiLocalePreference::System,
             ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
@@ -6425,7 +6550,6 @@ impl App {
         app.lazy_features = lazy_features;
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
-        app.restore_sidebar_workspace();
         app.mindmap_index.apply_highlight_categories("root");
         let n = app.buffers.len();
         app.status = crate::i18n::fill(
@@ -6434,13 +6558,24 @@ impl App {
         );
         app.sync_cursor_to_first_node();
         app.normalize_explore_selection();
-        app.show_selection_warning();
         app.refresh_capture_index();
         app.reload_prompt_history();
         Ok(app)
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn from_file(
+        path: &PathBuf,
+        config: AppConfig,
+        requirements_root: PathBuf,
+    ) -> Result<Self> {
+        let mut app = Self::load_feature_file(path, config, requirements_root)?;
+        app.restore_sidebar_workspace();
+        app.show_selection_warning();
+        Ok(app)
+    }
+
+    fn load_feature_file(
         path: &PathBuf,
         config: AppConfig,
         requirements_root: PathBuf,
@@ -6478,6 +6613,7 @@ impl App {
             project,
             git_status,
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -6521,6 +6657,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -6549,6 +6686,7 @@ impl App {
             ai_composer_button_focused: false,
             attention_jump_watch: None,
             composer_text_width: 0,
+            composer_editor_text_width: 80,
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
@@ -6584,6 +6722,7 @@ impl App {
             last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             step_input_active: false,
+            feature_source_mode: false,
             step_input_row: 0,
             step_input_min_col: 0,
             step_keyword_picker: None,
@@ -6599,6 +6738,13 @@ impl App {
             chat_history_rect: None,
             chat_scrollbar: None,
             chat_max_scroll: None,
+            chat_user_anchor_lines: Vec::new(),
+            chat_search_active: false,
+            chat_search_query: crate::authoring_tab::LineInput::default(),
+            chat_search_matches: Vec::new(),
+            chat_search_match_idx: None,
+            mindmap_search_active: false,
+            mindmap_search_query: crate::authoring_tab::LineInput::default(),
             chat_scrollbar_grab: None,
             vertical_scrollbars: Vec::new(),
             vertical_scrollbar_grab: None,
@@ -6630,6 +6776,7 @@ impl App {
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            explore_run_started_at: None,
             runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
@@ -6660,6 +6807,7 @@ impl App {
             explore_feature_scenario_memory: HashMap::new(),
             explore_scenario_step_memory: HashMap::new(),
             explore_case_map: HashMap::new(),
+            explore_run_cases: Vec::new(),
             explore_case_status: HashMap::new(),
             explore_case_details: HashMap::new(),
             explore_history: Default::default(),
@@ -6680,17 +6828,25 @@ impl App {
             scenario_dropdown_selection: 0,
             quit_pending_confirm: false,
             command_line: None,
+            command_line_history: Vec::new(),
+            command_line_history_idx: None,
+            command_palette: crate::command_palette::CommandPaletteState::default(),
             quit_panel_selection: 0,
             ai_interrupt_confirm: false,
+            pending_backend_switch: None,
             ai_interrupt_selection: 0,
             status_message: None,
             feature_refresh_incomplete: false,
             status_message_deadline: None,
+            published_status: String::new(),
+            notice_level: Default::default(),
             version: String::new(),
             config,
             auth_panel_active: false,
             inject_prompt_sections: true,
             requirement_linkage: true,
+            show_exit_button: true,
+            ui_theme: teshi_engine::UiThemePreference::Auto,
             ui_locale: teshi_engine::UiLocalePreference::System,
             ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
@@ -6767,11 +6923,9 @@ impl App {
         };
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
-        app.restore_sidebar_workspace();
         app.sync_cursor_to_first_node();
         app.normalize_explore_selection();
         app.mindmap_index.apply_highlight_categories("root");
-        app.show_selection_warning();
         app.refresh_capture_index();
         app.reload_prompt_history();
         Ok(app)
@@ -6805,6 +6959,7 @@ impl App {
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -6848,6 +7003,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -6876,6 +7032,7 @@ impl App {
             ai_composer_button_focused: false,
             attention_jump_watch: None,
             composer_text_width: 0,
+            composer_editor_text_width: 80,
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
@@ -6911,6 +7068,7 @@ impl App {
             last_sidebar_workspace_hash: None,
             last_sidebar_save: None,
             step_input_active: false,
+            feature_source_mode: false,
             step_input_row: 0,
             step_input_min_col: 0,
             step_keyword_picker: None,
@@ -6926,6 +7084,13 @@ impl App {
             chat_history_rect: None,
             chat_scrollbar: None,
             chat_max_scroll: None,
+            chat_user_anchor_lines: Vec::new(),
+            chat_search_active: false,
+            chat_search_query: crate::authoring_tab::LineInput::default(),
+            chat_search_matches: Vec::new(),
+            chat_search_match_idx: None,
+            mindmap_search_active: false,
+            mindmap_search_query: crate::authoring_tab::LineInput::default(),
             chat_scrollbar_grab: None,
             vertical_scrollbars: Vec::new(),
             vertical_scrollbar_grab: None,
@@ -6957,6 +7122,7 @@ impl App {
             redo_stack: Vec::new(),
             run_routes: runner::load_project_routes(&project_root),
             runner_rx: None,
+            explore_run_started_at: None,
             runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
@@ -6987,6 +7153,7 @@ impl App {
             explore_feature_scenario_memory: HashMap::new(),
             explore_scenario_step_memory: HashMap::new(),
             explore_case_map: HashMap::new(),
+            explore_run_cases: Vec::new(),
             explore_case_status: HashMap::new(),
             explore_case_details: HashMap::new(),
             explore_history: Default::default(),
@@ -7007,17 +7174,25 @@ impl App {
             scenario_dropdown_selection: 0,
             quit_pending_confirm: false,
             command_line: None,
+            command_line_history: Vec::new(),
+            command_line_history_idx: None,
+            command_palette: crate::command_palette::CommandPaletteState::default(),
             quit_panel_selection: 0,
             ai_interrupt_confirm: false,
+            pending_backend_switch: None,
             ai_interrupt_selection: 0,
             status_message: None,
             feature_refresh_incomplete: false,
             status_message_deadline: None,
+            published_status: String::new(),
+            notice_level: Default::default(),
             version: String::new(),
             config,
             auth_panel_active: false,
             inject_prompt_sections: true,
             requirement_linkage: true,
+            show_exit_button: true,
+            ui_theme: teshi_engine::UiThemePreference::Auto,
             ui_locale: teshi_engine::UiLocalePreference::System,
             ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
@@ -7502,6 +7677,25 @@ impl App {
         if keep_rx {
             self.runner_rx = Some(rx);
         } else {
+            if self.runner_cancel.is_none() {
+                for (key, status) in &mut self.explore_case_status {
+                    if matches!(status, RunStatus::Queued | RunStatus::Running) {
+                        *status = RunStatus::NotStarted;
+                        if let Some(detail) = self.explore_case_details.get_mut(key) {
+                            detail.status = *status;
+                            detail.message = Some(crate::i18n::t("status.run_stopped").into());
+                        }
+                    }
+                }
+                self.status = crate::i18n::t("status.run_stopped").into();
+                self.refresh_test_points_exec_statuses();
+            }
+            self.explore_run_cases.retain(|case| {
+                self.explore_case_map
+                    .get(&case.id)
+                    .and_then(|key| self.explore_case_status.get(key))
+                    == Some(&RunStatus::Failed)
+            });
             self.runner_cancel = None;
             if let Err(error) = self.advance_project_switch_after_tasks() {
                 self.project_switch.cancel();
@@ -7579,6 +7773,7 @@ impl App {
 
     fn cancel_agent_turn_for(&mut self, agent_idx: usize) {
         self.ai_interrupt_confirm = false;
+        self.pending_backend_switch = None;
         self.agents[agent_idx].chat.queue_ready = false;
         if self.is_daemon_mode() {
             // The daemon owns the live turn and its transcript; cancelling the idle
@@ -7621,6 +7816,7 @@ impl App {
         self.clear_chat_selection();
         self.quit_pending_confirm = false;
         self.ai_interrupt_confirm = false;
+        self.pending_backend_switch = None;
     }
 
     /// Take the newest queued follow-up back into the composer without touching
@@ -7667,6 +7863,7 @@ impl App {
         // queued item jumps ahead during the cancel -> send transition.
         self.agent_mut().chat.queue_ready = false;
         self.ai_interrupt_confirm = false;
+        self.pending_backend_switch = None;
         if self.is_daemon_mode() {
             if self.daemon_send_queued_prompt_now(self.selected_agent, Some(target)) {
                 // Keep any active approval card / tool status intact until the daemon
@@ -8913,50 +9110,42 @@ impl App {
         items
     }
 
-    /// Visible non-settled session cards (and their `+N more` rows) for session-level `j`/`k`.
-    ///
-    /// Settled (`已收尾`) sessions are excluded. Cards under collapsed workspaces or
-    /// collapsed shelves are omitted until their headers are expanded.
+    /// Visible cards and overflow rows under expanded shelves and workspaces.
     fn ai_sidebar_session_items(&self) -> Vec<AiSidebarCursor> {
-        let sections = self.agent_sidebar_sections();
-        let mut items = Vec::new();
-        for section in [AiSidebarSection::Active, AiSidebarSection::Working] {
-            for group in self.sidebar_groups_for_section(&sections, section) {
-                let expanded = group.label.is_empty()
-                    || !self.ai_sidebar_collapsed_groups.contains(&group.key);
-                if !expanded {
-                    continue;
-                }
-                let limit = self.sidebar_group_visible_limit(&group.key, group.indices.len());
-                for &agent_idx in &group.indices[..limit] {
-                    items.push(AiSidebarCursor::Agent(agent_idx));
-                }
-                if group.indices.len() > limit {
-                    items.push(AiSidebarCursor::GroupMore {
-                        section,
-                        key: group.key.clone(),
-                    });
-                }
-                if limit > AI_SIDEBAR_GROUP_COLLAPSE_TARGET {
-                    items.push(AiSidebarCursor::GroupLess {
-                        section,
-                        key: group.key.clone(),
-                    });
-                }
-            }
-        }
-        items
+        self.ai_sidebar_nav_items()
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    AiSidebarCursor::Agent(_)
+                        | AiSidebarCursor::GroupMore { .. }
+                        | AiSidebarCursor::GroupLess { .. }
+                )
+            })
+            .collect()
     }
 
-    /// Flat list of every focusable sidebar row (used to validate a stored cursor).
+    /// Flat list of every focusable sidebar row in visual screen order
+    /// (`Active -> Working shelf/groups -> Settled shelf/groups`), used to
+    /// validate a stored cursor.
     pub(crate) fn ai_sidebar_nav_items(&self) -> Vec<AiSidebarCursor> {
         let sections = self.agent_sidebar_sections();
-        let mut items = self.ai_sidebar_shelf_items();
+        let mut items = Vec::new();
         for section in [
             AiSidebarSection::Active,
             AiSidebarSection::Working,
             AiSidebarSection::Settled,
         ] {
+            match section {
+                AiSidebarSection::Working if !sections.working.is_empty() => {
+                    items.push(AiSidebarCursor::Shelf(AiSidebarSection::Working));
+                }
+                // Settled drawer chrome is always docked, even when empty.
+                AiSidebarSection::Settled => {
+                    items.push(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
+                }
+                AiSidebarSection::Active | AiSidebarSection::Working => {}
+            }
             for group in self.sidebar_groups_for_section(&sections, section) {
                 if !group.label.is_empty() {
                     items.push(AiSidebarCursor::GroupHeader {
@@ -9050,7 +9239,17 @@ impl App {
                 }
             }
         }
-        items.into_iter().next()
+        if let Some(first_agent) = self.agent_sidebar_visible_order().into_iter().next() {
+            let item = AiSidebarCursor::Agent(first_agent);
+            if items.contains(&item) {
+                return Some(item);
+            }
+        }
+        self.ai_sidebar_group_header_items()
+            .into_iter()
+            .next()
+            .or_else(|| self.ai_sidebar_shelf_items().into_iter().next())
+            .or_else(|| items.into_iter().next())
     }
 
     /// Resolve the live focused cursor in the AI sidebar tree.
@@ -9064,11 +9263,7 @@ impl App {
         self.default_ai_sidebar_cursor()
     }
 
-    /// True while the AI sidebar holds focus on a non-conversation row (a
-    /// workspace group header, the Working/Settled shelf, or a
-    /// `还有 N 条`/`收起` overflow row). The AI tab answers with the
-    /// pick-a-session hint instead of the chat panel; landing on a
-    /// conversation card restores it with draft and scroll intact.
+    /// Guard conversation-specific actions while the cursor is on a header.
     pub(crate) fn ai_sidebar_pick_session_focused(&self) -> bool {
         self.ai_sidebar_focused
             && matches!(
@@ -9121,8 +9316,6 @@ impl App {
         let next_pos = match items.iter().position(|item| item == &current) {
             Some(pos) if forward => (pos + 1) % items.len(),
             Some(pos) => (pos + items.len() - 1) % items.len(),
-            // Cursor is not in the sibling ring (e.g. a Settled card while session
-            // j/k excludes 已收尾): enter the ring from the near end.
             None if forward => 0,
             None => items.len() - 1,
         };
@@ -9139,22 +9332,16 @@ impl App {
             | Some(AiSidebarCursor::GroupLess { section, key }) => {
                 Some(AiSidebarCursor::GroupHeader { section, key })
             }
-            Some(AiSidebarCursor::GroupHeader { section, key })
-                if !self.ai_sidebar_collapsed_groups.contains(&key) =>
-            {
-                self.toggle_ai_sidebar_workspace(section, key);
-                return;
-            }
-            Some(AiSidebarCursor::GroupHeader { section, .. })
-                if matches!(
-                    section,
-                    AiSidebarSection::Working | AiSidebarSection::Settled
-                ) =>
-            {
-                Some(AiSidebarCursor::Shelf(section))
-            }
-            // Active has no shelf chrome; shelves are already the top level.
-            Some(AiSidebarCursor::GroupHeader { .. } | AiSidebarCursor::Shelf(_)) | None => None,
+            Some(AiSidebarCursor::GroupHeader { section, .. }) => match section {
+                AiSidebarSection::Working | AiSidebarSection::Settled => {
+                    Some(AiSidebarCursor::Shelf(section))
+                }
+                // Active has no shelf chrome; climb to the first shelf header
+                // so `h`/`l` stay symmetric between L1 (groups) and L0 (shelves).
+                AiSidebarSection::Active => self.ai_sidebar_shelf_items().into_iter().next(),
+            },
+            // Shelves are already the top level.
+            Some(AiSidebarCursor::Shelf(_)) | None => None,
         };
         if let Some(parent) = parent {
             self.ai_sidebar_cursor = Some(parent);
@@ -9171,40 +9358,54 @@ impl App {
                     AiSidebarSection::Settled => self.ai_sidebar_settled_expanded,
                     AiSidebarSection::Active => true,
                 };
-                if !expanded {
-                    return;
-                }
-                let sections = self.agent_sidebar_sections();
-                let first_child = self
-                    .sidebar_groups_for_section(&sections, section)
-                    .into_iter()
-                    .find_map(|group| {
-                        if group.label.is_empty() {
-                            group.indices.first().copied().map(AiSidebarCursor::Agent)
-                        } else {
-                            Some(AiSidebarCursor::GroupHeader {
-                                section,
-                                key: group.key,
-                            })
-                        }
+                let first_child = if expanded {
+                    let sections = self.agent_sidebar_sections();
+                    self.sidebar_groups_for_section(&sections, section)
+                        .into_iter()
+                        .find_map(|group| {
+                            if group.label.is_empty() {
+                                group.indices.first().copied().map(AiSidebarCursor::Agent)
+                            } else {
+                                Some(AiSidebarCursor::GroupHeader {
+                                    section,
+                                    key: group.key,
+                                })
+                            }
+                        })
+                } else {
+                    None
+                };
+                // Never auto-expand a collapsed shelf on `l`: glide to the
+                // next visible lower-level entry instead.
+                let target = first_child
+                    .or_else(|| self.ai_sidebar_group_header_items().into_iter().next())
+                    .or_else(|| {
+                        self.agent_sidebar_visible_order()
+                            .into_iter()
+                            .next()
+                            .map(AiSidebarCursor::Agent)
                     });
-                if let Some(child) = first_child {
+                if let Some(child) = target {
                     self.apply_ai_sidebar_cursor(child);
                 }
             }
             Some(AiSidebarCursor::GroupHeader { section, key }) => {
-                if self.ai_sidebar_collapsed_groups.contains(&key) {
-                    self.toggle_ai_sidebar_workspace(section, key);
-                    return;
-                }
-                let sections = self.agent_sidebar_sections();
-                let first_agent = self
-                    .sidebar_groups_for_section(&sections, section)
-                    .into_iter()
-                    .find(|group| group.key == key)
-                    .and_then(|group| group.indices.first().copied());
-                if let Some(first_idx) = first_agent {
-                    self.apply_ai_sidebar_cursor(AiSidebarCursor::Agent(first_idx));
+                let first_agent = if !self.ai_sidebar_collapsed_groups.contains(&key) {
+                    let sections = self.agent_sidebar_sections();
+                    self.sidebar_groups_for_section(&sections, section)
+                        .into_iter()
+                        .find(|group| group.key == key)
+                        .and_then(|group| group.indices.first().copied())
+                } else {
+                    None
+                };
+                // Never auto-expand a collapsed workspace on `l`: glide to the
+                // first visible conversation card instead.
+                let target = first_agent
+                    .or_else(|| self.agent_sidebar_visible_order().into_iter().next())
+                    .map(AiSidebarCursor::Agent);
+                if let Some(agent) = target {
+                    self.apply_ai_sidebar_cursor(agent);
                 }
             }
             Some(AiSidebarCursor::GroupMore { section, key }) => {
@@ -9538,12 +9739,12 @@ impl App {
     /// `Enter` keeps it, and Up/Down fall through so the list stays navigable.
     pub(crate) fn handle_test_points_fe_search_key(&mut self, event: KeyEvent) -> bool {
         if self.active_tab != MainTab::TestPoints
-            || self.test_points_ui.focus != crate::test_points_tab::TestPointsFocus::FeList
             || self.test_points_ui.editing
             || self.pending_delete.is_some()
             || self.quit_pending_confirm
             || self.ai_interrupt_confirm
             || self.command_line.is_some()
+            || self.command_palette.active
             || self.auth_panel_active
             || self.model_panel_active
             || self.session_panel_active
@@ -9581,6 +9782,8 @@ impl App {
                 return false;
             }
             let shift = event.modifiers.contains(KeyModifiers::SHIFT);
+            let canvas =
+                self.test_points_ui.focus != crate::test_points_tab::TestPointsFocus::FeList;
             match event.code {
                 KeyCode::Esc => self.test_points_ui.clear_fe_search(),
                 KeyCode::Enter => self.test_points_ui.confirm_fe_search(),
@@ -9603,11 +9806,18 @@ impl App {
                     .fe_search
                     .move_cursor_select(crate::authoring_tab::CursorMotion::End, shift),
                 // Keep the list navigable without leaving the search field.
+                KeyCode::Up | KeyCode::Down if canvas => {
+                    self.find_test_point(if event.code == KeyCode::Up { -1 } else { 1 });
+                    return true;
+                }
                 KeyCode::Up | KeyCode::Down => return false,
                 KeyCode::Char(ch) if !ch.is_control() => {
                     self.test_points_ui.fe_search.insert(ch);
                 }
                 _ => {}
+            }
+            if canvas && self.test_points_ui.fe_search_active {
+                self.find_test_point(0);
             }
             return true;
         }
@@ -9622,6 +9832,18 @@ impl App {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn find_test_point(&mut self, delta: isize) {
+        if let Some(artifacts) = self.authoring_ui.artifacts.as_ref() {
+            let message = crate::i18n::t("inspect.no_match");
+            if !self.test_points_ui.find_canvas_point(artifacts, delta) {
+                self.set_status_message(message.into());
+            } else if self.status_message.as_deref() == Some(message) {
+                self.status_message = None;
+                self.status_message_deadline = None;
+            }
         }
     }
 
@@ -9860,6 +10082,7 @@ impl App {
             || self.quit_pending_confirm
             || self.ai_interrupt_confirm
             || self.command_line.is_some()
+            || self.command_palette.active
             || self.auth_panel_active
             || self.model_panel_active
             || self.session_panel_active
@@ -10080,6 +10303,10 @@ impl App {
     /// Persist globally shared open sidebar cards alongside per-project UI drawer flags.
     pub(crate) fn save_sidebar_workspace(&mut self, force: bool) {
         if self.is_daemon_mode() {
+            // A placeholder has no authoritative sidebar preferences yet.
+            if self.daemon_sessions_loading() {
+                return;
+            }
             if let Some(client) = &self.daemon_client {
                 client.send_command(teshi_agent_daemon::DaemonCommand::SetSidebarPrefs {
                     settled_expanded: Some(self.ai_sidebar_settled_expanded),
@@ -10177,6 +10404,11 @@ impl App {
         } else if let Some(ref state) = project_ui_opt {
             self.ai_sidebar_collapsed = state.sidebar_collapsed;
             self.ai_sidebar_settled_expanded = false;
+        }
+
+        if self.is_daemon_mode() {
+            self.daemon_initial_selection = global_opt.and_then(|state| state.active_session_id);
+            return;
         }
 
         let selection_root = self.acp_selection_root();
@@ -10691,6 +10923,7 @@ impl App {
     /// open, otherwise the selected agent's live input.
     fn active_composer_mut(&mut self) -> &mut crate::composer::Composer {
         if let Some(editor) = self.composer_editor.as_mut() {
+            editor.confirm_discard = false;
             &mut editor.draft
         } else {
             &mut self.agents[self.selected_agent].input
@@ -10718,26 +10951,36 @@ impl App {
     /// Opens the fullscreen draft editor on the draft as it would send it.
     ///
     /// Placeholders are expanded first: a label means nothing outside the
-    /// composer, so the editor never shows one it cannot resolve.
+    /// composer, so the editor never shows one it cannot resolve. Unmodified
+    /// folded-paste bodies are remembered so applying re-folds them.
     fn open_composer_editor(&mut self) {
         if self.composer_editor.is_some() || self.history_search.is_some() {
             return;
         }
         self.focus_ai_input();
-        let (text, cursor) = {
+        let (text, cursor, preserved_pastes) = {
             let agent = self.agent();
             let source = agent.input.text();
             let caret = char_to_byte_idx(source, agent.input.cursor());
-            expand_draft_placeholders(
+            let pastes: Vec<String> = crate::chat_pastes::placeholders(source, &agent.input_pastes)
+                .into_iter()
+                .filter_map(|(_, number)| agent.input_pastes.text(number).map(str::to_owned))
+                .collect();
+            let (expanded, mapped) = expand_draft_placeholders(
                 source,
                 &agent.input_images,
                 &agent.input_pastes,
                 Some(caret),
-            )
+            );
+            (expanded, mapped, pastes)
         };
-        self.composer_editor = Some(crate::prompt_history::ComposerEditorState::open(
-            &text, cursor,
-        ));
+        self.composer_editor = Some(
+            crate::prompt_history::ComposerEditorState::open_with_pastes(
+                &text,
+                cursor,
+                preserved_pastes,
+            ),
+        );
         self.slash_suggestion_active = false;
         self.reset_mention_popup();
         self.status = "Draft editor · Ctrl+S apply · Esc discard".into();
@@ -10745,8 +10988,9 @@ impl App {
 
     /// Writes the fullscreen editor draft back into the live composer.
     ///
-    /// The editor produced plain text: no label comes back, because it stood
-    /// for a paste that is now written out in full.
+    /// Any folded paste whose expanded payload survived verbatim is re-folded
+    /// back into `[Pasted text #N]` so opening Ctrl+O does not explode long
+    /// pastes back into the compact composer.
     fn apply_composer_editor(&mut self) {
         let Some(editor) = self.composer_editor.take() else {
             return;
@@ -10786,10 +11030,52 @@ impl App {
             mapped_cursor = Some(draft.chars().count() + text[last..caret_byte].chars().count());
         }
         draft.push_str(&text[last..]);
-        let cursor = mapped_cursor
+        let mut cursor = mapped_cursor
             .unwrap_or_else(|| draft.chars().count())
             .min(draft.chars().count());
-        self.write_ai_draft(agent_idx, draft, images, Default::default());
+        let mut pastes = crate::chat_pastes::DraftPastes::default();
+        if !editor.preserved_pastes.is_empty() {
+            let mut search_from = 0usize;
+            let mut folded = String::with_capacity(draft.len());
+            let mut cur_byte = char_to_byte_idx(&draft, cursor);
+            let mut new_cursor = None;
+            let mut last_byte = 0usize;
+            for body in editor.preserved_pastes {
+                if !crate::chat_pastes::folds(&body, self.terminal_rows) {
+                    continue;
+                }
+                let Some(rel) = draft[search_from..].find(&body) else {
+                    continue;
+                };
+                let start = search_from + rel;
+                let end = start + body.len();
+                if new_cursor.is_none() && cur_byte <= start {
+                    new_cursor =
+                        Some(folded.chars().count() + draft[last_byte..cur_byte].chars().count());
+                }
+                folded.push_str(&draft[last_byte..start]);
+                let label = pastes.attach(body);
+                folded.push_str(&label);
+                if new_cursor.is_none() && cur_byte <= end {
+                    new_cursor = Some(folded.chars().count());
+                }
+                last_byte = end;
+                search_from = end;
+            }
+            if last_byte > 0 {
+                if new_cursor.is_none() {
+                    cur_byte = cur_byte.min(draft.len());
+                    new_cursor =
+                        Some(folded.chars().count() + draft[last_byte..cur_byte].chars().count());
+                }
+                folded.push_str(&draft[last_byte..]);
+                draft = folded;
+                cursor = new_cursor
+                    .unwrap_or_else(|| draft.chars().count())
+                    .min(draft.chars().count());
+            }
+        }
+        self.write_ai_draft(agent_idx, draft, images, pastes);
         self.agents[agent_idx].input.set_cursor(cursor);
         self.sync_mention_popup();
         self.focus_ai_input();
@@ -10862,7 +11148,18 @@ impl App {
     }
 
     /// Closes the fullscreen editor without changing the live composer.
+    ///
+    /// When the buffer has unsaved edits, the first dismiss asks for
+    /// confirmation instead of silently losing work; a second dismiss closes.
     fn dismiss_composer_editor(&mut self) {
+        if let Some(editor) = self.composer_editor.as_mut()
+            && editor.is_dirty()
+            && !editor.confirm_discard
+        {
+            editor.confirm_discard = true;
+            self.status = "Unsaved changes · press Esc again to discard · Ctrl+S apply".into();
+            return;
+        }
         if self.composer_editor.take().is_some() {
             self.focus_ai_input();
             self.status = "Draft editor discarded".into();
@@ -11387,6 +11684,7 @@ impl App {
                     Ok(Some(AgentBackendEvent::PermissionRequest {
                         request_id,
                         options,
+                        summary,
                     })) => {
                         // Park the turn until the user picks an option (or
                         // rejects). Empty option lists reject immediately.
@@ -11408,6 +11706,7 @@ impl App {
                             &options,
                         );
                         self.agents[i].pending_acp_permission = Some(AcpPermissionPrompt {
+                            summary,
                             request_id,
                             options,
                             selected: 0,
@@ -11590,6 +11889,7 @@ impl App {
             )
         {
             self.ai_interrupt_confirm = false;
+            self.pending_backend_switch = None;
             changed = true;
         }
         changed
@@ -12323,6 +12623,7 @@ impl App {
             let was_active = matches!(prev_status, AiStatus::Waiting | AiStatus::AwaitingApproval);
             if interrupt && was_active {
                 self.ai_interrupt_confirm = false;
+                self.pending_backend_switch = None;
                 self.agents[agent_idx].pending_acp_permission = None;
                 self.agents[agent_idx].tool_status = None;
             }
@@ -13605,6 +13906,7 @@ impl App {
             return false;
         }
         self.last_external_check = Instant::now();
+        self.start_git_status_probe();
         // Requirement folders are a project-scoped view of their own file, unrelated to the
         // Feature buffer the prompt asks about, so they keep syncing while it is open.
         let mut changed = self.authoring_ui.poll_organization_changes();
@@ -13808,7 +14110,7 @@ impl App {
                 .into();
     }
 
-    /// Clear the temporary status message if its 3-second lifespan has elapsed.
+    /// Clear the temporary status message once its deadline has elapsed.
     pub fn poll_status_message_expiry(&mut self) -> bool {
         if let Some(deadline) = self.status_message_deadline
             && Instant::now() >= deadline
@@ -13820,11 +14122,30 @@ impl App {
         false
     }
 
-    /// Set a temporary status message that auto-clears after 3 seconds.
-    /// Publishes a visible, expiring status message across terminal views.
+    pub(crate) fn publish_changed_status(&mut self) {
+        if self.status != self.published_status {
+            if self.status.is_empty() {
+                self.published_status.clear();
+            } else {
+                self.notify_status(NoticeLevel::Info);
+            }
+        }
+    }
+
+    fn notify_status(&mut self, level: NoticeLevel) {
+        self.publish_notice(self.status.clone(), level);
+    }
+
     pub(crate) fn set_status_message(&mut self, msg: String) {
+        self.publish_notice(msg, NoticeLevel::Info);
+    }
+
+    fn publish_notice(&mut self, msg: String, level: NoticeLevel) {
+        self.published_status.clone_from(&self.status);
+        self.notice_level = level;
         self.status_message = Some(msg);
-        self.status_message_deadline = Some(Instant::now() + Duration::from_secs(3));
+        let ttl = if level == NoticeLevel::Error { 10 } else { 3 };
+        self.status_message_deadline = Some(Instant::now() + Duration::from_secs(ttl));
     }
 
     // ── Agent MindMap modification helpers ────────────────────────────
@@ -13860,7 +14181,132 @@ impl App {
     /// Clear the MindMap filter (called by Agent tools).
     pub fn clear_mindmap_filter(&mut self) {
         self.mindmap_index.clear_filter();
+        self.mindmap_search_active = false;
+        self.mindmap_search_query.clear();
         self.set_status_message(crate::i18n::t("status.ai_cleared_filter").into());
+    }
+
+    pub(crate) fn sync_mindmap_search_filter(&mut self) {
+        let query = self.mindmap_search_query.text().trim().to_string();
+        if query.is_empty() {
+            self.mindmap_index.clear_filter();
+        } else {
+            self.mindmap_index
+                .apply_filter(mindmap::MindMapFilter::NameContains(query));
+        }
+        self.tree_state.sync_visible_rows(&self.mindmap_index);
+    }
+
+    /// Handles `/` live filtering on the MindMap tree and `Esc` to clear an active filter.
+    pub(crate) fn handle_mindmap_search_key(&mut self, event: crossterm::event::KeyEvent) -> bool {
+        use crate::authoring_tab::CursorMotion;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if self.active_tab != MainTab::MindMap
+            || self.mindmap_focus != MindMapFocus::Main
+            || self.pending_delete.is_some()
+            || self.quit_pending_confirm
+            || self.ai_interrupt_confirm
+            || self.command_line.is_some()
+            || self.command_palette.active
+            || self.auth_panel_active
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.authoring_ui.requirement_picker_open
+            || self.help_guide.active
+            || self.action_overflow_menu.is_some()
+            || self.agent_profile_panel_active
+            || self.scenario_dropdown_open
+            || self.has_external_change_prompt()
+            || self.has_agent_change_prompt()
+            || self.has_acp_permission_prompt()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active()
+        {
+            return false;
+        }
+        if !self.mindmap_search_active {
+            if event.code == KeyCode::Char('/') && event.modifiers == KeyModifiers::NONE {
+                self.mindmap_search_active = true;
+                self.mindmap_search_query.move_cursor(CursorMotion::End);
+                return true;
+            }
+            if event.code == KeyCode::Esc && self.mindmap_index.has_active_filter() {
+                self.mindmap_index.clear_filter();
+                self.mindmap_search_query.clear();
+                self.tree_state.sync_visible_rows(&self.mindmap_index);
+                self.status = "MindMap filter cleared".into();
+                return true;
+            }
+            return false;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            return match event.code {
+                KeyCode::Char('u') => {
+                    self.mindmap_search_query.clear();
+                    self.sync_mindmap_search_filter();
+                    true
+                }
+                _ => {
+                    self.mindmap_search_active = false;
+                    false
+                }
+            };
+        }
+        match event.code {
+            KeyCode::Esc => {
+                self.mindmap_search_active = false;
+                self.mindmap_search_query.clear();
+                self.mindmap_index.clear_filter();
+                self.tree_state.sync_visible_rows(&self.mindmap_index);
+                true
+            }
+            KeyCode::Enter => {
+                self.mindmap_search_active = false;
+                self.sync_mindmap_search_filter();
+                true
+            }
+            KeyCode::Backspace => {
+                self.mindmap_search_query.backspace();
+                self.sync_mindmap_search_filter();
+                true
+            }
+            KeyCode::Delete => {
+                self.mindmap_search_query.delete();
+                self.sync_mindmap_search_filter();
+                true
+            }
+            KeyCode::Left => {
+                self.mindmap_search_query.move_cursor(CursorMotion::Left);
+                true
+            }
+            KeyCode::Right => {
+                self.mindmap_search_query.move_cursor(CursorMotion::Right);
+                true
+            }
+            KeyCode::Home => {
+                self.mindmap_search_query.move_cursor(CursorMotion::Home);
+                true
+            }
+            KeyCode::End => {
+                self.mindmap_search_query.move_cursor(CursorMotion::End);
+                true
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && (event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT) =>
+            {
+                self.mindmap_search_query.insert(ch);
+                self.sync_mindmap_search_filter();
+                true
+            }
+            _ => true,
+        }
     }
 
     /// Get the context window size, preferring the active model profile's setting.
@@ -13974,14 +14420,13 @@ impl App {
                 .map(|index| *index - compact_end + 1)
                 .collect();
             self.agents[agent_idx].last_input_tokens = None;
-            self.status_message = Some(crate::i18n::fill(
+            self.set_status_message(crate::i18n::fill(
                 crate::i18n::t("status.context_compacted_message_s_summary_token_window"),
                 &[
                     ("removed_count", &crate::i18n::arg(&removed_count)),
                     ("arg0", &crate::i18n::arg(&context_window)),
                 ],
             ));
-            self.status_message_deadline = Some(Instant::now() + Duration::from_secs(3));
         }
     }
 
@@ -14121,6 +14566,8 @@ impl App {
     }
 
     fn start_git_status_refresh(&mut self) {
+        // An older probe may have sampled HEAD before this projection.
+        self.git_status_watch.rx = None;
         self.git_status_refresh_requested = false;
         self.git_status_refresh_deadline = None;
         let revision = self.git_status_revision;
@@ -14155,9 +14602,101 @@ impl App {
         });
     }
 
-    /// Applies the latest completed background Git projection without blocking
-    /// the TUI event loop.
+    fn start_git_status_probe(&mut self) {
+        if self.git_status_watch.rx.is_some()
+            || self.git_status_rx.is_some()
+            || self.git_status_refresh_requested
+        {
+            return;
+        }
+        let Some(root) = self.git_status.repository_root.clone() else {
+            return;
+        };
+        let ignore_paths = self.git_ignore_paths(&root);
+        let previous_head = self.git_status.head_revision.clone();
+        let (tx, rx) = mpsc::channel();
+        self.git_status_watch.rx = Some(rx);
+        std::thread::spawn(move || {
+            let head_changed =
+                teshi_core::git::read_head_revision(&root).is_ok_and(|head| head != previous_head);
+            let ignore_stamps = ignore_paths
+                .iter()
+                .filter_map(|path| FileStamp::capture(path).map(|stamp| (path.clone(), stamp)))
+                .collect();
+            let _ = tx.send(GitStatusProbe {
+                head_changed,
+                ignore_stamps,
+            });
+        });
+    }
+
+    fn git_ignore_paths(&mut self, root: &Path) -> Arc<[PathBuf]> {
+        let revision = self
+            .lazy_features
+            .as_ref()
+            .map_or(self.git_status_revision, |catalog| catalog.revision);
+        if let Some(cached) = &self.git_status_watch.ignore_paths
+            && cached.repository_root == root
+            && cached.revision == revision
+        {
+            return cached.paths.clone();
+        }
+        // A rule can live in an ancestor of any Feature in the catalog,
+        // including above the project root and outside the selected file.
+        let mut directories = HashSet::from([root]);
+        let feature_parents = self
+            .project
+            .features
+            .iter()
+            .map(|feature| feature.file_path.as_path())
+            .chain(
+                self.lazy_features
+                    .iter()
+                    .flat_map(|catalog| catalog.paths.iter().map(PathBuf::as_path)),
+            )
+            .filter_map(Path::parent);
+        for directory in std::iter::once(self.project.root_dir.as_path()).chain(feature_parents) {
+            for ancestor in directory
+                .ancestors()
+                .take_while(|path| path.starts_with(root))
+            {
+                if !directories.insert(ancestor) {
+                    break;
+                }
+            }
+        }
+        let paths: Arc<[PathBuf]> = directories
+            .into_iter()
+            .map(|dir| dir.join(".gitignore"))
+            .collect();
+        self.git_status_watch.ignore_paths = Some(GitIgnorePaths {
+            repository_root: root.to_path_buf(),
+            revision,
+            paths: paths.clone(),
+        });
+        paths
+    }
+
+    /// Applies external Git input changes and completed projections without
+    /// blocking the TUI event loop.
     pub fn poll_git_status(&mut self) -> bool {
+        if let Some(rx) = self.git_status_watch.rx.take() {
+            match rx.try_recv() {
+                Ok(probe) => {
+                    if probe.head_changed
+                        || self.git_status_watch.ignore_stamps.as_ref()
+                            != Some(&probe.ignore_stamps)
+                    {
+                        // Refresh once on the first sample as well, to cover
+                        // changes between projection startup and the first probe.
+                        self.git_status_watch.ignore_stamps = Some(probe.ignore_stamps);
+                        self.refresh_git_status();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => self.git_status_watch.rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         let Some(rx) = self.git_status_rx.take() else {
             self.maybe_start_git_status_refresh();
             return false;
@@ -14179,6 +14718,11 @@ impl App {
             if self.accepts_project_event(&refresh.project_stamp)
                 && refresh.revision == self.git_status_revision
             {
+                if self.git_status.head_revision != refresh.model.head_revision
+                    || self.git_status.statuses != refresh.model.statuses
+                {
+                    self.bump_git_status_revision();
+                }
                 self.git_status = refresh.model;
                 self.git_status_refresh_requested = false;
                 self.normalize_explore_selection();
@@ -15479,8 +16023,10 @@ impl App {
                     .is_some_and(|summary| summary.failed > 0 || summary.blocked > 0);
                 if !success && !explained {
                     self.status = crate::i18n::t("status.runner_exited_with_error").to_string();
+                    self.notify_status(NoticeLevel::Error);
                 }
                 self.runner_rx = None;
+                self.explore_run_started_at = None;
             }
             RunEvent::RunnerError { message } => {
                 self.explore_history.set_target_status(None);
@@ -15488,7 +16034,9 @@ impl App {
                     crate::i18n::t("status.runner_error"),
                     &[("message", &crate::i18n::arg(&message))],
                 );
+                self.notify_status(NoticeLevel::Error);
                 self.runner_rx = None;
+                self.explore_run_started_at = None;
             }
             // Runner-specific events (for example Examples rows) are not
             // rendered by Explore, but captures are.
@@ -15719,6 +16267,7 @@ impl App {
         self.run_inspector = None;
         self.explore_details_expanded.clear();
         self.explore_case_map.clear();
+        self.explore_run_cases.clear();
         self.explore_case_status.clear();
         self.explore_case_details.clear();
         self.last_focused_context = None;
@@ -15728,8 +16277,24 @@ impl App {
         self.explore_run_summary = None;
     }
 
-    fn start_explore_run(&mut self) {
-        if !self.ensure_selected_feature() {
+    fn feature_run_scope(&self) -> bool {
+        self.active_tab == MainTab::Explore
+            && !self.explore_edit_mode
+            && self.explore_focus == ColumnFocus::Feature
+    }
+
+    fn retain_failed_cases(&self, cases: &mut Vec<RunCase>) {
+        fn identity(case: &RunCase) -> (&str, &str, Option<usize>) {
+            (&case.feature_path, &case.scenario, case.line_number)
+        }
+        let failed: std::collections::HashSet<_> =
+            self.explore_run_cases.iter().map(identity).collect();
+        cases.retain(|case| failed.contains(&identity(case)));
+    }
+
+    fn run_explore_selection(&mut self, failed_only: bool) {
+        let directory = self.feature_run_scope() && self.feature_browser.directory.is_some();
+        if !directory && !self.ensure_selected_feature() {
             self.status =
                 crate::i18n::t("status.select_a_feature_and_wait_for_it_to_load_before_running")
                     .into();
@@ -15739,11 +16304,22 @@ impl App {
             self.status = crate::i18n::t("status.runner_already_active").to_string();
             return;
         }
-        if self.explore_selected_deleted_feature.is_some() {
+        if directory {
+            // Keep the same loaded-first indices as the Test Points projection.
+            self.tp_feature_snapshot = None;
+            self.refresh_tp_feature_snapshot();
+        } else if self.explore_selected_deleted_feature.is_some() {
             self.status = crate::i18n::t("status.deleted_feature_cannot_be_run").to_string();
             return;
         }
-        let cases = self.build_explore_cases();
+        let mut cases = self.build_explore_cases();
+        if failed_only {
+            self.retain_failed_cases(&mut cases);
+            if cases.is_empty() {
+                self.status = crate::i18n::t("status.no_failed").into();
+                return;
+            }
+        }
         if cases.is_empty() {
             self.status = crate::i18n::t("status.no_scenarios_to_run").to_string();
             return;
@@ -15773,7 +16349,8 @@ impl App {
             unmapped: unmapped_reasons.len(),
             ..RunSummary::default()
         });
-        for case in cases {
+        self.explore_run_cases = cases;
+        for case in &self.explore_run_cases {
             let Some(key) = parse_case_key(&case.id) else {
                 continue;
             };
@@ -15789,21 +16366,24 @@ impl App {
             }
             self.explore_case_status.insert(key, detail.status);
             self.explore_case_details.insert(key, detail);
-            self.explore_case_map.insert(case.id, key);
+            self.explore_case_map.insert(case.id.clone(), key);
         }
         match started {
             Ok((rx, cancel, _unrouted)) => {
                 self.runner_rx = Some(rx);
                 self.runner_cancel = Some(cancel);
+                self.explore_run_started_at = Some(Instant::now());
                 self.status = crate::i18n::t("status.run_started").into();
             }
             Err(err) => {
+                self.explore_run_cases.clear();
                 let message = err.to_string();
                 let first_line = message.lines().next().unwrap_or_default();
                 self.status = crate::i18n::fill(
                     crate::i18n::t("status.run_not_started"),
                     &[("first_line", &crate::i18n::arg(&first_line))],
                 );
+                self.notify_status(NoticeLevel::Error);
             }
         }
         self.refresh_test_points_exec_statuses();
@@ -15811,40 +16391,32 @@ impl App {
 
     fn build_explore_cases(&self) -> Vec<RunCase> {
         let mut cases = Vec::new();
-        if self.explore_selected_deleted_feature.is_some() {
+        let directory = self
+            .feature_browser
+            .directory
+            .as_deref()
+            .filter(|_| self.feature_run_scope());
+        if directory.is_none() && self.explore_selected_deleted_feature.is_some() {
             return cases;
         }
-        let Some(feature) = self.project.features.get(self.explore_selected_feature) else {
-            return cases;
+        let project = if directory.is_some() {
+            self.tp_project()
+        } else {
+            &self.project
         };
-        match self.explore_focus {
-            ColumnFocus::Feature => {
-                let matching = self
-                    .authoring_ui
-                    .requirement_filter
-                    .as_ref()
-                    .and_then(|filter| filter.get(&feature.file_path));
-                for (si, scenario) in feature.all_scenarios().into_iter().enumerate() {
-                    if self.authoring_ui.requirement_filter.is_none()
-                        || matching.is_some_and(|indices| indices.contains(&si))
-                    {
-                        cases.push(build_case(
-                            self.explore_selected_feature,
-                            si,
-                            feature,
-                            scenario,
-                        ));
-                    }
+        let paths = directory.map(|dir| self.feature_directory_paths(dir));
+        for (fi, feature) in project.features.iter().enumerate() {
+            if let Some(paths) = &paths {
+                if !paths.contains(&feature.file_path) {
+                    continue;
                 }
+            } else if fi != self.explore_selected_feature {
+                continue;
             }
-            ColumnFocus::Scenario | ColumnFocus::Step | ColumnFocus::Details => {
-                if let Some(scenario) = feature.scenario_at(self.explore_selected_scenario) {
-                    cases.push(build_case(
-                        self.explore_selected_feature,
-                        self.explore_selected_scenario,
-                        feature,
-                        scenario,
-                    ));
+            let scenarios = feature.all_scenarios();
+            for si in self.filtered_scenario_indices(feature) {
+                if self.feature_run_scope() || si == self.explore_selected_scenario {
+                    cases.push(build_case(fi, si, feature, scenarios[si]));
                 }
             }
         }
@@ -16496,6 +17068,85 @@ impl App {
         let write = self.try_copy_to_clipboard(&example);
         if write.ok() {
             self.set_copy_status(write, "Copied redacted cURL example (POSIX shell)".into());
+        }
+    }
+
+    /// Formats a structured Markdown summary of the currently selected scenario's
+    /// latest run details (status, failing steps, error, stack, logs, HTTP calls).
+    pub(crate) fn format_explore_failure_report(&self) -> Option<String> {
+        let detail = self.current_detail()?;
+        let feature = self.project.features.get(self.explore_selected_feature);
+        let scenario = feature.and_then(|f| {
+            f.all_scenarios()
+                .get(self.explore_selected_scenario)
+                .copied()
+        });
+        let mut out = String::new();
+        out.push_str("# Test Run Report\n");
+        if let Some(feature) = feature {
+            let rel = teshi_engine::path_util::display_relative(
+                &self.project.root_dir,
+                &feature.file_path,
+            );
+            out.push_str(&format!("- Feature: {} ({rel})\n", feature.name));
+        }
+        if let Some(scenario) = scenario {
+            out.push_str(&format!("- Scenario: {}\n", scenario.name));
+        }
+        out.push_str(&format!("- Status: {:?}\n", detail.status));
+        if let Some(ms) = detail.duration_ms {
+            out.push_str(&format!("- Duration: {ms} ms\n"));
+        }
+        if let Some(started) = &detail.started_at {
+            out.push_str(&format!("- Started: {started}\n"));
+        }
+        if let Some(msg) = detail.message.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push_str("\n## Error\n");
+            out.push_str(msg.trim_end());
+            out.push('\n');
+        }
+        if let Some(stack) = detail.stack.as_deref().filter(|s| !s.trim().is_empty()) {
+            out.push_str("\n## Stack\n```\n");
+            out.push_str(stack.trim_end());
+            out.push_str("\n```\n");
+        }
+        if !detail.steps.is_empty() {
+            out.push_str("\n## Steps\n");
+            for step in &detail.steps {
+                let st = step.status.as_deref().unwrap_or("unknown");
+                out.push_str(&format!("- [{st}] {}\n", step.text));
+                if let Some(msg) = step.message.as_deref().filter(|s| !s.trim().is_empty()) {
+                    out.push_str(&format!("  > {}\n", msg.trim()));
+                }
+            }
+        }
+        if !detail.exchanges.is_empty() {
+            out.push_str("\n## HTTP Exchanges\n");
+            for ex in &detail.exchanges {
+                let status = ex.status.map_or_else(|| "-".to_string(), |s| s.to_string());
+                out.push_str(&format!("- {} {} -> {}\n", ex.method, ex.url, status));
+            }
+        }
+        if !detail.logs.is_empty() {
+            out.push_str("\n## Logs\n```\n");
+            let start = detail.logs.len().saturating_sub(20);
+            for log in &detail.logs[start..] {
+                out.push_str(&format!("{}\n", log.message));
+            }
+            out.push_str("```\n");
+        }
+        Some(out)
+    }
+
+    fn copy_explore_failure_report(&mut self) {
+        let Some(report) = self.format_explore_failure_report() else {
+            self.set_status_message("No run details available to copy".into());
+            return;
+        };
+        let chars = report.chars().count();
+        let write = self.try_copy_to_clipboard(&report);
+        if write.ok() {
+            self.set_copy_status(write, format!("Copied failure report ({chars} chars)"));
         }
     }
 
@@ -17342,7 +17993,14 @@ impl App {
         } else {
             self.explore_selected_step_line()
         };
-        let Some(line) = selected_line else {
+        let empty_scenario = self
+            .project
+            .features
+            .get(self.explore_selected_feature)
+            .and_then(|feature| feature.scenario_at(self.explore_selected_scenario))
+            .filter(|scenario| scenario.steps.is_empty())
+            .map(|scenario| scenario.line_number);
+        let Some(line) = selected_line.or(empty_scenario) else {
             self.status = crate::i18n::t("status.no_step_to_edit").to_string();
             return;
         };
@@ -18560,6 +19218,16 @@ impl App {
                         self.agents.iter().position(|agent| agent.id == id)
                     }
                 }),
+                Action::TpDeleteNode => {
+                    let ui = if self.active_tab == MainTab::Requirements {
+                        &self.linked_test_points_ui
+                    } else {
+                        &self.test_points_ui
+                    };
+                    ui.placed_nodes
+                        .iter()
+                        .position(|node| node.id == request.target_id)
+                }
                 _ => None,
             };
             let Some(position) = position else {
@@ -18839,11 +19507,19 @@ impl App {
         if self.ai_interrupt_confirm {
             return match action {
                 Action::AiInterruptConfirm => {
-                    self.cancel_ai_turn();
+                    if let Some((id, installed)) = self.pending_backend_switch.take() {
+                        self.ai_interrupt_confirm = false;
+                        if self.agent().id == id {
+                            self.apply_backend_selection(installed);
+                        }
+                    } else {
+                        self.cancel_ai_turn();
+                    }
                     Ok(())
                 }
                 Action::AiInterruptDismiss => {
                     self.ai_interrupt_confirm = false;
+                    self.pending_backend_switch = None;
                     Ok(())
                 }
                 Action::MoveLeft => {
@@ -18987,6 +19663,30 @@ impl App {
                     Ok(())
                 }
                 Action::Quit => {
+                    self.quit();
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+        }
+
+        // Modal Command Palette intercept.
+        if self.command_palette.active {
+            return match action {
+                Action::CommandPaletteClose | Action::ClearInputState => {
+                    self.close_command_palette();
+                    Ok(())
+                }
+                Action::CommandPaletteExecute(index) => {
+                    let filtered = self.command_palette.filtered_entries();
+                    if let Some(entry) = filtered.get(index) {
+                        let id = entry.id;
+                        return self.execute_palette_entry(id);
+                    }
+                    Ok(())
+                }
+                Action::Quit => {
+                    self.close_command_palette();
                     self.quit();
                     Ok(())
                 }
@@ -19234,6 +19934,32 @@ impl App {
             self.commit_test_point_field_edit()?;
             self.test_points_ui.editing = false;
         }
+        // Leave navigation available while the daemon resolves the chat target.
+        if self.daemon_sessions_loading()
+            && (matches!(
+                action,
+                Action::AiSuggest
+                    | Action::AiAttachSuggestedContext
+                    | Action::AiFocusInput
+                    | Action::AgentNew
+                    | Action::AgentNewAnchored(_)
+            ) || (self.active_tab == MainTab::Ai
+                || self.active_tab == MainTab::MindMap
+                    && self.mindmap_focus == MindMapFocus::AiPanel)
+                && !matches!(
+                    action,
+                    Action::Quit
+                        | Action::SelectTab(_)
+                        | Action::NextTab
+                        | Action::PrevTab
+                        | Action::FocusPrevColumn
+                        | Action::AiBlurInput
+                        | Action::ClearInputState
+                ))
+        {
+            self.set_status_message(crate::i18n::t("chat.sessions_loading").into());
+            return Ok(());
+        }
         match action {
             // Explore tab navigation
             Action::FocusNextColumn => {
@@ -19272,9 +19998,17 @@ impl App {
                     self.quit_pending_confirm = false;
                 }
             }
-            Action::RunScenario => {
-                if self.active_tab == MainTab::Explore && self.explore_requirement_allows_scenario() {
-                    self.start_explore_run();
+            Action::StopRun => {
+                if let Some(cancel) = self.runner_cancel.take() {
+                    let _ = cancel.send(());
+                    self.status = crate::i18n::t("status.stopping").into();
+                } else if self.runner_rx.is_none() {
+                    self.status = crate::i18n::t("status.no_run").into();
+                }
+            }
+            Action::RunScenario | Action::RerunFailed => {
+                if self.active_tab == MainTab::Explore {
+                    self.run_explore_selection(action == Action::RerunFailed);
                     self.quit_pending_confirm = false;
                 }
             }
@@ -19392,6 +20126,19 @@ impl App {
                 self.open_settings_panel();
                 self.quit_pending_confirm = false;
             }
+            Action::CommandPaletteOpen => {
+                self.open_command_palette();
+            }
+            Action::CommandPaletteClose => {
+                self.close_command_palette();
+            }
+            Action::CommandPaletteExecute(index) => {
+                let filtered = self.command_palette.filtered_entries();
+                if let Some(entry) = filtered.get(index) {
+                    let id = entry.id;
+                    return self.execute_palette_entry(id);
+                }
+            }
             Action::ModelPanelClose => {
                 self.model_panel_active = false;
                 self.quit_pending_confirm = false;
@@ -19413,6 +20160,7 @@ impl App {
                 {
                     if let Err(e) = crate::profiles::write_active_id(&profile.id) {
                         self.status = crate::i18n::fill(crate::i18n::t("status.failed_to_save_active_profile"), &[("e", &crate::i18n::arg(&e))]);
+                        self.notify_status(NoticeLevel::Error);
                     } else {
                         self.model_active_id = Some(profile.id.clone());
                         self.activate_model_profile(&profile);
@@ -19462,6 +20210,7 @@ impl App {
                     let deleted_id = profile.id.clone();
                     if let Err(e) = crate::profiles::delete_profile(&deleted_id) {
                         self.status = crate::i18n::fill(crate::i18n::t("status.failed_to_delete_profile"), &[("e", &crate::i18n::arg(&e))]);
+                        self.notify_status(NoticeLevel::Error);
                         if let Some(mut request) = delete_request {
                             request.error = Some(e.to_string());
                             self.pending_delete = Some(request);
@@ -19517,6 +20266,10 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::ModelPanelFormInsert(ch) => {
+                if self.notice_level == NoticeLevel::Error {
+                    self.status_message = None;
+                    self.status_message_deadline = None;
+                }
                 let cursor = self.model_form_cursor;
                 let field = self.model_form_field();
                 let byte = field
@@ -19555,6 +20308,7 @@ impl App {
                 let name = self.model_form_name.trim().to_string();
                 if name.is_empty() {
                     self.status = crate::i18n::t("status.name_is_required").to_string();
+                    self.notify_status(NoticeLevel::Error);
                     self.quit_pending_confirm = false;
                     return Ok(());
                 }
@@ -19566,6 +20320,7 @@ impl App {
                 let model = self.model_form_model.trim().to_string();
                 if model.is_empty() {
                     self.status = crate::i18n::t("status.model_identifier_is_required").to_string();
+                    self.notify_status(NoticeLevel::Error);
                     self.quit_pending_confirm = false;
                     return Ok(());
                 }
@@ -19587,6 +20342,7 @@ impl App {
                         Some(p) => p,
                         None => {
                             self.status = crate::i18n::t("status.profile_not_found_for_editing").to_string();
+                            self.notify_status(NoticeLevel::Error);
                             self.quit_pending_confirm = false;
                             return Ok(());
                         }
@@ -19604,21 +20360,25 @@ impl App {
 
                 if let Err(e) = crate::profiles::save(&mut profile) {
                     self.status = crate::i18n::fill(crate::i18n::t("status.failed_to_save_profile"), &[("e", &crate::i18n::arg(&e))]);
+                    self.notify_status(NoticeLevel::Error);
                     self.quit_pending_confirm = false;
                     return Ok(());
                 }
 
                 if is_editing {
                     self.status = crate::i18n::fill(crate::i18n::t("status.updated_profile"), &[("arg0", &crate::i18n::arg(&profile.name))]);
+                    self.notify_status(NoticeLevel::Success);
                     if self.model_active_id.as_deref() == Some(&profile.id) {
                         self.activate_model_profile(&profile);
                     }
                 } else if let Err(e) = crate::profiles::write_active_id(&profile.id) {
                     self.status = crate::i18n::fill(crate::i18n::t("status.profile_saved_but_failed_to_activate"), &[("e", &crate::i18n::arg(&e))]);
+                    self.notify_status(NoticeLevel::Error);
                 } else {
                     self.model_active_id = Some(profile.id.clone());
                     self.activate_model_profile(&profile);
                     self.status = crate::i18n::fill(crate::i18n::t("status.added_and_activated_profile"), &[("arg0", &crate::i18n::arg(&profile.name))]);
+                    self.notify_status(NoticeLevel::Success);
                 }
 
                 self.model_form_editing_id = None;
@@ -19835,6 +20595,20 @@ impl App {
                 }
                 self.quit_pending_confirm = false;
             }
+            Action::ToggleFeatureSource => {
+                if self.active_tab == MainTab::Explore && self.explore_edit_mode {
+                    if self.feature_source_mode {
+                        self.clear_step_input_state();
+                    } else {
+                        self.clear_structural_state();
+                        self.feature_source_mode = true;
+                        self.step_input_active = true;
+                        self.step_input_row = self.cursor_row;
+                        self.step_input_min_col = 0;
+                        self.focus_slot = BddFocusSlot::Body;
+                    }
+                }
+            }
             Action::EnterEdit => {
                 if self.active_tab == MainTab::Explore && !self.explore_requirement_allows_scenario() {
                     return Ok(());
@@ -19888,6 +20662,31 @@ impl App {
             Action::ExploreCopyCurl => {
                 if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
                     self.copy_http_example();
+                }
+            }
+            Action::ExploreCopyFailureReport => {
+                if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
+                    self.copy_explore_failure_report();
+                }
+            }
+            Action::ExploreCycleStatusFilter => {
+                if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
+                    let next = self.feature_browser.status_filter.next();
+                    self.feature_browser.status_filter = next;
+                    if self.explore_selected_feature_row().is_none() {
+                        self.explore_set_feature_row(0);
+                    }
+                    self.status = match next {
+                        crate::feature_browser::ExploreStatusFilter::All => {
+                            "Explore filter: All".into()
+                        }
+                        crate::feature_browser::ExploreStatusFilter::Failed => {
+                            "Explore filter: Failed only".into()
+                        }
+                        crate::feature_browser::ExploreStatusFilter::Unrun => {
+                            "Explore filter: Unrun only".into()
+                        }
+                    };
                 }
             }
             Action::ExploreDetailToggle => {
@@ -20231,7 +21030,10 @@ impl App {
             Action::NavigateLast => self.navigate_boundary(true)?,
             Action::MoveStepUp => self.move_step_block(false),
             Action::MoveStepDown => self.move_step_block(true),
-            Action::SwitchKeyword(keyword) => self.switch_step_keyword(keyword),
+            Action::SwitchKeyword(keyword) => {
+                self.step_keyword_picker = None;
+                self.switch_step_keyword(keyword);
+            }
             Action::InsertStepBelow => self.insert_step(false),
             Action::InsertStepAbove => self.insert_step(true),
             Action::NewScenario => self.insert_scenario(),
@@ -20319,8 +21121,10 @@ impl App {
                 } else if self.is_requirements_editor_active() {
                     self.authoring_ui.insert_newline();
                     self.quit_pending_confirm = false;
+                } else if self.feature_source_mode {
+                    self.paste_step_input("\n");
                 } else if self.step_input_active {
-                    self.step_input_active = false;
+                    self.clear_step_input_state();
                     self.focus_slot = BddFocusSlot::Body;
                     self.status = crate::i18n::t("status.edit_committed").to_string();
                     self.set_status_message(crate::i18n::t("status.edit_committed").to_string());
@@ -20339,12 +21143,13 @@ impl App {
                 } else if !self.step_input_active {
                     return Ok(());
                 } else {
-                    if self.cursor_col <= self.step_input_min_col {
+                    if self.cursor_col <= self.step_input_min_col && !self.feature_source_mode {
                         return Ok(());
                     }
                     self.push_undo();
                     let (row, col, changed) =
                         self.buffer.backspace(self.cursor_row, self.cursor_col);
+                    self.step_input_row = row;
                     self.cursor_row = row;
                     self.cursor_col = col;
                     self.desired_col = col;
@@ -20415,6 +21220,7 @@ impl App {
                         }
                         Err(error) => {
                             self.status = crate::i18n::fill(crate::i18n::t("status.could_not_create_requirement"), &[("error", &crate::i18n::arg(&error))]);
+                            self.notify_status(NoticeLevel::Error);
                         }
                     }
                     self.quit_pending_confirm = false;
@@ -20723,26 +21529,30 @@ impl App {
                     self.test_points_ui.editing = true;
                 }
             }
-            Action::TpExitInsert => {
-                if self.active_tab == MainTab::Requirements
-                    && self.linked_test_points_ui.inline_edit.is_some()
-                {
-                    self.finish_linked_point_input()?;
-                } else if self.test_points_ui.inline_edit.is_some() {
-                    if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
-                        && self.test_points_ui.commit_inline_edit(artifacts, false)
-                    {
-                        self.linked_test_points_ui.clear_history();
-                        crate::test_points_tab::TestPointsUiState::save_test_points(
-                            &self.project.root_dir,
-                            artifacts,
-                        )?;
-                    }
+            Action::TpCancelInsert => {
+                let linked = self.active_tab == MainTab::Requirements;
+                let ui = if linked { &mut self.linked_test_points_ui } else { &mut self.test_points_ui };
+                if let Some(artifacts) = self.authoring_ui.artifacts.as_mut() {
+                    ui.commit_inline_edit(artifacts, true);
+                }
+                ui.editing = false;
+                if linked {
+                    self.sync_linked_test_points_ui();
+                    self.sync_linked_highlight();
+                } else {
                     self.reload_test_point_field_buffer();
                     self.refresh_test_points_exec_statuses();
-                } else {
-                    self.commit_test_point_field_edit()?;
-                    self.test_points_ui.editing = false;
+                }
+            }
+            Action::TpStepScenario(delta) => {
+                self.test_points_ui.focus = crate::test_points_tab::TestPointsFocus::Details;
+                self.test_points_ui.selected_scenario_ref_index = self.test_points_ui.selected_scenario_ref_index.saturating_add_signed(delta);
+                self.test_points_ui.reveal_scenario = true;
+            }
+            Action::TpExitInsert => {
+                if let Err(error) = self.finish_test_point_input() {
+                    self.status = format!("{error:#}");
+                    self.notify_status(NoticeLevel::Error);
                 }
             }
             Action::TpAddChild => {
@@ -20750,17 +21560,8 @@ impl App {
                     self.start_linked_point(false);
                 } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
-                    if self
-                        .test_points_ui
-                        .start_add_child(&mut self.authoring_ui.artifacts)
-                        && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
-                    {
-                        self.linked_test_points_ui.clear_history();
-                        crate::test_points_tab::TestPointsUiState::save_test_points(
-                            &self.project.root_dir,
-                            artifacts,
-                        )?;
-                    }
+                    // Keep the temporary node in memory until Enter commits it.
+                    self.test_points_ui.start_add_child(&mut self.authoring_ui.artifacts);
                     self.quit_pending_confirm = false;
                 }
             }
@@ -20769,17 +21570,8 @@ impl App {
                     self.start_linked_point(true);
                 } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
-                    if self
-                        .test_points_ui
-                        .start_add_sibling(&mut self.authoring_ui.artifacts)
-                        && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
-                    {
-                        self.linked_test_points_ui.clear_history();
-                        crate::test_points_tab::TestPointsUiState::save_test_points(
-                            &self.project.root_dir,
-                            artifacts,
-                        )?;
-                    }
+                    // Keep the temporary node in memory until Enter commits it.
+                    self.test_points_ui.start_add_sibling(&mut self.authoring_ui.artifacts);
                     self.quit_pending_confirm = false;
                 }
             }
@@ -20808,6 +21600,20 @@ impl App {
             Action::TpDeleteNode => {
                 if self.is_requirements_linked_edit_active() {
                     self.sync_linked_test_points_ui();
+                    if !confirmed_delete
+                        && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
+                        && let Some((id, label, count)) = self
+                            .linked_test_points_ui
+                            .selected_branch_delete_summary(artifacts)
+                    {
+                        self.pending_delete = Some(DeleteConfirmation {
+                            action: Action::TpDeleteNode,
+                            target_id: id,
+                            label: format!("branch \"{label}\" ({count} test points)"),
+                            error: None,
+                        });
+                        return Ok(());
+                    }
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && let Some(removed) = self.linked_test_points_ui.delete_selected(artifacts)
                     {
@@ -20821,6 +21627,20 @@ impl App {
                     self.quit_pending_confirm = false;
                 } else if self.active_tab == MainTab::TestPoints {
                     self.commit_test_point_field_edit()?;
+                    if !confirmed_delete
+                        && let Some(artifacts) = self.authoring_ui.artifacts.as_ref()
+                        && let Some((id, label, count)) = self
+                            .test_points_ui
+                            .selected_branch_delete_summary(artifacts)
+                    {
+                        self.pending_delete = Some(DeleteConfirmation {
+                            action: Action::TpDeleteNode,
+                            target_id: id,
+                            label: format!("branch \"{label}\" ({count} test points)"),
+                            error: None,
+                        });
+                        return Ok(());
+                    }
                     if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
                         && let Some(removed) = self.test_points_ui.delete_selected(artifacts)
                     {
@@ -20837,6 +21657,36 @@ impl App {
                     }
                     self.quit_pending_confirm = false;
                 }
+            }
+            Action::TpCollapseAll => {
+                if self.is_requirements_linked_edit_active() {
+                    self.sync_linked_test_points_ui();
+                    let collapsed = self
+                        .linked_test_points_ui
+                        .collapse_all(self.authoring_ui.artifacts.as_ref());
+                    self.status = format!("Collapsed {collapsed} branch(es)");
+                } else if self.active_tab == MainTab::TestPoints {
+                    let collapsed = self
+                        .test_points_ui
+                        .collapse_all(self.authoring_ui.artifacts.as_ref());
+                    self.status = format!("Collapsed {collapsed} branch(es)");
+                }
+                self.quit_pending_confirm = false;
+            }
+            Action::TpExpandAll => {
+                if self.is_requirements_linked_edit_active() {
+                    self.sync_linked_test_points_ui();
+                    let expanded = self
+                        .linked_test_points_ui
+                        .expand_all(self.authoring_ui.artifacts.as_ref());
+                    self.status = format!("Expanded {expanded} branch(es)");
+                } else if self.active_tab == MainTab::TestPoints {
+                    let expanded = self
+                        .test_points_ui
+                        .expand_all(self.authoring_ui.artifacts.as_ref());
+                    self.status = format!("Expanded {expanded} branch(es)");
+                }
+                self.quit_pending_confirm = false;
             }
             Action::TpUndo => {
                 if self.is_requirements_linked_edit_active() {
@@ -21010,6 +21860,10 @@ impl App {
                 }
             }
             Action::InsertNewline => {
+                if self.feature_source_mode {
+                    self.paste_step_input("    ");
+                    return Ok(());
+                }
                 if !self.step_input_active {
                     return Ok(());
                 }
@@ -21034,7 +21888,9 @@ impl App {
                 self.status = crate::i18n::t("status.inserted_new_step_line").to_string();
                 self.quit_pending_confirm = false;
             }
-            Action::Save => self.save()?,
+            Action::Save => {
+                self.save_with_feedback();
+            }
             Action::CommandLineOpen => self.open_command_line(),
             Action::CommandLineInsert(_)
             | Action::CommandLineBackspace
@@ -21245,8 +22101,9 @@ impl App {
                     self.active_composer_mut().insert_char(ch);
                     if self.composer_editor.is_none() {
                         self.sync_composer_atoms();
-                        // Activate slash command suggestions when "/" is typed
-                        if self.agent().input.starts_with('/')
+                        // Activate slash command suggestions when "/" is typed outside MindMap's embedded panel
+                        if self.active_tab != MainTab::MindMap
+                            && self.agent().input.starts_with('/')
                             && !self.slash_suggestion_active
                         {
                             self.slash_suggestion_active = true;
@@ -21616,7 +22473,11 @@ impl App {
             }
             Action::AiCursorUp | Action::AiCursorDown => {
                 let up = matches!(action, Action::AiCursorUp);
-                let width = self.composer_text_width;
+                let width = if self.composer_editor.is_some() {
+                    self.composer_editor_text_width
+                } else {
+                    self.composer_text_width
+                };
                 let moved = if up {
                     self.active_composer_mut().move_up(false, width)
                 } else {
@@ -21630,7 +22491,11 @@ impl App {
             }
             Action::AiSelectUp | Action::AiSelectDown => {
                 let up = matches!(action, Action::AiSelectUp);
-                let width = self.composer_text_width;
+                let width = if self.composer_editor.is_some() {
+                    self.composer_editor_text_width
+                } else {
+                    self.composer_text_width
+                };
                 if up {
                     self.active_composer_mut().move_up(true, width);
                 } else {
@@ -21682,17 +22547,17 @@ impl App {
                 self.toggle_chat_turn(start);
             }
             Action::AiToggleTools(index) => {
-                self.agent_mut().chat.revision += 1;
-                if !self.agent_mut().chat.groups.remove(&index) {
-                    self.agent_mut().chat.groups.insert(index);
-                }
+                let agent = self.agent_mut();
+                agent.chat.revision += 1;
+                let expanded = agent.chat.groups.entry(index).or_insert(agent.activity_details_expanded);
+                *expanded = !*expanded;
                 self.clear_chat_selection();
             }
             Action::AiToggleThought(index) => {
-                self.agent_mut().chat.revision += 1;
-                if !self.agent_mut().chat.thoughts.remove(&index) {
-                    self.agent_mut().chat.thoughts.insert(index);
-                }
+                let agent = self.agent_mut();
+                agent.chat.revision += 1;
+                let expanded = agent.chat.thoughts.entry(index).or_insert(agent.activity_details_expanded);
+                *expanded = !*expanded;
                 self.clear_chat_selection();
             }
             Action::AiCopyCodeBlock {
@@ -21755,6 +22620,18 @@ impl App {
                     self.agent_mut().scroll_anchor_top = Some(line_index);
                 }
                 self.clear_chat_selection();
+            }
+            Action::AiTurnPrev => self.jump_chat_turn(-1),
+            Action::AiTurnNext => self.jump_chat_turn(1),
+            Action::AiChatSearchStart => {
+                self.chat_search_active = true;
+                self.chat_search_query
+                    .move_cursor(crate::authoring_tab::CursorMotion::End);
+                self.quit_pending_confirm = false;
+            }
+            Action::AiChatSearchStep(delta) => {
+                self.step_chat_search(delta);
+                self.quit_pending_confirm = false;
             }
             Action::AiScrollUp => self.scroll_chat_up(5),
             Action::AiScrollDown => self.scroll_chat_down(5),
@@ -21965,6 +22842,7 @@ impl App {
             Action::AiInterruptConfirm => self.cancel_ai_turn(),
             Action::AiInterruptDismiss => {
                 self.ai_interrupt_confirm = false;
+                self.pending_backend_switch = None;
             }
             Action::AiFocusInput => {
                 self.focus_ai_input();
@@ -22205,7 +23083,15 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             Action::AgentNextCompleted => {
-                self.jump_to_next_attention_agent();
+                if self.active_tab == MainTab::Ai
+                    && !self.ai_input_focused
+                    && !self.ai_sidebar_focused
+                    && !self.chat_search_query.text().trim().is_empty()
+                {
+                    self.step_chat_search(1);
+                } else {
+                    self.jump_to_next_attention_agent();
+                }
                 self.quit_pending_confirm = false;
             }
             Action::AgentSelect(index) => {
@@ -22312,6 +23198,14 @@ impl App {
                 if self.change_summary_visible {
                     self.change_summary_visible = false;
                     dismissed = true;
+                } else if self.active_tab == MainTab::Explore
+                    && self.feature_browser.status_filter
+                        != crate::feature_browser::ExploreStatusFilter::All
+                {
+                    self.feature_browser.status_filter =
+                        crate::feature_browser::ExploreStatusFilter::All;
+                    self.status = "Explore filter cleared".into();
+                    dismissed = true;
                 } else if self.active_tab == MainTab::MindMap
                     && self.mindmap_focus == MindMapFocus::AiPanel
                 {
@@ -22404,6 +23298,8 @@ impl App {
             | Action::HelpSelectTopic(_)
             | Action::HelpCycleLanguage
             | Action::CommandLineAutocomplete
+            | Action::CommandLineHistoryPrev
+            | Action::CommandLineHistoryNext
             // Workspace overlay actions are handled in `workspace_panel_action`.
             | Action::WorkspaceCreateBegin
             | Action::WorkspaceInspect
@@ -22548,7 +23444,7 @@ impl App {
         {
             self.persist_linked_test_points_mutation()?;
             self.status = crate::i18n::t("status.saved_test_points").into();
-            self.set_status_message(self.status.clone());
+            self.notify_status(NoticeLevel::Success);
         } else if empty {
             self.set_status_message(crate::i18n::t("req.linked.cancelled").into());
         }
@@ -22625,6 +23521,42 @@ impl App {
         Ok(())
     }
 
+    fn finish_test_point_input(&mut self) -> Result<()> {
+        if self.active_tab == MainTab::Requirements
+            && self.linked_test_points_ui.inline_edit.is_some()
+        {
+            self.finish_linked_point_input()?;
+        } else if self.test_points_ui.inline_edit.is_some() {
+            if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
+                && self.test_points_ui.commit_inline_edit(artifacts, false)
+            {
+                self.linked_test_points_ui.clear_history();
+                crate::test_points_tab::TestPointsUiState::save_test_points(
+                    &self.project.root_dir,
+                    artifacts,
+                )?;
+            }
+            self.reload_test_point_field_buffer();
+            self.refresh_test_points_exec_statuses();
+        } else {
+            self.commit_test_point_field_edit()?;
+            self.test_points_ui.editing = false;
+        }
+        Ok(())
+    }
+
+    /// Keep the event loop and unsaved edits alive on write failures, including :wq.
+    pub(crate) fn save_with_feedback(&mut self) -> bool {
+        match self.save() {
+            Ok(()) => true,
+            Err(error) => {
+                self.status = format!("{error:#}");
+                self.notify_status(NoticeLevel::Error);
+                false
+            }
+        }
+    }
+
     fn save(&mut self) -> Result<()> {
         if self.active_tab == MainTab::Requirements {
             if self.linked_test_points_ui.inline_edit.is_some() {
@@ -22639,7 +23571,7 @@ impl App {
                     artifacts,
                 )?;
                 self.status = crate::i18n::t("status.saved_test_points").to_string();
-                self.set_status_message(self.status.clone());
+                self.notify_status(NoticeLevel::Success);
                 return Ok(());
             }
             if self.authoring_ui.buffer_dirty {
@@ -22649,20 +23581,24 @@ impl App {
                 {
                     Ok(()) => {
                         self.status =
-                            crate::i18n::t("status.saved_requirement_document").to_string()
+                            crate::i18n::t("status.saved_requirement_document").to_string();
+                        self.notify_status(NoticeLevel::Success);
                     }
                     Err(error) => {
-                        self.status = crate::i18n::fill(
+                        let message = crate::i18n::fill(
                             crate::i18n::t("status.could_not_save_requirement"),
                             &[("error", &crate::i18n::arg(&error))],
-                        )
+                        );
+                        anyhow::bail!(message);
                     }
                 }
-                self.set_status_message(self.status.clone());
             }
             return Ok(());
         }
         if self.active_tab == MainTab::TestPoints {
+            if self.test_points_ui.inline_edit.is_some() {
+                return self.finish_test_point_input();
+            }
             self.commit_test_point_field_edit()?;
             if let Some(artifacts) = self.authoring_ui.artifacts.as_ref() {
                 crate::test_points_tab::TestPointsUiState::save_test_points(
@@ -22670,6 +23606,7 @@ impl App {
                     artifacts,
                 )?;
                 self.status = crate::i18n::t("status.saved_test_points").to_string();
+                self.notify_status(NoticeLevel::Success);
             }
             return Ok(());
         }
@@ -22680,6 +23617,7 @@ impl App {
                 crate::i18n::t("status.saved"),
                 &[("arg0", &crate::i18n::arg(&path.display()))],
             );
+            self.notify_status(NoticeLevel::Success);
             if let Some(idx) = self.active_buffer_idx {
                 self.set_buffer_dirty(idx, false);
                 if let Some(slot) = self.disk_stamps.get_mut(idx) {
@@ -22690,9 +23628,10 @@ impl App {
             }
             self.sync_editor_to_project();
         } else {
-            self.status =
+            anyhow::bail!(
+                "{}",
                 crate::i18n::t("status.no_file_path_run_with_cargo_run_path_to_file_feature")
-                    .to_string();
+            );
         }
         Ok(())
     }
@@ -22715,6 +23654,7 @@ impl App {
             return;
         }
         self.ai_interrupt_confirm = false;
+        self.pending_backend_switch = None;
         self.quit_pending_confirm = true;
         self.quit_panel_selection = 1;
     }
@@ -22738,8 +23678,9 @@ impl App {
         self.should_quit
     }
 
-    fn quit(&mut self) {
+    pub(crate) fn quit(&mut self) {
         self.ai_interrupt_confirm = false;
+        self.pending_backend_switch = None;
         if self
             .authoring_ui
             .guard_unsaved(crate::authoring_tab::RequirementsPendingAction::Action(
@@ -22774,6 +23715,8 @@ impl App {
         "help",
         "settings",
         "preferences",
+        "palette",
+        "theme",
         "models",
         "sessions",
         "project",
@@ -22857,15 +23800,33 @@ impl App {
         let Some(input) = self.command_line.take() else {
             return Ok(());
         };
-        match input.text().trim() {
+        self.command_line_history_idx = None;
+        let raw_trimmed = input.text().trim().to_owned();
+        if !raw_trimmed.is_empty()
+            && self.command_line_history.last().map(String::as_str) != Some(raw_trimmed.as_str())
+        {
+            self.command_line_history.push(raw_trimmed.clone());
+            if self.command_line_history.len() > 100 {
+                self.command_line_history.remove(0);
+            }
+        }
+        let mut command = raw_trimmed;
+        let end = command.find(char::is_whitespace).unwrap_or(command.len());
+        command[..end].make_ascii_lowercase();
+        match command.as_str() {
             "q" | "quit" => self.quit(),
-            "w" | "write" => self.save()?,
+            "w" | "write" => {
+                self.save_with_feedback();
+            }
             "wq" | "x" => {
-                self.save()?;
-                self.quit();
+                if self.save_with_feedback() {
+                    self.quit();
+                }
             }
             "h" | "help" => self.open_help_guide(),
             "set" | "settings" | "pref" | "preferences" => self.open_settings_panel(),
+            "palette" | "p" => self.open_command_palette(),
+            "theme" => self.cycle_ui_theme(),
             "model" | "models" => self.handle_action(Action::ModelPanelOpen)?,
             "session" | "sessions" => self.handle_action(Action::SessionPanelOpen)?,
             "proj" | "project" => self.cmd_project(None)?,
@@ -22906,7 +23867,43 @@ impl App {
                     input.insert(ch);
                 }
             }
+            Action::OverlayCursor(motion) => {
+                if let Some(input) = self.command_line.as_mut() {
+                    input.move_cursor(motion);
+                }
+            }
+            Action::OverlayDelete => {
+                if let Some(input) = self.command_line.as_mut() {
+                    input.delete();
+                }
+            }
             Action::CommandLineAutocomplete => self.autocomplete_command_line(),
+            Action::CommandLineHistoryPrev => {
+                if !self.command_line_history.is_empty() {
+                    let next_idx = match self.command_line_history_idx {
+                        Some(idx) => idx.saturating_sub(1),
+                        None => self.command_line_history.len() - 1,
+                    };
+                    self.command_line_history_idx = Some(next_idx);
+                    self.command_line = Some(crate::authoring_tab::LineInput::new(
+                        self.command_line_history[next_idx].clone(),
+                    ));
+                }
+            }
+            Action::CommandLineHistoryNext => {
+                if let Some(idx) = self.command_line_history_idx {
+                    if idx + 1 < self.command_line_history.len() {
+                        let next_idx = idx + 1;
+                        self.command_line_history_idx = Some(next_idx);
+                        self.command_line = Some(crate::authoring_tab::LineInput::new(
+                            self.command_line_history[next_idx].clone(),
+                        ));
+                    } else {
+                        self.command_line_history_idx = None;
+                        self.command_line = Some(crate::authoring_tab::LineInput::default());
+                    }
+                }
+            }
             Action::CommandLineBackspace => {
                 // Backspace removes the `:` itself once the command is empty,
                 // so the prompt closes the way it was opened.
@@ -22920,7 +23917,10 @@ impl App {
                     input.backspace();
                 }
             }
-            Action::CommandLineCancel => self.command_line = None,
+            Action::CommandLineCancel => {
+                self.command_line = None;
+                self.command_line_history_idx = None;
+            }
             Action::CommandLineConfirm => return self.execute_command_line(),
             // Ctrl+Q and the footer exit control stay live inside the prompt.
             Action::Quit => {
@@ -23159,6 +24159,12 @@ impl App {
     pub(crate) fn reset_mention_popup(&mut self) {
         self.mention_popup.reset();
         self.mention_popup_clipped = false;
+    }
+
+    /// Returns whether the slash suggestion popup is visible and able to
+    /// intercept keyboard navigation/selection keys.
+    pub(crate) fn slash_suggestion_accepts_keyboard(&self) -> bool {
+        self.active_tab == MainTab::Ai && self.slash_suggestion_active
     }
 
     /// Returns whether the `@` mention popup is currently visible and able to
@@ -23470,7 +24476,7 @@ impl App {
         }
     }
 
-    fn select_tab(&mut self, tab: MainTab) {
+    pub(crate) fn select_tab(&mut self, tab: MainTab) {
         if matches!(tab, MainTab::Explore | MainTab::MindMap)
             && let Some(agent) = self.workspace_follow_chat()
             && !agent.unassigned_dir
@@ -24072,7 +25078,13 @@ impl App {
     }
 
     fn navigate_page(&mut self, down: bool) -> Result<()> {
-        if self.chat_browse_active() {
+        if self.feature_source_mode {
+            let step = self
+                .editor_panel_rect
+                .map_or(10, |rect| page_scroll_step(rect.height as usize))
+                as isize;
+            self.move_source_rows(if down { step } else { -step });
+        } else if self.chat_browse_active() {
             self.handle_action(if down {
                 Action::AiPageDown
             } else {
@@ -24108,6 +25120,26 @@ impl App {
             && self.test_points_ui.focus == crate::test_points_tab::TestPointsFocus::Tree
         {
             self.test_points_ui.page_canvas(down);
+        } else if self.active_tab == MainTab::TestPoints
+            && matches!(
+                self.test_points_ui.focus,
+                crate::test_points_tab::TestPointsFocus::Details
+                    | crate::test_points_tab::TestPointsFocus::Excerpts
+            )
+        {
+            if let Some((_, bar)) = self
+                .vertical_scrollbars
+                .iter()
+                .find(|(target, _)| *target == VerticalScrollTarget::TestPointsPane(1))
+            {
+                let step = page_scroll_step(bar.view());
+                let offset = &mut self.test_points_ui.scroll_offsets[1];
+                *offset = if down {
+                    offset.saturating_add(step).min(bar.max_start())
+                } else {
+                    offset.saturating_sub(step)
+                };
+            }
         } else if self.active_tab == MainTab::Requirements
             || self.active_tab == MainTab::TestPoints
             || (self.active_tab == MainTab::Explore && !self.explore_edit_mode)
@@ -24460,6 +25492,216 @@ impl App {
         }
     }
 
+    fn clear_chat_search(&mut self) {
+        self.chat_search_active = false;
+        self.chat_search_query.clear();
+        self.chat_search_matches.clear();
+        self.chat_search_match_idx = None;
+    }
+
+    pub(crate) fn refresh_chat_search_matches(&mut self, jump_to_first: bool) {
+        let query = self.chat_search_query.text().trim().to_string();
+        if query.is_empty() {
+            self.chat_search_matches.clear();
+            self.chat_search_match_idx = None;
+            return;
+        }
+        let matches = crate::ui::chat::chat_search_matches(self, &query);
+        self.chat_search_matches = matches;
+        if self.chat_search_matches.is_empty() {
+            self.chat_search_match_idx = None;
+            self.status = format!("No match for \"{query}\"");
+            return;
+        }
+        let idx = if jump_to_first {
+            0
+        } else {
+            self.chat_search_match_idx
+                .map_or(0, |i| i.min(self.chat_search_matches.len() - 1))
+        };
+        self.chat_search_match_idx = Some(idx);
+        let target_line = self.chat_search_matches[idx];
+        self.scroll_chat_to_line(target_line);
+        self.status = format!("Match {}/{}", idx + 1, self.chat_search_matches.len());
+    }
+
+    fn scroll_chat_to_line(&mut self, line_index: usize) {
+        let target = line_index.saturating_sub(2);
+        if let Some(max_start) = self.chat_max_scroll() {
+            self.set_chat_scroll_start(target, max_start);
+        } else {
+            self.agent_mut().scroll_anchor_top = Some(target);
+        }
+        self.clear_chat_selection();
+    }
+
+    fn step_chat_search(&mut self, delta: isize) {
+        let query = self.chat_search_query.text().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        if self.chat_search_matches.is_empty() {
+            self.chat_search_matches = crate::ui::chat::chat_search_matches(self, &query);
+        }
+        if self.chat_search_matches.is_empty() {
+            self.chat_search_match_idx = None;
+            self.status = format!("No match for \"{query}\"");
+            return;
+        }
+        let len = self.chat_search_matches.len();
+        let next = match self.chat_search_match_idx {
+            Some(current) => (current as isize + delta).rem_euclid(len as isize) as usize,
+            None => {
+                if delta < 0 {
+                    len - 1
+                } else {
+                    0
+                }
+            }
+        };
+        self.chat_search_match_idx = Some(next);
+        let line = self.chat_search_matches[next];
+        self.scroll_chat_to_line(line);
+        self.status = format!("Match {}/{}", next + 1, len);
+    }
+
+    fn jump_chat_turn(&mut self, delta: isize) {
+        let anchors = crate::ui::chat::chat_turn_anchors(self);
+        if anchors.is_empty() {
+            self.status = "No user turns in this conversation".into();
+            return;
+        }
+        let max_start = self.chat_max_scroll().unwrap_or(usize::MAX);
+        let current = self.agent().chat_scroll_start(max_start);
+        let target_idx = if delta < 0 {
+            anchors.iter().rposition(|&line| line < current)
+        } else {
+            anchors.iter().position(|&line| line > current)
+        };
+        let Some(idx) = target_idx else {
+            self.status = if delta < 0 {
+                "Already at first turn".into()
+            } else {
+                "Already at last turn".into()
+            };
+            return;
+        };
+        let target = anchors[idx];
+        if let Some(max_start) = self.chat_max_scroll() {
+            self.set_chat_scroll_start(target, max_start);
+        } else {
+            self.agent_mut().scroll_anchor_top = Some(target);
+        }
+        self.clear_chat_selection();
+        self.status = format!("Turn {}/{}", idx + 1, anchors.len());
+    }
+
+    /// Handles typing inside the AI chat `/` search bar, and `Esc` to clear a
+    /// committed chat search query while browsing history.
+    pub(crate) fn handle_chat_search_key(&mut self, event: crossterm::event::KeyEvent) -> bool {
+        use crate::authoring_tab::CursorMotion;
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let in_chat_browse = !self.ai_input_focused
+            && !self.ai_sidebar_focused
+            && (self.active_tab == MainTab::Ai
+                || (self.active_tab == MainTab::MindMap
+                    && self.mindmap_focus == MindMapFocus::AiPanel));
+        let blocked = self.pending_delete.is_some()
+            || self.quit_pending_confirm
+            || self.ai_interrupt_confirm
+            || self.command_line.is_some()
+            || self.command_palette.active
+            || self.auth_panel_active
+            || self.model_panel_active
+            || self.session_panel_active
+            || self.approval_panel_active
+            || self.settings_panel_active
+            || self.authoring_ui.requirement_picker_open
+            || self.help_guide.active
+            || self.action_overflow_menu.is_some()
+            || self.agent_profile_panel_active
+            || self.composer_editor.is_some()
+            || self.history_search.is_some()
+            || self.has_external_change_prompt()
+            || self.has_agent_change_prompt()
+            || self.has_acp_permission_prompt()
+            || !matches!(
+                self.project_switch.overlay,
+                crate::project_context::SwitchOverlay::None
+            )
+            || self.workspace_panel.is_active()
+            || self.dir_picker.is_active();
+        if !in_chat_browse || blocked {
+            return false;
+        }
+        if !self.chat_search_active {
+            if event.code == KeyCode::Esc && !self.chat_search_query.text().trim().is_empty() {
+                self.clear_chat_search();
+                return true;
+            }
+            return false;
+        }
+        if event.modifiers.contains(KeyModifiers::CONTROL) {
+            return match event.code {
+                KeyCode::Char('u') => {
+                    self.chat_search_query.clear();
+                    self.refresh_chat_search_matches(true);
+                    true
+                }
+                _ => {
+                    self.chat_search_active = false;
+                    false
+                }
+            };
+        }
+        match event.code {
+            KeyCode::Esc => {
+                self.clear_chat_search();
+                true
+            }
+            KeyCode::Enter => {
+                self.chat_search_active = false;
+                self.refresh_chat_search_matches(true);
+                true
+            }
+            KeyCode::Backspace => {
+                self.chat_search_query.backspace();
+                self.refresh_chat_search_matches(true);
+                true
+            }
+            KeyCode::Delete => {
+                self.chat_search_query.delete();
+                self.refresh_chat_search_matches(true);
+                true
+            }
+            KeyCode::Left => {
+                self.chat_search_query.move_cursor(CursorMotion::Left);
+                true
+            }
+            KeyCode::Right => {
+                self.chat_search_query.move_cursor(CursorMotion::Right);
+                true
+            }
+            KeyCode::Home => {
+                self.chat_search_query.move_cursor(CursorMotion::Home);
+                true
+            }
+            KeyCode::End => {
+                self.chat_search_query.move_cursor(CursorMotion::End);
+                true
+            }
+            KeyCode::Char(ch)
+                if !ch.is_control()
+                    && (event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT) =>
+            {
+                self.chat_search_query.insert(ch);
+                self.refresh_chat_search_matches(true);
+                true
+            }
+            _ => true,
+        }
+    }
+
     fn scroll_chat_wheel(&mut self, kind: MouseEventKind, modifiers: KeyModifiers) {
         let horizontal = modifiers.contains(KeyModifiers::SHIFT)
             || matches!(
@@ -24638,17 +25880,22 @@ impl App {
         let value = self.test_points_ui.field_buffer.clone();
         let field = self.test_points_ui.detail_field;
         if let Some(artifacts) = self.authoring_ui.artifacts.as_mut()
-            && let Some(tp) = artifacts
+            && let Some(index) = artifacts
                 .test_points
                 .test_points
-                .iter_mut()
-                .find(|tp| tp.id == tp_id)
+                .iter()
+                .position(|tp| tp.id == tp_id)
         {
-            crate::test_points_tab::TestPointsUiState::apply_field_buffer(tp, field, &value);
-            crate::test_points_tab::TestPointsUiState::save_test_points(
-                &self.project.root_dir,
-                artifacts,
-            )?;
+            let mut edited = artifacts.test_points.clone();
+            crate::test_points_tab::TestPointsUiState::apply_field_buffer(
+                &mut edited.test_points[index],
+                field,
+                &value,
+            );
+            teshi_engine::save_test_points(&self.project.root_dir, &edited)?;
+            self.test_points_ui.push_undo(artifacts);
+            self.linked_test_points_ui.clear_history();
+            artifacts.test_points = edited;
             self.test_points_ui.rebuild_tree(Some(artifacts));
         }
         self.test_points_ui.field_dirty = false;
@@ -24860,7 +26107,7 @@ impl App {
     fn tp_feature_slug(segment: &str) -> String {
         let mut slug = String::new();
         for ch in segment.chars() {
-            if ch.is_ascii_alphanumeric() {
+            if ch.is_alphanumeric() {
                 slug.push(ch.to_ascii_lowercase());
             } else if !slug.ends_with('_') && !slug.is_empty() {
                 slug.push('_');
@@ -25232,6 +26479,7 @@ impl App {
 
     fn clear_step_input_state(&mut self) {
         self.step_input_active = false;
+        self.feature_source_mode = false;
     }
 
     fn clear_step_keyword_picker(&mut self) {
@@ -25299,6 +26547,25 @@ impl App {
             }
         }
         selected.map(|scenario_idx| (feature_idx, scenario_idx))
+    }
+
+    /// Paste a step or a block of Gherkin as one undoable edit.
+    pub(crate) fn paste_step_input(&mut self, text: &str) {
+        if text.is_empty() || !self.step_input_active || !self.is_editor_active() {
+            return;
+        }
+        self.push_undo();
+        self.buffer
+            .insert_str(self.cursor_row, self.cursor_col, text);
+        if let Some((_, tail)) = text.rsplit_once('\n') {
+            self.cursor_row += text.matches('\n').count();
+            self.step_input_row = self.cursor_row;
+            self.cursor_col = tail.chars().count();
+        } else {
+            self.cursor_col += text.chars().count();
+        }
+        self.desired_col = self.cursor_col;
+        self.mark_current_buffer_dirty();
     }
 
     fn begin_step_or_title_edit(&mut self) -> Result<()> {
@@ -28150,10 +29417,10 @@ impl App {
                 self.quit_pending_confirm = false;
             }
             ClickableRegion::AiInterruptConfirm { .. } => {
-                self.cancel_ai_turn();
+                self.handle_action(Action::AiInterruptConfirm)?
             }
             ClickableRegion::AiInterruptContinue { .. } => {
-                self.ai_interrupt_confirm = false;
+                self.handle_action(Action::AiInterruptDismiss)?
             }
         }
         Ok(())
@@ -28295,7 +29562,7 @@ impl App {
 
     fn run_background(&mut self) {
         if self.active_tab == MainTab::Explore && !self.explore_edit_mode {
-            self.start_explore_run();
+            self.run_explore_selection(false);
             return;
         }
         let Some((feature_idx, scenario_idx)) = self.current_editor_scenario() else {
@@ -28305,8 +29572,7 @@ impl App {
         self.explore_selected_feature = feature_idx;
         self.explore_selected_scenario = scenario_idx;
         self.explore_selected_step = 0;
-        self.start_explore_run();
-        self.status = crate::i18n::t("status.background_run_started").to_string();
+        self.run_explore_selection(false);
     }
 
     fn undo(&mut self) {
@@ -28427,7 +29693,19 @@ impl App {
         rows
     }
 
+    fn move_source_rows(&mut self, delta: isize) {
+        self.cursor_row = self
+            .cursor_row
+            .saturating_add_signed(delta)
+            .min(self.buffer.line_count().saturating_sub(1));
+        self.step_input_row = self.cursor_row;
+        self.cursor_col = self.buffer.clamp_col(self.cursor_row, self.desired_col);
+    }
+
     fn move_up(&mut self) {
+        if self.feature_source_mode {
+            return self.move_source_rows(-1);
+        }
         if self.step_input_active || self.step_keyword_picker.is_some() {
             return;
         }
@@ -28438,9 +29716,12 @@ impl App {
             } else {
                 self.hidden_editor_rows()
             };
-            if let Some(r) =
-                crate::bdd_nav::prev_bdd_editor_nav_row(&self.buffer, self.cursor_row, &hidden)
-            {
+            if let Some(r) = crate::bdd_nav::prev_bdd_editor_nav_row_with_extras(
+                &self.buffer,
+                self.cursor_row,
+                &hidden,
+                body_chain_nav,
+            ) {
                 self.apply_vertical_nav_jump(r, body_chain_nav);
             }
             self.quit_pending_confirm = false;
@@ -28448,6 +29729,9 @@ impl App {
     }
 
     fn move_down(&mut self) {
+        if self.feature_source_mode {
+            return self.move_source_rows(1);
+        }
         if self.step_input_active || self.step_keyword_picker.is_some() {
             return;
         }
@@ -28458,9 +29742,12 @@ impl App {
             } else {
                 self.hidden_editor_rows()
             };
-            if let Some(r) =
-                crate::bdd_nav::next_bdd_editor_nav_row(&self.buffer, self.cursor_row, &hidden)
-            {
+            if let Some(r) = crate::bdd_nav::next_bdd_editor_nav_row_with_extras(
+                &self.buffer,
+                self.cursor_row,
+                &hidden,
+                body_chain_nav,
+            ) {
                 self.apply_vertical_nav_jump(r, body_chain_nav);
             }
             self.quit_pending_confirm = false;
@@ -28526,7 +29813,14 @@ impl App {
         }
         if self.is_editor_nav_mode() {
             if self.active_tab == MainTab::Explore && self.explore_edit_mode {
-                self.explore_exit_edit();
+                if current_step_keyword_index(
+                    &self.buffer.line(self.cursor_row),
+                    self.buffer.language(),
+                )
+                .is_some()
+                {
+                    self.focus_slot = BddFocusSlot::Keyword;
+                }
                 self.quit_pending_confirm = false;
                 return;
             }
@@ -28724,18 +30018,19 @@ impl App {
     /// Number of rows in the app Settings overlay.
     ///
     /// 0 = inject prompt sections, 1 = AI sidebar group limit, 2 = UI language,
-    /// 3 = requirement linkage.
-    pub(crate) const SETTINGS_ROWS: usize = 4;
+    /// 3 = requirement linkage, 4 = show exit button.
+    pub(crate) const SETTINGS_ROWS: usize = 6;
 
     /// Whether any prompt or overlay already owns keyboard input.
     ///
     /// The app Settings chord must not stack on top of a pending prompt or
     /// another modal, matching the precedence the other panels enforce.
-    fn prompt_owns_input(&self) -> bool {
+    pub(crate) fn prompt_owns_input(&self) -> bool {
         self.pending_delete.is_some()
             || self.quit_pending_confirm
             || self.ai_interrupt_confirm
             || self.command_line.is_some()
+            || self.command_palette.active
             || self.auth_panel_active
             || self.model_panel_active
             || self.session_panel_active
@@ -28791,7 +30086,37 @@ impl App {
             1 => self.cycle_ai_sidebar_group_limit(),
             2 => self.cycle_ui_locale(),
             3 => self.toggle_requirement_linkage(),
+            4 => self.toggle_show_exit_button(),
+            5 => self.cycle_ui_theme(),
             _ => {}
+        }
+    }
+
+    pub(crate) fn effective_theme(&self) -> crate::theme::EffectiveTheme {
+        crate::theme::resolve_theme(self.ui_theme)
+    }
+
+    pub(crate) fn cycle_ui_theme(&mut self) {
+        let next = self.ui_theme.next();
+        self.ui_theme = next;
+        let label = crate::i18n::theme_preference_label(next);
+        let result = teshi_engine::update_settings(|settings| {
+            settings.ui_theme = next;
+        });
+        match result {
+            Ok(()) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("settings.status.ui_theme"),
+                    &[("value", label)],
+                );
+            }
+            Err(error) => {
+                self.status = crate::i18n::fill(
+                    crate::i18n::t("status.settings_applied_but_not_saved"),
+                    &[("error", &crate::i18n::arg(&error))],
+                );
+                self.notify_status(NoticeLevel::Error);
+            }
         }
     }
 
@@ -28815,6 +30140,7 @@ impl App {
                     crate::i18n::t("status.settings_applied_but_not_saved"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                self.notify_status(NoticeLevel::Error);
             }
         }
     }
@@ -28833,6 +30159,27 @@ impl App {
                 crate::i18n::t("status.settings_applied_but_not_saved"),
                 &[("error", &crate::i18n::arg(&error))],
             );
+            self.notify_status(NoticeLevel::Error);
+        }
+    }
+
+    /// Toggles the bottom-right footer Exit button and persists it.
+    fn toggle_show_exit_button(&mut self) {
+        let enabled = !self.show_exit_button;
+        self.show_exit_button = enabled;
+        self.status = if enabled {
+            crate::i18n::t("settings.status.exit_button_on").into()
+        } else {
+            crate::i18n::t("settings.status.exit_button_off").into()
+        };
+        if let Err(error) = teshi_engine::update_settings(|settings| {
+            settings.show_exit_button = enabled;
+        }) {
+            self.status = crate::i18n::fill(
+                crate::i18n::t("status.settings_applied_but_not_saved"),
+                &[("error", &crate::i18n::arg(&error))],
+            );
+            self.notify_status(NoticeLevel::Error);
         }
     }
 
@@ -28878,6 +30225,7 @@ impl App {
                 crate::i18n::t("status.settings_applied_but_not_saved"),
                 &[("error", &crate::i18n::arg(&error))],
             );
+            self.notify_status(NoticeLevel::Error);
         }
     }
 
@@ -28908,6 +30256,7 @@ impl App {
                     crate::i18n::t("status.settings_applied_but_not_saved"),
                     &[("error", &crate::i18n::arg(&error))],
                 );
+                self.notify_status(NoticeLevel::Error);
             }
         }
     }
@@ -28982,6 +30331,7 @@ impl App {
         self.git_status =
             teshi_core::git::FeatureGitStatusModel::empty_for_project(&self.project, scope);
         self.git_status_rx = None;
+        self.git_status_watch = GitStatusWatch::default();
         self.git_status_refresh_requested = false;
         self.git_status_deadline_clear();
         self.git_status_revision = 0;
@@ -28994,6 +30344,7 @@ impl App {
         self.explore_feature_scenario_memory.clear();
         self.explore_scenario_step_memory.clear();
         self.explore_case_map.clear();
+        self.explore_run_cases.clear();
         self.explore_case_status.clear();
         self.explore_case_details.clear();
         self.last_focused_context = None;
@@ -29029,13 +30380,15 @@ impl App {
         self.load_app_preferences();
     }
 
-    /// Loads inject-prompt, sidebar group limit, UI-locale, and linkage preferences from user settings.
+    /// Loads inject-prompt, sidebar group limit, UI-locale, linkage, and exit-button preferences from user settings.
     pub fn load_app_preferences(&mut self) {
         if let Ok(settings) = teshi_engine::load_settings() {
             self.set_inject_prompt_sections(settings.inject_prompt_sections);
             self.set_ai_sidebar_group_limit(settings.ai_sidebar_group_limit);
             self.set_ui_locale(settings.ui_locale);
             self.requirement_linkage = settings.requirement_linkage;
+            self.show_exit_button = settings.show_exit_button;
+            self.ui_theme = settings.ui_theme;
         } else {
             crate::i18n::apply_preference(self.ui_locale);
         }
@@ -29233,7 +30586,78 @@ impl App {
         if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return false;
         }
+        if self.help_guide.search_active {
+            use crate::authoring_tab::CursorMotion;
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                return match key.code {
+                    KeyCode::Char('u') => {
+                        self.help_guide.search_query.clear();
+                        self.help_guide.refresh_search(true);
+                        true
+                    }
+                    KeyCode::Char('c') => {
+                        self.help_guide.clear_search();
+                        true
+                    }
+                    _ => true,
+                };
+            }
+            match key.code {
+                KeyCode::Esc => self.help_guide.clear_search(),
+                KeyCode::Enter => {
+                    self.help_guide.search_active = false;
+                    self.help_guide.refresh_search(true);
+                }
+                KeyCode::Backspace => {
+                    self.help_guide.search_query.backspace();
+                    self.help_guide.refresh_search(true);
+                }
+                KeyCode::Delete => {
+                    self.help_guide.search_query.delete();
+                    self.help_guide.refresh_search(true);
+                }
+                KeyCode::Left => self.help_guide.search_query.move_cursor(CursorMotion::Left),
+                KeyCode::Right => self
+                    .help_guide
+                    .search_query
+                    .move_cursor(CursorMotion::Right),
+                KeyCode::Home => self.help_guide.search_query.move_cursor(CursorMotion::Home),
+                KeyCode::End => self.help_guide.search_query.move_cursor(CursorMotion::End),
+                KeyCode::Char(ch)
+                    if !ch.is_control()
+                        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+                {
+                    self.help_guide.search_query.insert(ch);
+                    self.help_guide.refresh_search(true);
+                }
+                _ => {}
+            }
+            return true;
+        }
         match (key.code, key.modifiers) {
+            (KeyCode::Char('/'), KeyModifiers::NONE) => {
+                self.help_guide.search_active = true;
+                self.help_guide
+                    .search_query
+                    .move_cursor(crate::authoring_tab::CursorMotion::End);
+                return true;
+            }
+            (KeyCode::Char('n'), KeyModifiers::NONE)
+                if !self.help_guide.search_query.text().trim().is_empty() =>
+            {
+                self.help_guide.step_search(1);
+                return true;
+            }
+            (KeyCode::Char('N'), KeyModifiers::SHIFT | KeyModifiers::NONE)
+                if !self.help_guide.search_query.text().trim().is_empty() =>
+            {
+                self.help_guide.step_search(-1);
+                return true;
+            }
+            (KeyCode::Esc, _) if !self.help_guide.search_query.text().trim().is_empty() => {
+                self.help_guide.clear_search();
+                return true;
+            }
             (KeyCode::Esc | KeyCode::F(1), _)
             | (KeyCode::Char('q'), KeyModifiers::NONE)
             | (KeyCode::Char('?'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
@@ -29521,6 +30945,21 @@ impl App {
     }
 
     fn select_backend(&mut self, installed: Option<crate::acp_agents::InstalledAgent>) {
+        if matches!(
+            self.agent().status,
+            AiStatus::Waiting | AiStatus::AwaitingApproval
+        ) || self.has_acp_permission_prompt()
+        {
+            self.pending_backend_switch = Some((self.agent().id, installed));
+            self.agent_profile_panel_active = false;
+            self.ai_interrupt_confirm = true;
+            self.ai_interrupt_selection = 0;
+            return;
+        }
+        self.apply_backend_selection(installed);
+    }
+
+    fn apply_backend_selection(&mut self, installed: Option<crate::acp_agents::InstalledAgent>) {
         self.cancel_agent_turn();
         let thread = self.agent_mut();
         let messages = std::mem::take(thread.messages_mut());
@@ -29764,7 +31203,11 @@ impl App {
                 description: crate::i18n::slash_description(name)
                     .unwrap_or(fallback)
                     .to_string(),
-                input_hint: None,
+                input_hint: match *name {
+                    "rename" => Some("<title | --clear>".to_string()),
+                    "copy" | "copy-code" => Some("[N]".to_string()),
+                    _ => None,
+                },
             })
             .collect();
         for cmd in &self.agent().acp_commands {
@@ -30201,7 +31644,7 @@ impl App {
         Ok(())
     }
 
-    fn cmd_project(&mut self, argument: Option<&str>) -> Result<()> {
+    pub(crate) fn cmd_project(&mut self, argument: Option<&str>) -> Result<()> {
         if let Some(argument) = argument.map(str::trim).filter(|value| !value.is_empty()) {
             return self.request_project_switch(PathBuf::from(argument));
         }
@@ -30292,7 +31735,7 @@ impl App {
         self.set_status_message(self.status.clone());
     }
 
-    fn cmd_dir(&mut self, argument: Option<&str>) -> Result<()> {
+    pub(crate) fn cmd_dir(&mut self, argument: Option<&str>) -> Result<()> {
         let Some(raw) = argument.map(str::trim).filter(|value| !value.is_empty()) else {
             self.open_dir_picker();
             return Ok(());
@@ -31053,6 +32496,201 @@ pub(crate) mod tests {
     use teshi_core::gherkin_lang::GherkinLanguages;
 
     #[test]
+    fn notices_expire_once_and_leave_footer_controls_clickable() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.status = "Legacy status".into();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let row: String = (0..80)
+            .map(|x| terminal.backend().buffer()[(x, 23)].symbol())
+            .collect();
+        assert!(row.contains("Legacy status"), "{row}");
+        for action in [
+            Action::SettingsPanelOpen,
+            Action::HelpPanelOpen,
+            Action::Quit,
+        ] {
+            assert!(action_button_rect(&app, &action, false).width > 0);
+        }
+        app.status_message_deadline = Some(Instant::now());
+        assert!(app.poll_status_message_expiry());
+        render_test_app(&mut app, 80);
+        assert!(app.status_message.is_none());
+        app.model_panel_active = true;
+        app.model_panel_mode = ModelPanelMode::Adding;
+        app.model_form_name.clear();
+        app.handle_action(Action::ModelPanelFormSubmit).unwrap();
+        assert_eq!(app.notice_level, super::NoticeLevel::Error);
+        assert!(app.status_message_deadline.unwrap() > Instant::now() + Duration::from_secs(5));
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let error = crate::i18n::t("status.name_is_required");
+        assert!((1..23).any(|y| {
+            (0..80)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+                .contains(error)
+        }));
+    }
+
+    #[test]
+    fn switching_backend_waits_for_confirmation_and_preserves_permission_on_escape() {
+        with_app_data_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.agent_mut().status = AiStatus::AwaitingApproval;
+            app.agent_mut().pending_acp_session_id = Some("pending".into());
+            app.agent_mut().pending_acp_permission = Some(super::AcpPermissionPrompt {
+                summary: "Shell".into(),
+                request_id: 12,
+                options: vec![],
+                selected: 0,
+            });
+            app.select_backend(None);
+            assert!(app.ai_interrupt_confirm);
+            app.handle_action(Action::AiInterruptDismiss).unwrap();
+            assert!(app.has_acp_permission_prompt());
+            assert_eq!(
+                app.agent().pending_acp_session_id.as_deref(),
+                Some("pending")
+            );
+            app.select_backend(None);
+            app.handle_action(Action::AiInterruptConfirm).unwrap();
+            assert!(!app.has_acp_permission_prompt());
+            assert!(app.agent().pending_acp_session_id.is_none());
+        });
+    }
+
+    #[test]
+    fn details_can_collapse_individual_groups_and_thoughts() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.agent_mut().activity_details_expanded = true;
+        for expected in [false, true] {
+            app.handle_action(Action::AiToggleTools(7)).unwrap();
+            app.handle_action(Action::AiToggleThought(9)).unwrap();
+            assert_eq!(app.agent().chat.groups[&7], expected);
+            assert_eq!(app.agent().chat.thoughts[&9], expected);
+        }
+    }
+
+    #[test]
+    fn directory_run_uses_descendants_and_effective_tags_and_stop_drains_events() {
+        let (mut app, project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.explore_focus = ColumnFocus::Feature;
+        let source = "Feature: Test\n  @fast\n  Scenario: match\n    Given a\n  Scenario: other\n    Given b\n";
+        app.project.features = ["suite/a.feature", "suite/sub/b.feature", "suite2/c.feature"]
+            .into_iter()
+            .map(|path| teshi_core::gherkin::parse_feature(source, project.path().join(path)))
+            .collect();
+        app.explore_selected_feature = 2;
+        app.feature_tags.selected.insert("@fast".into());
+        assert_eq!(app.build_explore_cases().len(), 1);
+        app.feature_browser.directory = Some("suite".into());
+        let cases = app.build_explore_cases();
+        assert_eq!(
+            cases.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["f0:s0", "f1:s0"]
+        );
+        app.explore_case_map.insert(cases[0].id.clone(), (0, 0));
+        app.explore_case_status.insert((0, 0), RunStatus::Failed);
+        app.explore_run_cases = cases;
+        app.runner_rx = Some(mpsc::channel().1);
+        app.runner_cancel = Some(mpsc::channel().0);
+        app.poll_runner_events();
+        app.explore_case_map.clear();
+        app.explore_case_status.clear();
+        app.project.features.swap(0, 1);
+        let mut rerun = app.build_explore_cases();
+        app.retain_failed_cases(&mut rerun);
+        assert_eq!(rerun.len(), 1);
+        assert_eq!(rerun[0].id, "f1:s0");
+        assert!(rerun[0].feature_path.ends_with("a.feature"));
+        let (tx, rx) = mpsc::channel();
+        let (cancel, stopped) = mpsc::channel();
+        app.runner_rx = Some(rx);
+        app.runner_cancel = Some(cancel);
+        app.explore_case_status.insert((0, 0), RunStatus::Running);
+        app.explore_case_status.insert((1, 0), RunStatus::Passed);
+        app.handle_action(Action::StopRun).unwrap();
+        stopped.try_recv().unwrap();
+        assert!(app.explore_run_active());
+        drop(tx);
+        app.poll_runner_events();
+        assert!(!app.explore_run_active());
+        assert_eq!(app.explore_case_status[&(0, 0)], RunStatus::NotStarted);
+        assert_eq!(app.explore_case_status[&(1, 0)], RunStatus::Passed);
+    }
+
+    #[test]
+    fn cancelled_test_points_never_reach_disk_and_field_edits_are_undoable() {
+        use crate::test_points_tab::{DetailField, TestPointsFocus};
+        let (mut app, project, _store) = slash_test_app();
+        app.active_tab = MainTab::TestPoints;
+        let path = teshi_engine::workspace::testpoints_path(project.path()).unwrap();
+        app.handle_action(Action::TpAddChild).unwrap();
+        app.handle_action(Action::Insert('新')).unwrap();
+        app.handle_action(Action::TpCancelInsert).unwrap();
+        assert!(!path.exists());
+        app.handle_action(Action::TpAddChild).unwrap();
+        app.handle_action(Action::Insert('新')).unwrap();
+        app.handle_action(Action::TpExitInsert).unwrap();
+        let original = fs::read(&path).unwrap();
+        app.test_points_ui.focus = TestPointsFocus::Details;
+        app.test_points_ui.detail_field = DetailField::Title;
+        app.reload_test_point_field_buffer();
+        for end in [Action::TpCancelInsert, Action::TpExitInsert] {
+            app.handle_action(Action::TpEnterInsert).unwrap();
+            app.handle_action(Action::Insert('字')).unwrap();
+            app.handle_action(end.clone()).unwrap();
+            if end == Action::TpCancelInsert {
+                assert_eq!(app.test_points_ui.field_buffer, "新");
+                assert_eq!(fs::read(&path).unwrap(), original);
+            }
+        }
+        assert_ne!(fs::read(&path).unwrap(), original);
+        app.handle_action(Action::TpUndo).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        app.test_points_ui.focus = TestPointsFocus::Tree;
+        app.test_points_ui.collapsed_dirs.insert("root".into());
+        for c in ['/', '新'] {
+            assert!(app.handle_test_points_fe_search_key(KeyEvent::new(
+                KeyCode::Char(c),
+                KeyModifiers::NONE
+            )));
+        }
+        assert_eq!(app.test_points_ui.selected_node().unwrap().label, "新");
+    }
+
+    #[test]
+    fn empty_scenario_opens_and_source_mode_accepts_multiline_gherkin() {
+        let (mut app, project, _store) = slash_test_app();
+        let path = project.path().join("sample.feature");
+        let source = "Feature: Test\n  Scenario: empty\n";
+        app.project.features[0] = teshi_core::gherkin::parse_feature(source, path.clone());
+        app.buffer = EditorBuffer::from_string(source.into());
+        app.buffers[0] = app.buffer.clone();
+        app.active_tab = MainTab::Explore;
+        app.handle_action(Action::EnterEdit).unwrap();
+        assert!(app.explore_edit_mode);
+        app.handle_action(Action::ToggleFeatureSource).unwrap();
+        app.handle_action(Action::MoveEnd).unwrap();
+        app.handle_action(Action::Enter).unwrap();
+        app.paste_step_input("    Given data\n      | 名称 |");
+        app.handle_action(Action::MoveUp).unwrap();
+        assert_eq!(app.cursor_row, 2);
+        app.handle_action(Action::Save).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "Feature: Test\n  Scenario: empty\n    Given data\n      | 名称 |\n"
+        );
+    }
+
+    #[test]
     fn direct_system_prompt_has_no_mandatory_review_instruction() {
         use teshi_agent::pipeline::ReviewPolicy;
         let direct = App::generation_pipeline_prompt(ReviewPolicy::Direct);
@@ -31447,6 +33085,21 @@ pub(crate) mod tests {
             let (mut reopened, _project, _store) = slash_test_app();
             reopened.load_app_preferences();
             assert!(!reopened.requirement_linkage);
+        });
+    }
+
+    #[test]
+    fn settings_panel_persists_show_exit_button() {
+        with_app_data_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            assert!(app.show_exit_button);
+            app.open_settings_panel();
+            app.handle_action(Action::SettingsPanelActivate(4)).unwrap();
+            assert!(!app.show_exit_button);
+            assert!(!teshi_engine::load_settings().unwrap().show_exit_button);
+            let (mut reopened, _project, _store) = slash_test_app();
+            reopened.load_app_preferences();
+            assert!(!reopened.show_exit_button);
         });
     }
 
@@ -34347,7 +36000,7 @@ pub(crate) mod tests {
             assert!(app.ai_sidebar_focused);
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(6)));
 
-            // `h` first climbs from the card to its header, then collapses it.
+            // `h` climbs from the card to its header without collapsing it.
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             let header_key = match app.ai_sidebar_cursor.clone() {
                 Some(AiSidebarCursor::GroupHeader {
@@ -34357,7 +36010,9 @@ pub(crate) mod tests {
                 other => panic!("expected Active GroupHeader cursor, got {other:?}"),
             };
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
-            app.handle_action(Action::AiSidebarCollapse).unwrap();
+
+            // `Space` collapses the focused workspace header.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::GroupHeader {
@@ -34374,9 +36029,19 @@ pub(crate) mod tests {
             let saved = crate::session::GlobalSidebarState::load().expect("global sidebar saved");
             assert!(saved.collapsed_groups.contains(&header_key));
 
-            // `l` expands the workspace and keeps its header selected.
-            let header = app.ai_sidebar_cursor.clone();
+            // `l` on a collapsed workspace does NOT auto-expand it: it glides
+            // straight to the next visible conversation card (index 7).
             app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(app.ai_sidebar_collapsed_groups.contains(&header_key));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(7)));
+
+            // `Space` on the workspace header expands it again and persists state.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
+                section: AiSidebarSection::Active,
+                key: header_key.clone(),
+            });
+            let header = app.ai_sidebar_cursor.clone();
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
             assert!(!app.ai_sidebar_collapsed_groups.contains(&header_key));
             assert_eq!(app.ai_sidebar_cursor, header);
             assert_eq!(app.agent_sidebar_visible_order(), visible);
@@ -34849,7 +36514,7 @@ pub(crate) mod tests {
             app.handle_action(Action::FocusPrevColumn).unwrap();
             assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(0)));
 
-            // Session-level j/k skips Settled and can cross workspaces (Active → unassigned).
+            // Session-level j/k includes expanded shelves and can cross workspaces (Active → unassigned).
             app.handle_action(Action::AiSidebarNext).unwrap();
             // Working shelf cards are also non-settled siblings when the shelf is expanded.
             let session_ring = app.ai_sidebar_session_items();
@@ -34857,8 +36522,8 @@ pub(crate) mod tests {
                 session_ring.contains(&AiSidebarCursor::Agent(0))
                     && session_ring.contains(&AiSidebarCursor::Agent(1))
                     && session_ring.contains(&AiSidebarCursor::Agent(3))
-                    && !session_ring.contains(&AiSidebarCursor::Agent(2)),
-                "session ring includes Active/Working only: {session_ring:?}"
+                    && session_ring.contains(&AiSidebarCursor::Agent(2)),
+                "session ring includes all expanded shelves: {session_ring:?}"
             );
 
             // Climb to workspace, then j/k among workspace headers across shelves.
@@ -34881,7 +36546,7 @@ pub(crate) mod tests {
                 Some(AiSidebarCursor::GroupHeader { .. })
             ));
 
-            // h collapses a Settled workspace before climbing to its shelf.
+            // h climbs straight from a Settled workspace to its shelf without collapsing it.
             app.ai_sidebar_cursor = Some(AiSidebarCursor::GroupHeader {
                 section: AiSidebarSection::Settled,
                 key: app
@@ -34898,25 +36563,38 @@ pub(crate) mod tests {
             });
             let header = app.ai_sidebar_cursor.clone();
             app.handle_action(Action::AiSidebarCollapse).unwrap();
-            assert_eq!(app.ai_sidebar_cursor, header);
-            assert!(!app.agent_sidebar_visible_order().contains(&2));
+            assert_eq!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+            );
+            assert!(app.ai_sidebar_settled_expanded);
+            assert!(app.agent_sidebar_visible_order().contains(&2));
+            // Space collapses the shelf without changing level.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            // l on a collapsed shelf does NOT expand it; it glides to the first
+            // visible workspace header (Active) instead.
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    ..
+                })
+            ));
+            // h from Active's group header climbs symmetrically back to the shelf level.
             app.handle_action(Action::AiSidebarCollapse).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
-                Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
+                Some(AiSidebarCursor::Shelf(AiSidebarSection::Working))
             );
-            assert!(app.ai_sidebar_settled_expanded);
-            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
-            assert!(!app.ai_sidebar_settled_expanded);
-            // Collapsed shelf: l does not auto-expand.
-            app.handle_action(Action::AiSidebarExpand).unwrap();
+            // Shelf-level j/k wraps between Working and Settled when Working exists.
+            app.handle_action(Action::AiSidebarNext).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
             );
-            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
-            assert!(app.ai_sidebar_settled_expanded);
-            // Shelf-level j/k wraps between Working and Settled when Working exists.
             app.handle_action(Action::AiSidebarNext).unwrap();
             assert_eq!(
                 app.ai_sidebar_cursor,
@@ -34927,12 +36605,48 @@ pub(crate) mod tests {
                 app.ai_sidebar_cursor,
                 Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled))
             );
-            // l enters the first workspace of the expanded shelf, then expands it.
+            // Space expands the Settled shelf; l enters its first workspace without collapsing it.
+            app.handle_action(Action::AiSidebarToggleFocus).unwrap();
+            assert!(app.ai_sidebar_settled_expanded);
             app.handle_action(Action::AiSidebarExpand).unwrap();
             assert_eq!(app.ai_sidebar_cursor, header);
             app.handle_action(Action::AiSidebarExpand).unwrap();
-            assert_eq!(app.ai_sidebar_cursor, header);
-            assert!(app.agent_sidebar_visible_order().contains(&2));
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(2)));
+        });
+    }
+
+    #[test]
+    fn default_sidebar_cursor_skips_collapsed_settled_shelf_when_active_exists() {
+        crate::session::with_temp_session_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            app.active_tab = MainTab::Ai;
+            app.ai_sidebar_visible = true;
+            app.ai_chat_empty = false;
+            app.ai_sidebar_settled_expanded = false;
+
+            // Index 0 is settled (collapsed), index 1 is an active conversation.
+            app.agents[0].settled = true;
+            let active = AgentThread::new(1, "Active chat");
+            app.agents.push(active);
+            app.selected_agent = 0;
+
+            app.handle_action(Action::FocusPrevColumn).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
+
+            // Even when moving directly to the collapsed Settled shelf, `l` does
+            // not auto-expand it and glides down to the Active workspace header.
+            app.ai_sidebar_cursor = Some(AiSidebarCursor::Shelf(AiSidebarSection::Settled));
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert!(!app.ai_sidebar_settled_expanded);
+            assert!(matches!(
+                app.ai_sidebar_cursor,
+                Some(AiSidebarCursor::GroupHeader {
+                    section: AiSidebarSection::Active,
+                    ..
+                })
+            ));
+            app.handle_action(Action::AiSidebarExpand).unwrap();
+            assert_eq!(app.ai_sidebar_cursor, Some(AiSidebarCursor::Agent(1)));
         });
     }
 
@@ -36629,8 +38343,8 @@ pub(crate) mod tests {
             });
         }
         app.agents[0].chat.turns.insert(0, true);
-        app.agents[0].chat.groups.insert(2);
-        app.agents[0].chat.thoughts.insert(1);
+        app.agents[0].chat.groups.insert(2, true);
+        app.agents[0].chat.thoughts.insert(1, true);
         app.agents[0].chat.queue.push_back("unsent".into());
         app.agents[0].last_input_tokens = Some(limit);
         app.compact_context_if_needed(0);
@@ -37832,6 +39546,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn interleaved_runner_steps_belong_to_their_case_in_explore() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.explore_case_map.insert("a".into(), (0, 0));
+        app.explore_case_map.insert("b".into(), (0, 1));
+        for line in [
+            r#"{"type":"start_run","total":2}"#,
+            r#"{"type":"start_case","case_id":"a"}"#,
+            r#"{"type":"start_step","case_id":"a","step_id":"L3","text":"first"}"#,
+            r#"{"type":"start_case","case_id":"b"}"#,
+            r#"{"type":"start_step","case_id":"b","step_id":"L3","text":"second"}"#,
+            r#"{"type":"end_step","case_id":"b","step_id":"L3","status":"passed"}"#,
+            r#"{"type":"case_passed","case_id":"b"}"#,
+            r#"{"type":"end_step","case_id":"a","step_id":"L3","status":"failed","message":"failed first"}"#,
+            r#"{"type":"case_failed","case_id":"a","error":{"message":"failed first"}}"#,
+        ] {
+            app.apply_run_event(crate::runner::parse_event_line(line).unwrap());
+        }
+        let summary = app.explore_run_summary.as_ref().unwrap();
+        assert_eq!((summary.passed, summary.failed), (1, 1));
+        let first = &app.explore_case_details[&(0, 0)];
+        let second = &app.explore_case_details[&(0, 1)];
+        assert_eq!(first.steps[0].status.as_deref(), Some("failed"));
+        assert_eq!(second.steps[0].status.as_deref(), Some("passed"));
+        assert_eq!(first.steps[0].message.as_deref(), Some("failed first"));
+        assert!(second.steps[0].message.is_none());
+    }
+
+    #[test]
     fn tui_runner_failure_events_preserve_step_and_screen_attachment_in_explore() {
         let (mut app, _project, _store) = slash_test_app();
         app.explore_case_map.insert("f0:s0".into(), (0, 0));
@@ -38746,6 +40488,13 @@ pub(crate) mod tests {
                 .contains('X')
         );
         app.handle_action(Action::AiComposerEditorDismiss).unwrap();
+        assert!(
+            app.composer_editor
+                .as_ref()
+                .is_some_and(|editor| editor.confirm_discard),
+            "first Esc on dirty draft must ask for discard confirmation"
+        );
+        app.handle_action(Action::AiComposerEditorDismiss).unwrap();
         assert!(app.composer_editor.is_none());
         assert_eq!(app.agent().input.text(), "live draft");
 
@@ -39211,6 +40960,26 @@ pub(crate) mod tests {
         assert!(display.contains("Search: cod_"));
         assert!(display.contains("Codex (codex-acp)"));
         assert!(!display.contains("Alpha Agent"));
+
+        let result_rect = app
+            .clickable_regions
+            .iter()
+            .find_map(|region| match region {
+                ClickableRegion::AgentProfileRow { rect, index: 0 } => Some(*rect),
+                _ => None,
+            })
+            .expect("matching registry entry");
+        app.handle_mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            result_rect.x,
+            result_rect.bottom(),
+            KeyModifiers::NONE,
+        )
+        .unwrap();
+        assert_eq!(
+            app.agent_profile_panel_selection, 0,
+            "clicking blank space below the only match must keep that match selected"
+        );
 
         app.handle_action(Action::AgentPanelSearchClear).unwrap();
         assert_eq!(app.filtered_registry_agents().len(), 2);
@@ -43618,6 +45387,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failed_write_quit_keeps_the_buffer_and_reports_the_error() {
+        let dir = tempdir().unwrap();
+        let mut app = App::from_args().unwrap();
+        app.file_path = Some(dir.path().to_path_buf());
+        app.buffer = EditorBuffer::from_string("Feature: Unsaved".to_owned());
+        app.dirty = true;
+        run_command_line(&mut app, "WQ");
+        assert!(!app.should_quit);
+        assert!(app.dirty);
+        assert_eq!(app.buffer.as_string(), "Feature: Unsaved");
+        assert_eq!(app.notice_level, super::NoticeLevel::Error);
+    }
+
+    #[test]
     fn command_line_w_and_wq_save_the_active_buffer() {
         let dir = tempdir().expect("temp dir");
         let path = dir.path().join("login.feature");
@@ -46889,7 +48672,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_explore_edit_entry_and_left_exit() {
+    fn test_explore_left_selects_keyword_and_esc_exits() {
         use std::path::PathBuf;
         use teshi_core::gherkin;
 
@@ -46913,6 +48696,7 @@ pub(crate) mod tests {
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -46945,6 +48729,7 @@ pub(crate) mod tests {
             dirty: false,
             status: String::new(),
             step_input_active: false,
+            feature_source_mode: false,
             step_input_row: 0,
             step_input_min_col: 0,
             step_keyword_picker: None,
@@ -46960,6 +48745,13 @@ pub(crate) mod tests {
             chat_history_rect: None,
             chat_scrollbar: None,
             chat_max_scroll: None,
+            chat_user_anchor_lines: Vec::new(),
+            chat_search_active: false,
+            chat_search_query: crate::authoring_tab::LineInput::default(),
+            chat_search_matches: Vec::new(),
+            chat_search_match_idx: None,
+            mindmap_search_active: false,
+            mindmap_search_query: crate::authoring_tab::LineInput::default(),
             chat_scrollbar_grab: None,
             vertical_scrollbars: Vec::new(),
             vertical_scrollbar_grab: None,
@@ -46991,6 +48783,7 @@ pub(crate) mod tests {
             redo_stack: Vec::new(),
             run_routes: Ok(Default::default()),
             runner_rx: None,
+            explore_run_started_at: None,
             runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
@@ -47021,6 +48814,7 @@ pub(crate) mod tests {
             explore_feature_scenario_memory: HashMap::new(),
             explore_scenario_step_memory: HashMap::new(),
             explore_case_map: HashMap::new(),
+            explore_run_cases: Vec::new(),
             explore_case_status: HashMap::new(),
             explore_case_details: HashMap::new(),
             explore_history: Default::default(),
@@ -47046,6 +48840,7 @@ pub(crate) mod tests {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -47074,6 +48869,7 @@ pub(crate) mod tests {
             ai_composer_button_focused: false,
             attention_jump_watch: None,
             composer_text_width: 0,
+            composer_editor_text_width: 80,
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
@@ -47110,17 +48906,25 @@ pub(crate) mod tests {
             last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
+            command_line_history: Vec::new(),
+            command_line_history_idx: None,
+            command_palette: crate::command_palette::CommandPaletteState::default(),
             quit_panel_selection: 0,
             ai_interrupt_confirm: false,
+            pending_backend_switch: None,
             ai_interrupt_selection: 0,
             status_message: None,
             feature_refresh_incomplete: false,
             status_message_deadline: None,
+            published_status: String::new(),
+            notice_level: Default::default(),
             version: String::new(),
             config: crate::config::load_config().unwrap(),
             auth_panel_active: false,
             inject_prompt_sections: true,
             requirement_linkage: true,
+            show_exit_button: true,
+            ui_theme: teshi_engine::UiThemePreference::Auto,
             ui_locale: teshi_engine::UiLocalePreference::System,
             ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
@@ -47190,7 +48994,13 @@ pub(crate) mod tests {
         assert!(app.explore_edit_mode);
 
         app.handle_action(Action::MoveLeft)
-            .expect("left on keyword should exit edit");
+            .expect("left targets the step keyword");
+        assert!(app.explore_edit_mode);
+        assert_eq!(app.focus_slot, BddFocusSlot::Keyword);
+        app.handle_action(Action::ActivateStepInput).unwrap();
+        assert!(app.step_keyword_picker.is_some());
+        app.handle_action(Action::StepKeywordPickerCancel).unwrap();
+        app.handle_action(Action::ClearInputState).unwrap();
         assert!(!app.explore_edit_mode);
     }
 
@@ -47238,6 +49048,7 @@ Feature: B
             project,
             git_status: teshi_core::git::FeatureGitStatusModel::default(),
             git_status_rx: None,
+            git_status_watch: Default::default(),
             git_status_refresh_requested: false,
             git_status_refresh_deadline: None,
             git_status_revision: 0,
@@ -47270,6 +49081,7 @@ Feature: B
             dirty: false,
             status: String::new(),
             step_input_active: false,
+            feature_source_mode: false,
             step_input_row: 0,
             step_input_min_col: 0,
             step_keyword_picker: None,
@@ -47285,6 +49097,13 @@ Feature: B
             chat_history_rect: None,
             chat_scrollbar: None,
             chat_max_scroll: None,
+            chat_user_anchor_lines: Vec::new(),
+            chat_search_active: false,
+            chat_search_query: crate::authoring_tab::LineInput::default(),
+            chat_search_matches: Vec::new(),
+            chat_search_match_idx: None,
+            mindmap_search_active: false,
+            mindmap_search_query: crate::authoring_tab::LineInput::default(),
             chat_scrollbar_grab: None,
             vertical_scrollbars: Vec::new(),
             vertical_scrollbar_grab: None,
@@ -47316,6 +49135,7 @@ Feature: B
             redo_stack: Vec::new(),
             run_routes: Ok(Default::default()),
             runner_rx: None,
+            explore_run_started_at: None,
             runner_has_backlog: false,
             runner_cancel: None,
             last_external_check: Instant::now(),
@@ -47346,6 +49166,7 @@ Feature: B
             explore_feature_scenario_memory: HashMap::new(),
             explore_scenario_step_memory: HashMap::new(),
             explore_case_map: HashMap::new(),
+            explore_run_cases: Vec::new(),
             explore_case_status: HashMap::new(),
             explore_case_details: HashMap::new(),
             explore_history: Default::default(),
@@ -47371,6 +49192,7 @@ Feature: B
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -47399,6 +49221,7 @@ Feature: B
             ai_composer_button_focused: false,
             attention_jump_watch: None,
             composer_text_width: 0,
+            composer_editor_text_width: 80,
             terminal_rows: 0,
             last_focused_context: None,
             ai_sidebar_collapsed: false,
@@ -47435,17 +49258,25 @@ Feature: B
             last_sidebar_save: None,
             quit_pending_confirm: false,
             command_line: None,
+            command_line_history: Vec::new(),
+            command_line_history_idx: None,
+            command_palette: crate::command_palette::CommandPaletteState::default(),
             quit_panel_selection: 0,
             ai_interrupt_confirm: false,
+            pending_backend_switch: None,
             ai_interrupt_selection: 0,
             status_message: None,
             feature_refresh_incomplete: false,
             status_message_deadline: None,
+            published_status: String::new(),
+            notice_level: Default::default(),
             version: String::new(),
             config: crate::config::load_config().unwrap(),
             auth_panel_active: false,
             inject_prompt_sections: true,
             requirement_linkage: true,
+            show_exit_button: true,
+            ui_theme: teshi_engine::UiThemePreference::Auto,
             ui_locale: teshi_engine::UiLocalePreference::System,
             ai_sidebar_group_limit: crate::workspace_panel::DEFAULT_GROUP_VISIBLE_CARDS,
             model_profiles: crate::profiles::load_all(),
@@ -47620,6 +49451,180 @@ Feature: B
         assert!(app.external_change_prompt.is_none());
 
         let _ = fs::remove_file(path);
+    }
+
+    fn git_refresh_fixture_command(root: &Path, args: &[&str]) -> Vec<u8> {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_PREFIX")
+            .args([
+                "-c",
+                "core.hooksPath=.git/disabled-hooks",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .expect("Git must be available for the commit refresh fixture");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+
+    fn await_feature_git_status(
+        app: &mut App,
+        path: &Path,
+        expected: teshi_core::git::FileGitStatus,
+    ) -> teshi_core::git::FileGitStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.poll_lazy_features();
+            app.poll_git_status();
+            app.poll_external_feature_changes();
+            let actual = app.git_status.file_status_at_path(path);
+            if (app.git_status.available && actual == expected) || Instant::now() >= deadline {
+                return actual;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_external_git_commit_clears_explore_diff() {
+        use teshi_core::git::FileGitStatus;
+
+        let project = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let path = project.path().join("sample.feature");
+        let git = |args: &[&str]| git_refresh_fixture_command(project.path(), args);
+        git(&["init"]);
+        fs::write(
+            &path,
+            "Feature: Sample\n  Scenario: Example\n    Given original\n",
+        )
+        .unwrap();
+        git(&["add", "sample.feature"]);
+        git(&["commit", "-m", "Add sample Feature"]);
+
+        let mut app = App::from_project_directory(
+            project.path(),
+            crate::config::AppConfig {
+                default_provider: None,
+                providers: Default::default(),
+            },
+            true,
+            false,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        await_catalog(&mut app, 1);
+        load_catalog_file(&mut app, 0);
+
+        assert_eq!(
+            await_feature_git_status(&mut app, &path, FileGitStatus::Unmodified),
+            FileGitStatus::Unmodified
+        );
+        assert!(app.git_status.available);
+
+        let updated = "Feature: Sample\n  Scenario: Example\n    Given edited step\n";
+        fs::write(&path, updated).unwrap();
+        assert_eq!(
+            await_feature_git_status(&mut app, &path, FileGitStatus::Modified),
+            FileGitStatus::Modified
+        );
+        assert_eq!(app.buffer.as_string(), updated);
+        assert!(!app.explore_changed_steps().is_empty());
+
+        let stamp_before_commit = super::FileStamp::capture(&path);
+        git(&["add", "sample.feature"]);
+        git(&["commit", "-m", "Edit sample Feature"]);
+        assert!(git(&["status", "--porcelain", "--", "sample.feature"]).is_empty());
+        assert_eq!(super::FileStamp::capture(&path), stamp_before_commit);
+
+        assert_eq!(
+            await_feature_git_status(&mut app, &path, FileGitStatus::Unmodified),
+            FileGitStatus::Unmodified,
+            "Explore should clear the Git status after a commit without a Feature file change"
+        );
+        assert!(app.explore_changed_steps().is_empty());
+    }
+
+    #[test]
+    fn test_external_gitignore_refreshes_explore_without_switching_features() {
+        use teshi_core::git::FileGitStatus::{Unmodified, Untracked};
+
+        let repository = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        let git = |args: &[&str]| git_refresh_fixture_command(repository.path(), args);
+        let project = repository.path().join("features");
+        let subdir = project.join("subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        let root_ignore = repository.path().join(".gitignore");
+        git(&["init"]);
+        fs::write(&root_ignore, "# Ignore rules\n").unwrap();
+        git(&["add", ".gitignore"]);
+        git(&["commit", "-m", "Add ignore rules"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let selected = project.join("sample.feature");
+        let nested = subdir.join("other.feature");
+        for path in [&selected, &nested] {
+            fs::write(
+                path,
+                "Feature: Sample\n  Scenario: Example\n    Given a step\n",
+            )
+            .unwrap();
+        }
+        let mut app = App::from_project_directory(
+            &project,
+            crate::config::AppConfig {
+                default_provider: None,
+                providers: Default::default(),
+            },
+            true,
+            false,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        await_catalog(&mut app, 2);
+        load_catalog_file(&mut app, 0);
+        assert_eq!(app.project.features[0].file_path, selected);
+        assert_eq!(
+            await_feature_git_status(&mut app, &selected, Untracked),
+            Untracked
+        );
+        assert_eq!(app.git_status.file_status_at_path(&nested), Untracked);
+
+        fs::write(&root_ignore, "/features/sample.feature\n").unwrap();
+        assert!(git(&["status", "--porcelain", "--", "features/sample.feature"]).is_empty());
+        assert_eq!(
+            await_feature_git_status(&mut app, &selected, Unmodified),
+            Unmodified,
+            "an ignore rule in the repository root clears the selected Feature marker"
+        );
+        assert!(app.explore_changed_steps().is_empty());
+
+        let nested_ignore = subdir.join(".gitignore");
+        fs::write(&nested_ignore, "other.feature\n").unwrap();
+        assert_eq!(
+            await_feature_git_status(&mut app, &nested, Unmodified),
+            Unmodified,
+            "an ignore file in a different catalog directory clears its marker"
+        );
+        fs::remove_file(nested_ignore).unwrap();
+        assert_eq!(
+            await_feature_git_status(&mut app, &nested, Untracked),
+            Untracked
+        );
+        assert_eq!(app.project.features[0].file_path, selected);
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
     }
 
     #[test]
@@ -52306,6 +54311,496 @@ Feature: B
         assert!(
             app.project_switch.pending.is_some(),
             "dirty worktree switch must enter pending confirmation state"
+        );
+    }
+
+    #[test]
+    fn batch2_topbar_badges_and_click_regions_stay_aligned() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+        app.authoring_ui.buffer_dirty = true;
+        app.agents[0].unseen_completion = true;
+        app.dirty = true;
+        app.mindmap_index
+            .apply_filter(crate::mindmap::MindMapFilter::NameContains("login".into()));
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let top_row: String = (0..120)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(
+            top_row.contains("•"),
+            "dirty/filter badge missing: {top_row}"
+        );
+        assert!(
+            top_row.contains("✓"),
+            "AI unread completion badge missing: {top_row}"
+        );
+
+        let tab_rects: Vec<ratatui::layout::Rect> = app
+            .clickable_regions
+            .iter()
+            .filter_map(|r| match r {
+                ClickableRegion::Tab { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tab_rects.len(), 5);
+        for pair in tab_rects.windows(2) {
+            assert!(
+                pair[0].right() <= pair[1].x,
+                "tab click rects must not overlap: {tab_rects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch2_composer_editor_width_pastes_and_slash_polish() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = true;
+
+        // 1. Missing slash commands are now discoverable and /rename stages args.
+        assert!(
+            app.matching_slash_commands("copy-c")
+                .iter()
+                .any(|c| c.name == "copy-code")
+        );
+        assert!(
+            app.matching_slash_commands("au")
+                .iter()
+                .any(|c| c.name == "auth")
+        );
+        app.agent_mut().input.set_text("/ren".into());
+        app.slash_suggestion_active = true;
+        app.slash_suggestion_selection = 0;
+        app.handle_action(Action::AiSlashSelect).unwrap();
+        assert_eq!(app.agent().input.text(), "/rename ");
+
+        // 2. MindMap embedded AI panel never captures keyboard with an invisible slash menu.
+        app.active_tab = MainTab::MindMap;
+        app.mindmap_focus = MindMapFocus::AiPanel;
+        app.agent_mut().input.set_text(String::new());
+        app.handle_action(Action::AiSendChar('/')).unwrap();
+        assert!(!app.slash_suggestion_accepts_keyboard());
+
+        // 3. Ctrl+O preserves unmodified folded pastes and uses editor wrap width for up/down.
+        app.active_tab = MainTab::Ai;
+        app.agent_mut().input.set_text("intro ".into());
+        let long_paste = "line1\nline2\nline3\nline4\nline5\nline6";
+        app.handle_action(Action::AiPaste(long_paste.into()))
+            .unwrap();
+        assert!(app.agent().input.text().contains("[Pasted text #1"));
+        app.composer_text_width = 6;
+        app.composer_editor_text_width = 60;
+        app.handle_action(Action::AiComposerEditorOpen).unwrap();
+        app.handle_action(Action::AiComposerEditorApply).unwrap();
+        assert!(
+            app.agent().input.text().contains("[Pasted text #1"),
+            "unchanged folded paste should re-fold on Ctrl+S apply, got: {}",
+            app.agent().input.text()
+        );
+        assert_eq!(app.agent().input_pastes.text(1), Some(long_paste));
+    }
+
+    #[test]
+    fn batch2_chat_search_and_turn_navigation() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Ai;
+        app.ai_input_focused = false;
+        app.ai_sidebar_focused = false;
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::User,
+            content: "First question about alpha".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: (0..25)
+                .map(|i| format!("filler line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\nSpecial needle-one here",
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::User,
+            content: "Second question about beta".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+        app.agents[0].messages_mut().push(AiChatMessage {
+            role: AiRole::Assistant,
+            content: (0..25)
+                .map(|i| format!("second filler {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\nAnother NEEDLE-ONE mention",
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            source: None,
+            activity: None,
+            timestamp_ms: None,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        // Turn jump back from bottom reaches Turn 2, then Turn 1, and `}` jumps forward again.
+        app.handle_action(Action::AiTurnPrev).unwrap();
+        assert_eq!(app.status, "Turn 2/2");
+        let at_turn_2 = app.agent().scroll_anchor_top;
+        app.handle_action(Action::AiTurnPrev).unwrap();
+        assert_eq!(app.status, "Turn 1/2");
+        assert_ne!(app.agent().scroll_anchor_top, at_turn_2);
+        app.handle_action(Action::AiTurnNext).unwrap();
+        assert_eq!(app.status, "Turn 2/2");
+        assert_eq!(app.agent().scroll_anchor_top, at_turn_2);
+
+        // In-conversation `/` search finds both case-insensitive matches.
+        app.handle_action(Action::AiChatSearchStart).unwrap();
+        assert!(app.chat_search_active);
+        for ch in "needle-one".chars() {
+            assert!(
+                app.handle_chat_search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            );
+        }
+        assert!(app.handle_chat_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!app.chat_search_active);
+        assert_eq!(app.chat_search_matches.len(), 2);
+        assert_eq!(app.chat_search_match_idx, Some(0));
+        app.handle_action(Action::AgentNextCompleted).unwrap();
+        assert_eq!(app.chat_search_match_idx, Some(1));
+        assert!(app.handle_chat_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(app.chat_search_query.text().is_empty());
+    }
+
+    #[test]
+    fn batch2_mindmap_filter_and_preview_kept_when_hiding_ai() {
+        let dir = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        fs::write(
+            dir.path().join("login.feature"),
+            "Feature: Login\n  Scenario: Happy path\n    Given user opens login page\n    Then dashboard loads\n",
+        )
+        .unwrap();
+        let mut app = App::from_project_directory(
+            dir.path(),
+            crate::config::load_config().unwrap(),
+            false,
+            false,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        await_launch_selection(&mut app);
+        app.select_tab(MainTab::MindMap);
+        app.mindmap_focus = MindMapFocus::Main;
+
+        assert!(
+            app.handle_mindmap_search_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE))
+        );
+        for ch in "dashboard".chars() {
+            assert!(
+                app.handle_mindmap_search_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            );
+        }
+        assert!(app.mindmap_index.has_active_filter());
+        assert!(app.handle_mindmap_search_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+        assert!(!app.mindmap_search_active);
+        assert!(app.mindmap_index.has_active_filter());
+
+        // Hiding AI panel (`p`) keeps Scenario Preview visible at desktop widths.
+        app.mindmap_ai_panel_visible = false;
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        assert!(
+            app.preview_panel_rect.is_some(),
+            "hiding AI panel with `p` must keep Scenario Preview visible"
+        );
+
+        // Esc clears active MindMap filter.
+        assert!(app.handle_mindmap_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!app.mindmap_index.has_active_filter());
+    }
+
+    #[test]
+    fn batch2_explore_search_status_filter_and_failure_report() {
+        let dir = tempdir().unwrap();
+        let store = tempdir().unwrap();
+        fs::write(
+            dir.path().join("alpha.feature"),
+            "Feature: Alpha\n  Scenario: Checkout flow\n    Given unique-payment-token exists\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("beta.feature"),
+            "Feature: Beta\n  Scenario: Profile view\n    Given profile loaded\n",
+        )
+        .unwrap();
+        let mut app = App::from_project_directory(
+            dir.path(),
+            crate::config::load_config().unwrap(),
+            false,
+            false,
+            store.path().to_path_buf(),
+        )
+        .unwrap();
+        await_catalog(&mut app, 2);
+        app.ensure_tool_feature("alpha.feature").unwrap();
+        app.ensure_tool_feature("beta.feature").unwrap();
+        app.active_tab = MainTab::Explore;
+
+        // Explore `/` matches step text inside features.
+        app.feature_browser.query = crate::authoring_tab::LineInput::new("unique-payment-token");
+        let rows = app.feature_browser_rows();
+        assert_eq!(rows.len(), 1);
+        app.feature_browser.query.clear();
+
+        // Status filter `f` cycles All -> Failed -> Unrun -> All.
+        // In lazy mode, the active feature (index 0) is Failed while the
+        // second unloaded feature remains Unrun.
+        app.explore_case_status.insert((0, 0), RunStatus::Failed);
+        app.handle_action(Action::ExploreCycleStatusFilter).unwrap();
+        assert_eq!(
+            app.feature_browser.status_filter,
+            crate::feature_browser::ExploreStatusFilter::Failed
+        );
+        assert_eq!(app.feature_browser_rows().len(), 1);
+        app.handle_action(Action::ExploreCycleStatusFilter).unwrap();
+        assert_eq!(
+            app.feature_browser.status_filter,
+            crate::feature_browser::ExploreStatusFilter::Unrun
+        );
+        assert_eq!(app.feature_browser_rows().len(), 1);
+        app.handle_action(Action::ExploreCycleStatusFilter).unwrap();
+        assert_eq!(
+            app.feature_browser.status_filter,
+            crate::feature_browser::ExploreStatusFilter::All
+        );
+        assert_eq!(app.feature_browser_rows().len(), 2);
+
+        // Failure report formats feature, scenario, status, error, and logs.
+        app.ensure_tool_feature("alpha.feature").unwrap();
+        app.explore_selected_feature = 0;
+        app.explore_selected_scenario = 0;
+        let mut detail = super::empty_running_detail("case-1".into());
+        detail.status = RunStatus::Failed;
+        detail.duration_ms = Some(420);
+        detail.message = Some("expected 200 got 500".into());
+        detail.logs.push("stderr timeout".into());
+        app.explore_case_details.insert((0, 0), detail);
+        let report = app.format_explore_failure_report().unwrap();
+        assert!(report.contains("Alpha"));
+        assert!(report.contains("Checkout flow"));
+        assert!(report.contains("expected 200 got 500"));
+        assert!(report.contains("stderr timeout"));
+    }
+
+    #[test]
+    fn batch3_theme_remapping_no_color_and_settings_persistence() {
+        with_app_data_dir(|_| {
+            let (mut app, _project, _store) = slash_test_app();
+            assert_eq!(app.ui_theme, teshi_engine::UiThemePreference::Auto);
+
+            // Settings row 5 cycles color theme and persists to settings.json.
+            app.open_settings_panel();
+            app.handle_action(Action::SettingsPanelActivate(5)).unwrap();
+            assert_eq!(app.ui_theme, teshi_engine::UiThemePreference::Dark);
+            app.handle_action(Action::SettingsPanelActivate(5)).unwrap();
+            assert_eq!(app.ui_theme, teshi_engine::UiThemePreference::Light);
+            assert_eq!(
+                teshi_engine::load_settings().unwrap().ui_theme,
+                teshi_engine::UiThemePreference::Light
+            );
+
+            // Light theme remaps dark screen background to light paper.
+            app.close_settings_panel();
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert_ne!(
+                terminal.backend().buffer()[(1, 1)].bg,
+                crate::theme::SCREEN_BG,
+                "Light theme must remap dark SCREEN_BG"
+            );
+
+            // NoColor clears all cell colors to Reset.
+            app.ui_theme = teshi_engine::UiThemePreference::NoColor;
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            for cell in &terminal.backend().buffer().content {
+                assert_eq!(cell.fg, ratatui::style::Color::Reset);
+                assert_eq!(cell.bg, ratatui::style::Color::Reset);
+            }
+        });
+    }
+
+    #[test]
+    fn batch3_command_palette_fuzzy_search_and_command_line_history() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::Explore;
+
+        // F2 opens the Command Palette, fuzzy-matches "mindmap", and Enter executes it.
+        assert!(
+            app.handle_command_palette_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
+                .unwrap()
+        );
+        assert!(app.command_palette.active);
+        for ch in "mm".chars() {
+            assert!(
+                app.handle_command_palette_key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE
+                ))
+                .unwrap()
+            );
+        }
+        let filtered = app.command_palette.filtered_entries();
+        assert!(
+            filtered
+                .iter()
+                .any(|entry| entry.id == crate::command_palette::PaletteCommandId::TabMindMap),
+            "fuzzy query 'mm' should match Switch to MindMap"
+        );
+        app.command_palette.query = crate::authoring_tab::LineInput::new("Switch to MindMap");
+        app.command_palette.selection = 0;
+        assert!(
+            app.handle_command_palette_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                .unwrap()
+        );
+        assert!(!app.command_palette.active);
+        assert_eq!(app.active_tab, MainTab::MindMap);
+
+        // `:` command line records history and recalls with Up / Down.
+        app.command_line = Some(crate::authoring_tab::LineInput::new("explore"));
+        app.handle_action(Action::CommandLineConfirm).unwrap();
+        assert_eq!(app.active_tab, MainTab::Explore);
+        app.command_line = Some(crate::authoring_tab::LineInput::new("ai"));
+        app.handle_action(Action::CommandLineConfirm).unwrap();
+        assert_eq!(app.active_tab, MainTab::Ai);
+
+        app.command_line = Some(crate::authoring_tab::LineInput::default());
+        app.handle_action(Action::CommandLineHistoryPrev).unwrap();
+        assert_eq!(app.command_line.as_ref().unwrap().text(), "ai");
+        app.handle_action(Action::CommandLineHistoryPrev).unwrap();
+        assert_eq!(app.command_line.as_ref().unwrap().text(), "explore");
+        app.handle_action(Action::CommandLineHistoryNext).unwrap();
+        assert_eq!(app.command_line.as_ref().unwrap().text(), "ai");
+    }
+
+    #[test]
+    fn batch3_test_points_collapse_expand_and_branch_delete_confirmation() {
+        let (mut app, _project, _store) = slash_test_app();
+        app.active_tab = MainTab::TestPoints;
+        let mut artifacts = app.authoring_ui.artifacts.clone().unwrap_or_default();
+        artifacts.test_points.test_points = vec![
+            teshi_core::authoring::TestPoint {
+                id: "tp-1".into(),
+                title: "Login ok".into(),
+                objective: "ok".into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Auth".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: Vec::new(),
+                scenario_refs: Vec::new(),
+            },
+            teshi_core::authoring::TestPoint {
+                id: "tp-2".into(),
+                title: "Login bad".into(),
+                objective: "bad".into(),
+                preconditions: None,
+                expected_outcomes: None,
+                hierarchy_path: teshi_core::authoring::HierarchyPath::new(vec!["Auth".into()]),
+                review_state: teshi_core::authoring::ReviewState::Proposed,
+                requirement_links: Vec::new(),
+                scenario_refs: Vec::new(),
+            },
+        ];
+        app.authoring_ui.artifacts = Some(artifacts);
+        app.test_points_ui
+            .rebuild_tree(app.authoring_ui.artifacts.as_ref());
+
+        let (pos, total) = app.test_points_ui.node_position_count();
+        assert!(pos >= 1 && total >= 3);
+
+        // Collapse all hides leaf nodes under the Auth branch; Expand all restores them.
+        app.handle_action(Action::TpCollapseAll).unwrap();
+        assert!(!app.test_points_ui.collapsed_dirs.is_empty());
+        let (_, collapsed_total) = app.test_points_ui.node_position_count();
+        assert!(collapsed_total < total);
+        app.handle_action(Action::TpExpandAll).unwrap();
+        assert!(app.test_points_ui.collapsed_dirs.is_empty());
+
+        // Deleting a multi-point branch asks for confirmation before mutating disk.
+        assert!(
+            app.test_points_ui
+                .select_node_by_id("dir:Auth", app.authoring_ui.artifacts.as_ref())
+        );
+        app.handle_action(Action::TpDeleteNode).unwrap();
+        assert!(
+            app.pending_delete.is_some(),
+            "deleting a branch with 2+ test points must require confirmation"
+        );
+        assert_eq!(
+            app.authoring_ui
+                .artifacts
+                .as_ref()
+                .unwrap()
+                .test_points
+                .test_points
+                .len(),
+            2
+        );
+        app.handle_action(Action::DeleteCancel).unwrap();
+        assert!(app.pending_delete.is_none());
+        assert_eq!(
+            app.authoring_ui
+                .artifacts
+                .as_ref()
+                .unwrap()
+                .test_points
+                .test_points
+                .len(),
+            2
+        );
+
+        // Confirming deletes the branch cleanly.
+        app.handle_action(Action::TpDeleteNode).unwrap();
+        app.handle_action(Action::DeleteConfirm).unwrap();
+        assert!(app.pending_delete.is_none());
+        assert!(
+            app.authoring_ui
+                .artifacts
+                .as_ref()
+                .unwrap()
+                .test_points
+                .test_points
+                .is_empty()
         );
     }
 }

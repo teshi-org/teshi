@@ -1426,7 +1426,7 @@ fn tool_spinner_frame() -> &'static str {
 }
 
 /// Compact 1-cell Braille spinner shown while the model is thinking.
-fn thinking_pulse_frame() -> &'static str {
+pub(super) fn thinking_pulse_frame() -> &'static str {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     FRAMES[frame_index(100, FRAMES.len())]
 }
@@ -1463,24 +1463,17 @@ pub(super) fn render_chat_panel(
         return;
     }
 
+    if app.daemon_sessions_loading() {
+        frame.render_widget(
+            Paragraph::new(crate::i18n::t("chat.sessions_loading")).centered(),
+            area,
+        );
+        return;
+    }
     if placement == ChatPlacement::Tab && app.ai_chat_empty {
         let block = theme::panel_block(Line::raw(""), false);
         frame.render_widget(block, area);
         render_chats_chip(frame, app, area, placement);
-        app.mention_popup_clipped = false;
-        return;
-    }
-
-    // Focusing a sidebar workspace/shelf/overflow row (never a conversation)
-    // swaps the right pane for the pick-a-session hint. The layout stays put,
-    // background tasks keep running, and per-thread draft/scroll state is
-    // untouched, so landing on a conversation card restores the chat exactly.
-    if placement == ChatPlacement::Tab && app.ai_sidebar_pick_session_focused() {
-        let block = theme::panel_block(Line::raw(""), false);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        render_chats_chip(frame, app, area, placement);
-        render_pick_session_hint(frame, inner);
         app.mention_popup_clipped = false;
         return;
     }
@@ -2312,29 +2305,6 @@ fn chats_chip_reserve(app: &App, area: Rect, placement: ChatPlacement) -> u16 {
     if width == 0 { 0 } else { width + 1 }
 }
 
-/// Centers the localized pick-a-session hint inside the right pane while a
-/// sidebar workspace/shelf/overflow row holds focus in place of the chat.
-fn render_pick_session_hint(frame: &mut Frame<'_>, inner: Rect) {
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let hint = crate::i18n::t("chat.pick_session");
-    let hint_w = (hint.width() as u16).min(inner.width);
-    if hint_w == 0 {
-        return;
-    }
-    let rect = Rect::new(
-        inner.x + inner.width.saturating_sub(hint_w) / 2,
-        inner.y + inner.height / 2,
-        hint_w,
-        1,
-    );
-    frame.render_widget(
-        Paragraph::new(Line::styled(hint, Style::default().fg(theme::MUTED))),
-        rect,
-    );
-}
-
 /// Title-bar toggle for the agent sidebar on the AI tab.
 ///
 /// Sits at the top-left of the chat border right beside the sidebar it controls.
@@ -2518,11 +2488,142 @@ fn render_sticky_user_message_bar(
     });
 }
 
+/// Returns the projected line indices of all user message anchors for the
+/// selected agent, reusing the chat layout cache when warm.
+pub(crate) fn chat_turn_anchors(app: &mut App) -> Vec<usize> {
+    let width = app
+        .chat_history_rect
+        .map_or(80, |rect| usize::from(rect.width).max(20));
+    let height = app
+        .chat_history_rect
+        .map_or(24, |rect| usize::from(rect.height).max(4));
+    let placement = if app.active_tab == crate::app::MainTab::MindMap {
+        ChatPlacement::Embedded
+    } else {
+        ChatPlacement::Tab
+    };
+    let projection = build_chat_projection(app, width, height, placement);
+    projection
+        .user_anchors
+        .iter()
+        .map(|anchor| anchor.line_index)
+        .collect()
+}
+
+/// Returns projected line indices matching `query` (case-insensitive) in the
+/// active conversation.
+pub(crate) fn chat_search_matches(app: &mut App, query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let width = app
+        .chat_history_rect
+        .map_or(80, |rect| usize::from(rect.width).max(20));
+    let height = app
+        .chat_history_rect
+        .map_or(24, |rect| usize::from(rect.height).max(4));
+    let placement = if app.active_tab == crate::app::MainTab::MindMap {
+        ChatPlacement::Embedded
+    } else {
+        ChatPlacement::Tab
+    };
+    let projection = build_chat_projection(app, width, height, placement);
+    (0..projection.lines.len())
+        .filter(|&idx| {
+            line_text(&projection.lines[idx].line)
+                .to_lowercase()
+                .contains(&needle)
+        })
+        .collect()
+}
+
+/// Renders the inline in-conversation search bar at the top of chat history.
+fn render_chat_search_bar(frame: &mut Frame<'_>, app: &App, rect: Rect) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let query = app.chat_search_query.text();
+    let count = app.chat_search_matches.len();
+    let count_text = if query.trim().is_empty() {
+        String::new()
+    } else if count == 0 {
+        "  no match".to_string()
+    } else {
+        let cur = app.chat_search_match_idx.map_or(1, |i| i + 1).min(count);
+        format!("  {cur}/{count}")
+    };
+    let hint = if app.chat_search_active {
+        "  Enter jump · Esc clear"
+    } else {
+        "  n/N next/prev · / edit · Esc clear"
+    };
+    let mut spans = vec![Span::styled(
+        " /",
+        Style::default()
+            .fg(theme::PRIMARY)
+            .bg(theme::FOOTER_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if app.chat_search_active {
+        let (before, after) = app.chat_search_query.split_at_cursor();
+        spans.push(Span::styled(
+            before.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+        spans.push(Span::styled(
+            "▏",
+            Style::default().fg(theme::PRIMARY).bg(theme::FOOTER_BG),
+        ));
+        spans.push(Span::styled(
+            after.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+    } else {
+        spans.push(Span::styled(
+            query.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+    }
+    if !count_text.is_empty() {
+        let count_color = if count == 0 {
+            theme::ERROR
+        } else {
+            theme::SUCCESS
+        };
+        spans.push(Span::styled(
+            count_text,
+            Style::default()
+                .fg(count_color)
+                .bg(theme::FOOTER_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(hint, muted().bg(theme::FOOTER_BG)));
+    let line = super::pad_line_to_width(
+        super::truncate_line_to_cols(Line::from(spans), rect.width),
+        rect.width,
+        Style::default().bg(theme::FOOTER_BG),
+    );
+    frame.render_widget(Paragraph::new(line), rect);
+}
+
 /// Renders the scrolled chat history plus a thin scrollbar on the right.
 fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placement: ChatPlacement) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let show_search_bar = (app.chat_search_active
+        || !app.chat_search_query.text().trim().is_empty())
+        && area.height >= 2;
+    let area = if show_search_bar {
+        let [search_row, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+        render_chat_search_bar(frame, app, search_row);
+        rest
+    } else {
+        area
+    };
     let [body_full, scrollbar_full] =
         Layout::horizontal([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let projection = build_chat_projection(
@@ -2531,6 +2632,34 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
         body_full.height as usize,
         placement,
     );
+    app.chat_user_anchor_lines = projection
+        .user_anchors
+        .iter()
+        .map(|anchor| anchor.line_index)
+        .collect();
+    let search_query = app.chat_search_query.text().trim().to_string();
+    let search_needle = search_query.to_lowercase();
+    if !search_needle.is_empty() {
+        let matches: Vec<usize> = (0..projection.lines.len())
+            .filter(|&idx| {
+                line_text(&projection.lines[idx].line)
+                    .to_lowercase()
+                    .contains(&search_needle)
+            })
+            .collect();
+        app.chat_search_matches = matches;
+        if let Some(idx) = app.chat_search_match_idx
+            && idx >= app.chat_search_matches.len()
+        {
+            app.chat_search_match_idx = (!app.chat_search_matches.is_empty()).then_some(0);
+        }
+    } else if !app.chat_search_matches.is_empty() {
+        app.chat_search_matches.clear();
+        app.chat_search_match_idx = None;
+    }
+    let active_match_line = app
+        .chat_search_match_idx
+        .and_then(|idx| app.chat_search_matches.get(idx).copied());
     let total = projection.lines.len();
     let initial_max_start = total.saturating_sub(body_full.height as usize);
     let initial_start = app.agent().chat_scroll_start(initial_max_start);
@@ -2609,10 +2738,14 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
     for (row, index) in (start..end).enumerate() {
         let y = body.y + row as u16;
         let projected = &projection.lines[index];
-        // Fast path: when no text selection and no interactive action overlays
-        // this row, render the cached `Line<'static>` straight into `buf` with
-        // zero intermediate `Vec<Span>` or `Vec<Line>` allocations.
-        if selection.is_none() && projected.action.is_none() && projected.guide_action.is_none() {
+        // Fast path: when no text selection, no active search highlight, and no
+        // interactive action overlays this row, render the cached `Line<'static>`
+        // straight into `buf` with zero intermediate allocations.
+        if selection.is_none()
+            && search_query.is_empty()
+            && projected.action.is_none()
+            && projected.guide_action.is_none()
+        {
             super::paint_line(buf, body.x, y, &projected.line, body.width);
             continue;
         }
@@ -2716,7 +2849,18 @@ fn render_chat_history(frame: &mut Frame<'_>, app: &mut App, area: Rect, placeme
                 owned_override = Some(owned);
             }
         }
-        if let Some(owned) = owned_override.as_ref() {
+        if !search_query.is_empty() {
+            let base = owned_override
+                .take()
+                .or_else(|| borrowed_selection.take().map(to_static_line))
+                .unwrap_or_else(|| projected.line.clone());
+            let highlighted = super::highlight_line_matches(
+                base,
+                &search_query,
+                active_match_line == Some(index),
+            );
+            super::paint_line(buf, body.x, y, &highlighted, body.width);
+        } else if let Some(owned) = owned_override.as_ref() {
             super::paint_line(buf, body.x, y, owned, body.width);
         } else if let Some(selected_line) = borrowed_selection.as_ref() {
             super::paint_line(buf, body.x, y, selected_line, body.width);
@@ -2926,11 +3070,15 @@ fn chat_overrides_fingerprint(chat: &crate::chat_state::ChatState) -> (usize, us
     for (&k, &v) in &chat.turns {
         acc = acc.wrapping_add(mix64(((k as u64) << 1) | u64::from(v)));
     }
-    for &k in &chat.thoughts {
-        acc = acc.wrapping_add(mix64((k as u64).wrapping_add(0x1_0000_0000)));
+    for (&k, &v) in &chat.thoughts {
+        acc = acc.wrapping_add(mix64(
+            ((k as u64) << 1 | u64::from(v)).wrapping_add(0x1_0000_0000),
+        ));
     }
-    for &k in &chat.groups {
-        acc = acc.wrapping_add(mix64((k as u64).wrapping_add(0x2_0000_0000)));
+    for (&k, &v) in &chat.groups {
+        acc = acc.wrapping_add(mix64(
+            ((k as u64) << 1 | u64::from(v)).wrapping_add(0x2_0000_0000),
+        ));
     }
     (
         chat.turns.len(),
@@ -3481,8 +3629,12 @@ fn build_chat_projection(
                     && group
                         .iter()
                         .any(|message| message.reasoning_content.as_deref() == Some("in_progress"));
-                let group_expanded =
-                    agent.activity_details_expanded || agent.chat.groups.contains(&message_index);
+                let group_expanded = agent
+                    .chat
+                    .groups
+                    .get(&message_index)
+                    .copied()
+                    .unwrap_or(agent.activity_details_expanded);
                 let animation = if animated { tool_spinner_frame() } else { "" };
                 let next_is_fold_row = messages
                     .get(group_end)
@@ -3588,8 +3740,12 @@ fn build_chat_projection(
             let live_thought = agent.status == AiStatus::Waiting
                 && msg.source.as_deref() == Some("acp_reasoning")
                 && message_index + 1 == messages.len();
-            let entry_expanded =
-                agent.activity_details_expanded || agent.chat.thoughts.contains(&message_index);
+            let entry_expanded = agent
+                .chat
+                .thoughts
+                .get(&message_index)
+                .copied()
+                .unwrap_or(agent.activity_details_expanded);
             let entry_show_reasoning = folded_answer != Some(message_index);
             let entry_completed = completed.contains(&message_index);
             let tool_outcomes: Option<Vec<bool>> = match msg.tool_calls.as_ref() {
@@ -3840,8 +3996,12 @@ fn build_chat_projection(
                 now,
             )
         });
-        let reasoning_expanded =
-            agent.activity_details_expanded || agent.chat.thoughts.contains(&usize::MAX);
+        let reasoning_expanded = agent
+            .chat
+            .thoughts
+            .get(&usize::MAX)
+            .copied()
+            .unwrap_or(agent.activity_details_expanded);
         push_thinking_state(
             &mut reasoning,
             agent.effective_partial_reasoning(),
@@ -4098,8 +4258,13 @@ fn build_chat_projection(
                                 t.bytes().take_while(|&b| b == fence_byte).count() >= fence_len
                                     || is_box_diagram_line(l)
                             });
-                            if fence_len >= 3 && !has_closing_or_box {
-                                let lang = trimmed[fence_len..].trim();
+                            let lang = trimmed[fence_len..].trim();
+                            // Keep Mermaid in the live suffix so closing the fence
+                            // can replace all source rows with the finished diagram.
+                            if fence_len >= 3
+                                && !has_closing_or_box
+                                && !crate::markdown::is_mermaid_fence(lang)
+                            {
                                 let surface = Style::default().bg(theme::BLOCK_BG);
                                 let mut top = vec![Span::styled("  ", surface)];
                                 if !lang.is_empty() {
@@ -7327,6 +7492,34 @@ mod tests {
     }
 
     #[test]
+    fn streaming_mermaid_replaces_source_when_the_fence_closes() {
+        let (mut app, _project, _settings) = activity_test_app();
+        app.agents[0].status = AiStatus::Waiting;
+        app.agents[0].activity_details_expanded = true;
+        app.agents[0]
+            .messages_mut()
+            .push(message(AiRole::User, "diagram", None));
+        app.agents[0]
+            .partial_response_mut()
+            .push_str("```mermaid\ngraph LR\nA --> B\n");
+        let open = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        assert!(
+            open.blocks
+                .find(usize::MAX)
+                .unwrap()
+                .text
+                .contains("A --> B")
+        );
+
+        app.agents[0].partial_response_mut().push_str("```\n\nDone");
+        let closed = build_chat_projection(&app, 80, 30, ChatPlacement::Tab);
+        let text = &closed.blocks.find(usize::MAX).unwrap().text;
+        assert!(text.contains("│ A │") && text.contains("│ B │"), "{text}");
+        assert!(!text.contains("A --> B"));
+        assert!(text.contains("Done"));
+    }
+
+    #[test]
     fn test_closing_agent_tab_invalidates_chat_projection_cache() {
         let (mut app, _p, _s) = activity_test_app();
         app.agents[0].messages_mut().extend([
@@ -8534,6 +8727,7 @@ mod tests {
 
         // Permission prompts remain visible when the turn is folded.
         app.agents[0].pending_acp_permission = Some(crate::app::AcpPermissionPrompt {
+            summary: String::new(),
             request_id: 1,
             options: vec![teshi_agent::backend::PermissionChoice {
                 id: "allow".into(),
@@ -11275,7 +11469,7 @@ mod tests {
         );
 
         // Expanding thought 1 adds an inner-guided body and a breathing gap before `read`.
-        app.agents[0].chat.thoughts.insert(1);
+        app.agents[0].chat.thoughts.insert(1, true);
         let open_rows = row_texts(&build_chat_lines(&app, 96, 40, ChatPlacement::Tab));
         let open_hdr = open_rows
             .iter()
@@ -11308,7 +11502,7 @@ mod tests {
             message(AiRole::Assistant, "Done.", None),
         ]);
         app.agents[0].chat.turns.insert(0, true);
-        app.agents[0].chat.thoughts.insert(1);
+        app.agents[0].chat.thoughts.insert(1, true);
 
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
@@ -11380,7 +11574,14 @@ mod tests {
         // Triggering the inner guide action folds the thought back to its one-line preview.
         app.handle_action(crate::keymap::Action::AiToggleThought(1))
             .unwrap();
-        assert!(!app.agents[0].chat.thoughts.contains(&1));
+        assert!(
+            !app.agents[0]
+                .chat
+                .thoughts
+                .get(&1)
+                .copied()
+                .unwrap_or(false)
+        );
 
         // Verify folded/expanded rendering stays within column bounds at 80, 96, 120, and 160 cols.
         for width in [80usize, 96, 120, 160] {
@@ -12740,7 +12941,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_tab_non_session_row_focus_shows_pick_session_hint_and_restores_chat() {
+    fn ai_tab_non_session_row_focus_keeps_chat_visible() {
         use ratatui::{Terminal, backend::TestBackend};
 
         let (mut app, _project, _store) = activity_test_app();
@@ -12749,7 +12950,6 @@ mod tests {
         app.ai_sidebar_collapsed = false;
         app.ai_sidebar_focused = true;
         app.agents[0].title = "Chat 1".into();
-        // Per-thread draft and scroll state must survive the empty state.
         app.agents[0].input.set_text("keep my draft".into());
         app.agents[0].scroll_offset = 4;
         app.agents[0].scroll_anchor_top = Some(9);
@@ -12771,7 +12971,6 @@ mod tests {
             draw_frame(&mut terminal, &mut app);
             app.ai_sidebar_rect.expect("sidebar rect")
         };
-        // Right-pane text: everything to the right of the sidebar.
         let right_text = |buf: &ratatui::buffer::Buffer| -> String {
             (sidebar.y..sidebar.bottom())
                 .map(|y| {
@@ -12788,7 +12987,6 @@ mod tests {
                 .any(|region| matches!(region, crate::app::ClickableRegion::ChatPane { .. }))
         };
 
-        // Baseline: focusing a conversation card keeps the chat pane.
         app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::Agent(0));
         draw_frame(&mut terminal, &mut app);
         assert!(chat_panel_visible(&app));
@@ -12797,7 +12995,6 @@ mod tests {
             "focused conversation shows the chat, not the hint"
         );
 
-        // The workspace header row doubles as the mouse/keyboard anchor.
         let header = app
             .clickable_regions
             .iter()
@@ -12810,7 +13007,6 @@ mod tests {
             })
             .expect("workspace header row");
 
-        // Keyboard: focusing the header of the expanded group swaps in the hint.
         app.ai_sidebar_collapsed_groups.remove(&header.1);
         app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::GroupHeader {
             section: header.0,
@@ -12819,32 +13015,28 @@ mod tests {
         draw_frame(&mut terminal, &mut app);
         let expanded_text = right_text(terminal.backend().buffer());
         assert!(
-            expanded_text.contains("Select a conversation"),
+            !expanded_text.contains("Select a conversation"),
             "{expanded_text}"
         );
-        assert!(!chat_panel_visible(&app), "chat and input stay hidden");
+        assert!(chat_panel_visible(&app), "chat and input stay visible");
 
-        // The collapsed state shows the same hint for the same row.
         app.ai_sidebar_collapsed_groups.insert(header.1.clone());
         draw_frame(&mut terminal, &mut app);
         let collapsed_text = right_text(terminal.backend().buffer());
         assert!(
-            collapsed_text.contains("Select a conversation"),
+            !collapsed_text.contains("Select a conversation"),
             "{collapsed_text}"
         );
-        assert!(!chat_panel_visible(&app));
+        assert!(chat_panel_visible(&app));
         app.ai_sidebar_collapsed_groups.remove(&header.1);
 
-        // The Settled shelf header (always docked) shows it too.
         app.ai_sidebar_cursor = Some(crate::app::AiSidebarCursor::Shelf(
             crate::app::AiSidebarSection::Settled,
         ));
         draw_frame(&mut terminal, &mut app);
-        assert!(right_text(terminal.backend().buffer()).contains("Select a conversation"));
-        assert!(!chat_panel_visible(&app));
+        assert!(!right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert!(chat_panel_visible(&app));
 
-        // Revealing every card ends on the `收起` row (hint stays) and gives
-        // the older chat cards their mouse hit regions back.
         for _ in 0..3 {
             app.handle_action(crate::keymap::Action::AiSidebarRevealGroupMore {
                 section: header.0,
@@ -12853,11 +13045,9 @@ mod tests {
             .unwrap();
         }
         draw_frame(&mut terminal, &mut app);
-        assert!(right_text(terminal.backend().buffer()).contains("Select a conversation"));
-        assert!(!chat_panel_visible(&app));
+        assert!(!right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert!(chat_panel_visible(&app));
 
-        // Old-chat mouse parity: click the oldest card's hit region while the
-        // hint is up; the chat returns with draft and scroll intact.
         let oldest = app
             .clickable_regions
             .iter()
@@ -12886,22 +13076,15 @@ mod tests {
             "keep my draft",
             "draft restored"
         );
-        // (Scroll offset/anchor are per-thread and untouched by the empty
-        // state; the render pass legitimately clamps them to 0 while the
-        // empty transcript has nothing to scroll. The app-level test
-        // `ai_sidebar_pick_session_focus_preserves_thread_state` covers the
-        // no-render preservation.)
 
-        // Mouse click on the workspace header re-shows the hint, matching the
-        // keyboard path.
         app.handle_action(crate::keymap::Action::AiSidebarToggleGroup {
             section: header.0,
             key: header.1.clone(),
         })
         .unwrap();
         draw_frame(&mut terminal, &mut app);
-        assert!(right_text(terminal.backend().buffer()).contains("Select a conversation"));
-        assert!(!chat_panel_visible(&app));
+        assert!(!right_text(terminal.backend().buffer()).contains("Select a conversation"));
+        assert!(chat_panel_visible(&app));
     }
 
     #[test]

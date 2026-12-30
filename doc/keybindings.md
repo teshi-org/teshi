@@ -26,7 +26,9 @@ binding; with a selection it still copies. Requirements calls its Normal mode
 | `Ctrl+B/Ctrl+F` or PageUp/PageDown | Page up/down in Normal mode and choice lists |
 | `s` / `Ctrl+S` | Save the active editable buffer in Normal mode |
 | `m` | Open model settings in Normal mode |
-| `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings; the footer **Settings [F10]** control is the clickable equivalent |
+| `F2` or `Alt+P` or `:palette` | Open the global fuzzy Command Palette to jump to tabs, run actions, or cycle themes |
+| `Alt+L` | Toggle the top-bar workspace directory lock (`🔒`/`🔓`) |
+| `F10` or `Ctrl+Shift+P` or `/preferences` | Open Teshi app Settings (including Color Theme & `NO_COLOR`); the footer **Settings [F10]** control is the clickable equivalent |
 | `Alt+W` | Open workspace details with the current directory highlighted, or show the workspace list if it has no workspace. Works from any tab or while typing. Active modals keep ownership of input |
 | `Ctrl+G` | Toggle the requirement tree in Requirements, toggle the Chats sidebar in AI, or open/close the requirement-link picker modal in Test Points, Explore, and MindMap. The Gherkin source editor keeps `Ctrl+G` as Set Given |
 | `Ctrl+Q` or `:q` | Exit the TUI and detach from the persistent background agent daemon (running ACP/AI sessions stay alive; reopen `teshi` anytime to resume, or run `teshi daemon stop` to stop the daemon); the footer **Exit [Ctrl+Q]** control is the clickable equivalent. `:q` is the host-safe route when a parent terminal also binds `Ctrl+Q`. `q` never exits. `Ctrl+C` copies an active selection; with nothing selected it matches `Esc` (cancel, close, or blur) so tablets without a reliable Escape key can still dismiss overlays and leave insert modes. Immediate exit remains `Ctrl+Q` / `:q` only |
@@ -45,6 +47,52 @@ labels with progressive Workspaces compaction (`Workspace: <name>` → `⊞ <nam
 `Workspaces` → `WS` → `⊞`) so all five tabs and Workspaces stay clickable even on
 phone screens. Wheels target the pane beneath the pointer; Shift+wheel scrolls
 horizontally where supported.
+
+### Automatic input method switching on Linux
+
+In a local graphical terminal with Fcitx5 and `fcitx5-remote`, Teshi uses
+the inactive keyboard layout for Normal, Browse, Visual, and `:` commands.
+Text editors, AI input, searches, and text forms share one input preference
+for the session. For example, switch to Pinyin while typing, press `Esc` to
+navigate with `hjkl`, then press `i` to resume Pinyin. Switching to English
+while typing updates the preference the next time you leave text entry.
+
+| Launch command | First text entry |
+|---|---|
+| `teshi .` or `TESHI_IME=auto teshi .` | Use the state Fcitx5 had at launch |
+| `TESHI_IME=active teshi .` | Activate the configured input method, even when starting in English |
+| `TESHI_IME=off teshi .` | Leave all switching to the user |
+
+Teshi skips switching over ordinary SSH and when Fcitx5 is unavailable. On terminals
+that report focus, switching pauses while the window is unfocused. Exiting
+while focused restores the launch state. If the input method consumes
+`Esc` to cancel an unfinished composition, press `Esc` again to leave Insert.
+
+#### SSH with a Linux Fcitx5 client
+
+The computer running the SSH client owns the input method. Install
+`scripts/teshi-ssh` on that computer and the matching Teshi CLI on the server.
+The client needs Python 3, OpenSSH, and a working `fcitx5-remote --check`.
+For a checkout in `~/Projects/teshi` on a trusted server named `myhost`,
+run these commands in the **local** terminal.
+
+```sh
+mkdir -p ~/.local/bin
+scp myhost:Projects/teshi/scripts/teshi-ssh ~/.local/bin/
+chmod +x ~/.local/bin/teshi-ssh
+TESHI_IME=active ~/.local/bin/teshi-ssh myhost Projects/teshi
+```
+
+Omit the project to open a login shell and run `teshi` there. Omit
+`TESHI_IME=active` to start with the client's current input state. The helper
+consumes session-specific mode and focus markers from SSH output and calls
+Fcitx5 locally. It needs no port forwarding or server desktop access. Mode
+switches take a network round trip after a keypress. Start a new connection
+with the helper, since an existing SSH session has no local listener.
+
+Run Teshi directly in that session. A multiplexer on the server can filter
+the markers. Local tmux is supported with automatic graphics probing skipped
+to avoid losing input on a terminal query timeout.
 
 ### Global footer
 
@@ -71,6 +119,9 @@ Insert, Input, and form modes keep `:` as a literal character.
 
 | Command | Action |
 |---------|--------|
+| `Up` / `Down` | Recall previous/next executed `:` command from history |
+| `:palette`, `:p` | Open the global fuzzy Command Palette |
+| `:theme` | Cycle TUI color theme (`Auto` → `Dark` → `Light` → `High Contrast` → `ANSI` → `No Color`) |
 | `:q`, `:quit` | Quit through the same unsaved-changes guard as `Ctrl+Q` |
 | `:w`, `:write` | Save the active editable buffer, like `Ctrl+S` |
 | `:wq`, `:x` | Save, then quit; a failed save keeps Teshi open |
@@ -86,7 +137,9 @@ work while the prompt is open, and a left click closes it.
 
 | Key | Action |
 |-----|--------|
-| `/` | Search Feature names, titles, and relative paths in the Features column; the title shows `/query` with a block caret (Left/Right/Home/End move it, Delete removes forward); Enter keeps the filter, Esc clears it |
+| `/` | Search Feature names, Scenario names, Step texts, and relative paths in the Features column; the title shows `/query` with a block caret (Left/Right/Home/End move it, Delete removes forward); Enter keeps the filter, Esc clears it |
+| `f` | Cycle Explore status filter (`All` → `Failed` → `Unrun`); Esc clears it |
+| `C` | Copy a complete Markdown run/failure report for the selected scenario |
 | Enter | Toggle the selected Feature directory |
 | `j/k`, Down/Up | Select next/previous row |
 | `h/Left` | In the Features column: collapse an open directory, otherwise select the parent directory. In Run Details: return to Steps. Elsewhere: move focus to the previous visible column |
@@ -104,7 +157,9 @@ work while the prompt is open, and a left click closes it.
 | `o` | Open the selected Run Details artifact or HTTP URL in the system opener |
 | `y` | Copy the selected Run Details path or HTTP URL |
 | `i` | Retired; it no longer opens a screenshot viewer |
-| `r` | Run the visible scenarios in the selected Feature when Files has focus, or the selected scenario elsewhere |
+| `r` | Run matching scenarios in the selected file or directory (including collapsed descendants), or the selected scenario in other panes |
+| `R` | Rerun only failed scenarios in the same scope |
+| `x` | Stop the active run and keep completed results |
 | `d` | Collapse or expand the Run Details pane (persisted per project) |
 | `p` | Toggle plaintext for redacted HTTP inspector fields |
 | `a` | Attach the selected scenario and its run context to the AI composer. An empty composer gets an editable question. Existing text stays intact. Nothing is submitted |
@@ -205,6 +260,7 @@ but cannot be opened.
 | Key | Action |
 |-----|--------|
 | `hjkl`, arrows | Move the selected line or keyword/body focus |
+| F4 | Toggle free-form Gherkin source editing. Arrows move through every line, Enter inserts a newline, Tab inserts four spaces and Ctrl+S saves |
 | Home/End | First/last navigable position |
 | `gg/G` | First/last navigable position |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Page through navigable lines |
@@ -250,7 +306,8 @@ Ctrl+7, Ctrl+underscore, and Ctrl+Shift+minus.
 | `[` / `]` | Previous/next associated location |
 | `e` | Open the previewed scenario and step directly in Explore |
 | `a` | Attach the selected step and scenario preview to the AI composer as an editable draft (never auto-sent) |
-| `p` | Show/hide the right preview and AI panel |
+| `/` | Live-filter MindMap nodes by name; `Enter` keeps the filter, `Esc` clears it |
+| `p` | Show/hide the right AI chat panel (keeps Scenario Preview visible at full height on desktop widths) |
 | Ctrl+G | Open or close the requirement-link picker modal |
 | Enter | Focus the right AI chat panel (expands on demand at 70–101 columns) |
 | `o` | Open the scenario-location switcher when a step appears in multiple scenarios |
@@ -332,7 +389,9 @@ first leaves Input. In panel Normal mode, `o` also opens the location dropdown.
 | `gg/G`, Home/End | History top/bottom |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Scroll history |
 | Ctrl+G | Show or hide the AI tab Chats sidebar, also while typing (same left-pane chord as the other tabs) |
-| `n` / Alt+N | Visit new completions in order of recency, then cycle through unread completions (✓), approvals, unsent drafts, and running conversations. Drafts follow the full sidebar order, including collapsed groups and cards beyond the visible cap. `Alt+N` works from any tab or while typing. |
+| `/` | In-conversation search across chat history (`Enter` jumps, `n`/`N` step matches, `Esc` clears) |
+| `{` / `}` or `Alt+[` / `Alt+]` | Jump to previous/next user turn in the conversation |
+| `n` / Alt+N | When chat search is active, step to the next search match; otherwise visit new completions in order of recency, then cycle through unread completions (✓), approvals, unsent drafts, and running conversations. Drafts follow the full sidebar order, including collapsed groups and cards beyond the visible cap. `Alt+N` works from any tab or while typing. |
 | Alt+W | Open workspace details at the current directory, just like clicking the top-bar Workspace label |
 | `i` / Enter | Focus input |
 | `Tab` / `Shift+Tab` | Cycle focus across chat transcript, composer input, and the Send/Queue/Stop button (`Enter` or `Space` activates the focused button; popups still use `Tab` to accept completions) |
@@ -350,19 +409,21 @@ the chat to the Chats sidebar and **Ctrl+W l** moves back (the chord stops at
 the edges like other pane rows). A focused sidebar shows a highlighted border
 and behaves as a hierarchical workspace tree (each workspace shows 3 chats by
 default, switchable to 5, with a `+N more` toggle for the rest): `j/k` (Up/Down) move only among
-same-level siblings — sessions (skipping Settled), workspace headers (across
+same-level siblings — sessions (including expanded Settled), workspace headers (across
 Working/Settled shelves), or the Working/Settled shelf headers — and wrap at the
 ends; `Space` expands or collapses the focused shelf or workspace; on a group's
 `+N more` row it reveals 3 more conversations, and the `Collapse` row resets
 that group to 3 visible conversations in one step (fewer only when it holds
-fewer); `h`/Left collapses an expanded workspace or moves to the parent row;
-`l`/Right expands a collapsed workspace, enters the first child of an expanded
-workspace or shelf, or returns focus to the chat from a leaf card. Expanding or
-collapsing a workspace keeps focus on its header. `Enter` toggles
+fewer); `h`/Left climbs to the parent level without collapsing (`Active` group
+headers climb symmetrically to the first shelf header); `l`/Right enters the first
+child of an expanded shelf or workspace, glides to the next visible lower-level
+entry when the current shelf or workspace is collapsed (without auto-expanding it),
+or returns focus to the chat from a leaf card. Expanding or collapsing a workspace
+keeps focus on its header. `Enter` toggles
 headers/`+N more` or opens the composer from a card; `i` jumps straight to the
 composer and `Esc` asks to quit Teshi.
 Clicking a conversation, workspace header, or shelf header focuses the sidebar
-and aligns navigation to that row's level.
+and aligns navigation to that row's level. Headers and overflow rows keep the active conversation visible.
 
 ### Input
 
@@ -455,7 +516,7 @@ valid selections; changed streamed text or a different session clears them.
 | `e` in the linked preview | Edit the linked map |
 | `h/j/k/l`, Space in map edit mode | Navigate nodes, fold or expand a branch |
 | `a` / `n`, `i`, `d`, `z`, `0` in map edit mode | Add child / sibling, rename, delete, zoom, center |
-| Enter / Ctrl+S / Esc while typing a linked title | Keep a nonempty title and return to map editing. A blank title cancels the change |
+| Enter / Ctrl+S while typing a linked title | Save a nonempty title. Esc discards the change |
 | Esc in map edit mode | Return to the linked preview |
 | Tab/BackTab, or Ctrl+W then `h/l` or Left/Right | Previous/next pane |
 | Home/End | First/last item |
@@ -512,6 +573,8 @@ leaving the document. A new document opens directly in Insert.
 | Ctrl+W then `j/k` or Down/Up | Linked test points below / editor above |
 | `gg/G`, Home/End | Scroll to top/bottom |
 | PageUp/PageDown, Ctrl+B/Ctrl+F | Page through rows |
+| `Tab` / `Shift+Tab` | Next/previous pane (Tree ↔ Editor ↔ Linked Test Points) |
+| `/` | Search within the current requirement document (`Enter` jumps, `n`/`N` step matches, `Esc` clears) |
 | `e` | Open the source in Browse without starting an edit |
 | `i` | Open the source in Insert at the cursor |
 | Ctrl+N | New requirement document |
@@ -532,6 +595,8 @@ leaving the document. A new document opens directly in Insert.
 | `x`, `dd` | Delete character / line |
 | `yy`, `p/P` | Yank line / paste after/before |
 | `u`, Ctrl+R | Undo/redo |
+| `Tab` / `Shift+Tab` | Next/previous pane (Tree ↔ Editor ↔ Linked Test Points) |
+| `/` | Search within the current requirement document (`Enter` jumps, `n`/`N` step matches, `Esc` clears) |
 | `v/V` | Character/line selection |
 | `n` | Create a Proposed test point from a nonempty selection |
 | Ctrl+N | New requirement document |
@@ -540,7 +605,8 @@ leaving the document. A new document opens directly in Insert.
 | Esc | Cancel a pending `d`/`y`/`g`; otherwise return to Preview |
 
 Visual mode supports arrows/hjkl, w/b/e, 0/^/$ and End to extend the selection,
-`y` to yank, `d` to delete, and Esc to return to Browse. This is a bounded Vim
+`n` to create a linked test point, `y` to yank, `d` to delete, and Esc to return
+to Browse. A line selection includes the entire last line. This is a bounded Vim
 subset: no counts, macros, named registers, search/replace, Ex commands, or full
 operator-motion grammar.
 
@@ -574,6 +640,9 @@ coverage/execution status: `○` Uncovered, `◐` Linked, `⠋` Running, `✔` P
 | Tab/Shift+Tab, Ctrl+W then `h/l` | Switch focus between Canvas, Inspector Fields, and Requirement Links |
 | `b` / Ctrl+G | Open or close the requirement-link picker modal (`/` searches, `Enter` links, `o` opens Requirements, `x` unlinks) |
 | `Space` | Collapse or expand the selected branch |
+| `/` | Find a point by ID, title, objective or hierarchy. Up/Down cycle matches, Enter keeps the selection and Esc clears the query |
+| PageUp / PageDown | Scroll the focused Inspector |
+| `[` / `]` | Select the previous or next linked scenario in the Inspector |
 | `a` | Add child test point under the selected branch/node and edit inline (use `Sub / Title` with `/` to create nested branches) |
 | `n` / `O` | Add sibling test point and edit inline |
 | `i` / `e` / Enter | Edit selected node title or branch name inline (or edit active field in Inspector; follow link in Requirement Links) |
@@ -592,8 +661,8 @@ coverage/execution status: `○` Uncovered, `◐` Linked, `⠋` Running, `✔` P
 ### Insert (Inline Canvas & Inspector)
 
 All printable characters insert text. Arrows and Home/End move the cursor;
-Backspace/Delete edit. Esc or Enter commits the edit (cancels empty brand-new
-placeholder nodes) and returns to Normal. Inline canvas edits open a dedicated
+Backspace/Delete edit. Enter commits the edit. Esc discards it and returns to Normal.
+A cancelled new node leaves no placeholder on disk. Inline canvas edits open a dedicated
 single-line input strip above the map so long Unicode titles and the caret stay
 visible while keeping the MindMap context below. Including `/` when editing a
 leaf title splits prefix segments into hierarchy branches automatically.

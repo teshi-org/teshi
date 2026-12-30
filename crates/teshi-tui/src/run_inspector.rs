@@ -73,7 +73,8 @@ pub(crate) struct Inspector {
     row: usize,
     column: usize,
     query: String,
-    searching: bool,
+    /// Whether the search field owns printable keys.
+    pub(crate) searching: bool,
     notice: String,
     buttons: Vec<(Rect, KeyCode)>,
     panel: Rect,
@@ -173,6 +174,10 @@ impl Inspector {
     }
 
     fn select(&mut self, index: usize) {
+        self.select_inner(index, true);
+    }
+
+    fn select_inner(&mut self, index: usize, clear_query: bool) {
         self.section = index;
         let page = &self.sections[index];
         self.json = page.json;
@@ -199,7 +204,9 @@ impl Inspector {
             .extend(body.match_indices('\n').map(|(i, _)| i + 1));
         self.row = 0;
         self.column = 0;
-        self.query.clear();
+        if clear_query {
+            self.query.clear();
+        }
         self.notice.clear();
     }
 
@@ -209,20 +216,102 @@ impl Inspector {
         body[self.offsets[row]..end].trim_end_matches(['\r', '\n'])
     }
 
-    fn find(&mut self, next: bool) {
+    fn find_in_current_range(
+        &self,
+        rows: impl Iterator<Item = usize>,
+        query: &str,
+    ) -> Option<(usize, usize)> {
+        for index in rows {
+            let line = self.line(index).to_lowercase();
+            if let Some(pos) = line.find(query) {
+                return Some((index, line[..pos].chars().count().saturating_sub(8)));
+            }
+        }
+        None
+    }
+
+    fn find_from(&mut self, direction: isize) {
         if self.query.is_empty() {
             return;
         }
+        let query = self.query.to_lowercase();
         let count = self.offsets.len();
-        for i in 0..count {
-            let index = (self.row + usize::from(next) + i) % count;
-            let line = self.line(index);
-            if let Some(pos) = line.find(&self.query) {
-                self.column = line[..pos].chars().count().saturating_sub(8);
-                self.row = index;
+        if self.sections.len() <= 1 {
+            let rows = (0..count).map(|i| {
+                if direction < 0 {
+                    (self.row + count - 1 - i) % count
+                } else {
+                    (self.row + direction as usize + i) % count
+                }
+            });
+            if let Some((row, col)) = self.find_in_current_range(rows, &query) {
+                self.row = row;
+                self.column = col;
+                self.notice.clear();
+                return;
+            }
+            self.notice = t("inspect.no_match").into();
+            return;
+        }
+        // Multi-section: first search the rest of the current section in `direction`.
+        let first_pass = if direction < 0 {
+            self.find_in_current_range((0..self.row).rev(), &query)
+        } else {
+            let start = (self.row + direction as usize).min(count);
+            self.find_in_current_range(start..count, &query)
+        };
+        if let Some((row, col)) = first_pass {
+            self.row = row;
+            self.column = col;
+            self.notice.clear();
+            return;
+        }
+        // Next scan sibling sections in direction order, keeping the query.
+        let origin_section = self.section;
+        let origin_row = self.row;
+        let origin_col = self.column;
+        let sec_count = self.sections.len();
+        for step in 1..sec_count {
+            let next_sec = if direction < 0 {
+                (origin_section + sec_count - step) % sec_count
+            } else {
+                (origin_section + step) % sec_count
+            };
+            self.select_inner(next_sec, false);
+            let rows_len = self.offsets.len();
+            let found = if direction < 0 {
+                self.find_in_current_range((0..rows_len).rev(), &query)
+            } else {
+                self.find_in_current_range(0..rows_len, &query)
+            };
+            if let Some((row, col)) = found {
+                self.row = row;
+                self.column = col;
+                self.notice = format!(
+                    "Section {} / {} ({})",
+                    next_sec + 1,
+                    sec_count,
+                    self.sections[next_sec].title
+                );
                 return;
             }
         }
+        // Wrap around the remaining half of the origin section.
+        self.select_inner(origin_section, false);
+        let wrap_found = if direction < 0 {
+            self.find_in_current_range((origin_row..self.offsets.len()).rev(), &query)
+        } else {
+            let end = (origin_row + direction as usize).min(self.offsets.len());
+            self.find_in_current_range(0..end, &query)
+        };
+        if let Some((row, col)) = wrap_found {
+            self.row = row;
+            self.column = col;
+            self.notice.clear();
+            return;
+        }
+        self.row = origin_row;
+        self.column = origin_col;
         self.notice = t("inspect.no_match").into();
     }
 
@@ -290,8 +379,12 @@ impl Inspector {
         let mut can_pan = self.column > 0;
         for (y, row) in (inner.y + 1..inner.bottom() - 1).zip(self.row..self.offsets.len()) {
             if self.json {
-                let line = crate::json_highlight::line(self.line(row), self.column, cols as usize);
+                let mut line =
+                    crate::json_highlight::line(self.line(row), self.column, cols as usize);
                 can_pan |= line.width() > cols as usize;
+                if !self.query.is_empty() {
+                    line = crate::ui::highlight_line_matches(line, &self.query, row == self.row);
+                }
                 frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, cols, 1));
                 continue;
             }
@@ -309,10 +402,16 @@ impl Inspector {
             } else {
                 Style::default()
             };
-            frame.render_widget(
-                Paragraph::new(text).style(style),
-                Rect::new(inner.x, y, cols, 1),
-            );
+            let line = if self.query.is_empty() {
+                Line::styled(text, style)
+            } else {
+                crate::ui::highlight_line_matches(
+                    Line::styled(text, style),
+                    &self.query,
+                    row == self.row,
+                )
+            };
+            frame.render_widget(Paragraph::new(line), Rect::new(inner.x, y, cols, 1));
         }
         if bar {
             theme::paint_scrollbar(
@@ -457,6 +556,9 @@ impl App {
         let mut delta = 0;
         match event {
             Event::Resize(..) => return false,
+            Event::Paste(text) if view.searching => {
+                view.query.push_str(&crate::single_line_paste(text))
+            }
             Event::FocusLost if view.private() => self.run_inspector = None,
             Event::Mouse(mouse) => match mouse.kind {
                 MouseEventKind::ScrollDown => delta = 3,
@@ -476,7 +578,7 @@ impl App {
                         KeyCode::Esc => view.searching = false,
                         KeyCode::Enter => {
                             view.searching = false;
-                            view.find(false);
+                            view.find_from(0);
                         }
                         KeyCode::Backspace => {
                             view.query.pop();
@@ -501,14 +603,20 @@ impl App {
                         KeyCode::End => view.row = view.offsets.len().saturating_sub(page),
                         KeyCode::Left => view.column = view.column.saturating_sub(8),
                         KeyCode::Right => {
-                            view.column = (view.column + 8)
-                                .min(view.line(view.row).chars().count().saturating_sub(1))
+                            view.column = (view.column + 8).min(
+                                (view.row..(view.row + page).min(view.offsets.len()))
+                                    .map(|row| view.line(row).chars().count())
+                                    .max()
+                                    .unwrap_or(0)
+                                    .saturating_sub(1),
+                            )
                         }
                         KeyCode::Char('/') => {
                             view.query.clear();
                             view.searching = true;
                         }
-                        KeyCode::Char('n') => view.find(true),
+                        KeyCode::Char('n') => view.find_from(1),
+                        KeyCode::Char('N') => view.find_from(-1),
                         KeyCode::Char('o') if !view.private() => {
                             let path = view.sections[view.section]
                                 .file
@@ -626,9 +734,12 @@ mod tests {
         let app = App::from_args().unwrap();
         let body = format!("{}{}needle", "line\n".repeat(100), "a".repeat(600));
         let mut view = Inspector::new(&app, Evidence::log(None, &body), false);
-        view.query = "needle".into();
-        view.find(false);
+        view.query = "NEEDLE".into();
+        view.find_from(0);
         assert_eq!((view.row, view.column), (100, 592));
+        view.query = "LiNe".into();
+        view.find_from(-1);
+        assert_eq!((view.row, view.column), (99, 0));
     }
 
     #[test]
@@ -644,5 +755,39 @@ mod tests {
         app.explore_selected_step += 1;
         assert!(app.expire_inspector());
         assert!(app.run_inspector.is_none());
+    }
+
+    #[test]
+    fn cross_section_search_jumps_and_preserves_query_with_highlight() {
+        let app = App::from_args().unwrap();
+        let evidence = Evidence {
+            title: "Multi-section".into(),
+            failed: false,
+            step_id: None,
+            sections: vec![
+                Section {
+                    title: "Request",
+                    content: SectionContent::Text("first section alpha\nsecond line"),
+                },
+                Section {
+                    title: "Response",
+                    content: SectionContent::Text("response header\nstatus token-beta ok"),
+                },
+            ],
+        };
+        let mut view = Inspector::new(&app, evidence, false);
+        assert_eq!(view.section, 0);
+        view.query = "TOKEN-BETA".into();
+        view.find_from(0);
+        assert_eq!(view.section, 1, "search must advance into section 2");
+        assert_eq!(view.row, 1);
+        assert_eq!(view.query, "TOKEN-BETA", "cross-section jump keeps query");
+        assert!(view.notice.contains("2 / 2"), "notice={}", view.notice);
+
+        // Reverse search back into section 1.
+        view.query = "alpha".into();
+        view.find_from(-1);
+        assert_eq!(view.section, 0);
+        assert_eq!(view.row, 0);
     }
 }

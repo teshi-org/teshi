@@ -1921,7 +1921,9 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
         let width = spec
             .width
             .resolve(area.width, label_w.max(title_w).max(bar_w) + 2);
-        let rows = prompt.options.len() as u16 + 3;
+        let rows = prompt.options.len() as u16
+            + 3
+            + super::wrap_text_to_cols(&prompt.summary, width.saturating_sub(2), 8).len() as u16;
         (width, spec.height.resolve(area.height, rows))
     };
     let panel = super::overlay::centered(area, width, height);
@@ -2001,6 +2003,19 @@ pub(super) fn render_pending_review(frame: &mut Frame<'_>, app: &mut App, area: 
         );
     } else {
         let prompt = app.agent().pending_acp_permission.as_ref().unwrap();
+        let summary = if prompt.summary.trim().is_empty() {
+            crate::i18n::t("chat.permission.unknown")
+        } else {
+            &prompt.summary
+        };
+        let available = (body.height as usize).saturating_sub(1).min(8);
+        let details = super::wrap_text_to_cols(summary, body.width, available);
+        let height = details.len() as u16;
+        frame.render_widget(
+            Paragraph::new(details.join("\n")).style(theme::muted()),
+            body,
+        );
+        let body = Rect::new(body.x, body.y + height, body.width, body.height - height);
         let rows = body.height as usize;
         let start = prompt.selected.saturating_sub(rows.saturating_sub(1));
         let mut lines = Vec::new();

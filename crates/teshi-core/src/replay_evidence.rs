@@ -54,35 +54,95 @@ impl EvidenceSummary {
 /// Case, expanded example, step, and attempt identities must be stable within a
 /// run. A later attempt cannot fill an earlier attempt's missing capture.
 pub fn summarize(events: &[Value], feature: Option<&str>) -> EvidenceSummary {
-    #[derive(Default)]
-    struct Step {
-        feature: Option<String>,
-        started: bool,
-        applicable: bool,
-        planned: bool,
-        capture: Option<String>,
-    }
-    let mut steps: BTreeMap<(String, String, u64), Step> = BTreeMap::new();
+    let mut tracker = EvidenceTracker::default();
     for event in events {
+        tracker.record(event);
+    }
+    match feature {
+        None => tracker.total,
+        Some(path) => tally(
+            tracker
+                .steps
+                .values()
+                .flat_map(|steps| steps.values())
+                .filter(|step| step.feature.as_deref() == Some(path)),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct Step {
+    feature: Option<String>,
+    started: bool,
+    applicable: bool,
+    planned: bool,
+    required_plan: bool,
+    capture: Option<String>,
+}
+
+impl Step {
+    // Every execution contributes to exactly one bucket, plus required when visual.
+    fn update(&self, counts: &mut EvidenceSummary, add: bool) {
+        let change = |count: &mut usize| if add { *count += 1 } else { *count -= 1 };
+        if !self.applicable {
+            change(&mut counts.not_applicable);
+            return;
+        }
+        change(&mut counts.required);
+        change(if !self.started {
+            &mut counts.not_executed
+        } else {
+            match self.capture.as_deref() {
+                Some("available") => &mut counts.saved,
+                Some("failed" | "unsupported" | "not_applicable") => &mut counts.failed,
+                _ => &mut counts.missing,
+            }
+        });
+    }
+}
+
+fn tally<'a>(steps: impl Iterator<Item = &'a Step>) -> EvidenceSummary {
+    let mut counts = EvidenceSummary::default();
+    for step in steps {
+        step.update(&mut counts, true);
+    }
+    counts
+}
+
+type Executions = BTreeMap<(String, u64), Step>;
+
+/// Incremental equivalent of the replay reducer for interleaved case events.
+#[derive(Default)]
+pub struct EvidenceTracker {
+    steps: BTreeMap<String, Executions>,
+    total: EvidenceSummary,
+}
+
+impl EvidenceTracker {
+    /// Record an event, replacing only the affected execution's contribution.
+    pub fn record(&mut self, event: &Value) {
         let kind = event["type"].as_str().unwrap_or_default();
         if !matches!(
             kind,
             "planned_step" | "start_step" | "step_result" | "end_step" | "step_screenshot"
         ) {
-            continue;
+            return;
         }
         let Some(id) = event["step_id"].as_str() else {
-            continue;
+            return;
         };
-        let key = (
-            event["case_id"].as_str().unwrap_or_default().to_string(),
-            id.to_string(),
-            event["attempt"].as_u64().unwrap_or(1),
-        );
-        let step = steps.entry(key).or_insert_with(|| Step {
-            applicable: true,
-            ..Step::default()
-        });
+        let case = event["case_id"].as_str().unwrap_or_default();
+        let key = (id.to_owned(), event["attempt"].as_u64().unwrap_or(1));
+        let step = self
+            .steps
+            .entry(case.to_owned())
+            .or_default()
+            .entry(key)
+            .and_modify(|step| step.update(&mut self.total, false))
+            .or_insert_with(|| Step {
+                applicable: true,
+                ..Step::default()
+            });
         if let Some(path) = event["feature"].as_str() {
             step.feature = Some(path.into());
         }
@@ -90,6 +150,7 @@ pub fn summarize(events: &[Value], feature: Option<&str>) -> EvidenceSummary {
             && !(kind == "step_screenshot" && event["capture_status"] == "not_executed");
         if kind == "planned_step" {
             step.planned = true;
+            step.required_plan |= event["screenshot_required"] == true;
             step.applicable = event["screenshot_required"] != false;
         } else if !step.planned && event["screenshot_required"] == false {
             step.applicable = false;
@@ -100,43 +161,56 @@ pub fn summarize(events: &[Value], feature: Option<&str>) -> EvidenceSummary {
                 step.applicable = false;
             }
         }
+        step.update(&mut self.total, true);
     }
-    let mut summary = EvidenceSummary::default();
-    for step in steps
-        .values()
-        .filter(|step| feature.is_none_or(|path| step.feature.as_deref() == Some(path)))
-    {
-        if !step.applicable {
-            summary.not_applicable += 1;
-            continue;
-        }
-        summary.required += 1;
-        if !step.started {
-            summary.not_executed += 1;
-        } else {
-            match step.capture.as_deref() {
-                Some("available") => summary.saved += 1,
-                Some("failed" | "unsupported" | "not_applicable") => summary.failed += 1,
-                _ => summary.missing += 1,
-            }
-        }
+
+    /// Whether a mandatory planned capture prevents a nonvisual exemption.
+    pub fn requires_capture(&self, event: &Value) -> bool {
+        let key = (
+            event["step_id"].as_str().unwrap_or_default().to_owned(),
+            event["attempt"].as_u64().unwrap_or(1),
+        );
+        self.steps
+            .get(event["case_id"].as_str().unwrap_or_default())
+            .and_then(|steps| steps.get(&key))
+            .is_some_and(|step| step.required_plan)
     }
-    summary
+
+    /// Current totals over all executions.
+    pub fn summary(&self) -> &EvidenceSummary {
+        &self.total
+    }
+
+    /// Include expanded examples owned by this case.
+    pub fn case_summary(&self, case: &str) -> EvidenceSummary {
+        let prefix = format!("{case}:example-");
+        let examples = self
+            .steps
+            .range(prefix.clone()..)
+            .take_while(|(id, _)| id.starts_with(&prefix));
+        tally(
+            self.steps
+                .get(case)
+                .into_iter()
+                .chain(examples.map(|(_, steps)| steps))
+                .flat_map(|steps| steps.values()),
+        )
+    }
 }
 
 /// Compute completeness for exactly one expanded scenario execution.
 pub fn summarize_case(events: &[Value], case_id: &str) -> EvidenceSummary {
     let examples = format!("{case_id}:example-");
-    let events: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event["case_id"]
-                .as_str()
-                .is_some_and(|id| id == case_id || id.starts_with(&examples))
-        })
-        .cloned()
-        .collect();
-    summarize(&events, None)
+    let mut tracker = EvidenceTracker::default();
+    for event in events {
+        if event["case_id"]
+            .as_str()
+            .is_some_and(|id| id == case_id || id.starts_with(&examples))
+        {
+            tracker.record(event);
+        }
+    }
+    tracker.total
 }
 
 /// Project missing capture rows for inspection without inventing execution events.
@@ -149,25 +223,24 @@ pub fn missing_capture_rows(events: &[Value]) -> Vec<Value> {
             event["attempt"].as_u64().unwrap_or(1),
         )
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut captured = std::collections::HashSet::new();
+    let mut executed = std::collections::HashSet::new();
+    for event in events {
+        match event["type"].as_str() {
+            Some("step_screenshot") => {
+                captured.insert(key(event));
+            }
+            Some("start_step" | "step_result" | "end_step") => {
+                executed.insert(key(event));
+            }
+            _ => {}
+        }
+    }
     events
         .iter()
-        .filter(|event| {
-            event["type"] == "planned_step"
-                && seen.insert(serde_json::to_string(&key(event)).unwrap_or_default())
-        })
-        .filter(|planned| {
-            !events
-                .iter()
-                .any(|event| event["type"] == "step_screenshot" && key(event) == key(planned))
-        })
+        .filter(|event| event["type"] == "planned_step" && captured.insert(key(event)))
         .map(|planned| {
-            let started = events.iter().any(|event| {
-                matches!(
-                    event["type"].as_str(),
-                    Some("start_step" | "step_result" | "end_step")
-                ) && key(event) == key(planned)
-            });
+            let started = executed.contains(&key(planned));
             let mut row = planned.clone();
             row["type"] = serde_json::json!("step_screenshot");
             row["capture_status"] =

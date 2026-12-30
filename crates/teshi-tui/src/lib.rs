@@ -12,6 +12,7 @@ mod chat_pastes;
 mod chat_state;
 mod chat_title;
 mod cli;
+mod command_palette;
 mod composer;
 mod config;
 mod daemon_bridge;
@@ -424,7 +425,7 @@ pub fn run() -> Result<()> {
     }
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut app = App::from_cli(&cli_args)?;
+    let mut app = App::load_cli_project(&cli_args)?;
     app.set_image_support(image_detection);
     app.version = version_display().to_string();
     app.load_inject_prompt_sections();
@@ -450,6 +451,7 @@ pub fn run() -> Result<()> {
             }
         }
     }
+    app.restore_startup_sidebar();
     if let Some((operation_id, message)) = standalone_fallback {
         app.standalone_fallback_operation = Some(operation_id);
         app.status = message.clone();
@@ -531,6 +533,9 @@ pub fn run() -> Result<()> {
                 break;
             }
         }
+        #[cfg(target_os = "linux")]
+        event_source.sync_input_method(&app);
+
         // Windows ConPTY VT input (ReadConsoleW) does not emit resize escape
         // sequences on buffer resize, so skipping idle redraws would miss a
         // window resize until the next input event unless we check terminal size.
@@ -637,7 +642,8 @@ pub fn run() -> Result<()> {
     // Stop the Windows VT reader and restore its saved console mode before
     // `TerminalGuard` leaves raw mode; dropping `guard` first lets
     // `ConsoleModeGuard` overwrite cooked mode back to crossterm's raw mode.
-    #[cfg(windows)]
+    // Linux restores the input method while the alternate screen still owns focus.
+    #[cfg(any(windows, target_os = "linux"))]
     drop(event_source);
     drop(guard);
 
@@ -664,6 +670,15 @@ impl TerminalEventSource for input::EventSource {
     fn next_event(&mut self, timeout: Duration) -> Result<Option<Event>> {
         self.next(timeout)
     }
+}
+fn single_line_paste(text: &str) -> String {
+    text.lines()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|c| if matches!(c, '\t' | '\r') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// Computes the next blocking wait duration before polling background sources.
@@ -895,6 +910,9 @@ pub(crate) fn drain_terminal_events(
                 if app.handle_help_guide_key(key_event) {
                     continue;
                 }
+                if app.handle_command_palette_key(key_event)? {
+                    continue;
+                }
                 if app.handle_requirement_picker_key(key_event) {
                     continue;
                 }
@@ -1059,6 +1077,9 @@ pub(crate) fn drain_terminal_events(
                 if app.handle_requirement_search_key(key_event) {
                     continue;
                 }
+                if app.handle_requirement_doc_search_key(key_event) {
+                    continue;
+                }
                 if app.handle_feature_browser_key(key_event) {
                     continue;
                 }
@@ -1069,6 +1090,12 @@ pub(crate) fn drain_terminal_events(
                     continue;
                 }
                 if app.handle_ai_sidebar_search_key(key_event) {
+                    continue;
+                }
+                if app.handle_chat_search_key(key_event) {
+                    continue;
+                }
+                if app.handle_mindmap_search_key(key_event) {
                     continue;
                 }
                 if let Some(action) = Action::from_key_event(
@@ -1088,7 +1115,7 @@ pub(crate) fn drain_terminal_events(
                         ai_composer_button_focused: app.ai_composer_button_focused,
                         ai_sidebar_focused: app.ai_sidebar_focused,
                         ai_sidebar_visible: app.ai_sidebar_visible,
-                        slash_suggestion_active: app.slash_suggestion_active,
+                        slash_suggestion_active: app.slash_suggestion_accepts_keyboard(),
                         mention_popup_active: app.mention_popup_accepts_keyboard(),
                         auth_panel_active: app.auth_panel_active,
                         model_panel_active: app.model_panel_active,
@@ -1127,7 +1154,14 @@ pub(crate) fn drain_terminal_events(
                         has_copyable_selection: false,
                     },
                 ) {
-                    app.handle_action(action)?;
+                    if matches!(action, Action::AiInterruptConfirm)
+                        && key_event.code == KeyCode::Enter
+                        && app.ai_interrupt_selection == 1
+                    {
+                        app.handle_action(Action::AiInterruptDismiss)?;
+                    } else {
+                        app.handle_action(action)?;
+                    }
                 }
             }
             Event::Mouse(mouse_event) => {
@@ -1140,7 +1174,56 @@ pub(crate) fn drain_terminal_events(
             }
             // The full-screen image viewer has no text input, and a paste
             // must not edit the draft or document beneath it.
-            Event::Paste(_) if app.screenshot.visible => {}
+            Event::Paste(_)
+                if app.screenshot.visible
+                    || app.pending_delete.is_some()
+                    || app.quit_pending_confirm
+                    || app.ai_interrupt_confirm
+                    || (app.has_acp_permission_prompt() && !app.agent_profile_panel_active)
+                    || app.has_agent_change_prompt()
+                    || app.has_external_change_prompt()
+                    || app.action_overflow_menu.is_some()
+                    || app.has_unsaved_requirement_prompt() => {}
+            Event::Paste(text)
+                if matches!(
+                    app.project_switch.overlay,
+                    crate::project_context::SwitchOverlay::OpenPath { .. }
+                ) =>
+            {
+                for ch in single_line_paste(&text).chars() {
+                    app.project_switch.append_path_input(ch);
+                }
+            }
+            Event::Paste(_)
+                if !matches!(
+                    app.project_switch.overlay,
+                    crate::project_context::SwitchOverlay::None
+                ) => {}
+            Event::Paste(text) if app.authoring_ui.overlay_accepts_text() => {
+                for ch in single_line_paste(&text).chars() {
+                    app.authoring_ui.overlay_insert_char(ch);
+                }
+            }
+            Event::Paste(text)
+                if app.agent_profile_panel_active && app.agent_panel_search_active =>
+            {
+                app.agent_panel_search_query
+                    .push_str(&single_line_paste(&text));
+                app.agent_profile_panel_selection = 0;
+            }
+            Event::Paste(text) if app.help_guide.active && app.help_guide.search_active => {
+                app.help_guide.search_query.paste(&single_line_paste(&text));
+                app.help_guide.refresh_search(true);
+            }
+            Event::Paste(text) if app.command_palette.active => {
+                app.command_palette.query.paste(&single_line_paste(&text));
+                app.command_palette.selection = 0;
+            }
+            Event::Paste(text) if app.command_line.is_some() => {
+                if let Some(input) = &mut app.command_line {
+                    input.paste(&single_line_paste(&text));
+                }
+            }
             Event::Paste(text) if app.agent_title_rename.is_some() => {
                 app.paste_agent_title(&text);
             }
@@ -1161,18 +1244,8 @@ pub(crate) fn drain_terminal_events(
                 if (app.workspace_panel.is_active() || app.dir_picker.is_active())
                     && !app.quit_pending_confirm
                     && !app.has_unsaved_requirement_prompt() => {}
-            Event::Paste(text)
-                if app.active_tab == crate::app::MainTab::Explore
-                    && app.feature_browser.searching =>
-            {
-                app.paste_feature_browser_search(&text);
-            }
             Event::Paste(_)
-                if app.pending_delete.is_some()
-                    || app.quit_pending_confirm
-                    || app.ai_interrupt_confirm
-                    || app.command_line.is_some()
-                    || app.auth_panel_active
+                if app.auth_panel_active
                     || app.session_panel_active
                     || app.agent_profile_panel_active
                     || app.approval_panel_active
@@ -1186,19 +1259,51 @@ pub(crate) fn drain_terminal_events(
                     || app.change_summary_visible
                     || app.generation_scope_prompt.is_some()
                     || app.step_keyword_picker.is_some()
-                    || app.authoring_ui.overlay_active()
-                    || app.has_acp_permission_prompt()
-                    || app.has_agent_change_prompt()
-                    || app.has_external_change_prompt()
-                    || !matches!(
-                        app.project_switch.overlay,
-                        crate::project_context::SwitchOverlay::None
-                    ) => {}
+                    || app.authoring_ui.overlay_active() => {}
             Event::Paste(text)
                 if app.model_panel_active && app.model_panel_mode != app::ModelPanelMode::List =>
             {
                 for ch in text.chars().filter(|ch| !ch.is_control()) {
                     app.handle_action(Action::ModelPanelFormInsert(ch))?;
+                }
+            }
+            Event::Paste(text)
+                if app.active_tab == crate::app::MainTab::Explore
+                    && app.feature_browser.searching =>
+            {
+                app.paste_feature_browser_search(&text);
+            }
+            Event::Paste(text)
+                if app.active_tab == app::MainTab::Ai
+                    && app.ai_sidebar_focused
+                    && app.ai_sidebar_searching
+                    && !app.ai_input_focused =>
+            {
+                app.ai_sidebar_query.push_str(&single_line_paste(&text));
+                app.ai_sidebar_search_selection = 0;
+            }
+            Event::Paste(text) if app.is_requirements_linked_inline_edit_active() => {
+                for ch in single_line_paste(&text).chars() {
+                    app.linked_test_points_ui.insert_char(ch);
+                }
+            }
+            Event::Paste(text)
+                if app.step_input_active
+                    && matches!(
+                        app.active_tab,
+                        app::MainTab::Explore | app::MainTab::MindMap
+                    ) =>
+            {
+                if app.feature_source_mode {
+                    let source: String = text
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n")
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                        .collect();
+                    app.paste_step_input(&source);
+                } else {
+                    app.paste_step_input(&single_line_paste(&text));
                 }
             }
             Event::Paste(text)
@@ -1228,8 +1333,11 @@ pub(crate) fn drain_terminal_events(
                 if app.active_tab == crate::app::MainTab::TestPoints
                     && app.test_points_ui.fe_search_active =>
             {
-                for ch in text.chars().filter(|ch| !ch.is_control()) {
-                    app.test_points_ui.fe_search.insert(ch);
+                app.test_points_ui
+                    .fe_search
+                    .paste(&single_line_paste(&text));
+                if app.test_points_ui.focus != crate::test_points_tab::TestPointsFocus::FeList {
+                    app.find_test_point(0);
                 }
             }
             Event::Paste(text)
@@ -1241,6 +1349,23 @@ pub(crate) fn drain_terminal_events(
                         app.handle_action(Action::Insert(ch))?;
                     }
                 }
+            }
+            Event::Paste(text)
+                if app.active_tab == app::MainTab::Requirements
+                    && app.authoring_ui.doc_search_active =>
+            {
+                app.authoring_ui
+                    .doc_search_query
+                    .paste(&single_line_paste(&text));
+                app.authoring_ui.refresh_doc_search(true);
+            }
+            Event::Paste(text) if app.mindmap_search_active => {
+                app.mindmap_search_query.paste(&single_line_paste(&text));
+                app.sync_mindmap_search_filter();
+            }
+            Event::Paste(text) if app.chat_search_active => {
+                app.chat_search_query.paste(&single_line_paste(&text));
+                app.refresh_chat_search_matches(false);
             }
             Event::Paste(text) if app.history_search.is_some() => {
                 for ch in text.chars().filter(|ch| !ch.is_control()) {
@@ -1337,6 +1462,44 @@ mod tests {
     use super::{DisableAppMouseCapture, EnableAppMouseCapture, write_diagnostic_event};
     use crossterm::Command;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn paste_follows_active_input_and_never_submits_or_leaks_through_confirmation() {
+        use std::time::Duration;
+        struct Source(Option<Event>);
+        impl super::TerminalEventSource for Source {
+            fn next_event(&mut self, _: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.take())
+            }
+        }
+        let mut app = crate::app::App::from_args().unwrap();
+        let send = |app: &mut crate::app::App, event: Event| {
+            super::drain_terminal_events(
+                app,
+                &mut Source(Some(event)),
+                Duration::ZERO,
+                None,
+                &mut false,
+                &mut false,
+            )
+            .unwrap();
+        };
+        app.command_line = Some(Default::default());
+        send(&mut app, Event::Paste("mOdeL\r\n".into()));
+        assert_eq!(app.command_line.take().unwrap().text(), "mOdeL");
+        app.project_switch.begin_open_path();
+        send(&mut app, Event::Paste("项目/路径 a".into()));
+        assert_eq!(app.project_switch.path_input(), Some("项目/路径 a"));
+        app.project_switch.cancel();
+        app.active_tab = crate::app::MainTab::Ai;
+        app.ai_input_focused = false;
+        app.ai_sidebar_focused = true;
+        app.ai_sidebar_searching = true;
+        send(&mut app, Event::Paste("one\ntwo".into()));
+        app.quit_pending_confirm = true;
+        send(&mut app, Event::Paste("ignored".into()));
+        assert_eq!(app.ai_sidebar_query, "one two");
+    }
 
     #[test]
     fn mouse_capture_uses_multiplexer_compatible_modes() {

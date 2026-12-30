@@ -57,7 +57,7 @@ pub use app_data::{
     get_recent_projects as load_recent_projects, load_recent_project_entries, load_settings,
     next_ai_sidebar_group_limit, normalize_ai_sidebar_group_limit, open_dialog_default_dir,
     requirements_data_dir, save_settings, update_settings, validated_window_size, AppSettings,
-    RecentProjectEntry, RequirementScopePreference, RequirementsViewPrefs,
+    RecentProjectEntry, RequirementScopePreference, RequirementsViewPrefs, UiThemePreference,
     AI_SIDEBAR_GROUP_LIMIT_PRESETS, DEFAULT_AI_SIDEBAR_GROUP_LIMIT, DEFAULT_ISSUES_STORE_DIR,
     DEFAULT_REQUIREMENTS_STORE_DIR, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, TESHI_APP_DATA_DIR_ENV,
     TESHI_REQUIREMENTS_DIR_ENV,

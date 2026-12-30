@@ -285,8 +285,8 @@ pub struct ChannelPermissionHost {
     pending: Mutex<HashMap<u64, oneshot::Sender<PermissionDecision>>>,
     /// `Sender` is not `Sync`; the mutex keeps the host shareable as
     /// `Arc<dyn PermissionHost>`.
-    requests_tx: Mutex<mpsc::Sender<(u64, Vec<PermissionChoice>)>>,
-    requests_rx: Mutex<mpsc::Receiver<(u64, Vec<PermissionChoice>)>>,
+    requests_tx: Mutex<mpsc::Sender<(u64, Vec<PermissionChoice>, String)>>,
+    requests_rx: Mutex<mpsc::Receiver<(u64, Vec<PermissionChoice>, String)>>,
     next_id: AtomicU64,
 }
 
@@ -312,8 +312,8 @@ impl ChannelPermissionHost {
         })
     }
 
-    /// Next pending `(request_id, options)` for the frontend to render.
-    pub fn try_recv_request(&self) -> Option<(u64, Vec<PermissionChoice>)> {
+    /// Next pending `(request_id, options, summary)` for the frontend to render.
+    pub fn try_recv_request(&self) -> Option<(u64, Vec<PermissionChoice>, String)> {
         self.requests_rx.lock().ok()?.try_recv().ok()
     }
 
@@ -348,6 +348,16 @@ impl PermissionHost for ChannelPermissionHost {
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = teshi_acp::AcpResult<PermissionDecision>> + Send + 'a>,
     > {
+        self.request_with_summary(options, String::new())
+    }
+
+    fn request_with_summary<'a>(
+        &'a self,
+        options: &'a [teshi_acp::PermissionOption],
+        summary: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = teshi_acp::AcpResult<PermissionDecision>> + Send + 'a>,
+    > {
         Box::pin(async move {
             let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = oneshot::channel();
@@ -370,7 +380,7 @@ impl PermissionHost for ChannelPermissionHost {
                 .map_err(|_| {
                     teshi_acp::AcpError::PermissionFailed("permission lock poisoned".into())
                 })?
-                .send((request_id, choices))
+                .send((request_id, choices, summary))
                 .map_err(|_| {
                     teshi_acp::AcpError::PermissionFailed("permission channel closed".into())
                 })?;
@@ -1012,10 +1022,11 @@ impl AcpAgentBackend {
         // Permission prompts are delivered ahead of the turn's own events so a
         // frontend can answer while the worker stays parked on the turn future.
         if let Some(host) = &self.permission_host
-            && let Some((request_id, options)) = host.try_recv_request()
+            && let Some((request_id, options, summary)) = host.try_recv_request()
         {
             self.state = AgentBackendStatus::WaitingForPermission;
             return Ok(Some(AgentBackendEvent::PermissionRequest {
+                summary,
                 request_id,
                 options,
             }));

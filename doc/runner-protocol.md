@@ -3,7 +3,7 @@
 Teshi does not execute steps itself for most projects. A **runner** executes
 scenarios and reports results as NDJSON events. One project can use several
 runners (for example the built-in API dispatch for `@api`, the TUI runner for
-`@tui`, and a project-specific `behave` or `pytest` adapter for the rest).
+`@tui`, and a project-specific `behave` adapter or the [pytest adapter](../python/teshi-pytest/README.md) for the rest).
 
 This document is the contract for `teshi run`, the TUI `r` key and the agent
 `run_tests` tool.
@@ -108,6 +108,19 @@ appearance, and the batches run sequentially. The combined stream has one
 `start_run`, one aggregated `end_run` and every case receives a terminal
 event: a case its runner never reported is failed, and cases left behind by a
 cancellation are skipped.
+
+### External batches and concurrency
+
+A single external rule receives its entire `cases` array in one process, even
+when the selection spans different Features. Reuse expensive setup within the
+batch. The [pytest runner](../python/teshi-pytest/README.md) uses one pytest
+invocation and supports optional parallel execution via pytest-xdist.
+
+A runner may execute independent cases concurrently. Serialize complete NDJSON
+lines on stdout, preserve event order within each step, include the owning
+`case_id` on each step and emit exactly one terminal event per case after
+teardown. The host correlates interleaved events by case and step identity.
+Emit `end_run` after all workers have finished.
 
 ### Removed configuration
 

@@ -18,7 +18,7 @@ use crate::highlight::{
 };
 use crate::keymap::Action;
 use teshi_core::evidence::{Evidence, SectionContent, assertion_text};
-use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, ScenarioKind};
+use teshi_core::gherkin::{BddFeature, BddRule, BddScenario, BddStep, ScenarioKind};
 use teshi_core::gherkin_lang::{
     GherkinLanguage, GherkinLanguages, StepKeywordType, StructuralType,
 };
@@ -122,6 +122,77 @@ fn tab_divider_for_width(width: u16) -> &'static str {
     if width < 48 { "" } else { TAB_DIVIDER }
 }
 
+fn tab_badge(app: &App, tab: MainTab) -> Option<(&'static str, Color)> {
+    match tab {
+        MainTab::Requirements => app
+            .authoring_ui
+            .buffer_dirty
+            .then_some(("•", theme::WARNING)),
+        MainTab::TestPoints => app
+            .test_points_ui
+            .field_dirty
+            .then_some(("•", theme::WARNING)),
+        MainTab::Ai => {
+            if app
+                .agents
+                .iter()
+                .any(|agent| agent.status == crate::app::AiStatus::AwaitingApproval)
+                || app.has_acp_permission_prompt()
+                || !app.pending_agent_changes.is_empty()
+            {
+                Some(("!", theme::WARNING))
+            } else if app
+                .agents
+                .iter()
+                .any(|agent| agent.status == crate::app::AiStatus::Waiting)
+            {
+                Some((chat::thinking_pulse_frame(), theme::PRIMARY))
+            } else if app.agents.iter().any(|agent| agent.unseen_completion) {
+                Some(("✓", theme::SUCCESS))
+            } else if app
+                .agents
+                .iter()
+                .any(|agent| agent.status == crate::app::AiStatus::Error)
+            {
+                Some(("✗", theme::ERROR))
+            } else {
+                None
+            }
+        }
+        MainTab::Explore => {
+            if app.explore_run_active() {
+                Some((chat::thinking_pulse_frame(), theme::PRIMARY))
+            } else if app.dirty {
+                Some(("•", theme::WARNING))
+            } else {
+                None
+            }
+        }
+        MainTab::MindMap => app
+            .mindmap_index
+            .has_active_filter()
+            .then_some(("•", theme::INFO)),
+    }
+}
+
+fn tab_title_line(app: &App, tab: MainTab, title: &'static str, width: u16) -> Line<'static> {
+    let Some((glyph, color)) = tab_badge(app, tab) else {
+        return Line::from(title);
+    };
+    let badge_text = if width < MOBILE_TABS_MAX_WIDTH {
+        glyph.to_string()
+    } else {
+        format!(" {glyph}")
+    };
+    Line::from(vec![
+        Span::raw(title),
+        Span::styled(
+            badge_text,
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
 fn register_tab_regions(app: &mut App, area: Rect) {
     if area.is_empty() {
         return;
@@ -144,7 +215,8 @@ fn register_tab_regions(app: &mut App, area: Rect) {
             break;
         }
 
-        let width = (title.width() as u16).min(right.saturating_sub(x));
+        let title_width = tab_title_line(app, tab, title, area.width).width() as u16;
+        let width = title_width.min(right.saturating_sub(x));
         if width == 0 {
             break;
         }
@@ -205,6 +277,58 @@ fn apply_patch_to_char_range(
         idx = end_i;
     }
     Line::from(out)
+}
+
+/// Highlights every case-insensitive occurrence of `query` inside `line`.
+///
+/// Works safely across styled spans and multi-byte UTF-8 characters.
+pub(crate) fn highlight_line_matches(
+    mut line: Line<'static>,
+    query: &str,
+    active_row: bool,
+) -> Line<'static> {
+    let needle_chars: Vec<char> = query.trim().to_lowercase().chars().collect();
+    if needle_chars.is_empty() {
+        return line;
+    }
+    let mut lower_chars: Vec<(usize, char)> = Vec::new();
+    let mut char_idx = 0usize;
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            for lc in ch.to_lowercase() {
+                lower_chars.push((char_idx, lc));
+            }
+            char_idx += 1;
+        }
+    }
+    let nlen = needle_chars.len();
+    if lower_chars.len() < nlen {
+        return line;
+    }
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0usize;
+    while i + nlen <= lower_chars.len() {
+        if lower_chars[i..i + nlen]
+            .iter()
+            .zip(needle_chars.iter())
+            .all(|((_, a), b)| a == b)
+        {
+            let start = lower_chars[i].0;
+            let end = lower_chars[i + nlen - 1].0 + 1;
+            ranges.push(start..end);
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    if ranges.is_empty() {
+        return line;
+    }
+    let patch = theme::search_match_style(active_row);
+    for range in ranges {
+        line = apply_patch_to_char_range(line, range, patch);
+    }
+    line
 }
 
 /// Truncates styled spans so total display width does not exceed `max_cols` (Unicode columns).
@@ -749,7 +873,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let top_tabs = Tabs::new(
         main_tabs(tabs_row.width)
             .iter()
-            .map(|&(_, title)| Line::from(title))
+            .map(|&(tab, title)| tab_title_line(app, tab, title, tabs_row.width))
             .collect::<Vec<_>>(),
     )
     .select(match app.active_tab {
@@ -777,29 +901,29 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         Paragraph::new("").style(Style::default().bg(theme::FOOTER_BG).fg(theme::FOOTER_DESC)),
         footer_row,
     );
-    // Quit stays pinned to the bottom-right of every tab so it is always
-    // discoverable and clickable, stepping down to a compact label on phone
-    // screens instead of disappearing completely.
+    // Quit stays pinned to the bottom-right of every tab when enabled in
+    // Settings, stepping down to a compact label on phone screens instead of
+    // disappearing completely. When hidden, its width returns to the footer.
     let full_footer = footer_row;
-    let exit_label = if full_footer.width >= 60 {
-        format!(" {} ", crate::i18n::t("footer.exit"))
-    } else if full_footer.width >= 26 {
-        format!(" {} ", crate::i18n::t("footer.exit.compact"))
+    let (exit_label, exit_width) = if app.show_exit_button && full_footer.width >= 16 {
+        let label = if full_footer.width >= 60 {
+            format!(" {} ", crate::i18n::t("footer.exit"))
+        } else if full_footer.width >= 26 {
+            format!(" {} ", crate::i18n::t("footer.exit.compact"))
+        } else {
+            " ✕ ".to_string()
+        };
+        let width = (label.width() as u16).min(full_footer.width);
+        (Some(label), width)
     } else {
-        " ✕ ".to_string()
-    };
-    let exit_label_width = exit_label.width() as u16;
-    let exit_width = if full_footer.width >= 16 {
-        exit_label_width.min(full_footer.width)
-    } else {
-        0
+        (None, 0)
     };
     let footer = Rect {
         width: full_footer.width.saturating_sub(exit_width),
         ..full_footer
     };
     // Every tab footer below renders into `footer`, leaving the right edge to
-    // the exit control.
+    // the exit control when shown.
     render_main_panel(frame, app, content_row);
     render_tree_pointer_feedback(frame, app);
 
@@ -810,22 +934,16 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     const APP_ACTIONS_MIN_WIDTH: u16 = 6;
     let app_footer = (footer.width >= APP_ACTIONS_MIN_WIDTH).then_some(footer);
 
+    app.publish_changed_status();
     if app.command_line.is_some() {
         render_command_line(frame, app, footer);
-    } else if let Some(ref msg) = app.status_message {
-        let status_line = Line::from(vec![Span::styled(
-            msg.as_str(),
-            Style::default()
-                .fg(theme::WARNING)
-                .bg(theme::FOOTER_BG)
-                .add_modifier(Modifier::BOLD),
-        )]);
-        frame.render_widget(Paragraph::new(status_line), footer);
     } else if let Some(app_footer) = app_footer {
         render_app_actions(frame, app, app_footer);
     }
 
-    if exit_width > 0 {
+    if let Some(exit_label) = exit_label
+        && exit_width > 0
+    {
         let exit_area = Rect::new(
             full_footer.right().saturating_sub(exit_width),
             full_footer.y,
@@ -978,12 +1096,17 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
         app.clickable_regions.clear();
         render_delete_confirmation(frame, app, frame.area());
     }
+    if app.command_palette.active {
+        app.clickable_regions.clear();
+        crate::command_palette::render(frame, app, frame.area());
+    }
     if let Some(view) = &mut app.run_inspector {
         app.clickable_regions.clear();
         let panel = view.render(frame, frame.area());
         app.modal_card_rect = Some(panel);
     }
     render_pointer_feedback(frame, app);
+    theme::apply_frame_theme(frame.buffer_mut(), app.effective_theme());
 }
 
 /// Current Vim/GUI interaction mode badge for the global status bar.
@@ -1146,7 +1269,11 @@ fn render_app_actions(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         x += mode_w;
     }
     // Paint the active pane breadcrumb when width allows alongside both buttons.
-    if x + crumb_w + sep_w + buttons_w <= right {
+    let notice_width = app
+        .status_message
+        .as_ref()
+        .map_or(0, |msg| (msg.width() + 2).min(area.width as usize));
+    if usize::from(x + crumb_w + sep_w + buttons_w) + notice_width <= usize::from(right) {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(
@@ -1168,6 +1295,25 @@ fn render_app_actions(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         x += 1;
     }
 
+    // Keep the global controls available throughout a notification.
+    if let Some(msg) = &app.status_message {
+        use crate::app::NoticeLevel;
+        let (prefix, color) = match app.notice_level {
+            NoticeLevel::Info => ("› ", theme::FG),
+            NoticeLevel::Success => ("✓ ", theme::SUCCESS),
+            NoticeLevel::Error => ("! ", theme::ERROR),
+        };
+        let width = right.saturating_sub(x + buttons_w);
+        let label = truncate_ellipsis(
+            &format!("{prefix}{}", msg.replace(['\r', '\n'], " ")),
+            width as usize,
+        );
+        frame.render_widget(
+            Paragraph::new(label).style(Style::default().fg(color).bg(theme::FOOTER_BG)),
+            Rect::new(x, area.y, width, 1),
+        );
+        x += width;
+    }
     let remaining = Rect::new(x, area.y, right.saturating_sub(x), 1);
     if remaining.width >= buttons_w {
         let actions = [
@@ -1292,11 +1438,6 @@ fn render_tree_pointer_feedback(frame: &mut Frame<'_>, app: &mut App) {
                     }
                 }
             }
-            rows.push((
-                inner(ui.pane_areas[2]),
-                ui.filtered_linked_test_points().len(),
-                ui.linked_scroll,
-            ));
         }
         MainTab::MindMap => {
             if let Some(area) = app.tree_panel_rect {
@@ -1755,6 +1896,14 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
+    if app.daemon_sessions_loading() {
+        frame.render_widget(
+            Paragraph::new(crate::i18n::t("chat.sessions_loading")).centered(),
+            area,
+        );
+        return;
+    }
+
     let first_render = app.last_ai_panel_width == 0;
     app.last_ai_panel_width = area.width;
     let wide_sidebar = ai_sidebar_width(area.width);
@@ -1912,6 +2061,8 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // Empty tree with no active chat defers the right panels until a step exists
     // or the user explicitly focuses the AI panel.
     let defer_empty_right = !app.mindmap_has_steps()
+        && !app.mindmap_search_active
+        && !app.mindmap_index.has_active_filter()
         && app.mindmap_focus != MindMapFocus::AiPanel
         && app.agent().messages().is_empty();
     if defer_empty_right {
@@ -1952,6 +2103,14 @@ fn render_mindmap_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             .split(area);
         render_mindmap_scenario_preview(frame, app, right_chunks[0], true, false);
         render_mindmap_agent_chat(frame, app, right_chunks[1]);
+    } else if area.width >= 70 && (app.mindmap_has_steps() || app.mindmap_index.has_active_filter())
+    {
+        // Hiding the AI chat panel (`p`) keeps Scenario Preview visible at full height.
+        let (tree_w, right_w) = mindmap_horizontal_widths(area.width, false);
+        let tree_area = Rect::new(area.x, area.y, tree_w, area.height);
+        let right_area = Rect::new(area.x + tree_w, area.y, right_w, area.height);
+        render_tree_panel(frame, app, tree_area, true);
+        render_mindmap_scenario_preview(frame, app, right_area, false, true);
     } else {
         render_tree_panel(frame, app, area, true);
     }
@@ -2681,6 +2840,16 @@ fn render_explore_features(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             )]
         };
     let filter_active = app.filter_active();
+    let status_filter = app.feature_browser.status_filter;
+    if status_filter != crate::feature_browser::ExploreStatusFilter::All {
+        let color = match status_filter {
+            crate::feature_browser::ExploreStatusFilter::Failed => theme::ERROR,
+            crate::feature_browser::ExploreStatusFilter::Unrun => theme::WARNING,
+            crate::feature_browser::ExploreStatusFilter::All => theme::MUTED,
+        };
+        title_spans.push(Span::raw(" ".to_string()));
+        title_spans.push(theme::chip(format!("[{}]", status_filter.label()), color));
+    }
     if filter_active {
         title_spans.push(Span::raw(" · ".to_string()));
         for (index, tag) in app.feature_tags.selected.iter().enumerate() {
@@ -3056,12 +3225,21 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         "explore.run.case"
     };
     let actions = [
-        ActionItem::new(
-            crate::i18n::t(run_key),
-            crate::i18n::t("explore.run"),
-            Action::RunScenario,
-            theme::ActionTone::Success,
-        ),
+        if app.explore_run_active() {
+            ActionItem::new(
+                crate::i18n::t("explore.stop"),
+                crate::i18n::t("explore.stop"),
+                Action::StopRun,
+                theme::ActionTone::Danger,
+            )
+        } else {
+            ActionItem::new(
+                crate::i18n::t(run_key),
+                crate::i18n::t("explore.run"),
+                Action::RunScenario,
+                theme::ActionTone::Success,
+            )
+        },
         ActionItem::new(
             crate::i18n::t("explore.detail"),
             crate::i18n::t("explore.detail"),
@@ -3089,8 +3267,7 @@ fn render_explore_scenarios(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 RunStatus::Failed | RunStatus::Blocked | RunStatus::NotStarted
             )
         });
-    let explore_actions =
-        &actions[usize::from(app.explore_run_active())..actions.len() - usize::from(!offer_draft)];
+    let explore_actions = &actions[..actions.len() - usize::from(!offer_draft)];
     if !app.catalog_selection_ready() {
         let block = explore_block(
             crate::i18n::t("pane.feature_content"),
@@ -3695,19 +3872,18 @@ fn feature_rule_heading(feature: &BddFeature, rule: &BddRule) -> String {
 }
 
 /// Renders the feature's `Background:` steps in soft browse-mode style followed
-/// by a blank separator line. Returns the number of rows appended.
+/// by a blank separator line.
 fn push_background_context_lines(
     lines: &mut Vec<Line<'static>>,
     feature: &BddFeature,
     inner: Rect,
-) -> usize {
+) {
     let Some(background) = feature.background.as_ref() else {
-        return 0;
+        return;
     };
     if background.steps.is_empty() {
-        return 0;
+        return;
     }
-    let start = lines.len();
     push_blank_separator(lines);
     lines.push(Line::styled(
         feature_background_heading(Some(feature)),
@@ -3758,19 +3934,17 @@ fn push_background_context_lines(
         }
     }
     push_blank_separator(lines);
-    lines.len() - start
 }
 
 /// Renders the enclosing `Rule:` header, tags, and description in soft
 /// browse-mode style (matching [`push_background_context_lines`]), followed by
-/// a single blank separator line. Returns the number of rows appended.
+/// a single blank separator line.
 fn push_rule_context_lines(
     lines: &mut Vec<Line<'static>>,
     feature: &BddFeature,
     rule: &BddRule,
     inner: Rect,
-) -> usize {
-    let start = lines.len();
+) {
     push_blank_separator(lines);
     let mut header_spans = vec![Span::styled(
         feature_rule_heading(feature, rule),
@@ -3801,7 +3975,6 @@ fn push_rule_context_lines(
         ));
     }
     push_blank_separator(lines);
-    lines.len() - start
 }
 
 fn push_git_background_lines(
@@ -3874,13 +4047,13 @@ fn render_git_steps(
     area: Rect,
     scenario: &BddScenario,
     view: &teshi_core::git::FeatureGitView,
-) -> Vec<(usize, u16)> {
+) {
     let focused = app.explore_focus == ColumnFocus::Step;
     let block = explore_block("Steps (Git diff)", focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
-        return Vec::new();
+        return;
     }
 
     let scenario_status = view.scenario_status(scenario);
@@ -3933,6 +4106,18 @@ fn render_git_steps(
         ),
         git_diff_status_style(scenario_status),
     ));
+    let context_step_line = |step: &BddStep, highlight: &mut StepHighlightState| {
+        // The previous hunk may have ended inside a doc string.
+        highlight.in_doc_string = false;
+        let spans = gherkin_syntax_spans(
+            &format!("  {} {}", step.keyword, step.text),
+            highlight,
+            lang,
+            None,
+        );
+        decorate_diff_row(spans, teshi_core::git::DiffStatus::Unchanged)
+    };
+    let mut remaining_steps = scenario.steps.iter().enumerate().peekable();
     if scenario_status != teshi_core::git::DiffStatus::Unchanged {
         let diff_lines = view.scenario_diff_lines(scenario).unwrap_or_default();
         let source_lines: &[teshi_core::git::GitDiffLine] = if diff_lines.is_empty() {
@@ -3959,38 +4144,27 @@ fn render_git_steps(
                 push_blank_separator(&mut lines);
                 pending_blank = false;
             }
-            let row_y = inner.y + lines.len() as u16;
+            if let Some(new_line) = diff_line.new_line_number {
+                // Git context is bounded. Fill its gaps with the current steps
+                // so every step the keyboard can reach has a rendered row.
+                while let Some((step_idx, step)) =
+                    remaining_steps.next_if(|(_, step)| step.line_number < new_line)
+                {
+                    step_rows.push((step_idx, lines.len()));
+                    lines.push(context_step_line(step, &mut highlight));
+                }
+                if let Some((step_idx, _)) =
+                    remaining_steps.next_if(|(_, step)| step.line_number == new_line)
+                {
+                    step_rows.push((step_idx, lines.len()));
+                }
+            }
             lines.push(render_git_diff_line(diff_line, &mut highlight, lang));
-            if let Some(new_line) = diff_line.new_line_number
-                && let Some(step_idx) = scenario
-                    .steps
-                    .iter()
-                    .position(|step| step.line_number == new_line)
-            {
-                step_rows.push((step_idx, row_y));
-            }
         }
-    } else {
-        for step in &scenario.steps {
-            let row_y = inner.y + lines.len() as u16;
-            let spans = gherkin_syntax_spans(
-                &format!("  {} {}", step.keyword, step.text),
-                &mut highlight,
-                lang,
-                None,
-            );
-            lines.push(decorate_diff_row(
-                spans,
-                teshi_core::git::DiffStatus::Unchanged,
-            ));
-            if let Some(step_idx) = scenario
-                .steps
-                .iter()
-                .position(|candidate| candidate.line_number == step.line_number)
-            {
-                step_rows.push((step_idx, row_y));
-            }
-        }
+    }
+    for (step_idx, step) in remaining_steps {
+        step_rows.push((step_idx, lines.len()));
+        lines.push(context_step_line(step, &mut highlight));
     }
     for deleted in view.deleted_scenarios() {
         if deleted.diff_lines.is_empty() {
@@ -4008,8 +4182,26 @@ fn render_git_steps(
             .collect();
         render_git_diff_line_refs(&deleted_body, &mut highlight, lang, &mut lines);
     }
-    render_explore_lines(frame, app, ColumnFocus::Step, inner, lines);
-    step_rows
+    // Headers and diff context shift the rendered row away from its step index.
+    let selected_row = step_rows
+        .iter()
+        .find_map(|&(step_idx, row)| (step_idx == app.explore_selected_step).then_some(row));
+    if let Some(row) = selected_row {
+        lines[row] = apply_line_background(
+            std::mem::take(&mut lines[row]),
+            explore_select_style(focused),
+        );
+    }
+    let content =
+        render_explore_lines_selected(frame, app, ColumnFocus::Step, inner, lines, selected_row);
+    for (step_idx, row) in step_rows {
+        app.clickable_regions.push(ClickableRegion::ExploreStep {
+            step_idx,
+            row_y: content.y.saturating_add(row.min(u16::MAX as usize) as u16),
+            col_x: content.x,
+            col_right: content.right(),
+        });
+    }
 }
 
 fn render_git_file_fallback(
@@ -4271,15 +4463,7 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 || feature_changed
             {
                 let scenario = scenario.clone();
-                let step_rows = render_git_steps(frame, app, area, &scenario, &view);
-                for (step_idx, row_y) in step_rows {
-                    app.clickable_regions.push(ClickableRegion::ExploreStep {
-                        step_idx,
-                        row_y,
-                        col_x: area.x,
-                        col_right: area.right(),
-                    });
-                }
+                render_git_steps(frame, app, area, &scenario, &view);
                 return;
             }
             let has_mapped_change = view
@@ -4478,20 +4662,19 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let mut lines: Vec<Line> = Vec::new();
-    let mut line_idx = inner.y;
+    let mut selected_row = None;
 
     if background_steps.is_empty() && scenario_steps.is_empty() {
         lines.push(Line::styled(
             crate::i18n::t("steps.empty"),
             Style::default().fg(theme::MUTED),
         ));
-        line_idx += 1;
     } else {
         let mut last_major: Option<Color> = None;
         if let Some(feat) = feature {
-            line_idx += push_background_context_lines(&mut lines, feat, inner) as u16;
+            push_background_context_lines(&mut lines, feat, inner);
             if let Some(rule) = scenario.and_then(|s| feat.rule_for_scenario(s)) {
-                line_idx += push_rule_context_lines(&mut lines, feat, rule, inner) as u16;
+                push_rule_context_lines(&mut lines, feat, rule, inner);
             }
         }
 
@@ -4502,10 +4685,13 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 format!(" {}", scenario.tags.join(" ")),
                 Style::default().fg(theme::MUTED),
             ));
-            line_idx += 1;
         }
 
         for (i, step) in scenario_steps.iter().enumerate() {
+            let step_row = lines.len();
+            if i == app.explore_selected_step {
+                selected_row = Some(step_row);
+            }
             let kw_color = match step.keyword_type {
                 StepKeywordType::Given => {
                     last_major = Some(theme::PRIMARY);
@@ -4542,15 +4728,16 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             };
             line = pad_line_to_width(line, inner.width, trail);
             lines.push(line);
-            line_idx += 1;
             app.clickable_regions.push(ClickableRegion::ExploreStep {
                 step_idx: i,
-                row_y: line_idx - 1,
+                row_y: inner
+                    .y
+                    .saturating_add(step_row.min(u16::MAX as usize) as u16),
                 col_x: inner.x,
                 col_right: inner.right(),
             });
             if let Some(rows) = step.data_table.as_deref() {
-                line_idx += push_step_table_rows(
+                push_step_table_rows(
                     &mut lines,
                     &mut app.clickable_regions,
                     rows,
@@ -4566,14 +4753,12 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             && !scenario.examples.is_empty()
         {
             lines.push(Line::raw(""));
-            line_idx += 1;
             for table in &scenario.examples {
                 if !table.tags.is_empty() {
                     lines.push(Line::styled(
                         format!(" {}", table.tags.join(" ")),
                         Style::default().fg(theme::MUTED),
                     ));
-                    line_idx += 1;
                 }
                 lines.push(Line::styled(
                     crate::i18n::t("explore.examples"),
@@ -4581,17 +4766,14 @@ fn render_explore_steps(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         .fg(theme::MUTED)
                         .add_modifier(Modifier::BOLD),
                 ));
-                line_idx += 1;
                 for row in render_gherkin_table_lines(&table.headers, &table.rows) {
                     lines.push(Line::raw(format!("   {row}")));
-                    line_idx += 1;
                 }
             }
         }
     }
 
-    let _ = line_idx;
-    render_explore_lines(frame, app, ColumnFocus::Step, inner, lines);
+    render_explore_lines_selected(frame, app, ColumnFocus::Step, inner, lines, selected_row);
 }
 
 /// Indent that lines a step's data table up with the step body.
@@ -4607,7 +4789,7 @@ fn step_table_indent(keyword_pad: usize, keyword: &str) -> usize {
 ///
 /// The first row is the header. Every rendered row becomes an
 /// [`ClickableRegion::ExploreStep`] hit target for `step_idx`, so clicking a
-/// table cell selects the step that owns it. Returns the number of rows added.
+/// table cell selects the step that owns it.
 fn push_step_table_rows(
     lines: &mut Vec<Line<'static>>,
     regions: &mut Vec<ClickableRegion>,
@@ -4616,12 +4798,11 @@ fn push_step_table_rows(
     inner: Rect,
     step_idx: Option<usize>,
     style: Style,
-) -> u16 {
+) {
     let Some((headers, body)) = rows.split_first() else {
-        return 0;
+        return;
     };
     let prefix = " ".repeat(indent);
-    let mut appended = 0;
 
     for row in render_gherkin_table_lines(headers, body) {
         let line = pad_line_to_width(
@@ -4633,14 +4814,14 @@ fn push_step_table_rows(
         if let Some(step_idx) = step_idx {
             regions.push(ClickableRegion::ExploreStep {
                 step_idx,
-                row_y: inner.y + (lines.len() as u16).saturating_sub(1),
+                row_y: inner
+                    .y
+                    .saturating_add((lines.len() - 1).min(u16::MAX as usize) as u16),
                 col_x: inner.x,
                 col_right: inner.right(),
             });
         }
-        appended += 1;
     }
-    u16::try_from(appended).unwrap_or(u16::MAX)
 }
 
 fn render_gherkin_table_lines(headers: &[String], rows: &[Vec<String>]) -> Vec<String> {
@@ -4897,6 +5078,58 @@ fn render_tree_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused: 
         });
         return;
     }
+
+    let show_filter_bar = (app.mindmap_search_active
+        || !app.mindmap_search_query.text().trim().is_empty())
+        && block_inner.height >= 2;
+    let block_inner = if show_filter_bar {
+        let [search_row, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(block_inner);
+        let mut spans = vec![Span::styled(
+            " /",
+            Style::default()
+                .fg(theme::PRIMARY)
+                .bg(theme::FOOTER_BG)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if app.mindmap_search_active {
+            let (before, after) = app.mindmap_search_query.split_at_cursor();
+            spans.push(Span::styled(
+                before.to_string(),
+                Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+            ));
+            spans.push(Span::styled(
+                "▏",
+                Style::default().fg(theme::PRIMARY).bg(theme::FOOTER_BG),
+            ));
+            spans.push(Span::styled(
+                after.to_string(),
+                Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+            ));
+            spans.push(Span::styled(
+                "  Enter apply · Esc clear",
+                theme::muted().bg(theme::FOOTER_BG),
+            ));
+        } else {
+            spans.push(Span::styled(
+                app.mindmap_search_query.text().to_string(),
+                Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+            ));
+            spans.push(Span::styled(
+                "  / edit · Esc clear",
+                theme::muted().bg(theme::FOOTER_BG),
+            ));
+        }
+        let line = pad_line_to_width(
+            truncate_line_to_cols(Line::from(spans), search_row.width),
+            search_row.width,
+            Style::default().bg(theme::FOOTER_BG),
+        );
+        frame.render_widget(Paragraph::new(line), search_row);
+        rest
+    } else {
+        block_inner
+    };
 
     let has_steps = app.mindmap_has_steps();
     if !has_steps {
@@ -5720,7 +5953,9 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
         Line::from(format!("{title_base} (preview)"))
     } else {
         let dirty_suffix = if app.dirty { " *" } else { "" };
-        let (mode_label, mode_color) = if app.step_input_active {
+        let (mode_label, mode_color) = if app.feature_source_mode {
+            (crate::i18n::t("editor.source"), theme::ACCENT)
+        } else if app.step_input_active {
             (crate::i18n::t("mode.insert"), theme::ACCENT)
         } else {
             (crate::i18n::t("mode.normal").trim(), theme::PRIMARY)
@@ -5736,7 +5971,22 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
     clear_to_surface(frame, editor_inner);
 
     let editor_controls = if !preview {
-        if app.step_input_active {
+        if app.feature_source_mode {
+            vec![
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.normal.key"),
+                    crate::i18n::t("editor.btn.normal"),
+                    Action::ClearInputState,
+                    theme::ActionTone::Warning,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.btn.save.key"),
+                    crate::i18n::t("editor.btn.save"),
+                    Action::Save,
+                    theme::ActionTone::Success,
+                ),
+            ]
+        } else if app.step_input_active {
             vec![
                 ActionItem::new(
                     crate::i18n::t("editor.btn.commit.key"),
@@ -5770,6 +6020,12 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
                     crate::i18n::t("editor.btn.save"),
                     Action::Save,
                     theme::ActionTone::Success,
+                ),
+                ActionItem::new(
+                    crate::i18n::t("editor.source"),
+                    crate::i18n::t("editor.source"),
+                    Action::ToggleFeatureSource,
+                    theme::ActionTone::Info,
                 ),
                 ActionItem::new(
                     crate::i18n::t("editor.btn.run.key"),
@@ -6049,8 +6305,16 @@ fn render_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect, preview
             if app.is_editor_nav_mode() {
                 let focus_patch = theme::selected_row(true);
                 let raw_line = buffer.line_cow(row);
-                let hl_range = nav_body_char_range_in_buffer(buffer, row, &raw_line)
-                    .or_else(|| structural_prefix_char_range(&raw_line, lang));
+                let hl_range = if app.focus_slot == crate::app::BddFocusSlot::Keyword {
+                    lang.match_step_prefix(raw_line.trim_start())
+                        .map(|(keyword, _)| {
+                            let start = raw_line.chars().take_while(|c| c.is_whitespace()).count();
+                            start..start + keyword.chars().count()
+                        })
+                } else {
+                    nav_body_char_range_in_buffer(buffer, row, &raw_line)
+                        .or_else(|| structural_prefix_char_range(&raw_line, lang))
+                };
                 if let Some(mut r) = hl_range
                     && r.start < r.end
                 {
@@ -6372,7 +6636,7 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     // Screenshots own the pane: no bottom hint strip, so the fit preview can
     // use the full remaining height (and reflow when the feature tree hides).
     let (body_area, action_area) = if app.explore_edit_mode
-        || matches!(active_tab, Some(crate::app::RunDetailTab::Screenshots))
+        || (matches!(active_tab, Some(crate::app::RunDetailTab::Screenshots)) && inner.height < 7)
     {
         (inner, None)
     } else {
@@ -6420,6 +6684,25 @@ fn render_run_details(frame: &mut Frame<'_>, app: &mut App, area: Rect, focused:
     let (mut tabs_line, tab_hits) = detail_tabs_line(app, &tabs, active_tab, tabs_width);
     if let Some(outcome) = context {
         tabs_line = detail_line_with_right_spans(tabs_line.spans, vec![outcome], header_area.width);
+    } else if let Some((case_status, _duration_ms, _)) = &detail_header_meta
+        && !case_only
+        && *case_status == RunStatus::Running
+        && let Some(started) = app.explore_run_started_at
+    {
+        let secs = started.elapsed().as_secs_f32();
+        let (outcome, color) = run_status_label(*case_status);
+        let text = format!("{outcome} · {secs:.1}s");
+        if tabs_line.spans.is_empty() {
+            tabs_line = Line::styled(text, Style::default().fg(color));
+        } else if tabs_line.width() + UnicodeWidthStr::width(text.as_str())
+            < header_area.width as usize
+        {
+            tabs_line = detail_line_with_right_spans(
+                tabs_line.spans,
+                vec![Span::styled(text, Style::default().fg(color))],
+                header_area.width,
+            );
+        }
     } else if let Some((case_status, duration_ms, _)) = &detail_header_meta
         && !case_only
         && !matches!(
@@ -7250,8 +7533,24 @@ fn push_screenshot_rows(
     let can_preview = pixels && shot.size.is_some() && shot.path.is_some();
     if can_preview {
         // Image only: filenames appear only when the terminal cannot draw pixels.
+        // When multiple captures exist, show a compact 1/N indicator above the image.
+        let header_rows = u16::from(shots.len() > 1 && preview_rows >= 3);
+        if header_rows > 0 {
+            lines.push(pad_detail_line(
+                Line::styled(
+                    format!(
+                        "  Screenshot {}/{}  {}",
+                        selected + 1,
+                        shots.len(),
+                        shot.file
+                    ),
+                    Style::default().fg(theme::MUTED),
+                ),
+                width,
+            ));
+        }
         let start = lines.len();
-        let rows = preview_rows.max(1);
+        let rows = preview_rows.saturating_sub(header_rows).max(1);
         for _ in 0..rows {
             lines.push(pad_detail_line(Line::raw(""), width));
         }
@@ -8039,6 +8338,19 @@ fn render_detail_actions(
             ));
         }
     }
+    if let Some(detail) = app.current_detail() {
+        let tone = if matches!(detail.status, RunStatus::Failed | RunStatus::Blocked) {
+            ActionTone::Warning
+        } else {
+            ActionTone::Neutral
+        };
+        controls.push(ActionItem::new(
+            "Report [C]",
+            "Report",
+            Action::ExploreCopyFailureReport,
+            tone,
+        ));
+    }
     if app
         .current_detail()
         .is_some_and(|detail| detail.started_at.is_some())
@@ -8159,7 +8471,7 @@ fn push_json_lines(lines: &mut Vec<Line<'static>>, value: &serde_json::Value, wi
     }
 }
 
-fn truncate_ellipsis(text: &str, max: usize) -> String {
+pub(crate) fn truncate_ellipsis(text: &str, max: usize) -> String {
     if UnicodeWidthStr::width(text) <= max {
         return text.to_string();
     }
@@ -8560,7 +8872,16 @@ fn render_model_form(frame: &mut Frame<'_>, app: &mut App, title: &str, area: Re
     ];
 
     let mut lines: Vec<Line<'_>> = Vec::new();
-    lines.push(Line::raw(""));
+    if app.notice_level == crate::app::NoticeLevel::Error
+        && let Some(error) = &app.status_message
+    {
+        lines.push(Line::styled(
+            truncate_ellipsis(error, inner.width as usize),
+            Style::default().fg(theme::ERROR),
+        ));
+    } else {
+        lines.push(Line::raw(""));
+    }
 
     for (i, (label, value)) in fields.iter().enumerate() {
         if let Some(rect) = visible_content_rows(inner, lines.len(), 1, 0) {
@@ -9054,6 +9375,7 @@ fn render_composer_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect
     frame.render_widget(block, popup);
 
     let width = body.width.max(1);
+    let confirm_discard = editor.confirm_discard;
     let layout = crate::composer::layout(editor.draft.text(), width);
     let cursor = layout.position_of(editor.draft.cursor());
     let scroll = cursor.0.saturating_sub(body.height.saturating_sub(1));
@@ -9074,17 +9396,32 @@ fn render_composer_editor_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect
         paint_overlay_block_cursor(frame, body, position, under);
         frame.set_cursor_position(position);
     }
-    render_action_bar(
-        frame,
-        &mut app.clickable_regions,
-        footer,
-        "",
-        &[
-            ("Ctrl+S apply  ", Action::AiComposerEditorApply),
-            ("Esc discard", Action::AiComposerEditorDismiss),
-        ],
-        true,
-    );
+    app.composer_editor_text_width = width;
+    if confirm_discard {
+        render_action_bar(
+            frame,
+            &mut app.clickable_regions,
+            footer,
+            "Unsaved changes · ",
+            &[
+                ("Esc discard  ", Action::AiComposerEditorDismiss),
+                ("Ctrl+S apply", Action::AiComposerEditorApply),
+            ],
+            true,
+        );
+    } else {
+        render_action_bar(
+            frame,
+            &mut app.clickable_regions,
+            footer,
+            "",
+            &[
+                ("Ctrl+S apply  ", Action::AiComposerEditorApply),
+                ("Esc discard", Action::AiComposerEditorDismiss),
+            ],
+            true,
+        );
+    }
 }
 
 fn paint_overlay_composer_selection(
@@ -9193,15 +9530,30 @@ fn render_quit_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 /// confirms, and the ACP session behind it is kept either way.
 fn render_interrupt_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let rects = Dialog {
-        title: crate::i18n::t("dialog.interrupt.title"),
+        title: crate::i18n::t(if app.pending_backend_switch.is_some() {
+            "dialog.switch.title"
+        } else {
+            "dialog.interrupt.title"
+        }),
         warning: false,
         body: vec![
-            dialog_question(crate::i18n::t("dialog.interrupt.body").to_string()),
+            dialog_question(
+                crate::i18n::t(if app.pending_backend_switch.is_some() {
+                    "dialog.switch.body"
+                } else {
+                    "dialog.interrupt.body"
+                })
+                .to_string(),
+            ),
             Line::styled(crate::i18n::t("dialog.interrupt.hint"), theme::muted()),
         ],
         buttons: vec![
             DialogButton {
-                label: crate::i18n::t("dialog.interrupt.confirm"),
+                label: crate::i18n::t(if app.pending_backend_switch.is_some() {
+                    "dialog.switch.confirm"
+                } else {
+                    "dialog.interrupt.confirm"
+                }),
                 tone: ButtonTone::Danger,
                 focused: app.ai_interrupt_selection == 0,
             },
@@ -9357,11 +9709,24 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     dialog::dim_backdrop(frame, area);
     frame.render_widget(Clear, panel_area);
 
-    let status = crate::i18n::t("settings.autosave");
+    let status = if app.notice_level == crate::app::NoticeLevel::Error
+        && let Some(error) = &app.status_message
+    {
+        Line::styled(
+            truncate_ellipsis(
+                error,
+                (panel_area.width as usize)
+                    .saturating_sub(crate::i18n::t("settings.close_btn").width() + 3),
+            ),
+            Style::default().fg(theme::ERROR),
+        )
+    } else {
+        Line::styled(crate::i18n::t("settings.autosave"), theme::muted())
+    };
     let close = crate::i18n::t("settings.close_btn");
     let block = theme::dialog_block(crate::i18n::t("settings.title"), false)
         .border_style(Style::default().fg(theme::PRIMARY_MUTED))
-        .title_bottom(Line::styled(status, theme::muted()).left_aligned())
+        .title_bottom(status.left_aligned())
         .title_bottom(
             Line::styled(
                 close,
@@ -9387,8 +9752,8 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         });
     }
 
-    // Card padding tightens on narrow/short phone viewports so all three
-    // settings remain visible and clickable even with a virtual keyboard open.
+    // Card padding tightens on narrow/short phone viewports so all settings
+    // remain visible and clickable even with a virtual keyboard open.
     let pad_x: u16 = if inner.width < 52 { 1 } else { 2 };
     let pad_y: u16 = if inner.height < 20 { 0 } else { 1 };
     let content = Rect::new(
@@ -9397,32 +9762,39 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         inner.width.saturating_sub(pad_x * 2),
         inner.height.saturating_sub(pad_y * 2),
     );
-    if content.width < 12 || content.height < 4 {
+    if content.width < 12 || content.height < 5 {
         return;
     }
 
     let show_subtitle = content.height >= 14;
     let header_rows = if show_subtitle { 3 } else { 2 };
     let rows_for_sections = content.height.saturating_sub(header_rows);
-    let (ai_chat_height, single_height) = if rows_for_sections >= 21 {
-        (9, 6)
-    } else if rows_for_sections >= 19 {
-        (9, 5)
-    } else if rows_for_sections >= 15 {
-        (7, 4)
-    } else if rows_for_sections >= 10 {
-        (4, 3)
-    } else {
-        let single = (rows_for_sections / 4).max(1);
-        (rows_for_sections.saturating_sub(single * 2).max(2), single)
-    };
+    let (ai_chat_height, language_height, requirements_height, interface_height) =
+        if rows_for_sections >= 24 {
+            (7, 4, 4, 7)
+        } else if rows_for_sections >= 20 {
+            (6, 3, 3, 6)
+        } else if rows_for_sections >= 15 {
+            (5, 3, 3, 5)
+        } else if rows_for_sections >= 12 {
+            (4, 2, 2, 4)
+        } else {
+            let single = (rows_for_sections / 5).max(1);
+            (
+                rows_for_sections.saturating_sub(single * 3).max(2),
+                single,
+                single,
+                single.max(2),
+            )
+        };
     let sections = Layout::vertical([
         Constraint::Length(1),                        // tab header
         Constraint::Length(1),                        // rule
         Constraint::Length(u16::from(show_subtitle)), // optional subtitle
         Constraint::Length(ai_chat_height),           // AI Chat section (2 rows)
-        Constraint::Length(single_height),            // Language section (1 row)
-        Constraint::Min(single_height.min(3)),        // Requirements section (1 row)
+        Constraint::Length(language_height),          // Language section (1 row)
+        Constraint::Length(requirements_height),      // Requirements section (1 row)
+        Constraint::Min(interface_height.min(6)),     // Interface section (2 rows)
     ])
     .split(content);
 
@@ -9497,6 +9869,28 @@ fn render_settings_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             hint: crate::i18n::t("settings.requirement_linkage.hint"),
             kind: SettingsRowKind::Checkbox(app.requirement_linkage),
         }],
+    );
+    render_settings_section(
+        frame,
+        app,
+        sections[6],
+        crate::i18n::t("settings.section.interface"),
+        &[
+            SettingsRow {
+                index: 4,
+                label: crate::i18n::t("settings.show_exit_button"),
+                hint: crate::i18n::t("settings.show_exit_button.hint"),
+                kind: SettingsRowKind::Checkbox(app.show_exit_button),
+            },
+            SettingsRow {
+                index: 5,
+                label: crate::i18n::t("settings.ui_theme"),
+                hint: crate::i18n::t("settings.ui_theme.hint"),
+                kind: SettingsRowKind::Value(
+                    crate::i18n::theme_preference_label(app.ui_theme).to_string(),
+                ),
+            },
+        ],
     );
 }
 
@@ -9901,13 +10295,7 @@ fn render_acp_agent_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let scroll = selected_line
         .saturating_add(per_row)
         .saturating_sub(list_area.height as usize);
-    let count = match app.agent_panel_mode {
-        crate::app::AgentPanelMode::SelectBackend => app.installed_acp_agents.len() + 1,
-        crate::app::AgentPanelMode::InstalledAcp => app.installed_acp_agents.len(),
-        crate::app::AgentPanelMode::Registry => app.acp_registry_agents.len(),
-        crate::app::AgentPanelMode::List => 0,
-    };
-    for index in 0..count {
+    for index in 0..lines.len() / per_row {
         if let Some(rect) = visible_content_rows(list_area, index * per_row, per_row, scroll) {
             app.clickable_regions
                 .push(ClickableRegion::AgentProfileRow { rect, index });
@@ -11434,10 +11822,22 @@ fn render_requirements_editor_with_overflow(
     }
 
     ui.horizontal_scroll[1] = 0;
+    let show_doc_search = (ui.doc_search_active || !ui.doc_search_query.text().trim().is_empty())
+        && content_inner.height >= 2;
     let mut viewport = requirement_viewport(area);
     if let Some(action_area) = action_area {
         viewport.height = viewport.height.saturating_sub(action_area.height);
     }
+    let content_inner = if show_doc_search {
+        let [search_row, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content_inner);
+        render_requirement_doc_search_bar(frame, ui, search_row);
+        viewport.y = viewport.y.saturating_add(1);
+        viewport.height = viewport.height.saturating_sub(1);
+        rest
+    } else {
+        content_inner
+    };
     if ui.is_previewing() {
         render_requirement_preview(frame, ui, area, viewport, images);
         if let Some(action_area) = action_area {
@@ -11511,6 +11911,13 @@ fn render_requirements_editor_with_overflow(
         .take(visible_lines)
     {
         let line_cow = buffer.line_cow(row);
+        // A literal tab moves the terminal cursor without updating ratatui's
+        // cell model. Keep one display cell per tab and preserve the source.
+        let line_cow = if line_cow.contains('\t') {
+            std::borrow::Cow::Owned(line_cow.replace('\t', " "))
+        } else {
+            line_cow
+        };
         let row_has_highlight = !resolved_highlights.is_empty()
             && resolved_highlights
                 .iter()
@@ -11518,7 +11925,11 @@ fn render_requirements_editor_with_overflow(
         let row_has_selection =
             selection_range.is_some_and(|(sel_lo, sel_hi)| row >= sel_lo && row <= sel_hi);
         let row_has_cursor = focused && row == cursor_row;
-        if !row_has_highlight && !row_has_selection && !row_has_cursor {
+        let doc_query = ui.doc_search_query.text().trim();
+        let active_doc_match_row = ui
+            .doc_search_match_idx
+            .and_then(|i| ui.doc_search_matches.get(i).copied());
+        if !row_has_highlight && !row_has_selection && !row_has_cursor && doc_query.is_empty() {
             // Fast path: slice only `[start..end]` directly from the borrowed line
             // without allocating the full logical line or rebuilding spans.
             let slice_owned = if line_cow.is_ascii() {
@@ -11608,6 +12019,10 @@ fn render_requirements_editor_with_overflow(
             }
         }
 
+        if !doc_query.is_empty() {
+            styled = highlight_line_matches(styled, doc_query, active_doc_match_row == Some(row));
+        }
+
         if row_has_cursor {
             let cursor_col = ui.cursor_col.min(line_len);
             let cursor_style = Style::default()
@@ -11668,6 +12083,79 @@ fn render_requirements_editor_with_overflow(
 }
 
 /// Draws the read-only Markdown preview, with images below the lines that reference them.
+fn render_requirement_doc_search_bar(
+    frame: &mut Frame<'_>,
+    ui: &crate::authoring_tab::AuthoringUiState,
+    rect: Rect,
+) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    let query = ui.doc_search_query.text();
+    let count = ui.doc_search_matches.len();
+    let count_text = if query.trim().is_empty() {
+        String::new()
+    } else if count == 0 {
+        "  no match".to_string()
+    } else {
+        let cur = ui.doc_search_match_idx.map_or(1, |i| i + 1).min(count);
+        format!("  {cur}/{count}")
+    };
+    let hint = if ui.doc_search_active {
+        "  Enter jump · Esc clear"
+    } else {
+        "  n/N next/prev · / edit · Esc clear"
+    };
+    let mut spans = vec![Span::styled(
+        " /",
+        Style::default()
+            .fg(theme::PRIMARY)
+            .bg(theme::FOOTER_BG)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if ui.doc_search_active {
+        let (before, after) = ui.doc_search_query.split_at_cursor();
+        spans.push(Span::styled(
+            before.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+        spans.push(Span::styled(
+            "▏",
+            Style::default().fg(theme::PRIMARY).bg(theme::FOOTER_BG),
+        ));
+        spans.push(Span::styled(
+            after.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+    } else {
+        spans.push(Span::styled(
+            query.to_string(),
+            Style::default().fg(theme::FG).bg(theme::FOOTER_BG),
+        ));
+    }
+    if !count_text.is_empty() {
+        let color = if count == 0 {
+            theme::ERROR
+        } else {
+            theme::SUCCESS
+        };
+        spans.push(Span::styled(
+            count_text,
+            Style::default()
+                .fg(color)
+                .bg(theme::FOOTER_BG)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.push(Span::styled(hint, theme::muted().bg(theme::FOOTER_BG)));
+    let line = pad_line_to_width(
+        truncate_line_to_cols(Line::from(spans), rect.width),
+        rect.width,
+        Style::default().bg(theme::FOOTER_BG),
+    );
+    frame.render_widget(Paragraph::new(line), rect);
+}
+
 fn render_requirement_preview(
     frame: &mut Frame<'_>,
     ui: &mut crate::authoring_tab::AuthoringUiState,
@@ -11705,8 +12193,18 @@ fn render_requirement_preview(
             continue;
         }
         let line = &preview.lines[index];
+        let doc_query = ui.doc_search_query.text().trim();
+        let active_doc_match = ui
+            .doc_search_match_idx
+            .and_then(|i| ui.doc_search_matches.get(i).copied())
+            == Some(index);
         let Some((anchor, sel_end)) = selection else {
-            paint_line(buf, viewport.x, y, line, viewport.width);
+            if doc_query.is_empty() {
+                paint_line(buf, viewport.x, y, line, viewport.width);
+            } else {
+                let matched = highlight_line_matches(line.clone(), doc_query, active_doc_match);
+                paint_line(buf, viewport.x, y, &matched, viewport.width);
+            }
             continue;
         };
         let (start, finish) = if anchor <= sel_end {
@@ -14644,6 +15142,10 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
         StatusFilter::Failed => t("tp.filter.failed"),
     };
     let mut title = fill(t("tp.canvas.title"), &[("filter", filter_label)]);
+    let (node_pos, node_total) = app.test_points_ui.node_position_count();
+    if node_total > 0 {
+        title.push_str(&format!(" ({node_pos}/{node_total})"));
+    }
     if app.test_points_ui.fullscreen_canvas {
         title.push(' ');
         title.push_str(t("tp.canvas.badge.zoom"));
@@ -14655,6 +15157,10 @@ fn render_test_points_canvas(frame: &mut Frame<'_>, app: &mut App, area: Rect, f
     if let Some(fe_title) = app.test_points_ui.fe_filter_title() {
         title.push_str(" · ");
         title.push_str(fe_title);
+    }
+    if app.test_points_ui.fe_search_active {
+        let (left, right) = app.test_points_ui.fe_search.split_at_cursor();
+        title = format!(" /{left}▏{right}  ↑↓  Enter  Esc ");
     }
     let title = truncate_string_to_cols(&title, area.width.saturating_sub(4));
     let block = theme::panel_block(title, focused);
@@ -15570,6 +16076,14 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
             .add_modifier(Modifier::BOLD),
     ));
     let mut scenario_rows: Vec<(usize, usize, usize)> = Vec::new();
+    let scenario_count = if matched_live.is_empty() {
+        tp.scenario_refs.len()
+    } else {
+        matched_live.len()
+    };
+    ui.selected_scenario_ref_index = ui
+        .selected_scenario_ref_index
+        .min(scenario_count.saturating_sub(1));
     if !matched_live.is_empty() {
         for (idx, (live_key, rel, sc)) in matched_live.iter().enumerate() {
             let start_row = lines.len();
@@ -15759,6 +16273,11 @@ fn render_test_points_inspector(frame: &mut Frame<'_>, app: &mut App, area: Rect
     };
     let rows = theme::popup_rows(lines, body_area.width);
     let max_scroll = rows.len().saturating_sub(body_area.height as usize);
+    if std::mem::take(&mut ui.reveal_scenario)
+        && let Some(&(row, _, _)) = scenario_rows.get(ui.selected_scenario_ref_index)
+    {
+        ui.scroll_offsets[1] = row;
+    }
     ui.scroll_offsets[1] = ui.scroll_offsets[1].min(max_scroll);
     for (row, count, field) in field_rows {
         if let Some(rect) = visible_content_rows(body_area, row, count, ui.scroll_offsets[1]) {
@@ -16593,6 +17112,7 @@ mod truncate_tests {
         app.active_tab = crate::app::MainTab::Ai;
         app.status_message = None;
         app.agent_mut().pending_acp_permission = Some(crate::app::AcpPermissionPrompt {
+            summary: "Shell · cat /tmp/中文.txt".into(),
             request_id: 1,
             options: vec![
                 teshi_agent::backend::PermissionChoice {
@@ -16625,6 +17145,12 @@ mod truncate_tests {
             "option width with the 60-column floor"
         );
         assert_eq!(bottom - top + 1, 8, "three option rows plus chrome");
+        assert!((top..bottom).any(|y| {
+            (left..right)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .contains("cat /tmp/中")
+        }));
         let choices = app
             .clickable_regions
             .iter()
@@ -16844,10 +17370,12 @@ mod truncate_tests {
         assert!(screen.contains("Inject Teshi prompt context"), "{screen}");
         assert!(screen.contains("Chats per sidebar group  3"), "{screen}");
         assert!(screen.contains("UI Language"), "{screen}");
+        assert!(screen.contains("Show exit button"), "{screen}");
         for label in [
             " General ",
             " AI Chat ",
             " Language ",
+            " Interface ",
             "Control what Teshi adds to every AI conversation.",
             "└─",
         ] {
@@ -16869,7 +17397,7 @@ mod truncate_tests {
             !screen.contains("Close [Esc]"),
             "key-hint footer is gone\n{screen}"
         );
-        for row in 0..4 {
+        for row in 0..5 {
             assert!(
                 app.clickable_regions.iter().any(|region| matches!(
                     region,
@@ -16957,6 +17485,74 @@ mod truncate_tests {
             )),
             "the prompt replaces the tab action bar"
         );
+    }
+
+    #[test]
+    fn exit_control_can_be_hidden_in_settings() {
+        use crate::app::MainTab;
+        for tab in [
+            MainTab::Explore,
+            MainTab::MindMap,
+            MainTab::Ai,
+            MainTab::Requirements,
+            MainTab::TestPoints,
+        ] {
+            let mut app = App::from_args().expect("app init");
+            app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+            app.active_tab = tab;
+            app.status_message = None;
+            app.show_exit_button = false;
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let row = (0..100)
+                .map(|x| terminal.backend().buffer()[(x, 23)].symbol())
+                .collect::<String>();
+            assert!(
+                !row.contains("Exit"),
+                "hidden exit button must not render on {tab:?}: {row}"
+            );
+            assert!(
+                !app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ActionButton {
+                        action: Action::Quit,
+                        ..
+                    }
+                )),
+                "hidden exit button must not register a click region on {tab:?}"
+            );
+        }
+
+        // Hidden exit button also stays omitted on narrow screens and command line.
+        let mut app = App::from_args().expect("app init");
+        app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+        app.status_message = None;
+        app.show_exit_button = false;
+        let mut narrow = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        narrow.draw(|frame| render(frame, &mut app)).unwrap();
+        assert!(!app.clickable_regions.iter().any(|region| matches!(
+            region,
+            ClickableRegion::ActionButton {
+                action: Action::Quit,
+                ..
+            }
+        )));
+
+        app.command_line = Some(crate::authoring_tab::LineInput::new("q"));
+        let mut cmd = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        cmd.draw(|frame| render(frame, &mut app)).unwrap();
+        let row = (0..100)
+            .map(|x| cmd.backend().buffer()[(x, 23)].symbol())
+            .collect::<String>();
+        assert!(row.starts_with(":q"), "{row}");
+        assert!(!row.contains("Exit"), "{row}");
+        assert!(!app.clickable_regions.iter().any(|region| matches!(
+            region,
+            ClickableRegion::ActionButton {
+                action: Action::Quit,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -19564,6 +20160,179 @@ Feature: Rule only
         assert!(screen.contains("+     Given a snapshot exists"));
     }
 
+    fn assert_explore_step_keys_reveal_selection(mut app: App, variant: &str) {
+        use crossterm::event::{Event, KeyCode, KeyEvent};
+        use std::time::Duration;
+
+        struct SingleEvent(Option<Event>);
+        impl crate::TerminalEventSource for SingleEvent {
+            fn next_event(&mut self, _timeout: Duration) -> anyhow::Result<Option<Event>> {
+                Ok(self.0.take())
+            }
+        }
+
+        app.explore_focus = ColumnFocus::Step;
+        app.explore_details_collapsed = true;
+        let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+
+        let navigation = (1..12)
+            .map(|step| ('j', step))
+            .chain((0..11).rev().map(|step| ('k', step)));
+        for (key, expected_step) in navigation {
+            let mut input = SingleEvent(Some(Event::Key(KeyEvent::new(
+                KeyCode::Char(key),
+                KeyModifiers::NONE,
+            ))));
+            crate::drain_terminal_events(
+                &mut app,
+                &mut input,
+                Duration::ZERO,
+                None,
+                &mut false,
+                &mut false,
+            )
+            .unwrap();
+            assert_eq!(app.explore_selected_step, expected_step, "{variant}: {key}");
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            let label = format!("selectable step {expected_step:02}");
+            let (x, y) = cell_at_text(&terminal, &label)
+                .unwrap_or_else(|| panic!("{variant}: {key} should bring {label} into view"));
+            assert_eq!(
+                terminal.backend().buffer()[(x, y)].bg,
+                crate::theme::CURSOR_BG,
+                "{variant}: {key} should highlight {label}"
+            );
+            assert!(
+                app.clickable_regions.iter().any(|region| matches!(
+                    region,
+                    ClickableRegion::ExploreStep { step_idx, row_y, .. }
+                        if *step_idx == expected_step && *row_y == y
+                )),
+                "{variant}: {label} must have a matching click target"
+            );
+        }
+    }
+
+    fn explore_navigation_steps() -> String {
+        (0..12)
+            .map(|index| format!("    Given selectable step {index:02}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn explore_step_keys_highlight_and_reveal_steps_with_feature_header_diff() {
+        use teshi_core::git::{
+            FeatureGitStatusModel, FileGitStatus, GitFileDiff, map_feature_git_diff,
+        };
+
+        let steps = explore_navigation_steps();
+        let current = format!("Feature: New title\n  Scenario: Example\n{steps}");
+        let previous = format!("Feature: Old title\n  Scenario: Example\n{steps}");
+        for with_diff in [false, true] {
+            let mut app = App::from_args().unwrap();
+            let path = PathBuf::from("steps.feature");
+            app.project.features = vec![gherkin::parse_feature(&current, path.clone())];
+            if with_diff {
+                app.git_status = FeatureGitStatusModel {
+                    available: true,
+                    current: vec![map_feature_git_diff(
+                        path,
+                        FileGitStatus::Modified,
+                        GitFileDiff::from_contents(Some(&previous), Some(&current)),
+                    )],
+                    ..Default::default()
+                };
+            }
+            assert_explore_step_keys_reveal_selection(
+                app,
+                if with_diff {
+                    "Feature header diff"
+                } else {
+                    "plain Steps"
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn explore_step_keys_reveal_steps_after_a_tall_data_table() {
+        let rows: String = (0..20)
+            .map(|index| format!("      | item {index:02} |\n"))
+            .collect();
+        let steps = explore_navigation_steps().replacen(
+            "selectable step 00\n",
+            &format!("selectable step 00\n{rows}"),
+            1,
+        );
+        let source = format!("Feature: Tables\n  Scenario: Rows\n{steps}");
+        let mut app = App::from_args().unwrap();
+        app.project.features = vec![gherkin::parse_feature(&source, "table.feature".into())];
+
+        assert_explore_step_keys_reveal_selection(app, "long data table");
+    }
+
+    #[test]
+    fn explore_step_keys_reveal_steps_outside_a_git_description_hunk() {
+        let project = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(project.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_PREFIX")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=.git/disabled-hooks",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let path = project.path().join("descriptions.feature");
+        let steps = explore_navigation_steps();
+        let original =
+            format!("Feature: Descriptions\n  Scenario: Example\n    Old description\n{steps}");
+        let updated = original.replace("Old description", "New description");
+        git(&["init", "-q"]);
+        std::fs::write(&path, original).unwrap();
+        git(&["add", "descriptions.feature"]);
+        git(&["commit", "-qm", "Add description"]);
+        std::fs::write(&path, &updated).unwrap();
+        let mut app = App::from_args().unwrap();
+        app.project.root_dir = project.path().to_path_buf();
+        app.project.features = vec![gherkin::parse_feature(&updated, path)];
+        app.git_status = teshi_core::git::load_feature_git_status(&app.project);
+        let view = app.git_status.current_at(0).expect("Git Feature view");
+        let scenario = app.project.features[0].scenario_at(0).unwrap();
+        let hunk_lines = view
+            .scenario_diff_lines(scenario)
+            .expect("description hunk");
+        assert!(
+            hunk_lines
+                .iter()
+                .any(|line| line.text.contains("New description"))
+        );
+        assert!(
+            !hunk_lines
+                .iter()
+                .any(|line| line.text.contains("selectable step 11"))
+        );
+        assert!(app.explore_changed_steps().is_empty());
+
+        assert_explore_step_keys_reveal_selection(app, "Scenario description diff");
+    }
+
     #[test]
     fn changed_step_scroll_and_pointer_rows_include_feature_header_offset() {
         let old = format!(
@@ -21532,7 +22301,7 @@ mod test_points_sidebar_tests {
         let mut short = Terminal::new(TestBackend::new(40, 15)).unwrap();
         short.draw(|frame| render(frame, &mut app)).unwrap();
         assert!(has_action_button(&app, &Action::SettingsPanelClose));
-        for row in 0..4 {
+        for row in 0..5 {
             assert!(
                 has_action_button(&app, &Action::SettingsPanelActivate(row)),
                 "Settings row {row} must remain clickable at 40x15"

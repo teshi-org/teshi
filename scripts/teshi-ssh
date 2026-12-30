@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Run a Teshi-aware SSH session with Fcitx5 on the local Linux desktop."""
+
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+
+
+def fcitx(*args):
+    try:
+        return subprocess.check_output(
+            ["fcitx5-remote", "--check", *args],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=0.25,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+class InputMethod:
+    def __init__(self, prefer_active):
+        self.prefer_active = prefer_active
+        self.initial = None
+        self.focused = True
+        self.typing = False
+
+    def update(self, mode):
+        if mode in (b"B", b"F"):
+            self.focused = mode == b"F"
+            return
+        if mode == b"Q":
+            if self.focused and self.initial is not None:
+                self.switch(fcitx(), self.initial)
+            self.initial = None
+            self.typing = False
+            self.focused = True
+            return
+
+        current = fcitx()
+        if current not in (b"1", b"2"):
+            return
+        if self.initial is None:
+            self.initial = current
+            self.saved = b"2" if self.prefer_active else current
+        elif self.typing and mode == b"N":
+            self.saved = current
+        self.typing = mode == b"T"
+        self.switch(current, self.saved if self.typing else b"1")
+
+    @staticmethod
+    def switch(current, desired):
+        if current in (b"1", b"2") and current != desired:
+            fcitx("-o" if desired == b"2" else "-c")
+
+
+def relay(source, output, token, update):
+    # SSH can split a marker at any byte. Keep only a potential marker suffix
+    # and forward all other bytes, including images and terminal queries, intact.
+    prefix = b"\x1b]teshi-ime;" + token.encode("ascii") + b";"
+    marker = re.compile(re.escape(prefix) + b"([NTBFQ])\x07")
+    pending = b""
+    while chunk := source.read1(65536):
+        data = pending + chunk
+        start = 0
+        for match in marker.finditer(data):
+            output.write(data[start:match.start()])
+            output.flush()
+            update(match[1])
+            start = match.end()
+        tail = data.rfind(b"\x1b", start)
+        pending = b""
+        if tail >= 0:
+            suffix = data[tail:]
+            if prefix.startswith(suffix) or (
+                len(suffix) == len(prefix) + 1 and suffix.startswith(prefix)
+            ):
+                pending = suffix
+                data = data[:tail]
+        output.write(data[start:])
+        output.flush()
+    output.write(pending)
+    output.flush()
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        print("Usage: teshi-ssh [user@]host [project [teshi options]]", file=sys.stderr)
+        return 0 if sys.argv[1:] == ["--help"] else 2
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        sys.exit("Run teshi-ssh in a local interactive terminal.")
+    if fcitx() not in (b"1", b"2"):
+        sys.exit("No local Fcitx5 input context. Check fcitx5-remote --check in this terminal.")
+
+    token = secrets.token_hex(16)
+    command = f"export TESHI_IME_BRIDGE={token}; "
+    # A local tmux may swallow the terminal status reply. The graphics
+    # probe would then keep reading keystrokes after its timeout.
+    if os.environ.get("TMUX"):
+        command += "export TESHI_NO_IMAGE=1; "
+    if sys.argv[2:]:
+        command += 'export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; exec teshi '
+        command += shlex.join(sys.argv[2:])
+    else:
+        command += 'exec "$SHELL" -l'
+
+    ime = InputMethod(os.environ.get("TESHI_IME") == "active")
+    # OpenSSH owns the TTY and keyboard. Only stdout passes through the relay.
+    try:
+        with subprocess.Popen(["ssh", "-t", sys.argv[1], command], stdout=subprocess.PIPE) as ssh:
+            relay(ssh.stdout, sys.stdout.buffer, token, ime.update)
+            return ssh.wait()
+    finally:
+        ime.update(b"Q")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,10 +11,14 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::{self, Event};
 
+#[cfg(target_os = "linux")]
+mod ime;
 #[cfg(windows)]
 mod win32_keys;
 
 pub struct EventSource {
+    #[cfg(target_os = "linux")]
+    ime: Option<ime::InputMethod>,
     #[cfg(windows)]
     vt: Option<windows_vt::VtInput>,
 }
@@ -22,9 +26,19 @@ pub struct EventSource {
 impl EventSource {
     pub fn new() -> Result<Self> {
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            ime: ime::InputMethod::detect(),
             #[cfg(windows)]
             vt: windows_vt::VtInput::start_if_needed()?,
         })
+    }
+
+    /// Synchronize after a batch of keys, mouse actions, or background changes.
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_input_method(&mut self, app: &crate::App) {
+        if let Some(ime) = &mut self.ime {
+            ime.sync(app);
+        }
     }
 
     pub fn next(&mut self, timeout: Duration) -> Result<Option<Event>> {
@@ -34,7 +48,12 @@ impl EventSource {
         }
 
         if event::poll(timeout)? {
-            Ok(Some(event::read()?))
+            let event = event::read()?;
+            #[cfg(target_os = "linux")]
+            if let Some(ime) = &mut self.ime {
+                ime.observe_focus(&event);
+            }
+            Ok(Some(event))
         } else {
             Ok(None)
         }

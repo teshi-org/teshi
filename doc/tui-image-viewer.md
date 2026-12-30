@@ -117,6 +117,11 @@ is a diagnostic override, not a way to make a terminal support images. If no
 protocol is available, the viewer shows the reason and the path to the capture.
 It does not silently substitute a low-resolution half-block preview.
 
+On Unix, Teshi waits up to 35 ms for graphics replies locally and 150 ms over
+SSH. If input is already queued, Teshi skips the query to preserve those keys.
+When a terminal answers too late for detection, set `TESHI_IMAGE_PROTOCOL` to
+its supported protocol (`kitty`, `sixel`, or `iterm2`) to skip the query.
+
 On Windows the console's device attributes alone are not enough: a ConPTY older
 than Windows Terminal 1.22's answers them itself. Images are drawn only in a
 Windows Terminal session (`WT_SESSION` set, no `TERM_PROGRAM`), and

@@ -24,6 +24,8 @@ use teshi_engine::replay_evidence::{ReplayRunScenarioSummary, ReplayRunSummary};
 
 mod inline;
 mod pipeline;
+#[cfg(unix)]
+mod unix_probe;
 mod viewport;
 #[cfg(windows)]
 mod windows_probe;
@@ -201,35 +203,8 @@ pub fn init() -> Detection {
     #[cfg(windows)]
     return windows_probe::detect(&env);
 
-    #[cfg(not(windows))]
-    detect_stdio(&env)
-}
-
-#[cfg(not(windows))]
-fn detect_stdio(env: &dyn Fn(&str) -> Option<String>) -> Detection {
-    let probed = Picker::from_query_stdio();
-    if let Ok(picker) = &probed
-        && picker.protocol_type() != ProtocolType::Halfblocks
-    {
-        return Detection {
-            picker: Some(picker.clone()),
-            support: GraphicsSupport::Pixels(picker.protocol_type()),
-            detail: String::new(),
-        };
-    }
-    let reason = match &probed {
-        Ok(_) => "the terminal answered without a graphics protocol".to_string(),
-        Err(error) => {
-            tracing::debug!(%error, "terminal graphics query failed");
-            format!("the graphics query failed: {error}")
-        }
-    };
-    match protocol_from_env(env) {
-        Some((protocol, marker)) => {
-            Detection::forced(protocol, format!("{reason}; assumed {marker}"))
-        }
-        None => Detection::unavailable(reason),
-    }
+    #[cfg(unix)]
+    unix_probe::detect(&env)
 }
 
 /// One image the viewer can show: a captured step of the selected scenario,

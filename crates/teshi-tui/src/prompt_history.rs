@@ -240,27 +240,48 @@ pub struct ComposerEditorState {
     /// The folded paste this editor was opened on, if any: saving writes its
     /// text back behind that label instead of the whole draft.
     pub paste: Option<usize>,
+    /// Initial text snapshot when the editor opened, used to detect unsaved edits.
+    pub initial_text: String,
+    /// Set after the first dismiss press on a dirty draft; a second dismiss closes.
+    pub confirm_discard: bool,
+    /// Verbatim folded-paste payloads expanded when opening the full draft editor,
+    /// so unchanged blocks re-fold back to `[Pasted text #N]` on save.
+    pub preserved_pastes: Vec<String>,
 }
 
 impl ComposerEditorState {
-    /// Snapshots draft `text` and `cursor` into a modal draft editor buffer.
-    ///
-    /// The caller hands over the draft as it sends: placeholders already
-    /// expanded, so the editor never shows a label it cannot resolve.
-    pub fn open(text: &str, cursor: usize) -> Self {
-        Self::buffer(text, cursor, None)
+    /// Snapshots draft `text` and `cursor`, remembering folded paste bodies so
+    /// unmodified pastes can be re-folded when applying.
+    pub fn open_with_pastes(text: &str, cursor: usize, preserved_pastes: Vec<String>) -> Self {
+        Self::buffer(text, cursor, None, preserved_pastes)
     }
 
     /// Opens the text behind folded paste `number`, titled by its label.
     pub fn open_paste(number: usize, text: &str) -> Self {
-        Self::buffer(text, 0, Some(number))
+        Self::buffer(text, 0, Some(number), Vec::new())
     }
 
-    fn buffer(text: &str, cursor: usize, paste: Option<usize>) -> Self {
+    /// Whether the editor buffer has been modified since opening.
+    pub fn is_dirty(&self) -> bool {
+        self.draft.text() != self.initial_text
+    }
+
+    fn buffer(
+        text: &str,
+        cursor: usize,
+        paste: Option<usize>,
+        preserved_pastes: Vec<String>,
+    ) -> Self {
         let mut draft = crate::composer::Composer::default();
         draft.set_text(text.to_string());
         draft.set_cursor(cursor);
-        Self { draft, paste }
+        Self {
+            draft,
+            paste,
+            initial_text: text.to_string(),
+            confirm_discard: false,
+            preserved_pastes,
+        }
     }
 }
 

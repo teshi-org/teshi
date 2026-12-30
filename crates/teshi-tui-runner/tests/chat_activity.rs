@@ -220,6 +220,8 @@ fn messages_queued_while_running_send_in_submission_order() {
 fn a_failed_turn_preserves_and_pauses_queued_messages() {
     let root = tempfile::tempdir().unwrap();
     let terminal = launch(root.path());
+    // Collapse the sidebar so the full single-line error message fits at 110 cols.
+    terminal.key("ctrl+g").unwrap();
     terminal.write("FAIL_TURN").unwrap();
     terminal.key("Enter").unwrap();
     terminal

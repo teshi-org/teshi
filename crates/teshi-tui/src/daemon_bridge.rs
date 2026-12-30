@@ -215,6 +215,7 @@ impl AgentThread {
             snap.pending_permission
                 .as_ref()
                 .map(|p| AcpPermissionPrompt {
+                    summary: p.summary.clone(),
                     request_id: p.request_id,
                     options: p.options.clone(),
                     selected: prev_selected.min(p.options.len().saturating_sub(1)),
@@ -280,31 +281,24 @@ impl App {
         (active, awaiting_permission)
     }
 
-    /// Attach a connected [`DaemonClient`] and hydrate open conversations from its initial snapshot.
-    pub fn attach_daemon_client(&mut self, client: DaemonClient, build_differs: bool) {
-        let initial = client.recv_timeout(Duration::from_secs(3));
+    /// The event loop receives the initial snapshot and, for an empty
+    /// sidebar, the subsequent SessionCreated just like any other update.
+    pub(crate) fn attach_daemon_client(&mut self, client: DaemonClient, build_differs: bool) {
         self.daemon_client = Some(client);
         self.daemon_connected = false;
-        if let Some(notif) = initial {
-            self.handle_daemon_notification(notif);
-        }
-        if !self.daemon_pending_select_ids.is_empty() {
-            // Wait briefly for SessionCreated so the first frame already shows the synced tab.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if !self.poll_daemon_events() {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                if self.agents.iter().any(|a| a.daemon_session_id.is_some()) {
-                    break;
-                }
-            }
-        }
         if build_differs {
             let notice = crate::i18n::t("status.daemon_build_mismatch").to_string();
             self.daemon_notice = Some(notice.clone());
             self.set_status_message(notice);
         }
+    }
+
+    /// An unbacked placeholder must never take edits that a snapshot would discard.
+    pub(crate) fn daemon_sessions_loading(&self) -> bool {
+        self.is_daemon_mode()
+            && self.agents.len() == 1
+            && self.agents[0].daemon_session_id.is_none()
+            && (!self.daemon_connected || !self.daemon_pending_select_ids.is_empty())
     }
 
     /// Maximum daemon notifications drained per UI poll cycle so rapid token
@@ -444,6 +438,7 @@ impl App {
             ClientNotification::Snapshot {
                 sidebar, sessions, ..
             } => {
+                let initial = self.daemon_sessions_loading();
                 self.daemon_connected = true;
                 // A delayed or failed handshake says nothing about the daemon's sidebar.
                 let needs_initial_session = sessions.is_empty()
@@ -452,8 +447,12 @@ impl App {
                 let has_existing_chats =
                     sessions.len() > 1 || sessions.iter().any(|s| !s.messages.is_empty());
                 self.reconcile_daemon_snapshot(sidebar, sessions);
-                if has_existing_chats && self.active_tab != crate::app::MainTab::Ai {
+                if has_existing_chats && (initial || self.active_tab != crate::app::MainTab::Ai) {
                     self.ai_chat_empty = true;
+                    if self.active_tab == crate::app::MainTab::Ai {
+                        self.ai_sidebar_focused = true;
+                        self.ai_sidebar_cursor = self.first_ai_sidebar_workspace_cursor();
+                    }
                 }
                 if needs_initial_session {
                     self.create_initial_daemon_session();
@@ -539,6 +538,7 @@ impl App {
         self.ai_sidebar_settled_expanded = sidebar.settled_expanded;
         self.ai_sidebar_collapsed_groups = sidebar.collapsed_groups.into_iter().collect();
 
+        let initial_selection = self.daemon_initial_selection.take();
         if sessions.is_empty() {
             self.daemon_pending_host_tools.clear();
             let stale_ids: Vec<String> = self.daemon_pending_file_changes.keys().cloned().collect();
@@ -615,7 +615,18 @@ impl App {
         {
             self.selected_agent = pos;
         } else {
-            self.selected_agent = self.selected_agent.min(self.agents.len().saturating_sub(1));
+            let clamped = initial_selection
+                .as_deref()
+                .and_then(|id| self.find_daemon_agent_idx(id))
+                .unwrap_or_else(|| self.selected_agent.min(self.agents.len().saturating_sub(1)));
+            self.selected_agent = if self.agents.get(clamped).is_some_and(|a| !a.settled) {
+                clamped
+            } else {
+                self.agents
+                    .iter()
+                    .position(|a| !a.settled)
+                    .unwrap_or(clamped)
+            };
         }
 
         let active_change_ids: std::collections::HashSet<String> = pending_file_changes
@@ -1020,6 +1031,7 @@ impl App {
                         );
                     }
                     self.agents[idx].pending_acp_permission = Some(AcpPermissionPrompt {
+                        summary: permission.summary,
                         request_id: permission.request_id,
                         options: permission.options,
                         selected: 0,
@@ -1912,6 +1924,23 @@ mod tests {
         }
     }
 
+    impl App {
+        fn attach_and_wait(&mut self, client: DaemonClient) {
+            self.attach_daemon_client(client, false);
+            assert!(self.daemon_sessions_loading());
+            self.wait_for_daemon_sessions();
+        }
+
+        fn wait_for_daemon_sessions(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.daemon_sessions_loading() {
+                assert!(Instant::now() < deadline, "daemon sessions did not arrive");
+                self.poll_llm_events();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
     fn test_app_in_dir(project: &std::path::Path, store: &std::path::Path) -> App {
         let feature = project.join("sample.feature");
         if !feature.exists() {
@@ -2336,6 +2365,78 @@ mod tests {
     }
 
     #[test]
+    fn startup_renders_before_daemon_history_and_restores_the_selected_draft() {
+        use crate::app::MainTab;
+        use crate::keymap::Action;
+        use crate::session::{GlobalSidebarState, Session};
+
+        crate::session::with_temp_session_dir(|sessions| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+            for id in ["first", "second"] {
+                let mut session = Session::from_messages(Vec::new(), None);
+                session.id = id.to_owned();
+                session.draft = format!("draft {id}");
+                session.project_root = Some(project.path().to_owned());
+                session.save().unwrap();
+            }
+            GlobalSidebarState {
+                open_session_ids: vec!["first".into(), "second".into()],
+                active_session_id: Some("second".into()),
+                ..Default::default()
+            }
+            .save()
+            .unwrap();
+
+            let cli = crate::cli::Cli {
+                command: None,
+                recursive: false,
+                paths: vec![project.path().display().to_string()],
+                workspace: None,
+                requirements_root: Some(store.path().to_owned()),
+                standalone: false,
+            };
+            let standalone = App::from_cli(&cli).unwrap();
+            assert_eq!(standalone.agents.len(), 2);
+            assert_eq!(standalone.agent().input.text(), "draft second");
+
+            let daemon = LocalDaemonFixture::start(sessions);
+            let mut app = App::load_cli_project(&cli).unwrap();
+            app.set_ui_locale(teshi_engine::UiLocalePreference::En);
+            let client =
+                DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_owned()))
+                    .unwrap();
+            app.attach_daemon_client(client, false);
+            app.restore_startup_sidebar();
+            // No notification has been polled. Drawing and changing tabs must
+            // work without exposing a local copy of either transcript.
+            assert!(app.daemon_sessions_loading());
+            assert_eq!(app.agents.len(), 1);
+            assert!(app.agent().input.is_empty());
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            app.handle_action(Action::SelectTab(MainTab::Ai)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::render(frame, &mut app))
+                .unwrap();
+            assert!(buffer_text(&terminal).contains(crate::i18n::t("chat.sessions_loading")));
+            app.handle_action(Action::AiFocusInput).unwrap();
+            assert!(!app.ai_input_focused);
+            app.handle_action(Action::SelectTab(MainTab::Explore))
+                .unwrap();
+            assert_eq!(app.active_tab, MainTab::Explore);
+
+            app.wait_for_daemon_sessions();
+            assert_eq!(app.agents.len(), 2);
+            assert_eq!(app.agent().input.text(), "draft second");
+            assert!(app.ai_chat_empty);
+        });
+    }
+
+    #[test]
     fn test_daemon_snapshot_mirrors_backend_selection_warning() {
         crate::session::with_temp_session_dir(|sessions| {
             let project = tempfile::tempdir().unwrap();
@@ -2347,7 +2448,7 @@ mod tests {
             let client =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app.attach_daemon_client(client, false);
+            app.attach_and_wait(client);
             assert!(app.is_daemon_mode());
 
             assert!(app.daemon_switch_backend(
@@ -2383,13 +2484,14 @@ mod tests {
             let client =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app.attach_daemon_client(client, false);
+            app.attach_and_wait(client);
             assert!(app.is_daemon_mode());
             assert!(app.agents[0].daemon_session_id.is_some());
 
             // Simulate one active background agent waiting for permission.
             app.agents[0].status = AiStatus::AwaitingApproval;
             app.agents[0].pending_acp_permission = Some(AcpPermissionPrompt {
+                summary: String::new(),
                 request_id: 1,
                 options: vec![],
                 selected: 0,
@@ -2453,12 +2555,12 @@ mod tests {
             let client_a =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app_a.attach_daemon_client(client_a, false);
+            app_a.attach_and_wait(client_a);
 
             let client_b =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app_b.attach_daemon_client(client_b, false);
+            app_b.attach_and_wait(client_b);
 
             assert_eq!(
                 app_a.agents[0].daemon_session_id,
@@ -2741,12 +2843,12 @@ mod tests {
             let client_a =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app_a.attach_daemon_client(client_a, false);
+            app_a.attach_and_wait(client_a);
 
             let client_b =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app_b.attach_daemon_client(client_b, false);
+            app_b.attach_and_wait(client_b);
 
             // 1. Live reasoning stream deltas mirror to `effective_partial_reasoning` and clear on completion.
             app_a.apply_daemon_event(SequencedEvent {
@@ -2909,6 +3011,67 @@ mod tests {
     }
 
     #[test]
+    fn reconcile_daemon_snapshot_prefers_first_non_settled_session() {
+        use teshi_agent_daemon::{ServerMessage, manager::SessionManager};
+
+        crate::session::with_temp_session_dir(|_| {
+            let project = tempfile::tempdir().unwrap();
+            let store = tempfile::tempdir().unwrap();
+            teshi_engine::initialize_requirement_store(store.path()).unwrap();
+
+            let mut app = test_app_in_dir(project.path(), store.path());
+            app.persist_sidebar_state = false;
+            let mut manager = SessionManager::new(0);
+            for (id, settled) in [("sess-settled", true), ("sess-active", false)] {
+                manager
+                    .handle_command(
+                        "test-client",
+                        DaemonCommand::CreateSession {
+                            session_id: Some(id.into()),
+                            project_root: Some(project.path().to_path_buf()),
+                            member_dir: None,
+                            workspace_id: None,
+                            unassigned_dir: false,
+                            backend_kind: AgentBackendKind::Native,
+                            backend_selected: false,
+                            acp_agent_id: None,
+                            profile_id: None,
+                        },
+                    )
+                    .unwrap();
+                if settled {
+                    manager
+                        .handle_command(
+                            "test-client",
+                            DaemonCommand::SetSettled {
+                                session_id: id.into(),
+                                settled: true,
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+            let ServerMessage::FullSnapshot {
+                sidebar, sessions, ..
+            } = manager.full_snapshot()
+            else {
+                panic!("expected session snapshot");
+            };
+            assert_eq!(sessions.len(), 2);
+            assert!(sessions[0].settled);
+            assert!(!sessions[1].settled);
+
+            app.selected_agent = 0;
+            app.reconcile_daemon_snapshot(sidebar, sessions);
+            assert_eq!(app.selected_agent, 1);
+            assert_eq!(
+                app.agents[app.selected_agent].daemon_session_id.as_deref(),
+                Some("sess-active")
+            );
+        });
+    }
+
+    #[test]
     fn test_send_prompt_without_daemon_session_restores_draft() {
         crate::session::with_temp_session_dir(|sessions| {
             let project = tempfile::tempdir().unwrap();
@@ -2920,7 +3083,7 @@ mod tests {
             let client =
                 DaemonClient::connect(daemon.manifest.clone(), Some(project.path().to_path_buf()))
                     .unwrap();
-            app.attach_daemon_client(client, false);
+            app.attach_and_wait(client);
             assert!(app.is_daemon_mode());
 
             let mut pending =
@@ -2972,7 +3135,7 @@ mod tests {
                     Some(project.path().to_path_buf()),
                 )
                 .unwrap();
-                app.attach_daemon_client(client, false);
+                app.attach_and_wait(client);
                 assert!(app.is_daemon_mode());
 
                 app.daemon_switch_backend(0, AgentBackendKind::Acp, Some("fixture-images".into()));
@@ -3078,7 +3241,7 @@ mod tests {
                     Some(project.path().to_path_buf()),
                 )
                 .unwrap();
-                app.attach_daemon_client(client, false);
+                app.attach_and_wait(client);
                 assert!(app.is_daemon_mode());
 
                 app.daemon_switch_backend(
@@ -3240,7 +3403,7 @@ mod tests {
                     Some(project.path().to_path_buf()),
                 )
                 .unwrap();
-                app.attach_daemon_client(client, false);
+                app.attach_and_wait(client);
                 assert!(app.is_daemon_mode());
 
                 app.daemon_switch_backend(
@@ -3420,6 +3583,7 @@ mod tests {
                         event: DaemonEvent::PermissionRequested {
                             session_id: "s-osc777".into(),
                             permission: teshi_agent_daemon::PendingPermissionView {
+                                summary: String::new(),
                                 request_id: 1,
                                 options: vec![teshi_agent::backend::PermissionChoice {
                                     id: "allow".into(),
@@ -3477,6 +3641,7 @@ mod tests {
                 event: DaemonEvent::PermissionRequested {
                     session_id: "s-osc777".into(),
                     permission: teshi_agent_daemon::PendingPermissionView {
+                        summary: String::new(),
                         request_id: 2,
                         options: vec![teshi_agent::backend::PermissionChoice {
                             id: "allow".into(),

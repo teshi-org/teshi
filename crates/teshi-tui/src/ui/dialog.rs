@@ -111,6 +111,7 @@ pub(super) struct ListTargets {
 impl ListDialog<'_> {
     /// Dims `area`, draws the dialog centered in it, and returns its targets.
     pub(super) fn render(self, frame: &mut Frame<'_>, area: Rect) -> ListTargets {
+        let total = self.rows.len();
         let text_w = max_width(&self.rows).max(max_width(&self.notes));
         let (width, pad_x) = dialog_width(self.title, text_w, &self.buttons, area.width);
         let content_w = content_width(width, pad_x);
@@ -118,20 +119,31 @@ impl ListDialog<'_> {
         // A blank row separates the notes from the list above them.
         let notes_block = if notes_rows == 0 { 0 } else { notes_rows + 1 };
         let fixed = CHROME_ROWS + notes_block;
-        let wanted = (self.rows.len() as u16).min(MAX_LIST_ROWS);
+        let wanted = (total as u16).min(MAX_LIST_ROWS);
         let plan = ButtonPlan::new(
             &self.buttons,
             content_w,
             area.height.saturating_sub(fixed + wanted),
         );
         let visible = wanted.min(area.height.saturating_sub(fixed + plan.rows));
+        let scrollable = total > usize::from(visible) && visible > 0;
+        let title_owned;
+        let title = if scrollable {
+            let current = self.selected.min(total.saturating_sub(1)) + 1;
+            title_owned = format!("{} ({current}/{total}) ", self.title.trim_end());
+            title_owned.as_str()
+        } else {
+            self.title
+        };
         let panel = overlay::centered(area, width, fixed + visible + plan.rows);
-        let content = draw_chrome(frame, area, panel, self.title, false, pad_x);
+        let content = draw_chrome(frame, area, panel, title, false, pad_x);
 
         // Scroll just enough to keep the selection on the last visible row.
         let start = self
             .selected
             .saturating_sub(usize::from(visible.saturating_sub(1)));
+        let has_bar = scrollable && content.width > 2;
+        let row_width = content.width.saturating_sub(u16::from(has_bar));
         let mut rows = Vec::with_capacity(usize::from(visible));
         for (offset, line) in self
             .rows
@@ -140,18 +152,25 @@ impl ListDialog<'_> {
             .skip(start)
             .take(usize::from(visible))
         {
-            let rect = Rect::new(
-                content.x,
-                content.y + (offset - start) as u16,
-                content.width,
-                1,
-            )
-            .intersection(panel);
+            let rect = Rect::new(content.x, content.y + (offset - start) as u16, row_width, 1)
+                .intersection(panel);
             frame.render_widget(
-                Paragraph::new(theme::popup_rows(vec![line], content.width)),
+                Paragraph::new(theme::popup_rows(vec![line], row_width)),
                 rect,
             );
             rows.push((offset, rect));
+        }
+        if has_bar {
+            let bar_rect = Rect::new(content.x.saturating_add(row_width), content.y, 1, visible)
+                .intersection(panel);
+            theme::paint_scrollbar(
+                frame.buffer_mut(),
+                bar_rect,
+                total,
+                start,
+                theme::ScrollAxis::Vertical,
+                theme::ThumbState::Idle,
+            );
         }
         if notes_rows > 0 {
             let notes = Rect::new(
@@ -901,6 +920,26 @@ mod tests {
             buffer[(rects[0].x + 1, rects[0].y)].fg,
             theme::FG,
             "neutral labels stay readable on gray"
+        );
+    }
+
+    #[test]
+    fn test_scrollable_list_dialog_shows_count_and_scrollbar() {
+        let (terminal, targets) = render_list(80, 24, list(30, 5));
+        let top = row_text(&terminal, targets.panel.y);
+        assert!(
+            top.contains("(6/30)"),
+            "scrollable list title should show 1-based selection count: {top}"
+        );
+        let first_row = targets.rows[0].1;
+        let bar_x = first_row.right();
+        let bar_bgs: Vec<ratatui::style::Color> = (first_row.y
+            ..first_row.y + targets.rows.len() as u16)
+            .map(|y| terminal.backend().buffer()[(bar_x, y)].bg)
+            .collect();
+        assert!(
+            bar_bgs.contains(&theme::SCROLL_THUMB),
+            "scrollable list should paint a vertical scrollbar thumb beside rows: {bar_bgs:?}"
         );
     }
 }

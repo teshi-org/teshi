@@ -349,6 +349,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ascii-dag"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd898d2dcffeeb51015c511a2849a8637c894b833afc946936d48b1e5c8aa6ec"
+
+[[package]]
 name = "ash"
 version = "0.38.0+1.3.281"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4061,6 +4067,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mermaid-text"
+version = "0.58.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90fa78f1bb32963ed114d9c318d880901ee4fa7103e133c3c3e530ebe5a09090"
+dependencies = [
+ "ascii-dag",
+ "chrono",
+ "unicode-width 0.2.0",
+]
+
+[[package]]
 name = "metal"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7602,10 +7619,12 @@ dependencies = [
  "icy_sixel 0.7.0",
  "image",
  "inquire",
+ "mermaid-text",
  "ratatui",
  "ratatui-image",
  "reqwest",
  "ropey",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "serde_yaml",

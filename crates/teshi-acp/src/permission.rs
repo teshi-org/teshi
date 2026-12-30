@@ -20,6 +20,18 @@ pub enum PermissionDecision {
 }
 
 pub trait PermissionHost: Send + Sync {
+    /// Pass the tool description with the decision, even if activity events
+    /// arrive out of order. Hosts that only implement policy can ignore it.
+    fn request_with_summary<'a>(
+        &'a self,
+        options: &'a [PermissionOption],
+        _summary: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = AcpResult<PermissionDecision>> + Send + 'a>,
+    > {
+        self.request_permission(options)
+    }
+
     fn request_permission<'a>(
         &'a self,
         options: &'a [PermissionOption],

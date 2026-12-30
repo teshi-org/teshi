@@ -73,6 +73,22 @@ fn en(key: &str) -> Option<&'static str> {
         "settings.subtitle" => "Control what Teshi adds to every AI conversation.",
         "settings.section.ai_chat" => " AI Chat ",
         "settings.section.language" => " Language ",
+        "settings.section.interface" => " Interface ",
+        "settings.show_exit_button" => "Show exit button",
+        "settings.show_exit_button.hint" => {
+            "Pin the Exit button to the bottom-right footer. Ctrl+Q and :q always work."
+        }
+        "settings.ui_theme" => "Color theme",
+        "settings.ui_theme.hint" => {
+            "Auto follows NO_COLOR; switch between Dark, Light, High Contrast, ANSI, or No Color."
+        }
+        "settings.theme.auto" => "Auto (Dark / NO_COLOR)",
+        "settings.theme.dark" => "Dark",
+        "settings.theme.light" => "Light",
+        "settings.theme.high_contrast" => "High Contrast",
+        "settings.theme.ansi" => "Terminal ANSI",
+        "settings.theme.no_color" => "No Color",
+        "settings.status.ui_theme" => "Color theme set to {value}",
         "settings.inject_prompt" => "Inject Teshi prompt context",
         "settings.inject_prompt.hint" => {
             "Adds project context, the authoring pipeline, generation status, \
@@ -99,6 +115,8 @@ fn en(key: &str) -> Option<&'static str> {
         "settings.status.inject_off" => {
             "System-prompt sections: Off (ACP raw prompts, no Teshi MCP)"
         }
+        "settings.status.exit_button_on" => "Exit button: Shown",
+        "settings.status.exit_button_off" => "Exit button: Hidden (use Ctrl+Q or :q to quit)",
         "settings.status.ai_sidebar_group_limit" => "Chats per sidebar group: {value}",
         "settings.status.locale" => "UI language: {value}",
         "settings.status.locale_dir_switched" => "Feature directory: {path}",
@@ -419,7 +437,7 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "dialog.interrupt.title" => "Interrupt the current run?",
         "dialog.interrupt.body" => "The turn ends; the session and its answer are kept.",
-        "dialog.interrupt.hint" => "Enter/y interrupt · Esc/n keep running",
+        "dialog.interrupt.hint" => "Enter select · y interrupt · Esc/n keep running",
         "dialog.interrupt.confirm" => "[Interrupt]",
         "dialog.interrupt.continue" => "[Continue]",
         "approval.title" => " Approval Mode ",
@@ -485,6 +503,8 @@ fn en(key: &str) -> Option<&'static str> {
         "command.resume" => "Resume the most recent session",
         "command.retry" => "Continue an interrupted ACP task",
         "command.copy" => "Copy last N assistant responses to clipboard",
+        "command.copy-code" => "Copy code block N from the last assistant response",
+        "command.auth" => "Authenticate or manage credentials for the active provider",
         "command.paste" => "Paste clipboard text or image into the composer",
         "command.details" => "Expand or collapse thinking and tool details",
         "command.fold" => "Expand or collapse the latest turn's process",
@@ -939,6 +959,7 @@ fn en(key: &str) -> Option<&'static str> {
         "chat.queue.btn.send_now" => " ▶ Now ",
         "chat.queue.btn.edit" => " Edit ",
         "chat.queue.overflow" => "… +{count} more queued",
+        "chat.sessions_loading" => "Loading conversations…",
         "chat.image.loading" => "Loading image…",
         "chat.image.error" => "Cannot show image: {reason}",
         "chat.image.scroll" => "Scroll to show the image",
@@ -1008,7 +1029,7 @@ fn en(key: &str) -> Option<&'static str> {
         "mode.chats" => "[CHATS] ",
         "chat.hint.chats_normal" => "Esc then j/k scroll",
         "chat.hint.chats_browse" => {
-            "j/k move · h/l/Space fold · Enter open · n attention · s settle · / search · z settled"
+            "j/k move · h/l level · Space fold · Enter open · n attention · s settle · / search · z settled"
         }
         "chat.hint.chats_search" => "Type to filter chats · ↑↓ select · Enter open · Esc clear",
         "chat.hint.normal_sidebar" => {
@@ -1016,6 +1037,16 @@ fn en(key: &str) -> Option<&'static str> {
         }
         "chat.hint.normal" => "hjkl/Arrows scroll · g/G ends · [/] chat · n/Alt+N attention",
         "chat.pending.title" => " Pending Agent Change ",
+        "chat.permission.unknown" => "Agent supplied no tool details",
+        "dialog.switch.title" => "Stop this turn and switch agents?",
+        "dialog.switch.body" => "Switching resets the ACP session. Chat history is kept.",
+        "dialog.switch.confirm" => "[Stop & switch]",
+        "editor.source" => " Source [F4]",
+        "explore.stop" => " Stop [x]",
+        "status.run_stopped" => "Test run stopped",
+        "status.stopping" => "Stopping test run…",
+        "status.no_run" => "No active run",
+        "status.no_failed" => "No failed scenarios in this selection",
         "chat.permission.title" => " ACP permission requested ",
         "chat.change.accept" => " Accept",
         "chat.change.reject" => " Reject",
@@ -1799,6 +1830,22 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.subtitle" => "控制 Teshi 向每次 AI 对话附加的内容。",
         "settings.section.ai_chat" => " AI 对话 ",
         "settings.section.language" => " 语言 ",
+        "settings.section.interface" => " 界面 ",
+        "settings.show_exit_button" => "显示退出按钮",
+        "settings.show_exit_button.hint" => {
+            "在底部右侧固定显示退出按钮；隐藏后仍可使用 Ctrl+Q 或 :q 退出。"
+        }
+        "settings.ui_theme" => "界面主题",
+        "settings.ui_theme.hint" => {
+            "自动模式尊重 NO_COLOR；可切换深色、浅色、高对比、终端原生 ANSI 或无色模式。"
+        }
+        "settings.theme.auto" => "自动（深色 / NO_COLOR）",
+        "settings.theme.dark" => "深色",
+        "settings.theme.light" => "浅色",
+        "settings.theme.high_contrast" => "高对比",
+        "settings.theme.ansi" => "终端原生 ANSI",
+        "settings.theme.no_color" => "无色 (NO_COLOR)",
+        "settings.status.ui_theme" => "界面主题已切换为 {value}",
         "settings.inject_prompt" => "注入 Teshi 提示上下文",
         "settings.inject_prompt.hint" => {
             "向每次 AI 对话附加项目上下文、编写流水线、生成状态、探索说明、ACP 任务指令与 Teshi authoring MCP 服务。关闭后 Native 仅发送 Agent 配置提示词，ACP 仅发送原始用户消息且不挂载 Teshi MCP。"
@@ -1817,6 +1864,8 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "settings.status.open" => "设置：↑↓ 移动 · Enter/Space 切换或更改 · Esc 关闭",
         "settings.status.inject_on" => "系统提示附加段：开",
         "settings.status.inject_off" => "系统提示附加段：关（ACP 仅发原始消息，不挂载 Teshi MCP）",
+        "settings.status.exit_button_on" => "退出按钮：显示",
+        "settings.status.exit_button_off" => "退出按钮：隐藏（仍可使用 Ctrl+Q 或 :q 退出）",
         "settings.status.ai_sidebar_group_limit" => "左侧分组默认显示对话数：{value}",
         "settings.status.locale" => "界面语言：{value}",
         "settings.status.locale_dir_switched" => "Feature 目录：{path}",
@@ -2133,7 +2182,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "dialog.interrupt.title" => "中断当前运行？",
         "dialog.interrupt.body" => "本轮会结束；会话与其回答会保留。",
-        "dialog.interrupt.hint" => "Enter/y 中断 · Esc/n 继续运行",
+        "dialog.interrupt.hint" => "Enter 选择 · y 中断 · Esc/n 继续运行",
         "dialog.interrupt.confirm" => "[中断]",
         "dialog.interrupt.continue" => "[继续]",
         "approval.title" => " 审批模式 ",
@@ -2199,6 +2248,8 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "command.resume" => "恢复最近的会话",
         "command.retry" => "继续被中断的 ACP 任务",
         "command.copy" => "复制最近 N 条助手回答到剪贴板",
+        "command.copy-code" => "复制最近一条助手回答中的第 N 个代码块",
+        "command.auth" => "登录或管理当前模型提供商的认证凭据",
         "command.paste" => "从剪贴板粘贴文本或截图到输入框",
         "command.details" => "展开或折叠思考与工具详情",
         "command.fold" => "展开或折叠最近一轮的执行过程",
@@ -2606,6 +2657,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "chat.queue.btn.send_now" => " ▶ 立即发 ",
         "chat.queue.btn.edit" => " 编辑 ",
         "chat.queue.overflow" => "… 还有 {count} 条排队中",
+        "chat.sessions_loading" => "正在加载会话…",
         "chat.image.loading" => "正在加载图片…",
         "chat.image.error" => "无法显示图片：{reason}",
         "chat.image.scroll" => "滚动以显示图片",
@@ -2675,7 +2727,7 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         "mode.chats" => "[会话] ",
         "chat.hint.chats_normal" => "Esc 后 j/k 滚动",
         "chat.hint.chats_browse" => {
-            "j/k 移动 · h/l/Space 折叠 · Enter 打开 · n 需关注 · s 收尾 · / 搜索 · z 已收尾"
+            "j/k 移动 · h/l 切层级 · Space 折叠 · Enter 打开 · n 需关注 · s 收尾 · / 搜索 · z 已收尾"
         }
         "chat.hint.chats_search" => "输入筛选会话 · ↑↓ 选择 · Enter 打开 · Esc 清除",
         "chat.hint.normal_sidebar" => {
@@ -2683,6 +2735,16 @@ fn zh_cn(key: &str) -> Option<&'static str> {
         }
         "chat.hint.normal" => "hjkl/方向键 滚动 · g/G 到首尾 · [/] 会话 · n/Alt+N 需关注",
         "chat.pending.title" => " 待确认的 Agent 变更 ",
+        "chat.permission.unknown" => "Agent 未提供工具详情",
+        "dialog.switch.title" => "中断当前回合并切换 Agent？",
+        "dialog.switch.body" => "切换将重置 ACP 会话，聊天记录保留。",
+        "dialog.switch.confirm" => "[中断并切换]",
+        "editor.source" => " 源码 [F4]",
+        "explore.stop" => " 停止 [x]",
+        "status.run_stopped" => "已停止测试运行",
+        "status.stopping" => "正在停止测试运行…",
+        "status.no_run" => "当前没有运行中的测试",
+        "status.no_failed" => "当前范围内没有失败场景",
         "chat.permission.title" => " ACP 请求权限 ",
         "chat.change.accept" => " 接受",
         "chat.change.reject" => " 驳回",
@@ -3393,10 +3455,13 @@ pub fn arg<T: std::fmt::Display + ?Sized>(value: &T) -> String {
 pub fn slash_description(name: &str) -> Option<&'static str> {
     let key = match name {
         "new" => "command.new",
+        "help" => "command.help",
         "exit" => "command.exit",
         "resume" => "command.resume",
         "retry" => "command.retry",
         "copy" => "command.copy",
+        "copy-code" => "command.copy-code",
+        "auth" => "command.auth",
         "paste" => "command.paste",
         "details" => "command.details",
         "fold" => "command.fold",
@@ -3427,6 +3492,18 @@ pub fn preference_label(preference: UiLocalePreference) -> &'static str {
         UiLocalePreference::System => t("settings.locale.system"),
         UiLocalePreference::En => t("settings.locale.en"),
         UiLocalePreference::ZhCn => t("settings.locale.zh_cn"),
+    }
+}
+
+/// Localized label for a persisted TUI color theme preference.
+pub fn theme_preference_label(preference: teshi_engine::UiThemePreference) -> &'static str {
+    match preference {
+        teshi_engine::UiThemePreference::Auto => t("settings.theme.auto"),
+        teshi_engine::UiThemePreference::Dark => t("settings.theme.dark"),
+        teshi_engine::UiThemePreference::Light => t("settings.theme.light"),
+        teshi_engine::UiThemePreference::HighContrast => t("settings.theme.high_contrast"),
+        teshi_engine::UiThemePreference::Ansi => t("settings.theme.ansi"),
+        teshi_engine::UiThemePreference::NoColor => t("settings.theme.no_color"),
     }
 }
 

@@ -273,10 +273,11 @@ fn mindmap_tree_click_preview_wheel_and_panel_toggle_keep_source() {
     terminal.expect_text("PREVIEW_LINE_15", true, 1000).unwrap();
     terminal.expect_text("SHARED_ENTRY", true, 1000).unwrap();
     terminal.key("p").unwrap();
-    terminal.expect_text("AI Chat", false, 5000).unwrap();
+    // Scenario Preview keeps its `AI Chat [Enter]` reopen chip; verify the embedded panel itself toggles.
+    terminal.expect_text("Send ↵", false, 5000).unwrap();
     capture(&terminal, "mindmap-panel-hidden");
     terminal.key("p").unwrap();
-    terminal.expect_text("AI Chat", true, 5000).unwrap();
+    terminal.expect_text("Send ↵", true, 5000).unwrap();
     capture(&terminal, "mindmap-panel-restored");
     fixture.unchanged();
     close(&terminal);
@@ -449,7 +450,7 @@ fn mindmap_tree_pointer_takes_keyboard_focus_from_ai_pane() {
     capture(&terminal, "mindmap-tree-click-from-ai-focus");
     terminal.key("p").unwrap();
     capture(&terminal, "mindmap-tree-focus-panel-toggle");
-    terminal.expect_text("AI Chat", false, 1000).unwrap();
+    terminal.expect_text("Send ↵", false, 1000).unwrap();
     fixture.unchanged();
     close(&terminal);
 }

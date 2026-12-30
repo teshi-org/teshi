@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "teshi-pytest"
+version = "0.1.0"
+description = "Protocol v1 runner for pytest and pytest-bdd"
+requires-python = ">=3.10"
+dependencies = ["pytest>=8,<10"]
+
+[project.optional-dependencies]
+bdd = ["pytest-bdd>=9,<10"]
+parallel = ["pytest-xdist>=3.6,<4"]
+
+[tool.setuptools]
+packages = ["teshi_pytest"]

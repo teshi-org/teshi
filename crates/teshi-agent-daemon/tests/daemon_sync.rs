@@ -356,6 +356,7 @@ fn test_acp_session_persists_across_client_detach_and_permission_takeover() {
     let DaemonEvent::PermissionRequested { permission, .. } = perm_evt else {
         unreachable!();
     };
+    assert!(permission.summary.contains("cat sample.feature"));
     let request_id = permission.request_id;
     let allow_id = permission.options[0].id.clone();
 

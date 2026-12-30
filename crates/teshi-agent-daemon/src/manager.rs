@@ -3299,8 +3299,10 @@ impl SessionManager {
                 AgentBackendEvent::PermissionRequest {
                     request_id,
                     options,
+                    summary,
                 } => {
                     let permission = PendingPermissionView {
+                        summary,
                         request_id,
                         options,
                     };
@@ -3955,6 +3957,7 @@ mod tests {
             manager.emit(DaemonEvent::PermissionRequested {
                 session_id: session_id.clone(),
                 permission: PendingPermissionView {
+                    summary: String::new(),
                     request_id: 1,
                     options: vec![
                         teshi_agent::backend::PermissionChoice {
@@ -4104,6 +4107,7 @@ mod tests {
             manager.emit(DaemonEvent::PermissionRequested {
                 session_id,
                 permission: PendingPermissionView {
+                    summary: String::new(),
                     request_id: 1,
                     options: vec![],
                 },
