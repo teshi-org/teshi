@@ -55,6 +55,9 @@ tui-tree-widget = "0.23"
 unicode-width = "0.2"
 webbrowser = "1"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event"] }
+
 [target.'cfg(windows)'.dependencies]
 termwiz = "0.23.3"
 windows-sys = { version = "0.59", features = [
