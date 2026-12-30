@@ -425,7 +425,7 @@ pub fn run() -> Result<()> {
     }
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    let mut app = App::from_cli(&cli_args)?;
+    let mut app = App::load_cli_project(&cli_args)?;
     app.set_image_support(image_detection);
     app.version = version_display().to_string();
     app.load_inject_prompt_sections();
@@ -451,6 +451,7 @@ pub fn run() -> Result<()> {
             }
         }
     }
+    app.restore_startup_sidebar();
     if let Some((operation_id, message)) = standalone_fallback {
         app.standalone_fallback_operation = Some(operation_id);
         app.status = message.clone();

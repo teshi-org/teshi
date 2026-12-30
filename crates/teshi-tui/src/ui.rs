@@ -1896,6 +1896,14 @@ fn render_ai_panel(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
+    if app.daemon_sessions_loading() {
+        frame.render_widget(
+            Paragraph::new(crate::i18n::t("chat.sessions_loading")).centered(),
+            area,
+        );
+        return;
+    }
+
     let first_render = app.last_ai_panel_width == 0;
     app.last_ai_panel_width = area.width;
     let wide_sidebar = ai_sidebar_width(area.width);

@@ -541,6 +541,9 @@ fn wait_for_existing_daemon(
 
 fn wait_for_spawned_daemon(state_dir: &Path, timeout: Duration) -> Result<ConnectedEndpoint> {
     let deadline = Instant::now() + timeout;
+    // A fresh daemon often publishes its manifest within a few milliseconds.
+    // Back off to the usual cadence while a larger store is being restored.
+    let mut interval = Duration::from_millis(5);
     loop {
         if let Some(manifest) = load_manifest(state_dir)
             && let Some(health) = probe_manifest_health(&manifest)
@@ -559,7 +562,8 @@ fn wait_for_spawned_daemon(state_dir: &Path, timeout: Duration) -> Result<Connec
                 log_path(state_dir).display()
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(interval);
+        interval = (interval * 2).min(Duration::from_millis(100));
     }
 }
 

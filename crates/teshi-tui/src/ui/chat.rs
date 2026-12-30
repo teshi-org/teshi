@@ -1463,6 +1463,13 @@ pub(super) fn render_chat_panel(
         return;
     }
 
+    if app.daemon_sessions_loading() {
+        frame.render_widget(
+            Paragraph::new(crate::i18n::t("chat.sessions_loading")).centered(),
+            area,
+        );
+        return;
+    }
     if placement == ChatPlacement::Tab && app.ai_chat_empty {
         let block = theme::panel_block(Line::raw(""), false);
         frame.render_widget(block, area);

@@ -2835,6 +2835,8 @@ pub struct App {
     pub(crate) daemon_client: Option<teshi_agent_daemon::DaemonClient>,
     /// Whether the WebSocket link to the user-level daemon is currently healthy.
     pub(crate) daemon_connected: bool,
+    /// Saved selection to resolve by ID once the daemon supplies the open tabs.
+    pub(crate) daemon_initial_selection: Option<String>,
     /// Poll immediately after a daemon or standalone backend exhausts its batch.
     pub(crate) agent_has_backlog: bool,
     /// Persistent non-blocking daemon status notice (e.g., build mismatch).
@@ -5965,7 +5967,8 @@ impl App {
 
     /// Whether short-lived UI debounce or expiry timers are pending.
     pub fn has_pending_timers(&self) -> bool {
-        self.feature_browser.has_pending_search()
+        self.daemon_sessions_loading()
+            || self.feature_browser.has_pending_search()
             || self.authoring_ui.has_pending_search()
             || self.status_message_deadline.is_some()
             || self.buffer_diagnostics_dirty_since.is_some()
@@ -5991,10 +5994,17 @@ impl App {
         Ok(Self::empty(crate::config::load_config()?))
     }
 
-    /// Builds the editor state from parsed CLI arguments.
+    /// Builds a standalone editor from parsed CLI arguments.
     pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
-        let mut app = if let Some(reference) = cli.workspace.as_deref() {
-            Self::from_workspace_cli(cli, reference.trim())?
+        let mut app = Self::load_cli_project(cli)?;
+        app.restore_startup_sidebar();
+        Ok(app)
+    }
+
+    /// Load the project before choosing the owner of conversation history.
+    pub(crate) fn load_cli_project(cli: &crate::cli::Cli) -> Result<Self> {
+        if let Some(reference) = cli.workspace.as_deref() {
+            Self::from_workspace_cli(cli, reference.trim())
         } else {
             let config_root = cli
                 .paths
@@ -6018,14 +6028,14 @@ impl App {
                     cli.recursive,
                     true,
                     requirements_root,
-                )?
+                )
             } else {
                 let paths: Vec<PathBuf> = cli.paths.iter().map(PathBuf::from).collect();
                 let feature_file = paths
                     .iter()
                     .find(|p| p.extension().is_some_and(|ext| ext == "feature"));
                 if let Some(p) = feature_file {
-                    Self::from_file(p, config, requirements_root)?
+                    Self::load_feature_file(p, config, requirements_root)
                 } else {
                     match paths.iter().find(|p| p.is_dir()) {
                         Some(p) => Self::from_project_directory(
@@ -6034,17 +6044,21 @@ impl App {
                             cli.recursive,
                             false,
                             requirements_root,
-                        )?,
-                        None => Self::empty_with_requirements(config, requirements_root),
+                        ),
+                        None => Ok(Self::empty_with_requirements(config, requirements_root)),
                     }
                 }
             }
-        };
-        // Only leave the right chat pane blank on initial launch when there are
-        // multiple conversations or restored history to choose from in the sidebar.
-        app.ai_chat_empty =
-            app.agents.len() > 1 || app.agents.iter().any(|a| !a.messages().is_empty());
-        Ok(app)
+        }
+    }
+
+    /// Restore local UI preferences in both modes. Only standalone windows
+    /// need to read the transcripts that the daemon would otherwise replace.
+    pub(crate) fn restore_startup_sidebar(&mut self) {
+        self.restore_sidebar_workspace();
+        self.show_selection_warning();
+        self.ai_chat_empty =
+            self.agents.len() > 1 || self.agents.iter().any(|a| !a.messages().is_empty());
     }
 
     fn from_workspace_cli(cli: &crate::cli::Cli, reference: &str) -> Result<Self> {
@@ -6160,7 +6174,7 @@ impl App {
         } else {
             gherkin::parse_project_shallow(discovery_root)
         };
-        Self::from_loaded_directory(
+        let mut app = Self::from_loaded_directory(
             dir,
             discovery_root,
             config,
@@ -6168,7 +6182,10 @@ impl App {
             requirements_root,
             project,
             None,
-        )
+        )?;
+        app.restore_sidebar_workspace();
+        app.show_selection_warning();
+        Ok(app)
     }
 
     fn from_loaded_directory(
@@ -6374,6 +6391,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -6532,7 +6550,6 @@ impl App {
         app.lazy_features = lazy_features;
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
-        app.restore_sidebar_workspace();
         app.mindmap_index.apply_highlight_categories("root");
         let n = app.buffers.len();
         app.status = crate::i18n::fill(
@@ -6541,13 +6558,24 @@ impl App {
         );
         app.sync_cursor_to_first_node();
         app.normalize_explore_selection();
-        app.show_selection_warning();
         app.refresh_capture_index();
         app.reload_prompt_history();
         Ok(app)
     }
 
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn from_file(
+        path: &PathBuf,
+        config: AppConfig,
+        requirements_root: PathBuf,
+    ) -> Result<Self> {
+        let mut app = Self::load_feature_file(path, config, requirements_root)?;
+        app.restore_sidebar_workspace();
+        app.show_selection_warning();
+        Ok(app)
+    }
+
+    fn load_feature_file(
         path: &PathBuf,
         config: AppConfig,
         requirements_root: PathBuf,
@@ -6629,6 +6657,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -6894,11 +6923,9 @@ impl App {
         };
         app.refresh_git_status();
         app.restore_generation_session_from_disk();
-        app.restore_sidebar_workspace();
         app.sync_cursor_to_first_node();
         app.normalize_explore_selection();
         app.mindmap_index.apply_highlight_categories("root");
-        app.show_selection_warning();
         app.refresh_capture_index();
         app.reload_prompt_history();
         Ok(app)
@@ -6976,6 +7003,7 @@ impl App {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -10275,6 +10303,10 @@ impl App {
     /// Persist globally shared open sidebar cards alongside per-project UI drawer flags.
     pub(crate) fn save_sidebar_workspace(&mut self, force: bool) {
         if self.is_daemon_mode() {
+            // A placeholder has no authoritative sidebar preferences yet.
+            if self.daemon_sessions_loading() {
+                return;
+            }
             if let Some(client) = &self.daemon_client {
                 client.send_command(teshi_agent_daemon::DaemonCommand::SetSidebarPrefs {
                     settled_expanded: Some(self.ai_sidebar_settled_expanded),
@@ -10372,6 +10404,11 @@ impl App {
         } else if let Some(ref state) = project_ui_opt {
             self.ai_sidebar_collapsed = state.sidebar_collapsed;
             self.ai_sidebar_settled_expanded = false;
+        }
+
+        if self.is_daemon_mode() {
+            self.daemon_initial_selection = global_opt.and_then(|state| state.active_session_id);
+            return;
         }
 
         let selection_root = self.acp_selection_root();
@@ -19896,6 +19933,32 @@ impl App {
         {
             self.commit_test_point_field_edit()?;
             self.test_points_ui.editing = false;
+        }
+        // Leave navigation available while the daemon resolves the chat target.
+        if self.daemon_sessions_loading()
+            && (matches!(
+                action,
+                Action::AiSuggest
+                    | Action::AiAttachSuggestedContext
+                    | Action::AiFocusInput
+                    | Action::AgentNew
+                    | Action::AgentNewAnchored(_)
+            ) || (self.active_tab == MainTab::Ai
+                || self.active_tab == MainTab::MindMap
+                    && self.mindmap_focus == MindMapFocus::AiPanel)
+                && !matches!(
+                    action,
+                    Action::Quit
+                        | Action::SelectTab(_)
+                        | Action::NextTab
+                        | Action::PrevTab
+                        | Action::FocusPrevColumn
+                        | Action::AiBlurInput
+                        | Action::ClearInputState
+                ))
+        {
+            self.set_status_message(crate::i18n::t("chat.sessions_loading").into());
+            return Ok(());
         }
         match action {
             // Explore tab navigation
@@ -48777,6 +48840,7 @@ pub(crate) mod tests {
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),
@@ -49128,6 +49192,7 @@ Feature: B
             acp_pool: std::sync::Arc::new(teshi_acp::AcpConnectionPool::new()),
             daemon_client: None,
             daemon_connected: false,
+            daemon_initial_selection: None,
             agent_has_backlog: false,
             daemon_notice: None,
             daemon_pending_select_ids: std::collections::HashSet::new(),

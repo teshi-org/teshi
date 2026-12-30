@@ -364,6 +364,20 @@ impl ServerSender {
         let Ok(text) = serde_json::to_string(msg) else {
             return false;
         };
+        self.send_serialized(text).await
+    }
+
+    /// Offload large snapshot serialization so `/api/v1/health` and other
+    /// clients are not starved on the Tokio worker thread.
+    async fn send_owned(&mut self, msg: ServerMessage) -> bool {
+        let Ok(Ok(text)) = tokio::task::spawn_blocking(move || serde_json::to_string(&msg)).await
+        else {
+            return false;
+        };
+        self.send_serialized(text).await
+    }
+
+    async fn send_serialized(&mut self, text: String) -> bool {
         if !self.chunked || text.len() <= CHUNK_PAYLOAD_BYTES {
             return self.sink.send(Message::Text(text.into())).await.is_ok();
         }
@@ -439,7 +453,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket, chunked: bo
         ServerMessage::Replay { current_seq, .. } => *current_seq,
         _ => 0,
     };
-    if !sender.send(&initial_msg).await {
+    if !sender.send_owned(initial_msg).await {
         state.manager.lock().await.unregister_client(&conn_id);
         return;
     }
@@ -468,7 +482,7 @@ async fn handle_client_socket(state: ServerState, socket: WebSocket, chunked: bo
                         if let ServerMessage::FullSnapshot { seq, .. } = &snap {
                             last_sent_seq = *seq;
                         }
-                        if !sender.send(&snap).await {
+                        if !sender.send_owned(snap).await {
                             break;
                         }
                     }
