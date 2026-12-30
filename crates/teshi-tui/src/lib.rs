@@ -533,6 +533,9 @@ pub fn run() -> Result<()> {
                 break;
             }
         }
+        #[cfg(target_os = "linux")]
+        event_source.sync_input_method(&app);
+
         // Windows ConPTY VT input (ReadConsoleW) does not emit resize escape
         // sequences on buffer resize, so skipping idle redraws would miss a
         // window resize until the next input event unless we check terminal size.
@@ -639,7 +642,8 @@ pub fn run() -> Result<()> {
     // Stop the Windows VT reader and restore its saved console mode before
     // `TerminalGuard` leaves raw mode; dropping `guard` first lets
     // `ConsoleModeGuard` overwrite cooked mode back to crossterm's raw mode.
-    #[cfg(windows)]
+    // Linux restores the input method while the alternate screen still owns focus.
+    #[cfg(any(windows, target_os = "linux"))]
     drop(event_source);
     drop(guard);
 

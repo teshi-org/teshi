@@ -73,7 +73,8 @@ pub(crate) struct Inspector {
     row: usize,
     column: usize,
     query: String,
-    searching: bool,
+    /// Whether the search field owns printable keys.
+    pub(crate) searching: bool,
     notice: String,
     buttons: Vec<(Rect, KeyCode)>,
     panel: Rect,

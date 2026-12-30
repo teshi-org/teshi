@@ -48,6 +48,52 @@ labels with progressive Workspaces compaction (`Workspace: <name>` → `⊞ <nam
 phone screens. Wheels target the pane beneath the pointer; Shift+wheel scrolls
 horizontally where supported.
 
+### Automatic input method switching on Linux
+
+In a local graphical terminal with Fcitx5 and `fcitx5-remote`, Teshi uses
+the inactive keyboard layout for Normal, Browse, Visual, and `:` commands.
+Text editors, AI input, searches, and text forms share one input preference
+for the session. For example, switch to Pinyin while typing, press `Esc` to
+navigate with `hjkl`, then press `i` to resume Pinyin. Switching to English
+while typing updates the preference the next time you leave text entry.
+
+| Launch command | First text entry |
+|---|---|
+| `teshi .` or `TESHI_IME=auto teshi .` | Use the state Fcitx5 had at launch |
+| `TESHI_IME=active teshi .` | Activate the configured input method, even when starting in English |
+| `TESHI_IME=off teshi .` | Leave all switching to the user |
+
+Teshi skips switching over ordinary SSH and when Fcitx5 is unavailable. On terminals
+that report focus, switching pauses while the window is unfocused. Exiting
+while focused restores the launch state. If the input method consumes
+`Esc` to cancel an unfinished composition, press `Esc` again to leave Insert.
+
+#### SSH with a Linux Fcitx5 client
+
+The computer running the SSH client owns the input method. Install
+`scripts/teshi-ssh` on that computer and the matching Teshi CLI on the server.
+The client needs Python 3, OpenSSH, and a working `fcitx5-remote --check`.
+For a checkout in `~/Projects/teshi` on a trusted server named `myhost`,
+run these commands in the **local** terminal.
+
+```sh
+mkdir -p ~/.local/bin
+scp myhost:Projects/teshi/scripts/teshi-ssh ~/.local/bin/
+chmod +x ~/.local/bin/teshi-ssh
+TESHI_IME=active ~/.local/bin/teshi-ssh myhost Projects/teshi
+```
+
+Omit the project to open a login shell and run `teshi` there. Omit
+`TESHI_IME=active` to start with the client's current input state. The helper
+consumes session-specific mode and focus markers from SSH output and calls
+Fcitx5 locally. It needs no port forwarding or server desktop access. Mode
+switches take a network round trip after a keypress. Start a new connection
+with the helper, since an existing SSH session has no local listener.
+
+Run Teshi directly in that session. A multiplexer on the server can filter
+the markers. Local tmux is supported with automatic graphics probing skipped
+to avoid losing input on a terminal query timeout.
+
 ### Global footer
 
 Every tab shares one application action bar with **Settings [F10]** and **Help [?]**.
